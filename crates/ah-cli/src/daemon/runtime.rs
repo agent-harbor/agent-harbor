@@ -745,6 +745,27 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
     }))
 }
 
+/// Whether this daemon holds the machine's reverse stream on each connected
+/// server (`GET /api/v1/daemon-channel`).
+///
+/// Every session of the machine registers under one device id, and a server
+/// keeps one reverse stream per device, a newer one replacing the older. So
+/// only the user's primary daemon holds it: the one on the default ACP socket
+/// that auto-daemonization starts, in an environment that does not isolate its
+/// state. A secondary daemon, on a custom `--acp-uds` or an isolated state root,
+/// would replace the primary's stream, and be replaced by it in turn.
+fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolated: bool) -> bool {
+    !isolated && acp_sock == Some(default_acp_sock)
+}
+
+/// Whether this daemon's environment gives it state of its own, apart from the
+/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree.
+fn daemon_is_isolated() -> bool {
+    std::env::var_os("AH_HOME").is_some()
+        || std::env::var_os("AH_SOCKET_DIR").is_some()
+        || ah_domain_types::workspace::get_worktree_suffix().is_some()
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -2722,6 +2743,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // pool's one connection per server, and served to it over the
         // reverse stream. Needs the REST state (for attach and diff) and
         // this machine's device id (the sessions' origin).
+        let reverse_stream = holds_reverse_stream(
+            acp_sock_path.as_deref(),
+            &ah_acp_bridge::default_uds_path(),
+            daemon_is_isolated(),
+        );
+        if !reverse_stream {
+            info!(
+                "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"
+            );
+        }
         let direct_upstream = direct_upstream_state.clone().map(|state| {
             ah_server::direct_upstream::DirectUpstream::start_resolving_device_id(
                 server_pool.clone(),
@@ -2733,7 +2764,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
                     state,
                 )),
-                ah_server::direct_upstream::DirectUpstreamConfig::default(),
+                ah_server::direct_upstream::DirectUpstreamConfig {
+                    reverse_stream,
+                    ..ah_server::direct_upstream::DirectUpstreamConfig::default()
+                },
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
@@ -3486,6 +3520,20 @@ mod tests {
     use super::*;
 
     fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn only_the_primary_daemon_holds_the_machine_reverse_stream() {
+        let default = Path::new("/run/user/1000/agent-harbor/acp.sock");
+        // The primary: the default ACP socket, in an environment that isolates nothing.
+        assert!(holds_reverse_stream(Some(default), default, false));
+        // A secondary daemon on its own socket, with or without isolation.
+        let custom = Path::new("/home/u/ws/acp.sock");
+        assert!(!holds_reverse_stream(Some(custom), default, false));
+        assert!(!holds_reverse_stream(Some(custom), default, true));
+        // A daemon on the default socket but in an isolated state root, and one with no socket.
+        assert!(!holds_reverse_stream(Some(default), default, true));
+        assert!(!holds_reverse_stream(None, default, false));
+    }
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = std::env::current_dir()

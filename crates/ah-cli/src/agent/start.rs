@@ -11334,9 +11334,8 @@ impl AgentStartArgs {
     /// alias from a pinned ID that contains it (`sonnet` is inside
     /// `claude-sonnet-4-5-20250929`). The mappings therefore name no target
     /// model and every request keeps the model it asked for: an explicit model
-    /// outranks the quality-first policy, and the policy is applied when the
-    /// agent is launched, not by the proxy (specs/Configuration.md §
-    /// Quality-first model defaults).
+    /// is never replaced, and any model is chosen when the agent is launched,
+    /// not by the proxy (specs/Model-Selection.md).
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
         use ah_domain_types::model_defaults::identifiers;
         let provider = provider_kind.name();
@@ -12295,26 +12294,28 @@ impl AgentStartArgs {
         }
     }
 
-    /// The model Agent Harbor chooses for `agent` when none was given
-    /// explicitly (`specs/Configuration.md` §"Quality-first model defaults").
+    /// The only model Agent Harbor names without being asked
+    /// (`specs/Model-Selection.md` §"Exception: remote-proxy OpenCode").
     ///
     /// A remote-mode OpenCode whose capture session already carries the
     /// selected account's login runs a model of that login's provider
     /// (decision Q106): the proxy presents the account on that provider's
     /// hosts only, and OpenCode's own default on a fresh configuration is an
-    /// OpenCode Zen model, which the proxy refuses. Every other launch takes
-    /// [`ah_agents::native_policy_model`].
-    fn policy_model(&self, agent: AgentSoftware, config: &AgentLaunchConfig) -> Option<String> {
-        if agent == AgentSoftware::Opencode {
-            if let Some(provider) = self
-                .remote_llm_proxy
-                .as_ref()
-                .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)
-            {
-                return ah_agents::opencode_model_for_provider(config, &provider);
-            }
+    /// OpenCode Zen model, which the proxy refuses. Every other launch gets
+    /// `None`, so the agent chooses its own model.
+    fn remote_proxy_model(
+        &self,
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> Option<String> {
+        if agent != AgentSoftware::Opencode {
+            return None;
         }
-        ah_agents::native_policy_model(agent, config)
+        let provider = self
+            .remote_llm_proxy
+            .as_ref()
+            .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)?;
+        ah_agents::opencode_model_for_provider(config, &provider)
     }
 
     /// Build AgentLaunchConfig from command line arguments
@@ -12874,10 +12875,8 @@ impl AgentStartArgs {
         let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
         if config.passthrough_selects_model(agent_software) {
             // A model chosen after `--` is the operator's word to the agent
-            // itself, so Agent Harbor adds no `--model` of its own: neither the
-            // policy default (`specs/Configuration.md` §"Quality-first model
-            // defaults" — native choices are not displaced) nor an explicit one,
-            // which would put two conflicting model arguments on one argv.
+            // itself, so Agent Harbor adds no `--model` of its own, which would
+            // put two conflicting model arguments on one argv.
             if let Some(explicit) = explicit_model {
                 tracing::warn!(
                     agent = ?agent_software,
@@ -12887,8 +12886,11 @@ impl AgentStartArgs {
                 );
             }
         } else if let Some(model) =
-            explicit_model.or_else(|| self.policy_model(agent_software, &config))
+            explicit_model.or_else(|| self.remote_proxy_model(agent_software, &config))
         {
+            // Without an explicit request no `--model` is added and the agent
+            // chooses its own default (specs/Model-Selection.md); the one
+            // exception is `remote_proxy_model`.
             config = config.model(model);
         }
 
@@ -15370,7 +15372,11 @@ impl AgentStartArgs {
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
         session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
-        session.set_initial_model_is_policy(
+        // Only an explicit request selects a model; otherwise the bridge keeps
+        // the agent's own default (specs/Model-Selection.md). The one model
+        // Agent Harbor pins itself (`remote_proxy_model`) is not a request, so a
+        // bridge without model selection may keep its own.
+        session.set_initial_model_is_pinned(
             [
                 &self.model,
                 &self.claude_model,
@@ -15391,11 +15397,7 @@ impl AgentStartArgs {
             config
                 .model
                 .clone()
-                .filter(|model| !model.trim().is_empty() && model != "default")
-                .or_else(|| {
-                    ah_domain_types::model_defaults::acp_agent(&acp_command)
-                        .and_then(|agent| ah_agents::native_policy_model(agent, &config))
-                }),
+                .filter(|model| !model.trim().is_empty() && model != "default"),
         );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`

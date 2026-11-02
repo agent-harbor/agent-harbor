@@ -824,6 +824,193 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
     Ok(())
 }
 
+/// Bytes no text encoding round-trips: a NUL, a lone continuation byte and an
+/// invalid UTF-8 lead, so the content endpoint must carry them verbatim.
+const BINARY_CONTENT: &[u8] = b"\x00\x01\xff\xfe\x80binary-on-the-host\xc3\x28\n";
+
+/// `GET` a hub path with the hub's API key: its status and raw body.
+async fn hub_get_raw(hub: &Hub, path: &str) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", hub.rest_base()))
+        .header("Authorization", format!("ApiKey {}", hub.api_key))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    Ok((response.status(), response.bytes().await?.to_vec()))
+}
+
+/// The direct launch's changed files, one file's content and one file's diff
+/// are answered through the hub from another machine exactly as the host
+/// answers them (`specs/CLI/session.md` § "ah session files/file/diff"; the
+/// hub asks the host over its reverse stream, `specs/Auto-Daemonization.md`
+/// § Daemon as local proxy item 6). The hub holds no Git launch baseline for
+/// a workspace on another machine, so answering from its own store fails with
+/// "no recorded Git launch baseline". With the host's daemon gone they fail
+/// as unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_files_file_and_file_diff_are_answered_through_the_hub() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "files_file_and_file_diff")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20f")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let (session_id, _) = host.launch_detached(&mut log)?;
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+
+    std::fs::write(host.work.join("subject.txt"), "base\nchanged-on-the-host\n")?;
+    std::fs::write(host.work.join("blob.bin"), BINARY_CONTENT)?;
+
+    // The host lists the change itself; through the hub the list is the same.
+    let local_args = ["session", "files", session_id.as_str()];
+    let hub_args = ["session", "files", session_id.as_str(), "--server", "hub"];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let local_files = loop {
+        let output = host.run(&local_args, &mut log)?;
+        if output.status.success()
+            && stdout(&output).contains("subject.txt")
+            && stdout(&output).contains("blob.bin")
+        {
+            break stdout(&output);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "ah session files on the host must list its change; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let through_hub = other.run(&hub_args, &mut log)?;
+    ensure!(
+        through_hub.status.success() && stdout(&through_hub) == local_files,
+        "ah session files --server hub must list what the host lists ({local_files:?}); {}",
+        log.context()
+    );
+
+    // Filters reach the host: a path filter narrows the list to one file.
+    let filtered = other.run(
+        &[
+            "session",
+            "files",
+            &session_id,
+            "--path",
+            "subject*",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        filtered.status.success()
+            && stdout(&filtered).contains("subject.txt")
+            && !stdout(&filtered).contains("blob.bin"),
+        "ah session files --path through the hub must apply the filter; {}",
+        log.context()
+    );
+
+    // One file's content and one file's diff, through the hub.
+    let content = other.run(
+        &[
+            "session",
+            "file",
+            &session_id,
+            "subject.txt",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        content.status.success() && stdout(&content) == "base\nchanged-on-the-host\n",
+        "ah session file --server hub must print the host's file; {}",
+        log.context()
+    );
+    let file_diff = other.run(
+        &[
+            "session",
+            "diff",
+            &session_id,
+            "subject.txt",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        file_diff.status.success() && stdout(&file_diff).contains("+changed-on-the-host"),
+        "ah session diff <id> <path> --server hub must show the host's change; {}",
+        log.context()
+    );
+    let files_json = other.run(
+        &["--json", "session", "files", &session_id, "--server", "hub"],
+        &mut log,
+    )?;
+    ensure!(files_json.status.success(), "{}", log.context());
+    let (status, body) = hub_get_raw(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}/files/subject.txt"),
+    )
+    .await?;
+    log.record(format!(
+        "file metadata through the hub: {status} {}",
+        String::from_utf8_lossy(&body)
+    ));
+    ensure!(
+        status.is_success() && String::from_utf8_lossy(&body).contains("\"modified\""),
+        "the hub must answer one file's metadata from the host; {}",
+        log.context()
+    );
+
+    // Raw content survives the trip byte for byte.
+    let (status, body) = hub_get_raw(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}/files/content/blob.bin"),
+    )
+    .await?;
+    ensure!(
+        status.is_success() && body == BINARY_CONTENT,
+        "the hub must relay a binary file's bytes verbatim: {status}, {body:?}; {}",
+        log.context()
+    );
+
+    // None of it told the hub where the workspace is.
+    let work = host.work.to_string_lossy().to_string();
+    ensure!(
+        !stdout(&through_hub).contains(&work) && !stdout(&files_json).contains(&work),
+        "the hub must not learn the session's working directory; {}",
+        log.context()
+    );
+
+    // With the host's daemon gone, the hub cannot answer and says so.
+    host.stop_daemon();
+    let offline = other.run(&hub_args, &mut log)?;
+    let said = format!(
+        "{}{}",
+        stdout(&offline),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    ensure!(
+        !offline.status.success() && said.contains("503"),
+        "ah session files --server hub must fail as unreachable while the host is offline; {}",
+        log.context()
+    );
+    hub_process.stop();
+    Ok(())
+}
+
 /// `ah session logs <id>` (through `server` when named) prints the agent's
 /// screen: the ready marker it painted, with success.
 fn assert_logs_show_the_screen(

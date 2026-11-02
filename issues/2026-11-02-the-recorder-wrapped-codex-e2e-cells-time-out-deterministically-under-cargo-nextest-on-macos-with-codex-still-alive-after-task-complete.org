@@ -1,0 +1,164 @@
+#+TITLE: The recorder-wrapped Codex e2e cells time out deterministically under cargo-nextest on macOS, with Codex still alive after task_complete
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor anti-halting-channel working tree on =m4= (macOS 25.5.0, arm64), Codex 0.154.0, during Halt-Discovery H5 and its review
+  :area: crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs (~RECORD_TIMEOUT~, :407), scripts/run-test-suite.sh + cargo-nextest interaction, crates/ah-proc-contain/src/command_supervisor.rs (macOS snapshot containment)
+  :END:
+
+* Observed
+
+  Measured. On the harness path, the cells where =ah agent record --headless=
+  supervises Codex *directly* — the =_rewriting= and =_rewriting_websocket=
+  paths, never a MITM path, whose direct child is the MITM launcher instead —
+  time out on the tests' own 120s ~RECORD_TIMEOUT~:
+
+  #+begin_src sh
+  just test-rust-package-focused ah-command-trace-e2e-tests \
+    --test llm_traffic_capture_ahr --test codex_overload_prevented_halt
+  #+end_src
+
+  | Run                                  | Result                                    |
+  |--------------------------------------+-------------------------------------------|
+  | harness, both binaries (H5)          | 16 run: 11 passed, 5 failed (all 120.18s) |
+  | harness, both binaries (review)      | 16 run: 10 passed, 6 failed (all 120.18s) |
+  | harness, =prevented_halt= (review)   | 3 run: 2 passed, 1 failed (120.18s)       |
+
+  *Three for three on the harness path. Zero for eight on the direct path.*
+  It is deterministic, not flaky.
+
+  THE FAILURE IS A HANG, AND NOT A FAILURE OF THE BEHAVIOUR UNDER TEST. In the
+  preserved log directory of one failure the proxy had already done its job —
+  it absorbed all six =server_is_overloaded= answers (=attempt=1..6=,
+  =cumulative_wait_ms=3150=) and logged
+  =Request completed successfully … (3304ms)= — and Codex's own rollout
+  recorded =task_complete= with =last_agent_message: "pong"= at
+  =23:05:46.068=, 3.4s into a run that then sat for ~115s more.
+
+  The live process tree, captured with =ps= while a cell was hung:
+
+  #+begin_example
+  ah agent record --headless ...                      (pid 39755)
+  └─ ah __ah-supervise-command-tree <codex>           (pid 41157, stat s+)
+     └─ codex exec ...                                (pid 41164, stat +)
+        └─ codex exec ...                             (pid 41228, stat s)
+  #+end_example
+
+  The leaf is a session leader — a descendant Codex put in its own session
+  with ~setsid()~ — and the root Codex had not exited.
+
+* What has been eliminated
+
+  Every line below is a measurement on the direct path that PASSED, i.e. the
+  variable named is NOT the cause:
+
+  | Variable                                                            | Result |
+  |---------------------------------------------------------------------+--------|
+  | the nix dev shell                                                   | 8.02s  |
+  | the ephemeral PostgreSQL (=with-ephemeral-postgres.sh=)             | 9.80s  |
+  | =STACKABLE_HOOKS_LOG=1= + =AGENTHARBORFS_INTERPOSE_LOG=1=           | 8.07s  |
+  | =TMPDIR= redirection                                                | 8.33s  |
+  | the full =run-test-suite.sh= EXPORT SET, at the real                |        |
+  | =/Users/Shared/.aht-37dd95b7/…= location                            | 8.42s  |
+  | =stdin=/dev/null= + own session + piped stdio                       | 9.71s  |
+  | =NEXTEST*= env                                                      | 8.24s  |
+  | nextest's whole INVOCATION SHAPE at once: =--exact <name>           |        |
+  | --nocapture=, cwd = the crate manifest dir, own session via         |        |
+  | =setsid=, piped stdio read to EOF, =NEXTEST= /                      |        |
+  | =NEXTEST_EXECUTION_MODE= / =__NEXTEST_ATTEMPT=                      | 9.15s  |
+
+  - *Host load is eliminated.* One harness failure was taken deliberately at
+    =nice 0= under load 12 with the nix GC already finished, and the direct
+    binaries then passed back to back on the same host at the same load
+    (=13 passed= in 47.8s, =3 passed= in 20.6s). The failing cell alone passed
+    in 8.56s *immediately after the harness had just failed it*.
+  - *Disk is eliminated.* It fails at 22 GiB free and passes at 19 GiB.
+  - *Intra-suite parallelism is eliminated.* =[profile.single]= already sets
+    =test-threads = 1= (=.config/nextest.toml:1725=), so the failing runs were
+    already serial. "It passes when run serially" is the wrong frame and an
+    earlier revision of this issue and of the H5 milestone entries leaned on
+    it; the real contrast is harness-vs-direct, not parallel-vs-serial.
+
+* What remains unexcluded
+
+  =cargo nextest='s test-process launch *in combination with*
+  =scripts/run-test-suite.sh=. Neither alone reproduces it: the wrapper's full
+  export set passes on the direct path, and nextest's full invocation shape
+  passes on the direct path. Only the two together have ever failed.
+
+  THE EXPERIMENT THAT WOULD SEPARATE THEM, and it has not been run:
+  =scripts/run-test-suite.sh= driving the test BINARY directly, with no
+  nextest in the picture. If that passes, nextest's launch is the cause; if it
+  fails, it is something =run-test-suite.sh= does beyond its exports. Both the
+  reviewer and the implementation agent were blocked on the same thing: that
+  wrapper has a 20 GiB free-space pre-flight (=AH_TEST_MIN_FREE_DISK_GB=,
+  =run-test-suite.sh:866=) and the host has been between 17.8 and 19.4 GiB.
+  Neither lowered the floor nor faked =AH_TEST_RESOURCE_GUARD=1=, which is
+  correct — the guard exists so that tests cannot run outside the wrapper, and
+  satisfying it by hand would be pretending to an isolation layer rather than
+  having one. ~4.85 GiB is recoverable from the shared cargo target root via
+  =scripts/sweep-cargo-deps.sh --maxsize=20GB --apply=, but that evicts build
+  units a re-verifying reviewer would then have to recompile with ~2 GiB of
+  headroom above the operator's 10 GB floor, so it was not spent.
+
+* Plausible but unproven cause
+
+  The ~setsid()~ Codex descendant above is the shape of
+  =crates/ah-proc-contain/src/command_supervisor.rs='s own documented macOS
+  limitation, quoted from its header: "macOS … has no subreaper: a process
+  that double-forks after ~setsid()~ can escape discovery. This is the
+  documented snapshot-containment limitation." specs/Agent-Anti-Halting.md
+  § "Guaranteed Minimum Contract" records the same thing from the other side —
+  a process group is escapable by any descendant that calls ~setsid()~.
+
+  This is a hypothesis, not a finding. Nobody has yet taken the measurement
+  that would confirm or kill it.
+
+* Suggested direction
+
+  1. *=sample(1)= the hung tree.* This is the single highest-value next step
+     and it is cheap. While a =_rewriting= cell is hung under the harness,
+     =sample= the root Codex and the ~setsid()~ leaf, and =lsof= the root's
+     file descriptors. That says whether the root is blocked on the leaf, on
+     its SQLite thread-writer locks (=codex-home/thread-writer-locks= is
+     populated), on draining the recorder's PTY, or on a pipe whose write end
+     the escaped leaf still holds — the last of which would make
+     ~Command::output()~ in =codex_proxy_record.rs= the proximate cause, since
+     it reads the child's stdout to EOF rather than merely waiting for exit.
+     Neither agent could take it: reproduction needs the harness, and the
+     harness needs 20 GiB.
+  2. *Then run the isolating experiment above* once there is disk, to name
+     nextest or the wrapper.
+  3. *Do not simply raise =RECORD_TIMEOUT=.* It is the only thing that turned
+     this hang into a visible failure rather than a slow green run, and
+     raising it would hide the next one. If a budget change is wanted, the
+     honest shape is a timeout that REPORTS the process tree it was waiting
+     on — the supervisor already knows its remembered descendants
+     (~Exit::retirement~ / ~RetirementState::TimedOut~) and the test prints
+     only a log path today.
+
+* Incidental finding, worth naming separately
+
+  Entering the nix dev shell on this host can trigger nix's *automatic* GC:
+  =running auto-GC to free 42/49 GB=. Both failing harness runs triggered it,
+  so it is a real and previously unnamed I/O source on =m4= that anyone
+  measuring timing here should know about and control for. It is NOT this
+  issue's cause — the third harness failure happened after the GC had
+  completed — but it is the kind of thing that makes a timing measurement on
+  this host untrustworthy unless it is excluded deliberately.
+
+* How to reproduce
+
+  On macOS with Codex 0.154.0 on PATH and ≥20 GiB free:
+
+  #+begin_src sh
+  just test-rust-package-focused ah-command-trace-e2e-tests \
+    --test llm_traffic_capture_ahr --test codex_overload_prevented_halt
+  #+end_src
+
+  It has failed on every attempt. While a =_rewriting= cell is running,
+  =ps -eo pid,ppid,stat,command | grep codex= shows the three-deep tree above.
+  The same cells pass, every time, when the libtest binaries are run directly
+  through =scripts/rust-test-binary-env.sh= with =--test-threads=1=.

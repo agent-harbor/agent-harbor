@@ -161,8 +161,46 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
 - The MITM path absorbs overloads of Responses inference requests only
   (`POST …/responses` and the Responses WebSocket); other Codex traffic passes
   through as before.
-- The overload tests run on Linux. macOS is H5's
-  ([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org)).
+- The overload tests run on **Linux and macOS**, on all four transports
+  (no-proxy baseline, request rewriting, MITM over HTTP, MITM over the
+  Responses WebSocket). Measured on `m4` (macOS 25.5.0, arm64) with Codex
+  0.154.0: `crates/llm-api-proxy/tests/codex_overload_absorption.rs`, 25
+  passed, 0 failed, 0 skipped in 95.9s — the same count and the same
+  assertions as the Linux run
+  ([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org),
+  H5).
+- The end-to-end prevented-halt count
+  (`crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs`)
+  holds on macOS over all three proxy paths, but — like the capture tests —
+  only when its test binary is invoked directly. Its `rewriting` cell is one
+  of the cells the open macOS gap below affects; see "An open macOS gap" under
+  [LLM traffic capture in AHR](#llm-traffic-capture-in-ahr).
+- **The interposition shim is on the macOS MITM paths and off the Linux ones,
+  and that changes the mechanism only.** With no `--node-connect-shim`,
+  `raw-tls-mitm-launch` builds `Redirector::Native`, which injects the
+  command-trace cdylib into the agent — `LD_PRELOAD` on Linux,
+  `DYLD_INSERT_LIBRARIES` on macOS. The Linux Codex binary is statically
+  linked and therefore preload-immune, so the shim never loads there. The
+  macOS Codex 0.154.0 is a dynamically linked Mach-O (`DYLDLINK`, against
+  `libSystem`) behind a Nix sibling wrapper, so it does load: measured over
+  both MITM paths, the shim's constructor ran in all 32 Codex launches, twice
+  each — once in the 50 KB wrapper `bin/codex` (skip count 1, so the dylib is
+  deliberately carried through the wrapper's `exec`) and once in the real
+  `bin/.codex-wrapped` (skip count 0, which hides
+  `DYLD_INSERT_LIBRARIES` so it propagates no further; no third executable
+  ever reported the shim, so nothing leaks into the system `arm64e` tools).
+  Both constructor runs entered connect-redirection-only mode. Every TCP
+  `connect(2)` Codex made then passed through the shim's hook — 77 of them —
+  and **every one was `no-match`, none redirected**: the addresses requested
+  were the MITM listener on loopback, which Codex got from `HTTPS_PROXY`,
+  never the dummy redirect origin the flag requires. Redirection on this path
+  is `HTTPS_PROXY`'s on both platforms; the shim's presence is a difference in
+  what is loaded, not in what is absorbed, and the per-transport assertions
+  hold identically. One consequence worth naming: the shim's injection, the
+  bounded wrapper-chain skip count and the preload-hide step are exercised
+  inside a real agent **only** on macOS, because on Linux the preload cannot
+  take — so macOS coverage of this path is a superset of Linux's rather than
+  a gap in it.
 
 ## Session silence detection
 
@@ -451,7 +489,19 @@ refused with that reason rather than as an unknown id.
   credentials" therefore holds for what the investigating agent is _given_ and
   not for what a determined one could read off disk. Closing that needs a
   launcher flag for the sandbox's existing blacklist, which is its own change.
-- The investigation tests run on Linux. macOS is H5's.
+- The investigation tests run on **Linux and macOS**. Measured on `m4`
+  (macOS 25.5.0, arm64) at 2026-11-02, every count equal to the Linux one:
+  `ah-tui` `silence_investigation.rs` 18 passed (its two `#[cfg(unix)]`
+  production sites — the investigation's own process group, and the
+  `libc::kill` of that group when the time budget runs out — are compiled in
+  on macOS, so the budget-overrun cell exercises the same code);
+  `crates/ah-cli/tests/silence_investigation.rs` 5 passed (four scripted
+  cells, and the real-agent cell recording itself skipped through
+  `ci_skip_tracker` because `AH_TEST_REQUIRE_REAL_AGENTS` was unset — a cost
+  gate, not a platform one, and it behaves the same on both);
+  `ah-cli` `silence_verdict.rs` 2 passed; the launcher's policy floor 2 + 1
+  passed; the `investigator` configuration table 1 passed; the halt-mechanism
+  catalogue 5 passed.
 
 ## LLM traffic capture in AHR
 
@@ -536,7 +586,44 @@ uses.
   signature, is too short for the entropy heuristic and is not assigned to a
   secret-naming key can survive. That is why the capture is opt-in, trusted
   scopes only, and refused for third-party grants.
-- The capture tests run on Linux. macOS is H5's.
+- The capture tests' assertions hold on **Linux and macOS**, over all four
+  paths — but on macOS only when the test binary is invoked directly, which is
+  the open gap in the next note, and the reason this does not yet read "the
+  capture tests run on macOS" without qualification. Measured
+  on `m4` (macOS 25.5.0, arm64) at 2026-11-02 with Codex 0.154.0:
+  `crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs`,
+  13 passed, 0 failed. The two macOS hazards in this path are handled and
+  were confirmed in the run: the notification socket is created under a short
+  `/tmp` prefix, because a `sun_path` is limited to ~104 bytes and the
+  `$TMPDIR` under `/var/folders/…` that `tempfile` would otherwise pick
+  overruns it; and the recorder runs without the interposition shim, so the
+  macOS `DYLD_INSERT_LIBRARIES` preload path of the recorder is not in play
+  here.
+- **An open macOS gap: the recorder-supervised cells time out under the test
+  harness, deterministically.** Where `ah agent record` supervises Codex
+  directly — the `rewriting` and `rewriting_websocket` paths, not the MITM
+  ones, whose direct child is the MITM launcher — running these cells through
+  `just test-rust-package-focused` has failed on every attempt, three for
+  three, always at the tests' own 120s record budget, even though the turn
+  itself takes ~3.4s. The same cells pass every time when the libtest binaries
+  are run directly: zero of eight direct attempts have failed. **It is not
+  load-dependent and not disk-dependent**, and it is not intra-suite
+  parallelism either (the profile already runs one test thread): host load,
+  free disk, the dev shell, the ephemeral PostgreSQL, the harness's export
+  set, `TMPDIR`, stdio and session shape, and nextest's whole invocation shape
+  were each eliminated by measurement. What has not been ruled out is
+  `cargo nextest`'s test-process launch _in combination with_ the harness
+  wrapper; neither alone reproduces it.
+  When it hangs, the proxy has already absorbed the overloads and Codex has
+  already logged `task_complete`; what has not happened is the recorder's wait
+  finishing, and the process tree then shows a `setsid()` Codex descendant
+  that macOS cannot contain in a cgroup the way Linux does — the
+  snapshot-containment limitation of `ah-proc-contain`'s command supervisor,
+  and the escapable-group caveat in
+  [Agent-Anti-Halting](Agent-Anti-Halting.md#guaranteed-minimum-contract).
+  That shape is a **plausible but unproven** cause; the hung root has not yet
+  been sampled. Tracked as an issue rather than absorbed by a larger timeout,
+  because the budget is what made the hang visible at all.
 
 ## Testing
 

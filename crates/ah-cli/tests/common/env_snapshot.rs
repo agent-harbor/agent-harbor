@@ -14,6 +14,14 @@
 //! that resolves a home, the daemon database or a config file would
 //! otherwise see another test's half-applied environment, or its leftovers.
 
+// Shared through `#[path]` by several test binaries, and each compiles the
+// whole module whether or not it uses this helper -- so a binary that does
+// not is where `-D warnings` turns `dead_code` into a build failure. Six
+// binaries do use `EnvSnapshot`; `e2e_live_hard_recovery_m15` is one that
+// does not, and that is what broke the clippy hook. Every other file under
+// `tests/common/` already carries this for the same reason.
+#![allow(dead_code)]
+
 use std::ffi::OsString;
 
 /// The whole process environment and working directory at

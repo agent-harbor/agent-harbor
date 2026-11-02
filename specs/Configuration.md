@@ -3686,7 +3686,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-# Omit model to inherit the quality-first default.
+# Omit model to use the reviewer agent's own default (see Model-Selection.md).
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -4057,34 +4057,22 @@ executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
 
-## Quality-first model defaults
+## Model selection
 
-When both AH and native agent configuration omit a model/provider choice, Agent
-Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
-implementation supervisors, local `ah ask` queries (also used by planning and
-research), the fallback agent catalog, and proxy model mappings share this
-policy. Precedence is explicit AH model flags/configuration, then native agent
-configuration (including provider/profile choices), then this policy. Native
-choices must not be displaced by a policy `--model` argument. The `default`
-sentinel requests that precedence chain. Custom ACP commands whose
-provider is unknown retain their own policy unless an explicit model is supplied.
-A policy model is also withheld when the agent has no credential for the
-provider it names: OpenCode, which serves many providers, gets the policy
-`provider/model` only when that provider has a credential OpenCode reads (its
-own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
-launch environment). Otherwise OpenCode chooses its own default, since a model
-of a provider it cannot reach fails the launch.
-Proxy model mappings only route: they name the provider for a model pattern and
-no target model, so every request reaches the provider with the model it asked
-for — a family alias (`opus`, `sonnet`), a pinned dated ID
-(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
-The proxy matches patterns as substrings and cannot tell an alias from a pinned
-ID that contains it, so the policy is applied when the agent is launched, never
-by rewriting a request.
+Agent Harbor selects a model for an agent only when the user asked for one; with
+no request, the agent chooses its own default. The rule, what counts as a
+request, and the few places that still use built-in model names are specified in
+[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
+model defaults" policy, under which Agent Harbor injected a built-in model.
 
-The source of truth is
-[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
-Deployment overrides are inherited environment configuration:
+### Built-in model names
+
+The names Agent Harbor uses where it calls a provider itself or must display a
+model (see [Model-Selection.md](Model-Selection.md) §"What remains of
+`model_defaults`") are in
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs). They are
+not applied to native agent launches. Deployment overrides are inherited
+environment configuration:
 
 | Route                                 | Built-in model                               | Override                       |
 | ------------------------------------- | -------------------------------------------- | ------------------------------ |
@@ -4099,14 +4087,12 @@ Deployment overrides are inherited environment configuration:
 | Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`      |
 | OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER`  |
 
-Per-launch `--model` and agent-specific model flags override these defaults.
-Existing configured agent choices and deployment endpoint model selections remain
-explicit choices. Empty override variables are treated as unset. Provider access
-restrictions must be handled by configuring an available model, not by silently
-falling back to a cheaper model. Browser service model selectors and agents that
-do not expose model selection remain provider-owned.
+Empty override variables are treated as unset. Provider access restrictions
+must be handled by configuring an available model, not by silently falling back
+to a cheaper model. Browser service model selectors and agents that do not
+expose model selection remain provider-owned.
 
-One model in the same module is not a launch default: `ANTHROPIC_PROBE`
+One model in the same module is not a launch model: `ANTHROPIC_PROBE`
 (`claude-haiku-4-5`), the smallest current Claude model. Agent Harbor asks for it
 only in the one-token requests it sends to learn something about a Claude
 credential: the account-limits quota probe of a setup-token account and the
@@ -4147,24 +4133,9 @@ Whether a failure is retryable is read from structured fields only: ACP's reques
 (`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
 `server_error`. Message text never makes an error retryable, and a usage limit is
 never retryable — the session fails with the provider's message as its reason.
-An implicit policy selection may defer to a bridge returning method-not-found;
-an explicit choice cannot. Model selection has a 15-second timeout.
+A requested model that a bridge cannot select (method not found included)
+fails the session; with no request, no selection is made. Model selection has a
+15-second timeout.
 The source audit test `default_model_ids_have_one_source_of_truth`
 rejects model-ID-shaped literals in production code outside the shared source,
 with explicit exceptions for test fixtures and non-model identifiers.
-
-AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
-`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
-required sign-in in the review environment; availability is therefore an
-unverified assumption based on the documented native ID format. A rejection
-must be surfaced, never silently downgraded. AntiGravity's native choice is
-`AGY_MODEL` or the `model` of `settings.json` in the app data directory the
-launch's last `--app_data_dir` selects (`.gemini/<value>`, else
-`.gemini/antigravity-cli`), as `agy` reads it. Goose resolves native
-`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
-unknown/custom providers retain their own model configuration.
-
-OpenCode's native config and remembered recent/favorite model selection also
-precede policy. If stored credentials identify one known provider but no model
-was selected, AH uses that provider's policy model; custom or ambiguous
-credential sets retain native resolution.
