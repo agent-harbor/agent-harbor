@@ -1,4 +1,4 @@
-<!-- cspell:words guiassert frontmost SSIM -->
+<!-- cspell:words guiassert frontmost SSIM HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
 
 # AH CLI: Desktop Automation and Accessibility
 
@@ -23,7 +23,8 @@ DESCRIPTION
   browser profiles, and MCP server mode.
 
 SUBCOMMANDS
-  doctor                       Check desktop automation prerequisites and display server status
+  doctor                       DEPRECATED alias of the desktop automation section of `ah health`
+                               (see "ah desktop doctor (deprecated)")
   tree                         Dump the accessibility tree of active windows
   windows                      List open GUI application windows with titles and process IDs
   find                         Search accessibility elements matching query
@@ -101,6 +102,51 @@ known, `appId`. The rest of an entry depends on the substrate. GuiAssert
 lists processes (`pid`, `bundleId`, `frontmost`, `hidden`, `accessible`).
 The native Linux reader lists accessibility-tree applications (`role`,
 `states`, `childCount`).
+
+### Daemon-mediated execution on macOS (proposed)
+
+☐ Proposed ([DMI-AREQ1](../Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
+On macOS the input, accessibility and capture subcommands (`click`, `type`,
+`key`, `scroll`, `drag`, `action`, `focus`, `tree`, `find`, `element`, `windows`,
+`screenshot`, `record`, `ocr`) are thin clients: the `ah` process sends the
+request to the Agent Harbor daemon, which performs it under the one Accessibility
+and Screen Recording grant given to Agent Harbor. Arguments, output and `--json`
+shapes do not change. A missing grant is the structured error `grant-missing`
+(exit non-zero) whose message is "Grant Agent Harbor in System Settings → Privacy
+& Security → Accessibility (or run `ah health fix-accessibility`)"; an unreachable
+or ineligible daemon is reported as such, and the CLI never falls back to doing
+the input itself. Linux and Windows are unchanged. `ah desktop stop-all` (proposed, the kill switch of DMI-AREQ1) revokes every desktop
+capability and refuses new requests until the user re-enables them.
+
+### ah desktop doctor (deprecated)
+
+> ❌ Proposed for retirement ([HLTH-AREQ1](repo.md#hlth-areq1-ah-health-is-the-one-place-that-reports-desktop-automation-readiness)).
+> Today (investigated 2026-11-02) `ah desktop doctor [--json] [--request-permissions]`
+> prints the capability report (`crates/ah-cli/src/use_cmd/desktop/doctor.rs:464-535`).
+> The report moves into [`ah health`](repo.md#ah-health) as its `desktop_automation`
+> section with the same fields; the permission request moves to
+> [`ah health fix-accessibility`](repo.md#ah-health-fix-accessibility) and
+> [`ah health fix-screen-recording`](repo.md#ah-health-fix-screen-recording).
+
+```text
+ah desktop doctor [--json] [--request-permissions]
+```
+
+For the deprecation period (decision D2 in
+[repo.md](repo.md#open-design-choices-for-ah-health-proposed): until GA6 lands or
+two releases after the one that adds the `desktop_automation` section, whichever
+is later, and only when no in-repo caller remains) the command:
+
+- prints exactly the output it prints today, in text and in `--json`, on stdout;
+- exits with the same statuses (`0` after printing, `2` for a usage error);
+- writes one notice to stderr: `ah desktop doctor is deprecated and will be
+removed in <release>; use ah health (desktop automation section).`;
+- treats `--request-permissions` as running `ah health fix-accessibility` (the
+  Accessibility request it raises today), and says so in the notice;
+- honors `--substrate` as before.
+
+It adds no capability. The removal milestone deletes the command, this section,
+the `Doctor` variant (`use_cmd/desktop/mod.rs:86`) and the alias regression test.
 
 ### ah desktop snapshot
 

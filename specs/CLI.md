@@ -1,3 +1,5 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 # AH CLI Specification
 
 > **Notice:** The Agent Harbor CLI specification has been modularized into dedicated command documents under [`specs/CLI/`](CLI/README.md), modeled after our standard multi-file CLI specification architecture.
@@ -90,6 +92,9 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
 - <a id="ah-health"></a>**ah health**: see [repo.md](CLI/repo.md#ah-health)
 - <a id="ah-health-fix-proxy-trust"></a>**ah health fix-proxy-trust**: see [repo.md](CLI/repo.md#ah-health-fix-proxy-trust)
+- <a id="ah-health-fix-accessibility"></a>**ah health fix-accessibility**: see [repo.md](CLI/repo.md#ah-health-fix-accessibility)
+- <a id="ah-health-fix-screen-recording"></a>**ah health fix-screen-recording**: see [repo.md](CLI/repo.md#ah-health-fix-screen-recording)
+- <a id="ah-desktop-doctor"></a>**ah desktop doctor** (deprecated alias of `ah health`'s desktop automation section): see [desktop.md](CLI/desktop.md#ah-desktop-doctor-deprecated)
 - <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [browser.md](CLI/browser.md#ah-browser-profiles)
 - <a id="ah-bundle"></a>**ah bundle**: see [ai-workflow.md](CLI/ai-workflow.md#ah-bundle)
 - <a id="ah-spec"></a>**ah spec**: see [ai-workflow.md](CLI/ai-workflow.md#ah-spec)
