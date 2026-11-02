@@ -45,8 +45,9 @@
 //! [`PrometheusText`] writes the Prometheus text exposition format 0.0.4
 //! (<https://prometheus.io/docs/instrumenting/exposition_formats/#text-based-format>).
 //! Every metric is prefixed [`METRIC_PREFIX`]; no metric or label carries a
-//! secret (labels are agent names, account names, window kinds, scopes and
-//! backend names).
+//! secret (labels are agent names, account names, window kinds, scopes,
+//! request outcomes, health states, switch reasons, shim outcomes and backend
+//! names).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -601,6 +602,9 @@ pub enum MetricKind {
     Counter,
     /// Goes up and down.
     Gauge,
+    /// A sum and a count of observations (`_sum`, `_count`), written by
+    /// [`PrometheusText::summary`]; no quantiles.
+    Summary,
 }
 
 impl MetricKind {
@@ -608,6 +612,7 @@ impl MetricKind {
         match self {
             Self::Counter => "counter",
             Self::Gauge => "gauge",
+            Self::Summary => "summary",
         }
     }
 }
@@ -659,6 +664,18 @@ impl PrometheusText {
     /// Write a family with one unlabelled sample.
     pub fn single(&mut self, name: &str, kind: MetricKind, help: &str, value: f64) {
         self.family(name, kind, help, [(Vec::new(), value)]);
+    }
+
+    /// Write an unlabelled summary without quantiles: `# HELP`, `# TYPE
+    /// summary` and its `<name>_sum` and `<name>_count` samples (the text
+    /// format's summary,
+    /// <https://prometheus.io/docs/instrumenting/exposition_formats/#text-format-details>).
+    pub fn summary(&mut self, name: &str, help: &str, sum: f64, count: u64) {
+        let name = format!("{METRIC_PREFIX}{name}");
+        let _ = writeln!(self.out, "# HELP {name} {}", escape_help(help));
+        let _ = writeln!(self.out, "# TYPE {name} {}", MetricKind::Summary.as_str());
+        let _ = writeln!(self.out, "{name}_sum {}", format_value(sum));
+        let _ = writeln!(self.out, "{name}_count {}", format_value(count as f64));
     }
 
     /// The exposition text.
@@ -933,6 +950,7 @@ mod tests {
         );
         text.single("requests_total", MetricKind::Counter, "Requests.", 42.0);
         text.family("empty", MetricKind::Gauge, "Nothing yet.", []);
+        text.summary("request_duration_seconds", "Latency.", 1.25, 3);
         let out = text.finish();
         assert_eq!(
             out,
@@ -944,7 +962,11 @@ mod tests {
              # TYPE ah_llm_proxy_requests_total counter\n\
              ah_llm_proxy_requests_total 42\n\
              # HELP ah_llm_proxy_empty Nothing yet.\n\
-             # TYPE ah_llm_proxy_empty gauge\n"
+             # TYPE ah_llm_proxy_empty gauge\n\
+             # HELP ah_llm_proxy_request_duration_seconds Latency.\n\
+             # TYPE ah_llm_proxy_request_duration_seconds summary\n\
+             ah_llm_proxy_request_duration_seconds_sum 1.25\n\
+             ah_llm_proxy_request_duration_seconds_count 3\n"
         );
         assert_eq!(format_value(f64::NAN), "NaN");
         assert_eq!(format_value(f64::INFINITY), "+Inf");
