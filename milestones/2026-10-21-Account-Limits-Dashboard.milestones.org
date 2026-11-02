@@ -9392,8 +9392,53 @@
 
 *** Status
     Partially completed (2026-11-02). Everything is implemented and its
-    automated verification passes; the just-recipe legs, clippy, the
-    Playwright leg, mutation R6 and the NEEDS-LIVE step have not run.
+    automated verification passes, clippy, the Playwright leg and mutation
+    R6 included (the review, below); the just-recipe legs and the
+    NEEDS-LIVE step have not run, and the manager's reading of the request
+    awaits the operator (spec Open Question 24).
+
+    *Review (2026-11-02, on =agents= after AL46, over 2800 GB free on =/home=)*:
+    - Rust, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
+      =scripts/nix-env.sh=: ah-account-limits with ah-account-limits-hub
+      187 of 187; ah-tui =account_limits_page=, =account_limits_view_tests=
+      and =account_limits_page_hub= 15 of 15, its =account_limits= lib test
+      1 of 1; ah-rest-server lib (=account_limits=) with the
+      =account_limits_api=, =_agent_output=, =_auto_refresh=,
+      =_banked_resets=, =_breakage=, =_fallback_chain=, =_hub_relay= and
+      =_scheduler= binaries 119 of 119, and =account_limits_executor_report=
+      through =scripts/with-ephemeral-postgres.sh= 7 of 7; ah-cli
+      (=account-limits-test-support=) =credentials::= lib tests 182 of 182,
+      and its eight account-limits binaries with =credentials_status=
+      58 of 61. The three failures are not AL45's:
+      =account_limits_capture_launch= (the open
+      =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=)
+      and two of =account_limits_hub_view=, whose
+      =e2e_al40_relayed_and_fallback_answers_carry_no_secret= fails on the
+      clean =48663b2328c= too
+      (=issues/2026-11-02-the-al40-relay-secret-test-fails-on-agents-and-an-al39-hub-push-test-is-flaky.org=).
+    - =cargo clippy --all-targets -- -D warnings= on ah-account-limits,
+      ah-account-limits-hub, ah-rest-api-contract, ah-rest-server, ah-tui and
+      ah-cli (=account-limits-test-support=): clean. =rustfmt --check= on
+      every touched Rust file: clean.
+    - WebUI: the two focused files 151 of 151; =webui/app= vitest 6887 of
+      6894, the 7 failures the SHF M14 issue records (ssr-rendering 6,
+      local-mode-shell 1); =webui/shared= vitest 153 of 153; =tsc --noEmit=
+      in =webui/shared= clean after rebuilding =js-libs/rest-client=, and
+      =tsc -b --noEmit= in =webui/app= clean.
+    - =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts=:
+      7 of 7.
+    - The new and changed tests, five runs each: no failure.
+    - A fourth shared order vector: an unknown limit provider, two
+      5h-depleted accounts with equal resets, a 5-hour reset already passed
+      (rolled over, so not depleted and paced at 0) and a weekly window
+      depleted by its =limited= status with no used share. Rust and the view
+      model agree on it.
+    - Mutations, rerun one at a time with every test above that reads the
+      order: R1 red (5 tests), R2 red (7), R3 red (3), R4 red (1), R5 red (2:
+      the REST list test and the AL45 hub e2e), R6 red (3: the group test,
+      the shared vectors through =dense=, the AL45 hub e2e). The view model:
+      the four below each red (2 to 3 tests), and the 5-hour window deciding
+      the group first red (2). Every source restored byte for byte.
 
     Runs (2026-11-02, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
     =scripts/nix-env.sh=, 463 GB free on =/home=): ah-account-limits and
@@ -9425,14 +9470,15 @@
     free, not by this campaign), and the script's restore copies left the
     four mutated sources empty; they were restored from the copies taken
     before the first mutation (sizes and the AL45 text checked, =cargo fmt
-    --check= clean), so R6 is not verified. View-model mutations (vitest):
+    --check= clean); the review found every AL45 file identical to the
+    pre-mutation patch and ran R6: red (above). View-model mutations (vitest):
     the groups tied by id, the default order without =compareDepleted=,
     =compareProviderMembers= returning 0, and weekly remaining ascending:
     each red (2 to 3 tests each). Every mutation restored.
 
-    Not run: the Playwright spec (its AL45 assertion is added) and clippy,
-    because =/home= had 10 GB free when they were due (AL45 BLOCKED: disk);
-    =cargo fmt --check= is clean on every touched crate.
+    Not run by the implementer: the Playwright spec and clippy, because
+    =/home= had 10 GB free when they were due (AL45 BLOCKED: disk); the
+    review ran both (above).
 
     *Changed expectations, each the order legitimately changing*:
     - The four AL43 golden frames
@@ -9482,10 +9528,11 @@
 *** Deliverables
     - [X] Spec: =specs/Account-Limits-Dashboard.md= § "Pacing and the underutilization score" ("Order": the depleted groups; "The other orders": by provider; "As implemented (AL45)"), § CLI ("The order at the command's clock"), § WebUI dashboard ("Sorting"), Implementation Status, Planned Changes; =specs/CLI/account-limits.md= § The table; =specs/CLI/credentials.md= (=--sort=); =specs/REST-Service/API.md= (=sort=provider=).
     - [X] Data layer: =ah_account_limits::{DepletedGroup, DepletionKey, depletion_key, depleted_order, provider_member_order}= in =pacing.rs=, re-exported.
-    - [X] Shared vectors: =crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json= (three vectors: four weekly-depleted accounts with different resets and one with none, a weekly-depleted account whose 5-hour window is depleted too, two 5h-depleted, paced, unknown and weekly-only accounts; two providers with weekly remaining descending, a negative share, a rolled-over weekly window and a 5h-depleted Codex; equal weekly resets falling to the id).
+    - [X] Shared vectors: =crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json= (three vectors: four weekly-depleted accounts with different resets and one with none, a weekly-depleted account whose 5-hour window is depleted too, two 5h-depleted, paced, unknown and weekly-only accounts; two providers with weekly remaining descending, a negative share, a rolled-over weekly window and a 5h-depleted Codex; equal weekly resets falling to the id; added in review, an unknown limit provider, equal 5-hour resets, a 5-hour reset already passed and a status-only weekly depletion).
     - [X] Terminal surfaces and REST: =dense::sort_accounts= (underutilization and provider) and =dense::depletion_key_at=; =ah_cli::credentials::dense_table::sort_accounts= evaluates =provider= locally; the REST list's =sort=provider= sorts through =dense::sort_accounts=; the =AccountLimitsSort::Provider=, =StatusSort::Provider= and =LimitsSort::Provider= docs (=--help=).
     - [X] WebUI view model: =depletionKeyOf=, =compareDepleted=, =compareProviderMembers=; =compareAccounts= (underutilization and provider), =toDashboardModel='s provider groups in the =provider= order.
-    - [ ] Run clippy =-D warnings= on the touched crates and the Playwright spec once =/home= has more than 60 GB free.
+    - [X] Run clippy =-D warnings= on the touched crates and the Playwright spec once =/home= has more than 60 GB free (the review, 2026-11-02).
+    - [ ] The operator confirms the reading of the request (spec Open Question 24); not a blocker.
     - [ ] Run =just test-rust-package ah-account-limits=, =just test-rust-package ah-account-limits-hub= and =just test-rust-package ah-tui account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
     - [ ] The NEEDS-LIVE step below.
 
@@ -9496,7 +9543,7 @@
       file: crates/ah-account-limits/src/pacing.rs
       description: A depleted weekly window with a light, an unused or a depleted 5-hour window is the weekly group with the weekly reset; only the 5-hour depleted is the 5-hour group with its reset and the weekly remaining share; not depleted has no group; a negative weekly share counts as 0 used; a scoped weekly window is not the account's.
       status: passing
-      falsifying_mutation: the 5-hour window deciding the group first (R6): not verified (the run was cut off, see Status); R1 is red on the order tests.
+      falsifying_mutation: the 5-hour window deciding the group first (R6): red (also red on the shared vectors through =dense= and the AL45 hub e2e).
     - test_name: test_al45_weekly_depleted_accounts_order_by_weekly_reset_then_five_hour_depleted
       file: crates/ah-account-limits/src/pacing.rs
       description: Seven depleted accounts: weekly by reset (equal resets by id), none last, then 5-hour by reset, none last; two accounts that are not depleted compare equal and after the depleted.
@@ -9549,7 +9596,7 @@
       falsifying_mutation: the same four view-model mutations: each red.
     - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts (AL45 addition)
       description: In "By provider" the Claude group lists the weekly-depleted =claude:work-b= before =claude:work-a=.
-      status: pending (not run: /home had 10 GB free, below the 60 GB the rule requires)
+      status: passing (2026-11-02, the review: 7 of 7 through =just webui-test=)
     - test_name: just test-rust-package ah-account-limits / ah-account-limits-hub / ah-tui account_limits
       description: The new tests through the just recipe.
       status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
