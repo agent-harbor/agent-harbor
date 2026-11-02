@@ -1,0 +1,296 @@
+#+TITLE: Voice Mode Prototypes: Talker + Brain, Real-Time Latency Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: VMP-M0 (land the voice-mode branch on agents), then VMP-M1 (re-point the prototypes at the reorganized fleet) and VMP-M2 (the idle-host latency baseline from m4).
+  :last_updated: 2026-11-02
+  :current_milestone: VMP-M0
+  :executive_summary: Prototypes of every candidate voice stack exist under PoC/voice-mode (brain, pipecat, livekit, moshi, rust-call-core, wake-and-voice-id, speech, talker, conductor, latency, screen-context). The conductor drives a speech-to-speech talker (MiniCPM-o 4.5 on gpu-server-002, LFM2.5-Audio on MLX) with the brain (a warm Claude Code session over ACP) thinking in parallel. The talker prefills audio while it arrives. A real-time file-driven latency bench and the screen-context cost bench are built. Every measurement so far was taken on the overloaded m1-mini and must be repeated on an idle host.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A conversational voice mode for the Agent Harbor Manager that answers within real-time conversational latency. A speech-to-speech talker owns the spoken turn, and the brain (a third-party agent session using the user's subscription) does the work in parallel and feeds findings back. Every stage is measured, from audio in to audio out, so each prefill and streaming tradeoff is a number, not a guess. The same APIs serve the Mac GPU (local), the home GPU servers (gpu) and cloud or subscription providers (cloud).
+  :related_specs: [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../PoC/voice-mode/conductor-design.md][PoC/voice-mode/conductor-design.md]]
+  :END:
+
+  Implementation ledger for the voice-mode prototypes. The product behaviour is
+  defined in the related specs. =PoC/voice-mode/conductor-design.md= is the
+  prototype architecture: talker, brain and conductor, one protocol per
+  capability, and the backends table. Each PoC directory's README holds its
+  measurements.
+
+  Starting point (2026-11-02, branch =voice-mode=, head =9b3c1ea15=, pushed to origin, not yet on =agents=):
+  - The conductor (=PoC/voice-mode/conductor/=) has file mode (=--input-wav=,
+    real-time 20 ms frames, nothing played aloud) and these flags:
+    =--report-json=, =--talker-prefill=, =--stt-partials=, =--brain-early=,
+    =--context-file=, =--context-update[-at]= and =--audible-rms=.
+  - The talker (=PoC/voice-mode/talker/=, =6ccf35704=) prefills the user's audio
+    while it arrives (=session.x_prefill=, default =incremental=). It emits
+    =x.talker.timing= events and recovers from CUDA OOM. It is deployed on
+    gpu-server-002 :8770 (GPU 0). Speech services: voice-stt :8771 and
+    voice-tts :8772 (GPU 1). DeepResearch =llm-serve= on that host is stopped for
+    this work; VMP-M10 restores it.
+  - The latency bench (=PoC/voice-mode/latency/=) runs nine presets. Results
+    measured on m1-mini (load average 14–316) are in
+    =latency/results/2026-11-02-m1pro-gpu-server-002.md=:
+    - About 2.0 s from the true end of speech to the first audible reply.
+    - Talker first audio is 34–51% of that, and Smart Turn on the loaded Mac
+      19–42%.
+    - Leading silence in the reply adds 0.25–0.45 s.
+    - STT partials give the final text 0.06–0.17 s after speech ends.
+    - Context costs about 0.3 s per 1000 tokens of instructions; at 8000 tokens
+      the talker ran out of memory.
+  - The screen-context bench (=PoC/voice-mode/screen-context/=, =e292859c8=):
+    window info costs about 12 ms CPU; accurate OCR of the front window about
+    0.5 s CPU. The compact summary is 60–160 tokens. Accessibility-tree text is
+    unmeasured: the terminal lacked Accessibility permission.
+
+  Executors:
+  | Host           | Milestones, in order                                   | Why                                                                                                     |
+  |----------------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------|
+  | m4             | VMP-M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11   | macOS: conductor, MLX local path, browser automation; reaches gpu-server-002 and gpu-server-001 over ssh |
+  | gpu-server-002 | (no driver; deployed to over ssh from m4)              | talker and speech containers                                                                            |
+
+  Rules for every milestone:
+  - Never play audio aloud or open a microphone in automated runs. Use files
+    generated with =say -o= only.
+  - m1-mini is the operator's desktop: no builds, benches or sessions there.
+  - Before any measurement, record the conductor host's load average and memory
+    pressure in the result file. Discard runs taken under load.
+  - Hosts are reached as =<host>.home.arpa=. The Agent Harbor hub and LLM proxy
+    run on macbook-2012.
+  - Land on =agents=; never force-push.
+
+  Operator steps named in advance:
+  - VMP-M6: the operator grants Accessibility permission to the terminal on m4.
+  - VMP-M8: the operator provides a Gemini API key
+    (=~/.config/agent-harbor-dev/voice-keys.env=, never in the repo) or skips
+    the cloud API path.
+  - VMP-M7: the operator logs the browser profiles into ChatGPT, Gemini and Grok
+    on m4.
+  - VMP-M9: the operator approves the spec text.
+
+* Milestones
+
+** VMP-M0: Land the prototype branch
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Merge =voice-mode= into =agents= (resolve conflicts; PoC paths only, plus this file).
+    - [ ] All PoC unit tests pass on m4: =conductor/tests=, =talker/test_client.py= against gpu-server-002, =speech/bench.py gpu=.
+    - [ ] =test_note_never_lands_while_the_user_speaks= passes on an idle host, or the cause of its timing flake is fixed.
+
+*** Verification
+    - test_name: test_note_never_lands_while_the_user_speaks
+      description: Conductor never injects a brain note while the user is speaking (failed under load on m1-mini)
+      status: pending
+
+** VMP-M1: Point the prototypes at the reorganized fleet
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M0
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Replace every =<host>.local= default and README command under =PoC/voice-mode= with =<host>.home.arpa=.
+    - [ ] Update every high-mem-server proxy reference to the hub and LLM proxy on macbook-2012.
+    - [ ] The live responder can use gpu-server-001 =local-default= (llama.cpp :8080, OpenAI-compatible) as a named preset; measure its time to first token from m4.
+    - [ ] Give livekit, rust-call-core and wake-and-voice-id a =flake.nix= + =.envrc= (=source_up=, =use flake .=) like the other PoCs. =speech/run.sh= uses the dev shell instead of an ad-hoc =nix develop=.
+    - [ ] The =apple-sdk_15= flake fix is re-applied (it was lost to a reset in the shared checkout).
+
+*** Verification
+    - test_name: voice_poc_fleet_hosts_home_arpa
+      description: No .local or high-mem-server proxy defaults remain under PoC/voice-mode; every PoC dev shell enters via direnv on m4
+      status: pending
+
+** VMP-M2: Idle-host latency baseline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Run =latency/run.sh --preset all --repeat 5= with the conductor on m4 (idle) against gpu-server-002. Compare incremental and commit prefill, STT partials 0/0.5/1.0, context 0/500/2000/8000 tokens, and VAD stop 0.2/0.4 with and without Smart Turn.
+    - [ ] Results file =latency/results/<date>-m4-gpu-server-002.md=, with the host load recorded. =latency/README.md= gets the per-stage breakdown from the true end of speech.
+    - [ ] Find what opened 26–30 talker connections per 10 minutes during the 2026-11-02 runs, and make sure benches don't overlap.
+
+*** Verification
+    - test_name: latency_bench_idle_baseline_m4
+      description: latency/results/<date>-m4-gpu-server-002.md exists with all presets, host load recorded, per-stage breakdown from true end of speech
+      status: pending
+
+** VMP-M3: Remove waiting from the talker reply
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Trim the leading silence of talker replies (0.25–0.45 s measured) in the talker server, without clipping speech onsets.
+    - [ ] Measure MiniCPM first-audio time against its flow steps, the TTS chunk size and the first-chunk length. Record what reduces the ~0.55 s spent producing the first second of speech.
+    - [ ] Re-measure on the M2 presets; report the change against the M2 baseline.
+
+*** Verification
+    - test_name: latency_bench_talker_first_audio_improvement
+      description: Bench rerun shows talker leading silence trimmed and first-audio change against the VMP-M2 baseline
+      status: pending
+
+** VMP-M4: Faster end-of-turn detection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Smart Turn runs off the conductor's event loop (worker thread or process). Try it as a veto on VAD-ended turns rather than a gate.
+    - [ ] Measure the time from the end of speech to the turn decision, and false cut-offs, on a set of utterances with mid-sentence pauses (generated with =say= silences).
+    - [ ] Choose the VAD stop and Smart Turn configuration from the measurements; record the choice in =conductor/README.md=.
+
+*** Verification
+    - test_name: latency_bench_turn_end_detection
+      description: Bench reports turn-decision latency and false cut-off rate per configuration; chosen configuration recorded
+      status: pending
+
+** VMP-M5: Stream the user's words to the brain
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The brain starts on a stable STT partial. =/v1/brain/events= can amend or cancel the in-flight request when the final transcript differs, instead of queueing behind it.
+    - [ ] Measure the time to the brain's first useful event, with and without early partials, on questions that need the workspace (e.g. "which branch is the platform repo on").
+    - [ ] Measure brain latency (8–45 s observed) and break it down: ACP round-trips, tool calls, model time. List concrete ways to cut it, such as a warm read-only fork or pre-fetched workspace facts.
+
+*** Verification
+    - test_name: brain_events_amend_on_final_transcript
+      description: Conductor/brain test: an early partial request is amended or cancelled when the final transcript differs
+      status: pending
+    - test_name: latency_bench_brain_first_event
+      description: Bench reports brain first-event latency with and without early partials
+      status: pending
+
+** VMP-M6: Screen context in the conversation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: medium
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] Measure the accessibility-tree text on m4 after the operator grants Accessibility (=screen-context/run.sh --only ax=). Re-measure the full capture + OCR run on a Chrome window.
+    - [ ] The conductor builds the compact screen summary (app, window, file:line, selection, up to 40 identifiers). It refreshes on focus change and at speech start, then goes to the talker as a mid-session system item (≤2000 tokens) and to the brain in full.
+    - [ ] On-screen identifiers are passed as the STT =prompt=. Measure the change in word error rate on identifier-heavy utterances.
+    - [ ] Re-test 8000-token context now that the talker recovers from OOM; record the limit.
+
+*** Verification
+    - test_name: screen_context_ax_tree_measured
+      description: screen-context results include the accessibility-tree stage measured on m4
+      status: pending
+    - test_name: latency_bench_screen_context_stt_prompt
+      description: Bench reports word error rate on identifier-heavy utterances with and without the STT prompt
+      status: pending
+
+** VMP-M7: Subscription voice through the browser
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: large
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] A browser voice-dialogue backend, per [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]] (virtual microphone mode, output capture). It drives ChatGPT voice mode, Gemini Live and Grok voice through the existing adapters in =electron-app/src/main/browser-automation/adapters/=:
+      - Chromium fake audio capture from a WAV;
+      - reply audio captured from the page;
+      - no credential extraction and no internal API replay (the spec's non-goals).
+    - [ ] The latency bench runs its utterances against each provider and reports the same stages.
+    - [ ] Investigate the brain side channel per provider: read the live transcript from the page, insert findings as typed messages in the same conversation, or register an MCP connector. Record what each provider allows.
+
+*** Verification
+    - test_name: browser_voice_backend_virtual_microphone
+      description: Each supported provider answers a WAV-fed question through its web voice mode and the reply audio is captured; bench reports its stages
+      status: pending
+
+** VMP-M8: Cloud API talker path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] With an operator-provided Gemini API key (free tier), run the conductor's Gemini Live adapter through the bench. OpenAI Realtime is tested only if a key is provided.
+    - [ ] If no key is provided, the milestone is closed as skipped with that reason.
+
+*** Verification
+    - test_name: latency_bench_gemini_live
+      description: Bench runs against Gemini Live with an operator key, or the milestone records the skip
+      status: pending
+
+** VMP-M9: Manager naming and voice onboarding spec
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Draft the onboarding flow in [[file:../specs/User-Onboarding.md][User-Onboarding.md]] and [[file:../specs/Voice-Channel.md][Voice-Channel.md]] from =PoC/voice-mode/wake-and-voice-id/name-selection.md=:
+      - suggested names from the vetted pool, plus "Let me choose my own name";
+      - a "say it a few times" check, voice enrollment, and the always-on offer;
+      - a quick skip, and redoing it later;
+      - per-workspace Manager names;
+      - routing of simple queries through the correction/intent pass.
+    - [ ] The operator approves the spec text before it is committed as authoritative.
+
+*** Verification
+    - test_name: onboarding_manager_naming_spec_approved
+      description: User-Onboarding.md / Voice-Channel.md carry the naming flow, approved by the operator
+      status: pending
+
+** VMP-M10: Restore the shared GPU host
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M3, VMP-M4, VMP-M5, VMP-M6
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] When the GPU measurements are done, ask the operator whether to keep the voice containers. Then restore DeepResearch =llm-serve= on gpu-server-002 (=sudo systemctl start llm-serve=) or document the shared schedule.
+
+*** Verification
+    - test_name: gpu_server_002_llm_serve_restored
+      description: llm-serve is active on gpu-server-002 or the operator-approved shared schedule is documented
+      status: pending
+
+** VMP-M11: Findings report
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VMP-M3, VMP-M4, VMP-M5, VMP-M6, VMP-M7
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] =PoC/voice-mode/README.md= gets a findings table:
+      - per path (local, gpu, cloud, browser subscription), the time from end of speech to the first audible reply and to the brain's answer being spoken;
+      - the recommended production architecture, with the Voice-Channel spec sections it affects.
+    - [ ] Proposed spec changes are drafted for operator approval.
+
+*** Verification
+    - test_name: voice_poc_findings_report
+      description: PoC/voice-mode/README.md findings table covers local, gpu, cloud and browser-subscription paths with measured latencies
+      status: pending
+

@@ -1,0 +1,128 @@
+#+TITLE: Background Process Packaging: Ship ah-background in Every App Build Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents.
+  :last_updated: 2026-11-02
+  :current_milestone: BPP-M0
+  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, but the Nix-built macOS app that home-manager installs never included that bundle, so the installed app shows no tray and no shortcuts. Branch fix/background-in-macos-app (10f743f54, 834cb1666) adds it to nix/macos-app.nix, stages it for the DMG path and re-signs it with its own entitlements in release.yml. None of this has been built yet.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every packaged Agent Harbor GUI build (Nix macOS app, DMG, Linux AppImage/deb/rpm, Windows) ships the Background Process, and launching the GUI starts it, as the specs require. A build that lacks it is visible rather than silent.
+  :related_specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../docs/Component-Architecture.md][Component-Architecture.md]]
+  :END:
+
+  Starting point (2026-11-02), from reading the code (no build has run yet):
+  - =electron-app/src/main/background-process.ts= starts =ah-background= from
+    the LoginItems bundle when the app is packaged. When the binary is missing
+    it only writes a console warning.
+  - The installed app is =agent-harbor-macos-app-release= (dotfiles
+    =flake.nix:604=), built by =nix/macos-app.nix=.
+  - Branch =fix/background-in-macos-app= (pushed, not merged), commit
+    =10f743f54= changes =nix/macos-app.nix=:
+    - =skiaBinaries=: a pinned skia-bindings 0.87.0 archive, passed through
+      =SKIA_BINARIES_URL=;
+    - =backgroundBinary=: builds =ah-background=;
+    - =backgroundApp=: assembles the helper bundle;
+    - the helper goes into =Contents/Library/LoginItems= and is signed with its
+      own entitlements.
+  - Commit =834cb1666= (made with =--no-verify=, because =platform/= was missing
+    in that worktree; re-run its hooks):
+    - =scripts/stage-darwin-cli-binaries.sh= stages =ah-background= for
+      electron-builder;
+    - =.github/workflows/release.yml= gives the nested app its own
+      entitlements on re-sign.
+
+  Executors:
+  | Host     | Milestones, in order        | Why                                  |
+  |----------+-----------------------------+--------------------------------------|
+  | m4       | BPP-M0, BPP-M1, BPP-M3      | macOS builds, signing, GUI launch     |
+  | home-pc  | BPP-M2                      | x86_64-linux packaging (Nix, AppImage) |
+
+  External steps: the operator updates the dotfiles =agent-harbor= flake input
+  and runs =home-switch= after BPP-M0 lands (BPP-M0 prints the exact commands).
+  Never do this on m1-mini: it is the operator's desktop.
+
+* Milestones
+
+** BPP-M0: The Nix macOS app ships and starts the Background Process
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] =nix build .#agent-harbor-macos-app.backgroundApp= succeeds. Fix what it hits: the Skia archive name or hash, macOS framework linking, =bundle-macos-dylib-closure.sh= handling of =Contents/MacOS/lib=.
+    - [ ] =nix build .#agent-harbor-macos-app= succeeds, and the bundle checks pass:
+      - the LoginItems Info.plist has =com.agentharbor.AgentHarbor.BackgroundProcess=, =LSUIElement= and =NSMicrophoneUsageDescription=;
+      - =otool -L= shows no =/nix/store= paths in =ah-background= or its bundled libraries;
+      - =codesign --verify --deep --strict= passes;
+      - the nested app's entitlements include audio-input;
+      - =ah-background --help= runs.
+    - [ ] =agent-harbor-macos-app-release.backgroundApp= evaluates from a clean, committed tree.
+    - [ ] Launching the built app on m4 starts =ah-background=; the process is visible in =pgrep=, and it registers its login item.
+    - [ ] Re-run the hooks for =834cb1666= in a full workspace (with =platform/=). Merge the branch into =agents=.
+    - [ ] Hand the operator the dotfiles steps: =nix flake update agent-harbor= in =~/dotfiles=, commit, =home-switch=, relaunch Agent Harbor.
+
+*** Verification
+    - test_name: nix_build_agent_harbor_macos_app_background_process
+      description: Nix app build contains the LoginItems bundle, passes codesign --deep --strict, carries audio-input entitlement, and launching it starts ah-background (m4 evidence recorded)
+      status: pending
+
+** BPP-M1: The DMG path ships it
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BPP-M0
+   :complexity: small
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [ ] A local DMG build (=just= recipe used by release.yml) contains the LoginItems bundle with its entitlements after the rcodesign re-sign step.
+    - [ ] A check in the release workflow fails the build when the bundle or its entitlements are missing.
+
+*** Verification
+    - test_name: release_dmg_background_process_bundle_check
+      description: Release workflow step fails when the DMG lacks the Background Process bundle or its entitlements
+      status: pending
+
+** BPP-M2: Linux packages ship it
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [ ] A portable Linux =ah-background= (with GTK and fontconfig) is built by =build-cli-linux-x64/arm64= and placed by =build-electron-linux-*=. This resolves =TODO(linux-background-package)= in =electron-app/electron-builder.yml=.
+    - [ ] The Nix Linux packages include it. =background-process.ts= finds it in the installed layout.
+    - [ ] The AppImage starts it on a desktop session (home-pc).
+    - [ ] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
+
+*** Verification
+    - test_name: linux_appimage_ships_ah_background
+      description: Linux AppImage/deb/rpm and Nix Linux package contain ah-background and the GUI starts it (home-pc evidence)
+      status: pending
+
+** BPP-M3: A missing Background Process is visible
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BPP-M0
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+    - [ ] Implement it once approved, with a test that removes the binary from a packaged layout.
+
+*** Verification
+    - test_name: gui_reports_missing_background_process
+      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry
+      status: pending
+
