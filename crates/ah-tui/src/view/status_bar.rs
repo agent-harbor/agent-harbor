@@ -239,6 +239,115 @@ impl SpinePlan {
     }
 }
 
+/// One segment docked at the right of the footer row, right of `Context: N%`:
+/// the switch-affordance slot, or one of the live recorder's additions (the
+/// inbox segment's `‹`, count and `›`, and the leader caption;
+/// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and LRK-AREQ7). A segment is
+/// drawn whole or not at all.
+#[derive(Debug, Clone)]
+pub struct DockedSegment<'a, K> {
+    /// The text, drawn in `style` on the footer background.
+    pub text: &'a str,
+    pub style: Style,
+    /// Blank columns kept right of the segment: the spacing before the next
+    /// segment, or the right gutter after the last one.
+    pub gap: u16,
+    /// The hit zone the caller registers for the rect the text is drawn in;
+    /// `None` for a passive segment.
+    pub hit: Option<K>,
+}
+
+impl<'a, K> DockedSegment<'a, K> {
+    /// The switch-affordance slot for `label`, followed by the right gutter:
+    /// in the accent color when it is clickable (`hit` is set), muted when it
+    /// is a passive label (the ACP session's ` <Agent> (ACP) `). `None` for an
+    /// empty label (no slot).
+    pub fn affordance_slot(label: &'a str, theme: &Theme, hit: Option<K>) -> Option<Self> {
+        if label.is_empty() {
+            return None;
+        }
+        let color = if hit.is_some() {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        Some(Self {
+            text: label,
+            style: Style::default().fg(color),
+            gap: FOOTER_MARGIN_X,
+            hit,
+        })
+    }
+
+    /// Display columns the segment takes, its gap included.
+    fn width(&self) -> usize {
+        self.text.width() + usize::from(self.gap)
+    }
+}
+
+/// The forms the right dock of the footer row may take, for
+/// [`render_docked_status_bar`].
+///
+/// The row first tries each of `forms`, widest first, with every indicator,
+/// the scroll position and `Context: N%` in full; the first that leaves them
+/// room is drawn. Only when even the last form does not do the indicators
+/// degrade, as [`SpinePlan::fit`] orders it, beside that last form. A row too
+/// narrow for the last form with no indicator at all tries `fallbacks`, each
+/// with fewer segments, in the order the row gives segments up; a row too
+/// narrow for every one of them shows no dock, and the spine lays out in the
+/// whole row (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too
+/// narrow").
+#[derive(Debug, Clone)]
+pub struct RightDock<'a, K> {
+    /// Forms whose segments shorten, widest first; each lists its segments
+    /// left to right.
+    pub forms: Vec<Vec<DockedSegment<'a, K>>>,
+    /// Forms with segments given up, for rows too narrow for the last of
+    /// `forms`, in the order they are tried.
+    pub fallbacks: Vec<Vec<DockedSegment<'a, K>>>,
+}
+
+/// Display columns a dock form takes, gaps included.
+fn dock_width<K>(segments: &[DockedSegment<'_, K>]) -> usize {
+    segments.iter().map(DockedSegment::width).sum()
+}
+
+/// The dock form and spine plan the footer row shows at `width` columns (see
+/// [`RightDock`]).
+fn plan_row<'d, 'a, K>(
+    dock: &'d RightDock<'a, K>,
+    indicators: &SessionIndicatorsViewModel,
+    context_percent: Option<u8>,
+    width: usize,
+) -> (&'d [DockedSegment<'a, K>], SpinePlan) {
+    // A form fits a row that keeps at least two columns beside it for the
+    // spine, the room the slot has always needed.
+    let fits = |form: &[DockedSegment<'a, K>]| dock_width(form) + 2 <= width;
+    let widest = SpinePlan::new(indicators, HealthDetail::Full, true, context_percent);
+    let shortened = dock
+        .forms
+        .iter()
+        .find(|form| fits(form) && widest.width() <= width - dock_width(form));
+    if let Some(form) = shortened {
+        return (form, widest);
+    }
+    dock.forms
+        .last()
+        .into_iter()
+        .chain(&dock.fallbacks)
+        .find(|form| fits(form))
+        .map_or_else(
+            || (&[][..], SpinePlan::fit(indicators, context_percent, width)),
+            |form| {
+                let spine = width - dock_width(form);
+                (
+                    form.as_slice(),
+                    SpinePlan::fit(indicators, context_percent, spine),
+                )
+            },
+        )
+}
+
 /// Render the unified footer spine into `area`.
 ///
 /// Draws the left health group and the right `Context: N%` + affordance slot,
@@ -263,30 +372,44 @@ pub fn render_unified_status_bar(
     slot_label: &str,
     slot_clickable: bool,
 ) -> Option<Rect> {
+    let slot = DockedSegment::affordance_slot(slot_label, theme, slot_clickable.then_some(()));
+    let dock = RightDock {
+        forms: vec![slot.into_iter().collect()],
+        fallbacks: Vec::new(),
+    };
+    render_docked_status_bar(frame, area, theme, indicators, context_percent, &dock)
+        .into_iter()
+        .next()
+        .map(|((), rect)| rect)
+}
+
+/// Render the unified footer spine into `area` with a right dock of one or
+/// more segments that may shorten (see [`RightDock`]): the general form of
+/// [`render_unified_status_bar`], whose dock is the affordance slot alone. The
+/// live recorder's native view docks its switch affordance, inbox segment and
+/// leader caption this way (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+///
+/// Every label is drawn whole or not at all. Returns the hit zone and drawn
+/// rect of each segment shown that carries one, left to right.
+pub fn render_docked_status_bar<K: Clone>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &Theme,
+    indicators: &SessionIndicatorsViewModel,
+    context_percent: Option<u8>,
+    dock: &RightDock<'_, K>,
+) -> Vec<(K, Rect)> {
     let margin = FOOTER_MARGIN_X;
+    let (segments, plan) = plan_row(dock, indicators, context_percent, area.width as usize);
 
-    // Reserve the right-docked affordance slot (switch label / passive ACP
-    // label). Its width plus a one-column gutter is carved off the far-right
-    // edge before the spine is laid out.
-    let mut footer_area = area;
-    // Display width, not `chars().count()`: a label may carry wide glyphs.
-    let slot_width = u16::try_from(slot_label.width()).unwrap_or(u16::MAX);
-    let slot_rect =
-        if !slot_label.is_empty() && footer_area.width > slot_width.saturating_add(margin + 1) {
-            let rect = Rect {
-                x: footer_area.x + footer_area.width - slot_width - margin,
-                y: footer_area.y,
-                width: slot_width,
-                height: 1,
-            };
-            footer_area.width -= slot_width + margin;
-            Some(rect)
-        } else {
-            None
-        };
-
+    // The dock is carved off the far-right edge; `plan_row` only picks a
+    // form that leaves the spine room beside it.
+    let dock_columns = u16::try_from(dock_width(segments)).unwrap_or(area.width);
+    let footer_area = Rect {
+        width: area.width.saturating_sub(dock_columns),
+        ..area
+    };
     let inner = footer_area.width as usize;
-    let plan = SpinePlan::fit(indicators, context_percent, inner);
 
     // Left health group: ⛨ halts • ◳ changes · disk (full or compact labels).
     let mut left: Vec<Span> = vec![Span::raw(" ".repeat(margin as usize))];
@@ -322,22 +445,39 @@ pub fn render_unified_status_bar(
         footer_area,
     );
 
-    // Draw the affordance slot. The interactive switch affordance uses the accent
-    // color; the passive ACP label is muted so it reads as informational.
-    if let Some(rect) = slot_rect {
-        let style = if slot_clickable {
-            Style::default().fg(theme.accent).bg(theme.bg)
-        } else {
-            Style::default().fg(theme.muted).bg(theme.bg)
+    // The dock, left to right, each segment followed by its gap. The
+    // interactive switch affordance uses the accent color; the passive ACP
+    // label is muted so it reads as informational (`affordance_slot`).
+    let mut hits = Vec::new();
+    let mut x = footer_area.x + footer_area.width;
+    for segment in segments {
+        let text_width = u16::try_from(segment.text.width()).unwrap_or(u16::MAX);
+        let drawn = Rect {
+            x,
+            y: area.y,
+            width: text_width.saturating_add(segment.gap),
+            height: 1,
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(slot_label.to_string(), style))),
-            rect,
+            Paragraph::new(Line::from(vec![
+                Span::styled(segment.text, segment.style),
+                Span::raw(" ".repeat(segment.gap as usize)),
+            ]))
+            .style(Style::default().bg(theme.bg)),
+            drawn,
         );
+        if let Some(hit) = &segment.hit {
+            hits.push((
+                hit.clone(),
+                Rect {
+                    width: text_width,
+                    ..drawn
+                },
+            ));
+        }
+        x = x.saturating_add(drawn.width);
     }
-
-    // Only the interactive switch affordance registers a hit zone.
-    if slot_clickable { slot_rect } else { None }
+    hits
 }
 
 #[cfg(test)]
@@ -351,7 +491,9 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     const MIB: u64 = 1024 * 1024;
-    /// The live recorder's passive close-session hint (`record.rs`).
+    /// A passive (non-clickable) slot label, drawn like the ACP session's
+    /// label: the close-session hint the live recorder docked here before its
+    /// leader caption replaced it (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
     const CLOSE_HINT: &str = " F10 Close session ";
 
     /// 3 halts, 5 changes / 412 MB, scrolled to 42/61 (scroll indicator shown).
@@ -564,5 +706,238 @@ mod tests {
         for &(budget, expected) in cases {
             assert_eq!(text(budget), expected, "budget {budget}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The right dock with forms that shorten (the live recorder's switch
+    // affordance, inbox segment and leader caption, `specs/ah-agent-record.md`
+    // §6.0.5 LRK-AREQ5) planned together with the spine.
+    // -----------------------------------------------------------------------
+
+    const AFFORDANCE: &str = " Switch to AH TUI ";
+    const AFFORDANCE_SHORT: &str = " AH TUI ";
+    const CAPTION: &str = "Ctrl+^ to execute AH commands";
+    const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
+    const INBOX_COUNT: &str = " 3 ";
+
+    fn segment(
+        text: &'static str,
+        gap: u16,
+        hit: Option<&'static str>,
+    ) -> DockedSegment<'static, &'static str> {
+        DockedSegment {
+            text,
+            style: Style::default(),
+            gap,
+            hit,
+        }
+    }
+
+    /// The live recorder's dock, built the way `session_viewer.rs`
+    /// (`live_status_dock`) builds it, with or without the inbox segment.
+    fn live_dock(with_inbox: bool) -> RightDock<'static, &'static str> {
+        let form = |slot: Option<&'static str>, inbox: bool, caption: &'static str| {
+            let mut segments = Vec::new();
+            if let Some(slot) = slot {
+                segments.push(segment(slot, FOOTER_MARGIN_X, Some("switch")));
+            }
+            if inbox && with_inbox {
+                segments.push(segment("\u{2039}", 0, Some("prev")));
+                segments.push(segment(INBOX_COUNT, 0, None));
+                segments.push(segment("\u{203a}", 2, Some("next")));
+            }
+            segments.push(segment(caption, FOOTER_MARGIN_X, Some("leader")));
+            segments
+        };
+        RightDock {
+            forms: vec![
+                form(Some(AFFORDANCE), true, CAPTION),
+                form(Some(AFFORDANCE), true, CAPTION_SHORT),
+                form(Some(AFFORDANCE_SHORT), true, CAPTION_SHORT),
+            ],
+            fallbacks: vec![
+                form(None, true, CAPTION_SHORT),
+                form(None, false, CAPTION_SHORT),
+            ],
+        }
+    }
+
+    /// Render the bar with `dock` at `width`; the row as display cells and
+    /// the hit zones returned.
+    fn render_dock_cells(
+        width: u16,
+        indicators: &SessionIndicatorsViewModel,
+        context: Option<u8>,
+        dock: &RightDock<'static, &'static str>,
+    ) -> (Vec<String>, Vec<(&'static str, Rect)>) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).expect("terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                hits =
+                    render_docked_status_bar(f, area, &Theme::default(), indicators, context, dock);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells = (0..width).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        (cells, hits)
+    }
+
+    /// The text the cells of `rect` show.
+    fn text_at(cells: &[String], rect: Rect) -> String {
+        cells[rect.x as usize..(rect.x + rect.width) as usize].concat()
+    }
+
+    fn dock_vocabulary() -> Vec<String> {
+        let mut vocab = vocabulary();
+        for text in [
+            AFFORDANCE,
+            AFFORDANCE_SHORT,
+            CAPTION,
+            CAPTION_SHORT,
+            INBOX_COUNT,
+        ] {
+            vocab.extend(text.split_whitespace().map(str::to_string));
+        }
+        vocab.extend(["\u{2039}".to_string(), "\u{203a}".to_string()]);
+        vocab
+    }
+
+    /// At every width from 1 to 130 columns, with and without the inbox
+    /// segment: no word is cut, the caption (when shown) ends the row at the
+    /// right gutter, every hit zone covers exactly its segment's text, and
+    /// the indicators stay whole (scroll position included) until both the
+    /// caption and the affordance are in their short forms.
+    #[test]
+    fn docked_status_bar_shortens_the_dock_before_any_indicator_drops() {
+        let vm = scrolled_indicators();
+        let vocab = dock_vocabulary();
+        let full_spine = [
+            vm.halts_label(),
+            vm.changes_label(),
+            vm.scroll.expect("scrolled").label(),
+            "Context: 45%".to_string(),
+        ];
+        for with_inbox in [false, true] {
+            let dock = live_dock(with_inbox);
+            for width in 1..=130u16 {
+                let (cells, hits) = render_dock_cells(width, &vm, Some(45), &dock);
+                let text = row(&cells);
+                for word in text.split_whitespace() {
+                    assert!(
+                        vocab.iter().any(|v| v == word),
+                        "width {width}, inbox {with_inbox}: word {word:?} cut: {:?}",
+                        words(&cells)
+                    );
+                }
+                for (hit, rect) in &hits {
+                    let expected: &[&str] = match *hit {
+                        "switch" => &[AFFORDANCE, AFFORDANCE_SHORT],
+                        "leader" => &[CAPTION, CAPTION_SHORT],
+                        "prev" => &["\u{2039}"],
+                        "next" => &["\u{203a}"],
+                        other => panic!("unexpected hit zone {other}"),
+                    };
+                    assert!(
+                        expected.contains(&text_at(&cells, *rect).as_str()),
+                        "width {width}: hit zone {hit} covers {:?}",
+                        text_at(&cells, *rect)
+                    );
+                }
+                let trimmed = text.trim_end();
+                if hits.iter().any(|(hit, _)| *hit == "leader") {
+                    assert_eq!(
+                        trimmed.width() + FOOTER_MARGIN_X as usize,
+                        width as usize,
+                        "width {width}: the caption is right-docked: {trimmed:?}"
+                    );
+                }
+                let shows_full_spine = full_spine.iter().all(|label| text.contains(label.as_str()));
+                let short_forms =
+                    trimmed.ends_with(CAPTION_SHORT) && !text.contains(AFFORDANCE.trim());
+                assert!(
+                    shows_full_spine
+                        || short_forms
+                        || !trimmed.ends_with(CAPTION_SHORT) && !trimmed.ends_with(CAPTION),
+                    "width {width}, inbox {with_inbox}: an indicator dropped before both \
+                     short forms: {:?}",
+                    words(&cells)
+                );
+                assert_eq!(
+                    with_inbox && text.contains(INBOX_COUNT.trim()) && text.contains('\u{2039}'),
+                    hits.iter().any(|(hit, _)| *hit == "prev"),
+                    "width {width}: the inbox buttons are hit zones when shown"
+                );
+            }
+        }
+    }
+
+    /// Without the inbox segment, widest to narrowest: the full forms with
+    /// every indicator; the short caption; the short affordance too; then the
+    /// indicators degrade in the PRD's order beside the short forms; a row too
+    /// narrow for them gives up the affordance, and then the caption.
+    #[test]
+    fn docked_status_bar_degrades_in_the_specified_order() {
+        let vm = scrolled_indicators();
+        let dock = live_dock(false);
+        let spine = "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} \
+                     412 MB 42/61 \u{2195} Context: 45%";
+        let cases: &[(u16, String)] = &[
+            (
+                130,
+                format!("{spine} Switch to AH TUI Ctrl+^ to execute AH commands"),
+            ),
+            (118, format!("{spine} Switch to AH TUI Ctrl+^ AH commands")),
+            (106, format!("{spine} AH TUI Ctrl+^ AH commands")),
+            (
+                100,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} \
+                 412 MB Context: 45% AH TUI Ctrl+^ AH commands"
+                    .to_string(),
+            ),
+            (
+                60,
+                "\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% AH TUI Ctrl+^ AH commands".to_string(),
+            ),
+            (30, "AH TUI Ctrl+^ AH commands".to_string()),
+            (29, "Ctrl+^ AH commands".to_string()),
+            (21, "Ctrl+^ AH commands".to_string()),
+            // Too narrow for the caption: the spine takes the whole row.
+            (20, "\u{26E8} 3 Context: 45%".to_string()),
+        ];
+        for (width, expected) in cases {
+            let (cells, _) = render_dock_cells(*width, &vm, Some(45), &dock);
+            assert_eq!(&words(&cells), expected, "width {width}");
+        }
+    }
+
+    /// The single-slot dock of [`render_unified_status_bar`] is the same
+    /// planner: a clickable affordance returns its drawn rect, a passive one
+    /// none.
+    #[test]
+    fn unified_status_bar_returns_the_rect_of_a_clickable_slot_only() {
+        let vm = scrolled_indicators();
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).expect("terminal");
+        let mut clickable = None;
+        let mut passive = Some(Rect::default());
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let theme = Theme::default();
+                clickable =
+                    render_unified_status_bar(f, area, &theme, &vm, Some(45), AFFORDANCE, true);
+                passive =
+                    render_unified_status_bar(f, area, &theme, &vm, Some(45), AFFORDANCE, false);
+            })
+            .expect("render");
+        let cells: Vec<String> = {
+            let buffer = terminal.backend().buffer();
+            (0..120).map(|x| buffer[(x, 0)].symbol().to_string()).collect()
+        };
+        let rect = clickable.expect("the clickable slot's rect");
+        assert_eq!(text_at(&cells, rect), AFFORDANCE);
+        assert_eq!(rect.x + rect.width + FOOTER_MARGIN_X, 120);
+        assert_eq!(passive, None);
     }
 }

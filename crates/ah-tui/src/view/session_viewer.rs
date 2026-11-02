@@ -927,76 +927,182 @@ fn render_status_bar(
         return;
     }
 
-    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
-    // "<key> Switch to AH TUI" segment docked at the far-right edge of the status
-    // bar. Native sessions never carry a passive ACP label, so the slot is only
-    // ever the interactive switch affordance.
-    // Otherwise the live recorder's passive close-session hint, if any.
-    let (slot_label, slot_clickable): (&str, bool) = if view_model.show_switch_affordance {
-        (view_model.switch_affordance_label.as_str(), true)
-    } else if let Some(hint) = view_model.close_session_hint.as_deref() {
-        (hint, false)
-    } else {
-        ("", false)
-    };
-
-    // The live recorder offers the switch AND names its close key
-    // (`specs/ah-agent-record.md` § "Keys in the live recorder": the status row
-    // names it at its right edge). The passive close hint then takes the
-    // far-right edge and the switch affordance docks just left of it.
-    let mut area = area;
-    if view_model.show_switch_affordance {
-        if let Some(hint) = view_model.close_session_hint.as_deref() {
-            area = render_passive_right_hint(frame, area, hint, theme);
-        }
+    // The live recorder's leader-mode row replaces the whole status row with
+    // the followers (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+    if let Some(followers) = view_model
+        .live_status
+        .as_ref()
+        .and_then(|live| live.leader_followers.as_deref())
+    {
+        render_leader_followers(frame, area, followers, theme);
+        return;
     }
 
-    let slot_rect = crate::view::status_bar::render_unified_status_bar(
+    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
+    // switch segment docked at the right of the status bar (left of the live
+    // recorder's segments). Native sessions never carry a passive ACP label, so
+    // the slot is only ever the interactive switch affordance.
+    let slot_label = if view_model.show_switch_affordance {
+        view_model.switch_affordance_label.as_str()
+    } else {
+        ""
+    };
+    let slot_hit = view_model.show_switch_affordance.then_some(SessionViewerMouseAction::SwitchUi);
+
+    // The inbox segment's count, ` N ` (LRK-AREQ7).
+    let inbox_label = view_model
+        .live_status
+        .as_ref()
+        .and_then(|live| live.inbox_count)
+        .map(|count| format!(" {count} "));
+    let dock = match &view_model.live_status {
+        Some(live) => live_status_dock(live, slot_label, slot_hit, inbox_label.as_deref(), theme),
+        None => crate::view::status_bar::RightDock {
+            forms: vec![
+                crate::view::status_bar::DockedSegment::affordance_slot(
+                    slot_label, theme, slot_hit,
+                )
+                .into_iter()
+                .collect(),
+            ],
+            fallbacks: Vec::new(),
+        },
+    };
+    let hits = crate::view::status_bar::render_docked_status_bar(
         frame,
         area,
         theme,
         &indicators,
         view_model.footer_context_percent(),
-        slot_label,
-        slot_clickable,
+        &dock,
     );
-
-    if let Some(rect) = slot_rect {
-        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    for (action, rect) in hits {
+        hit_registry.register(rect, action);
     }
 }
 
-/// Draw a passive (non-clickable, muted) `hint` at the far-right edge of the
-/// footer row `area`, keeping the footer's right margin, and return the rest of
-/// the row for the unified status bar. Returns `area` unchanged when the row is
-/// too narrow to keep room for the rest of the footer.
-fn render_passive_right_hint(frame: &mut Frame<'_>, area: Rect, hint: &str, theme: &Theme) -> Rect {
-    let margin = crate::view::status_bar::FOOTER_MARGIN_X;
-    let carved = u16::try_from(unicode_width::UnicodeWidthStr::width(hint))
-        .unwrap_or(u16::MAX)
-        .saturating_add(margin);
-    // Leave at least half the row to the health spine and the switch.
-    if hint.is_empty() || carved.saturating_mul(2) > area.width {
-        return area;
-    }
-    let carved_rect = Rect {
-        x: area.x + area.width - carved,
-        y: area.y,
-        width: carved,
-        height: 1,
+/// The live recorder's right dock (`specs/ah-agent-record.md` §6.0.5): the
+/// switch affordance `slot_label`, the inbox segment `‹ N ›` (`inbox_label`
+/// is its ` N `) while an inbox source is attached (LRK-AREQ7) and, at the
+/// right edge, the leader caption (LRK-AREQ5), whose click enters leader mode.
+///
+/// When the row is too narrow for them beside every indicator, the caption
+/// takes its short form `<leader> AH commands`, then the affordance its short
+/// form `AH TUI`, and only then do the indicators degrade (LRK-AREQ5,
+/// `specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
+/// A row too narrow for the short forms with no indicator at all gives the
+/// segments up in this order: the switch affordance (the leader still reaches
+/// it), the inbox segment (its keys need no leader), then the caption.
+fn live_status_dock<'a>(
+    live: &'a crate::view_model::session_viewer_model::LiveStatusRow,
+    slot_label: &'a str,
+    slot_hit: Option<SessionViewerMouseAction>,
+    inbox_label: Option<&'a str>,
+    theme: &Theme,
+) -> crate::view::status_bar::RightDock<'a, SessionViewerMouseAction> {
+    use crate::view::status_bar::{DockedSegment, FOOTER_MARGIN_X, RightDock};
+
+    let text = Style::default().fg(theme.text);
+    let caption_segment = |caption: Option<&'a str>| {
+        caption.map(|caption| DockedSegment {
+            text: caption,
+            style: Style::default().fg(theme.accent),
+            gap: FOOTER_MARGIN_X,
+            hit: Some(SessionViewerMouseAction::EnterLeader),
+        })
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(hint.to_string(), Style::default().fg(theme.muted)),
-            Span::raw(" ".repeat(margin as usize)),
-        ]))
-        .style(Style::default().bg(theme.bg)),
-        carved_rect,
-    );
-    Rect {
-        width: area.width - carved,
-        ..area
+    // `‹`, the count and `›`, with two columns before the caption.
+    let inbox: Vec<DockedSegment<'a, SessionViewerMouseAction>> = inbox_label
+        .map(|count| {
+            vec![
+                DockedSegment {
+                    text: "\u{2039}",
+                    style: text,
+                    gap: 0,
+                    hit: Some(SessionViewerMouseAction::InboxPrev),
+                },
+                DockedSegment {
+                    text: count,
+                    style: text,
+                    gap: 0,
+                    hit: None,
+                },
+                DockedSegment {
+                    text: "\u{203a}",
+                    style: text,
+                    gap: 2,
+                    hit: Some(SessionViewerMouseAction::InboxNext),
+                },
+            ]
+        })
+        .unwrap_or_default();
+
+    let full_caption = live.leader_caption.as_deref();
+    let short_caption = live.leader_caption_short.as_deref().or(full_caption);
+    let short_slot = if slot_label.is_empty() {
+        slot_label
+    } else {
+        live.switch_affordance_short.as_deref().unwrap_or(slot_label)
+    };
+    let form = |slot: &'a str, with_inbox: bool, caption: Option<&'a str>| {
+        let mut segments: Vec<_> = DockedSegment::affordance_slot(slot, theme, slot_hit.clone())
+            .into_iter()
+            .collect();
+        if with_inbox {
+            segments.extend(inbox.iter().cloned());
+        }
+        segments.extend(caption_segment(caption));
+        segments
+    };
+    RightDock {
+        forms: vec![
+            form(slot_label, true, full_caption),
+            form(slot_label, true, short_caption),
+            form(short_slot, true, short_caption),
+        ],
+        fallbacks: vec![
+            form("", true, short_caption),
+            form("", false, short_caption),
+        ],
     }
+}
+
+/// The live recorder's leader-mode status row: the followers in order,
+/// truncated from the right at whole items to fit the row
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+fn render_leader_followers(frame: &mut Frame<'_>, area: Rect, followers: &[String], theme: &Theme) {
+    let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
+    let separator = "   ";
+    let room = (area.width as usize).saturating_sub(2 * margin);
+    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let mut used = 0;
+    for (index, item) in followers.iter().enumerate() {
+        let sep = if index == 0 { "" } else { separator };
+        let width = unicode_width::UnicodeWidthStr::width(sep)
+            + unicode_width::UnicodeWidthStr::width(item.as_str());
+        if used + width > room {
+            break;
+        }
+        used += width;
+        spans.push(Span::styled(
+            sep.to_string(),
+            Style::default().fg(theme.border),
+        ));
+        // The key is accented, its label plain.
+        let (key, label) = item.split_once(' ').unwrap_or((item.as_str(), ""));
+        spans.push(Span::styled(
+            key.to_string(),
+            Style::default().fg(theme.accent),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(theme.text),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
+        area,
+    );
 }
 
 /// Render the exit-confirmation footer special state: the session-health

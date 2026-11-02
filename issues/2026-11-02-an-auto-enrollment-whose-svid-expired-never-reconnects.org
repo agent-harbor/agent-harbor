@@ -1,0 +1,95 @@
+#+TITLE: An auto enrollment whose SVID expired never reconnects: the reconciler mints a fresh capability but leaves the expired certificate, so the connector skips the redeem and fails on every attempt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: released ah 0.6.16 (agent-harbor 7521d7f3, fleet pin b693fde); the code is the same on agents @ bb4351f4e
+  :area: crates/ah-cli/src/fleet/mod.rs (ensure_auto_row), crates/ah-cli/src/server/enrollment_pool.rs (SPIFFE bootstrap path)
+  :END:
+
+* Observed
+
+  A host logged in to an OSS hub with =ah login --server macbook-2012=. Its
+  per-user daemon self-enrolled at 13:35 local time and redeemed an SVID, which
+  lives one hour. The daemon then stopped. When the next daemon started at
+  17:06, the SVID had expired at 14:35 local time.
+
+  The reconciler noticed the expiry and minted a replacement capability:
+
+  #+begin_example
+  INFO ah_cli::fleet: minted a self-enroll capability for this device component="ah-fleet-reconcile" enrollment=macbook-2012.home.arpa executor_id=byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9 fleet_url=https://100.83.29.229:4433
+  INFO ah_cli::fleet: fleet reconciliation pass complete … enrolled=1 minted=1 removed=0 failures=0 accept_remote_tasks=true
+  #+end_example
+
+  The connector then fails on every attempt and backs off. It never connects:
+
+  #+begin_example
+  WARN ah_cli::server::enrollment_pool: connect attempt failed; will back off component="ah-enrollment-pool" enrollment=macbook-2012.home.arpa error=LR4: scrub consumed bootstrap token for enrollment 'macbook-2012.home.arpa': cannot remove bootstrap token before authoritative tenant is persisted attempt=1
+  … attempt=2 … attempt=3 … attempt=4 … attempt=5 …
+  #+end_example
+
+  On disk, the new =bootstrap.json= (written 17:06) holds only =vm_id= and
+  =enrollment/token=. The expired SVID from 13:35 is still beside it:
+
+  #+begin_example
+  $ ls -l --time-style=+%H:%M enrollment-daemon/macbook-2012.home.arpa/macbook-2012.home.arpa
+  -rw-r--r-- 599 13:35 ca.pem
+  -rw-r--r-- 765 13:35 cert.pem
+  -rw------- 241 13:35 key.pem
+  $ openssl x509 -in …/cert.pem -noout -enddate -ext subjectAltName
+  notAfter=Nov  2 12:35:54 2026 GMT
+      URI:spiffe://ah.local/ah/executor/byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9
+  #+end_example
+
+  As a result, =ah executor list --server macbook-2012= reports "no
+  executors", and the host stays out of the fleet until someone deletes the
+  directory by hand.
+
+* Expected
+
+  Executor-Enrollment.md §2.4.1 ("A service daemon renews its SVID"): a
+  daemon whose certificate reaches its expiry "is treated as before: its
+  connection is closed, and an =auto= row re-runs the §2.4.2 mint". §2.4.2
+  step 3: the daemon "redeems the token …, receives its SVID + trust bundle,
+  and brings up the connection loop". A machine that was offline longer than
+  an SVID lifetime (a laptop overnight, a daemon replaced by an upgrade)
+  rejoins the fleet on its own.
+
+* Evidence
+
+  nixos-ci-bare-003, =~/.local/state/agent-harbor/enrollment-daemon/= and
+  =~/.local/share/agent-harbor/daemon.log= (2026-11-02T15:06:24Z onwards), as
+  quoted above. The fleet_reconcile tests stage only fresh identities, and the
+  =identity_material_is_usable= unit test stops at the reconciler's decision.
+  No test follows an expired SVID through the connector.
+
+* Suggested direction
+
+  When =ensure_auto_row= mints because the stored SVID is unusable, delete
+  that identity directory after the mint succeeds and before staging, in the
+  same order =remint_auto_enrollment= uses, through one shared helper.
+
+* Related
+
+  issues/2026-11-02-ah-enroll-status-reports-every-automatic-enrollment-as-daemon-offline.org
+  (=ah enroll status= cannot show this row's connect failure, so the wedge is
+  visible only in the daemon log)
+
+* Cause
+
+  The two halves answer "is there an identity?" differently:
+
+  - =fleet::ensure_auto_row= asks =identity_material_is_usable=, which reads
+    =notAfter=. It finds the SVID expired, mints a new capability and stages
+    it with =stage_bootstrap_payload=. It leaves the expired identity
+    directory in place.
+  - The SPIFFE path in =enrollment_pool.rs= redeems only
+    =if !cert_path.exists()=, a presence check. Here it skips the redeem and
+    goes on to =remove_consumed_bootstrap_token_if_present=. That step finds
+    a token but no tenant (=org_id= is written only by a redeem), so it fails
+    every time.
+
+  The revocation path (=remint_auto_enrollment=) already deletes the refused
+  identity directory once the replacement capability is in hand. The
+  reconciler's own mint does not.
