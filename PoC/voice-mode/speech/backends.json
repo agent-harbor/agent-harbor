@@ -1,0 +1,61 @@
+{
+  "_comment": "Speech backends for the voice prototype; all speak OpenAI's /v1/audio/transcriptions and /v1/audio/speech. bench.py <name> runs one; cloud entries need the api_key_env variable. See README.md and cloud.md.",
+  "backends": {
+    "local": {
+      "stt_url": "http://127.0.0.1:8771/v1",
+      "stt_model": "whisper-1",
+      "tts_url": "http://127.0.0.1:8771/v1",
+      "tts_model": "kokoro",
+      "voice": "af_heart"
+    },
+    "local-pocket": {
+      "stt_url": null,
+      "tts_url": "http://127.0.0.1:8771/v1",
+      "tts_model": "pocket",
+      "voice": "alba"
+    },
+    "gpu": {
+      "stt_url": "http://gpu-server-002.local:8771/v1",
+      "stt_model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+      "tts_url": "http://gpu-server-002.local:8772/v1",
+      "tts_model": "kokoro",
+      "voice": "af_heart"
+    },
+    "gpu-large-v3": {
+      "stt_url": "http://gpu-server-002.local:8771/v1",
+      "stt_model": "Systran/faster-whisper-large-v3",
+      "tts_url": null
+    },
+    "gpu-speaches-tts": {
+      "stt_url": null,
+      "tts_url": "http://gpu-server-002.local:8771/v1",
+      "tts_model": "speaches-ai/Kokoro-82M-v1.0-ONNX",
+      "voice": "af_heart"
+    },
+    "openai": {
+      "api_key_env": "OPENAI_API_KEY",
+      "stt_url": "https://api.openai.com/v1",
+      "stt_model": "gpt-4o-transcribe",
+      "tts_url": "https://api.openai.com/v1",
+      "tts_model": "gpt-4o-mini-tts",
+      "voice": "alloy",
+      "stream_flag": false
+    },
+    "openai-mini": {
+      "api_key_env": "OPENAI_API_KEY",
+      "stt_url": "https://api.openai.com/v1",
+      "stt_model": "gpt-4o-mini-transcribe",
+      "tts_url": null
+    },
+    "groq": {
+      "api_key_env": "GROQ_API_KEY",
+      "stt_url": "https://api.groq.com/openai/v1",
+      "stt_model": "whisper-large-v3-turbo",
+      "tts_url": "https://api.groq.com/openai/v1",
+      "tts_model": "canopylabs/orpheus-v1-english",
+      "voice": "troy",
+      "tts_format": "wav",
+      "stream_flag": false
+    }
+  }
+}

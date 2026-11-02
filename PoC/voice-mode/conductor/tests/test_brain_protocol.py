@@ -1,0 +1,57 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The brain side of the protocol: prompts and note parsing (../brain/brain.py)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "brain"))
+
+import brain  # noqa: E402
+
+
+def test_parse_note():
+    assert brain.parse_note("NOTHING") is None
+    assert brain.parse_note("NOTHING.") is None
+    assert brain.parse_note("Nothing") is None
+    assert brain.parse_note("") is None
+    assert brain.parse_note("NOTE: There are five repositories.") == "There are five repositories."
+    assert brain.parse_note("I looked.\nNOTE: Five.") == "Five."
+    assert brain.parse_note("The talker covered it, so NOTHING") is None
+    assert brain.parse_note("x" * 500) is None
+    assert brain.parse_note("Five repositories.") == "Five repositories."
+
+
+class FakeAgent:
+    def __init__(self, reply):
+        self.reply = reply
+        self.prompts = []
+
+    def turn(self, text):
+        self.prompts.append(text)
+        yield self.reply
+
+
+def make_brain(reply):
+    b = brain.Brain.__new__(brain.Brain)
+    import threading
+
+    b.agent, b.responder, b.lock, b.thinker_primed = FakeAgent(reply), None, threading.Lock(), False
+    return b
+
+
+def test_think_primes_once_and_describes_events():
+    b = make_brain("NOTE: Five.")
+    note, raw = b.think([{"type": "conversation_start"}, {"type": "user", "text": "which repos?"},
+                         {"type": "talker", "text": "Let me check."}], "Harbor")
+    assert note == "Five." and raw == "NOTE: Five."
+    first = b.agent.prompts[0]
+    assert "silent thinking partner" in first and "named Harbor" in first
+    assert "new voice conversation" in first
+    assert 'User: "which repos?"' in first and 'Talker: "Let me check."' in first
+    b.think([{"type": "note", "text": "Five.", "status": "spoken"},
+             {"type": "talker", "text": "Once upon", "interrupted": True}], "Harbor")
+    second = b.agent.prompts[1]
+    assert "silent thinking partner" not in second
+    assert 'Your note "Five." was spoken' in second
+    assert "interrupted" in second

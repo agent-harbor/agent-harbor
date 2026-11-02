@@ -20,6 +20,11 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   streams as `chat.completion.chunk` events. Used by Pipecat and LiveKit.
 - `POST /messages`: Anthropic shape, non-streaming. Used by Agent Harbor's
   `LlmVoiceCallResponder` (the Rust call core).
+- `POST /brain/events`: the talker + brain prototype's conductor
+  (`../conductor/`). Takes what the user said and what the talker said,
+  returns `{"note": "..." | null}`; the first call primes the session as the
+  silent thinking partner (so restart the brain before using it from the
+  other prototypes again). See `../conductor/README.md`.
 
 Behaviour:
 
