@@ -9411,6 +9411,10 @@
       without accounts (=NO_ACCOUNTS_LINE=).
     - [X] Tests (below), each with a falsifying mutation run red and
       restored (=cmp=).
+    - [X] Review fixes (2026-11-02, below): the =unavailable= placeholder
+      keyed on the standing error, the placeholder's words a status
+      region, the named dashes' assistive text pinned, the transitions and
+      the TUI's empty states under test.
     - [ ] The NEEDS-LIVE step below.
 
 **** Verification
@@ -9450,6 +9454,70 @@
       description: A list without accounts prints the header line and "No accounts." whole and at 40 columns (the collapse order applies to the header).
       status: passing
       falsifying_mutation: the former early return of "No accounts." alone: red.
+
+**** Review (2026-11-02)
+    An independent review re-ran every leg and mutated the code again.
+    Defects found and fixed, each with a test that failed before the fix:
+    1. After a failed first read, a stream event that carries no list (a
+       =view= change) set the load status to =ready=, so the placeholder
+       turned back into "Loading account limits…" under the standing
+       "Could not read" banner. The route now keys =unavailable= on the
+       error itself (=error() !== undefined=), not on the status.
+    2. The placeholder row was not announced: its words were plain
+       paragraphs in a cell. They are now a =role="status"= region inside
+       the cell (the cell keeps its table semantics), which stays mounted
+       while the kind changes, so loading to empty or unavailable is
+       announced in place.
+    3. Coverage gaps, not defects: nothing asserted the named dashes'
+       visually hidden text (a mutation removing it stayed green), that an
+       =aria-disabled= "Refresh all" sends nothing on a click or a key and
+       becomes usable once the list is read, that a failed later read keeps
+       the last rows, or that the TUI keeps its column headers over its
+       notices (only =project='s =notice= was tested).
+    Left as they are, by the spec: the sign-in notice replaces the
+    dashboard (a gate, not a data state); =ah credentials status='s own
+    "No accounts." (Open Question 22).
+
+    Verification, inside =scripts/nix-env.sh=, 2026-11-02: app =tsc -b
+    --noEmit=, shared =tsc --noEmit=, eslint (app, shared, e2e files),
+    prettier (code and the three specs) clean. App vitest, full suite: 269
+    files, 6908 passed, 7 failed (the same pre-existing SHF M14 failures,
+    =ssr-rendering= ×6 and =local-mode-shell= ×1). Shared vitest: 21 files,
+    153 passed. The account-limits files: 191 of 191; the one-layout file
+    19 of 19 in five consecutive runs. Playwright (=just webui-test
+    tests/portal/e2e_webui_account_limits_dashboard.spec.ts=, 2669 GB free
+    at launch): 8 of 8. Rust (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run
+    -p ah-cli -p ah-tui=, the =dense_table= tests and the
+    =account_limits_cli_hub=, =credentials_status=, =account_limits_page=
+    and =account_limits_view_tests= binaries): 45 of 45 (6, 6, 18, 4, 11);
+    nothing expected the former bare "No accounts." of the dense table.
+    =cargo fmt --check= and =cargo clippy -p ah-cli -p ah-tui --all-targets
+    -- -D warnings= clean. Snapshot-backed suites were not run: this
+    worktree's snapshot daemon needs the operator's sudo to start, and none
+    of the legs above uses it.
+
+    Mutations re-run by the review (the one-layout, page and view-model
+    files, 161 tests; each restored): no table in the empty states (6
+    red); the placeholder's =colSpan= 1 (8); no click guard on an
+    =aria-disabled= "Refresh all" (1); "Refresh all" usable before a list
+    (2); no =filtered= placeholder (4); a bar's dash without its hidden
+    name (8, green before the review); the reset dash without it (8); the
+    unknown ETA without its hover sentence (2); a "By provider" heading
+    over the placeholder (1); the old "no dashboard before a list" gate
+    (5); the placeholder not a status region (8); the =unavailable= kind
+    keyed on the status again (1). Rust: the former early return (red);
+    the TUI header line dropped while a notice shows (red).
+
+    - test_name: one adaptive layout: the transitions between states
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: "Refresh all" is focusable, =aria-disabled= and sends no POST on a click or a key before the list arrives, then the same element is usable and POSTs =/api/v1/account-limits/refresh=; a stream drop and a failed poll keep the last four rows under the error banner; after a failed first read, a =view= event without a list keeps the =unavailable= placeholder. 3 tests.
+      status: passing
+      falsifying_mutation: the =unavailable= kind keyed on =status() === 'error'=: red (the third test); the click guard removed: red (the first).
+    - test_name: tui_al44_the_column_headers_stay_in_every_empty_state
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Loading, an unreadable list and a list without accounts each render the column headers with the state's notice under them, at 160, 100 and 70 columns.
+      status: passing
+      falsifying_mutation: the header line not drawn while a notice shows: red.
 
 **** Manual steps required
     NEEDS-LIVE (the operator, after the re-pin that carries this addendum;
