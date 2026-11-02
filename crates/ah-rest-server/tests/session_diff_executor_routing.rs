@@ -358,6 +358,7 @@ async fn insert_vm_session(
         .insert_session(
             InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),

@@ -424,6 +424,17 @@ pub trait TaskController: Send + Sync {
         Ok(false)
     }
 
+    /// The cleanup handle of the workspace `session_id` holds, when the
+    /// controller holds one for it: what a continuation's row is created
+    /// with after [`Self::transfer_workspace`] handed it the workspace before
+    /// the row existed, so the hand-over survives a server restart.
+    async fn held_workspace_cleanup(
+        &self,
+        _session_id: &str,
+    ) -> Option<crate::models::ProvisionedWorkspaceCleanup> {
+        None
+    }
+
     /// Inject newline-terminated bytes into a running task's PTY.
     ///
     /// This is the delivery route for a `Live` session with no registered
@@ -666,6 +677,13 @@ impl TaskController for TaskExecutor {
 
     async fn transfer_workspace(&self, from: &str, to: &str) -> anyhow::Result<bool> {
         self.transfer_provisioned_workspace(from, to).await
+    }
+
+    async fn held_workspace_cleanup(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::models::ProvisionedWorkspaceCleanup> {
+        self.held_provisioned_workspace(session_id).await
     }
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
