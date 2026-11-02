@@ -300,7 +300,15 @@ ends:
 - _`SIGTERM`, `SIGINT`, `SIGHUP`._ `ah sandbox` requests the launcher lifecycle
   ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)): the
   signals are forwarded to the sandbox, so `ah` survives them and still runs its
-  teardown. Its delegated-scope supervisor stops the scope with the same signal.
+  teardown. Its delegated-scope supervisor stops the scope with the same signal
+  and then **waits for the relaunched `ah`'s own exit** — for up to ten seconds —
+  before it kills the scope: the relaunched `ah` is the owner of the workspace
+  it prepared, its teardown is what removes it, and a Git worktree has no
+  reaper that would remove it later (see _Git worktrees_ below). Only a scope
+  still active after that exit (a PID-namespace init ignoring the signal) is
+  killed after a short grace (250 ms); a relaunched `ah` that has not exited
+  ten seconds after the signal is killed with its scope, and its worktree is
+  left to be reclaimed.
 - _`SIGKILL`_, which no handler sees. Every link of the chain carries
   `PR_SET_PDEATHSIG(SIGKILL)`: the relaunched `ah` inside the delegated scope
   dies with the supervisor that started it, the setup helper with that `ah`,
@@ -323,6 +331,12 @@ terminal state, records that obligation durably before the agent starts, and
 the daemon's startup reconciliation removes the worktrees of recorded sessions
 that a restart left without a live recorder
 ([Git-Based-Snapshots.md § Cleanup](FS-Snapshots/Git-Based-Snapshots.md#cleanup)).
+A worktree a launcher prepared for itself (`ah agent start`, `ah sandbox`) is
+removed by that launcher alone, on every path that ends it short of `SIGKILL`:
+when the agent exits, when the launch fails after the preparation, and on a
+forwarded `SIGTERM`/`SIGINT`/`SIGHUP` — including one that arrives before the
+agent is spawned, which the launch handles by removing the worktree before it
+ends by the signal.
 
 **ZFS objects.** A session-owned workspace closure (a clone and its private
 origin snapshot) is destroyed by its owner's teardown on normal exit, on

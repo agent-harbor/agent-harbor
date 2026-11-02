@@ -8166,9 +8166,12 @@ impl AgentStartArgs {
         // ends (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"). Every
         // path below that runs the agent removes it itself; this guard
         // removes it when `run` returns before that, on an error between the
-        // preparation and the agent's exit. Nothing else would: unlike a ZFS
-        // clone, a Git worktree has no owner-liveness reaper.
+        // preparation and the agent's exit, and registers it for the stop
+        // path, which ends the process without returning here
+        // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
+        // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        hold_before_spawn_for_tests().await;
 
         // Invariant: an isolated working-copy request must never silently run in
         // place in the operator's source tree. If no isolated (or handed-over)
@@ -18127,6 +18130,9 @@ async fn cleanup_prepared_workspace_with(
         "successfully cleaned up workspace: {}",
         workspace.exec_path.display()
     );
+    if is_launch_owned_git_worktree(workspace) {
+        super::launch_wait::LAUNCH_WORKTREE.forget(&workspace.cleanup_token);
+    }
     Ok(())
 }
 
@@ -18143,44 +18149,82 @@ fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
 /// without reaching the cleanup of the path that runs the agent. A path that
 /// already removed it leaves nothing to do; `process::exit` and `exec` skip
 /// the guard, and those paths remove the worktree themselves (or, for `exec`,
-/// are not taken with one).
+/// are not taken with one). A stop signal before the agent is spawned ends
+/// the process from another task, where the guard cannot run either: arming
+/// the guard registers the worktree for that path
+/// (`super::launch_wait::LAUNCH_WORKTREE`), and the guard removes it through
+/// the same slot, so the two never remove it twice.
 struct GitWorktreeRemovedOnReturn {
-    worktree: Option<(String, PathBuf)>,
+    cleanup_token: Option<String>,
 }
 
 impl GitWorktreeRemovedOnReturn {
     fn new(workspace: Option<&PreparedWorkspace>) -> Self {
-        Self {
-            worktree: workspace
-                .filter(|workspace| is_launch_owned_git_worktree(workspace))
-                .map(|workspace| (workspace.cleanup_token.clone(), workspace.exec_path.clone())),
+        let worktree = workspace.filter(|workspace| is_launch_owned_git_worktree(workspace)).map(
+            |workspace| super::launch_wait::LaunchOwnedWorktree {
+                cleanup_token: workspace.cleanup_token.clone(),
+                path: workspace.exec_path.clone(),
+            },
+        );
+        let cleanup_token = worktree.as_ref().map(|worktree| worktree.cleanup_token.clone());
+        if let Some(worktree) = worktree {
+            super::launch_wait::LAUNCH_WORKTREE.register(worktree);
         }
+        Self { cleanup_token }
     }
 }
 
 impl Drop for GitWorktreeRemovedOnReturn {
     fn drop(&mut self) {
-        let Some((token, path)) = self.worktree.take() else {
+        if let Some(cleanup_token) = self.cleanup_token.take() {
+            super::launch_wait::LAUNCH_WORKTREE
+                .remove_registered(Some(&cleanup_token), "after an early return");
+        }
+    }
+}
+
+/// `AH_TEST_HOLD_BEFORE_SPAWN_UNTIL`: a debug-build-only seam for the test of
+/// a stop signal that arrives after the launch prepared its workspace and
+/// before it spawned its agent
+/// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). Every launch
+/// has that window — its credentials, Extras, sandbox and desktop session are
+/// prepared in it — but in a test launch it lasts milliseconds, too short for
+/// a test to land a signal in reliably. Set to a path, the launch notes that
+/// it holds (it creates `<path>.held`) and then waits for `<path>` to exist,
+/// polling it asynchronously so that the stop-signal watcher's task runs
+/// meanwhile, as in production; a test that never releases it still ends,
+/// after [`HOLD_BEFORE_SPAWN_BOUND`]. A release build never reads it.
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_ENV: &str = "AH_TEST_HOLD_BEFORE_SPAWN_UNTIL";
+
+/// See [`HOLD_BEFORE_SPAWN_ENV`].
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Hold the launch between its workspace's preparation and its agent's spawn
+/// when a test asks for it ([`HOLD_BEFORE_SPAWN_ENV`]); nothing otherwise.
+async fn hold_before_spawn_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(release) = std::env::var_os(HOLD_BEFORE_SPAWN_ENV) else {
             return;
         };
-        if !path.exists() {
-            return;
+        let release = PathBuf::from(release);
+        let held = {
+            let mut held = release.clone().into_os_string();
+            held.push(".held");
+            PathBuf::from(held)
+        };
+        if let Err(error) = std::fs::write(&held, b"") {
+            tracing::warn!(%error, marker = %held.display(), "could not mark the test hold");
         }
-        // The same removal `ah agent fs workspace cleanup` runs for a `git:`
-        // token (`git worktree remove --force`, then `git worktree prune`).
-        match ah_fs_snapshots::FsSnapshotProvider::cleanup(
-            &ah_fs_snapshots::GitProvider::new(),
-            &token,
-        ) {
-            Ok(()) => tracing::info!(
-                worktree = %path.display(),
-                "removed the launch's Git worktree after an early return"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                worktree = %path.display(),
-                "could not remove the launch's Git worktree after an early return"
-            ),
+        tracing::warn!(
+            release = %release.display(),
+            "holding the launch before its agent is spawned, for a test ({HOLD_BEFORE_SPAWN_ENV})"
+        );
+        let deadline = tokio::time::Instant::now() + HOLD_BEFORE_SPAWN_BOUND;
+        while !release.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }
