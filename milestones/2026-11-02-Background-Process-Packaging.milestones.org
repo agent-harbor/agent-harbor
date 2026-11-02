@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a is landed; home-pc: finish integration checks and land the reviewed BPP-M2b runtime prerequisite, then resume BPP-M2 qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a is landed; home-pc: finish integration checks and land the reviewed BPP-M2b runtime prerequisite, then resume BPP-M2 qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
   :last_updated: 2026-11-02
-  :current_milestone: BPP-M1
+  :current_milestone: BPP-M3
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
   :status: active
   :END:
@@ -436,17 +436,51 @@
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: BPP-M0
    :complexity: small
    :END:
 
+   Blocked on operator approval. The spec text is proposed (deliverable 1). Implementation (deliverable 2) may not start until the operator approves the Spec Changes entry below and settles its Open question. =blocked= keeps the milestone out of =ah implement='s default selection until then.
+
 *** Deliverables
-    - [ ] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+    - [x] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+      Proposed in § "Background Process Problems (proposed)", marked "☐ Proposed, awaiting operator approval". It is committed as a proposal only (Spec Changes below); nothing is implemented. The section covers:
+      - current behavior: B1–B10, each fact with its source;
+      - scope: packaged builds only, with the layout for each platform;
+      - detection: =missing=, =failed-to-start=, =exited=, a 10 s startup window, and no restart, matching today's code;
+      - a persisted record;
+      - the notification, once for each pair of app version and state, with its exact text;
+      - the diagnostics entry and its fields;
+      - interaction with the login registration;
+      - the tests;
+      - one Decision Needed.
     - [ ] Implement it once approved, with a test that removes the binary from a packaged layout.
+
+*** Spec Changes
+    - spec: specs/Agent-Harbor-GUI.md
+      sections: Background Process Problems (proposed)
+      summary: Proposes, without implementing, what a packaged GUI does when ah-background is missing, fails to start (spawn error, or non-zero/signal exit within 10 s) or exits later: one notification for each pair of app version and state, with exact text, that never blocks startup; a diagnostics entry (state, expected path, exit code or signal, duration, timestamp, consecutive failures, version, log path, last 20 output lines) from a persisted record that a healthy start clears; output captured to userData/logs/ah-background.log; no GUI restart; exit 0 ("already running" or tray Quit) is healthy; and a main-process test against a fake packaged layout plus a packaged-build check on m4. It asks the operator whether the entry is an interim Help-menu dialog now or a Health page row only.
+      commits: 26221fb28
+      approval: pending
 
 *** Verification
     - test_name: gui_reports_missing_background_process
-      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry
+      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry. As proposed (Agent-Harbor-GUI.md § Background Process Problems, Tests), this has two parts. First, a main-process test (electron-app/src/main/__tests__/background-process-problems.test.ts) against fake macOS and resources/cli layouts, spawning real scripts. Second, a packaged-build check on m4 (scripts/check-gui-reports-missing-background-process.sh) that deletes the binary from a copy of the app and asserts the record file and the "[notifications] Notification shown" log line.
       status: pending
 
+*** Implementation Details
+    - No code has changed. These findings from reading the code shaped the proposal:
+      - =background-process.ts= has no restart logic and no =exit= listener, and spawns with =stdio: 'ignore'=, so the exit status and the output have to be newly captured.
+      - =ah-background= exits 0 when another instance holds its lock, and also on tray Quit. So exit 0 cannot count as a failure, and the GUI's spawn is a cheap probe of whether an instance started at login is running.
+      - Release builds use =panic = "abort"=, so a crash shows up as a signal on Unix.
+      - The GUI has no setting for the Background Process. The onboarding "autostart" is =daemon.autostart=.
+      - The only diagnostics surface is the proposed Health page (GUI plan M9, planned, behind GA8).
+      - The electron-builder builds flip the hardened fuses, which turn off the Node inspector, so Playwright cannot drive them. The Nix-built macOS app does not flip them (=scripts/assemble-macos-app.py=). The required test is therefore a main-process test against a fake layout, plus a script that runs the real packaged app.
+    - The docstring of =getBackgroundProcessBinaryPath= still names =Agent Harbor Launcher.app=. The code uses =Agent Harbor Background Process.app=. Fix it with the implementation.
+
+*** Outstanding Tasks
+    - [ ] Operator: review the committed proposal and approve it or ask for changes (=approval: pending=).
+    - [ ] Operator: decide the Open question (interim Help-menu dialog now, or the Health page only).
+    - [ ] After approval: implement deliverable 2 and the two tests, then set =:status:= to =in_progress=.
+    - [ ] Linux: until BPP-M2 ships the binary, every Linux packaged build will report =missing=. Land the implementation after BPP-M2, or accept that report.
