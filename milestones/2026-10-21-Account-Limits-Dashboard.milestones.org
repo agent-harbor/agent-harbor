@@ -9352,6 +9352,120 @@
     - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
 
+*** Addendum (2026-11-02): one adaptive layout
+    The operator's principle, verbatim: "there must be ONE latest layout
+    that ADAPTS to the data available — hub vs local, fresh vs stale vs
+    missing — NOT an old layout vs a new layout. The enhanced layout
+    (icons, Resets, no-%, ETA, human-times, stale-fix) is the single
+    layout; it renders gracefully whether showing hub-synced data,
+    local-only data (with the fallback banner), or empty. Fold this into
+    the AL44 landing + the spec (one adaptive layout)." The "old layout"
+    the operator saw came from a stale app deploy. Spec § WebUI dashboard,
+    "One adaptive layout (operator principle, 2026-11-02)", holds the
+    state matrix; Open Questions 22, 23 and 24 are not decided by it.
+
+    *Findings.* The WebUI had one layout component
+    (=AccountLimitsDashboard.tsx=, the AL44 dense table); no card list, no
+    legacy component, and the Electron renderer draws no limits (its
+    window loads this page; =account-limits-notifications.ts= draws
+    nothing). It did have three states that dropped the table chrome, now
+    removed:
+    1. the empty list rendered a bare "No accounts yet" card instead of
+       the table (=AccountLimitsDashboard.tsx=, the =totalAccounts > 0=
+       fallback);
+    2. every account filtered out rendered a bare paragraph
+       (the =shownAccounts > 0= fallback);
+    3. the route rendered no dashboard at all before the first list
+       (a separate "Loading account limits…" paragraph) and after a failed
+       first read (only the error banner).
+    The TUI (AL43) already followed the rule (header and column headers
+    always, a body =notice=). =ah account-limits= printed "No accounts."
+    without its header line; it now prints the header line with the
+    placeholder under it. =ah credentials status='s own table is Open
+    Question 22's and was not touched.
+
+**** Deliverables
+    - [X] Spec: § WebUI dashboard, "One adaptive layout (operator
+      principle, 2026-11-02)" (the state matrix, the TUI and CLI rule),
+      the AL44 row of Implementation Status; =specs/WebUI-PRD.md= § Account
+      Limits Page cross-references it; =specs/CLI/account-limits.md= § The
+      table (the empty list).
+    - [X] View model: =DashboardModel.placeholder= (=TablePlaceholderKind=
+      =loading= / =unavailable= / =empty= / =filtered=, =tablePlaceholder=),
+      =toPendingDashboardModel= (the page before a list: an empty, quiet
+      view line of origin =pending=, never a guessed "local copy").
+    - [X] Component: one table in every state; =TableHead= shared, the
+      =PlaceholderBody= row (=colSpan= 6) in the body under the headers,
+      keeping the AL5 test ids (=account-limits-loading=,
+      =account-limits-empty=, =account-limits-filtered-empty=, new
+      =account-limits-unavailable=); no "By provider" group heading over
+      a placeholder. Named placeholders for missing fields: a bar cell's
+      dash ("No 5h limit window reported", hover and assistive text), the
+      reset cell's dash ("No reset time reported"), the unknown ETA ("No
+      ETA", with a hover sentence).
+    - [X] Route: the dashboard drawn whenever the window is signed in
+      (loading and an unreadable list included; "Refresh all" stays,
+      =aria-disabled=, until a list is read); the sign-in notice stays the
+      page's gate.
+    - [X] CLI: =dense_table::render= keeps the header line for a list
+      without accounts (=NO_ACCOUNTS_LINE=).
+    - [X] Tests (below), each with a falsifying mutation run red and
+      restored (=cmp=).
+    - [ ] The NEEDS-LIVE step below.
+
+**** Verification
+    WebUI runs inside =scripts/nix-env.sh=, 2026-11-02: app =tsc -b
+    --noEmit=, shared =tsc -p tsconfig.json --noEmit=, eslint (the
+    changed app files, the shared view model, the e2e spec) and prettier
+    clean. App vitest, full suite: 269 files, 6905 passed, 7 failed (the
+    pre-existing SHF M14 failures, =ssr-rendering= ×6 and
+    =local-mode-shell= ×1, already filed; nothing else). Shared vitest: 21
+    files, 153 passed. The account-limits files (one-layout, page,
+    component, view model, nav): 188 of 188. Playwright (=just webui-test
+    tests/portal/e2e_webui_account_limits_dashboard.spec.ts=, disk 2718 GB
+    free at launch): 8 of 8. Rust: =AH_TEST_RESOURCE_GUARD=1 cargo nextest
+    run -p ah-cli --lib dense_table= 6 of 6; =rustfmt --check= and =cargo
+    clippy -p ah-cli --lib -- -D warnings= clean.
+
+    - test_name: one adaptive layout: the page in every data state
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: Table-driven over the real route (faked =fetch= and a silent =EventSource=, justified in the header), contract-typed invented fixtures: hub view, local_fallback, local_only, no =view= (pre-AL40), fresh / stale / rolled-over with an unread account, an empty list, loading, a 503, an older server (no =pacing=, =limit_eta=, =created_at_ms=), a single account; plus every account filtered out, and loading turning into rows in the same table element. Each asserts the same structure (one dashboard, the toolbar, the =role="status"= view region, the six headers in order in every table, every account a =<tbody>=, six cells per row, a named provider icon, no % in a row, an ETA line or a named placeholder under each bar, compact resets with a friendly clock time on hover, the Resets and Data cells, no ISO timestamp) and its own line, banner or placeholder. 12 tests.
+      status: passing
+      falsifying_mutation: a card list instead of the table when =view= is =local_only=: red (=local_only=). The old separate loading paragraph with no dashboard before a list: red (loading, error, loading-to-rows).
+    - test_name: one adaptive layout: the component
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: The placeholder of each empty state (loading, unavailable, empty, filtered) in one flat table, in the 5h underutilization and the "By provider" orders, with no group heading; the same DOM at 375 px and 1280 px (the collapse is CSS only, its classes asserted); an older server's account renders without throwing. 4 tests.
+      status: passing
+      falsifying_mutation: a bare "No accounts yet" paragraph without the table when the list is empty: red (the empty page state and both component orders). The unknown ETA's placeholder dropped (a missing ETA dereferenced): red (both older-server tests). The no-window placeholder dropped (a missing window dereferenced): red, 45 tests in the one-layout, component and page files.
+    - test_name: the table placeholder (one adaptive layout)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: =placeholder= is null with rows, =empty= without accounts, =filtered= when the filters hide all (both orders); =toPendingDashboardModel= gives an empty quiet view line of origin =pending= and the phase's placeholder. 2 tests.
+      status: passing
+    - test_name: e2e_webui_account_limits_empty_keeps_the_one_layout
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: A signed-in profile with no account shows the =empty= placeholder inside =account-limits-table-all= under the six headers, with a view line that is not =pending=; =expectOneLayout= in the AL41 hub test asserts the same structure on the hub's view (2 rows) and on its local fallback (1 row).
+      status: passing (8 of 8 through =just webui-test=)
+    - test_name: test_al44_an_empty_list_keeps_the_header_line
+      file: crates/ah-cli/src/credentials/dense_table.rs
+      description: A list without accounts prints the header line and "No accounts." whole and at 40 columns (the collapse order applies to the header).
+      status: passing
+      falsifying_mutation: the former early return of "No accounts." alone: red.
+
+**** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries this addendum;
+    reported by state only, never an account name, id or token): open
+    =/portal/account-limits= (=ah webui --open=, then Account limits)
+    1. with the hub up: the dense table (icons, "Resets", no %, ETAs,
+       friendly times) under the quiet line "Fleet view from hub <name> ·
+       live";
+    2. with the hub down (stop it, or point the catalog entry at a closed
+       port): the same table, the same columns, under the warning banner
+       "Hub <name> unreachable since …; showing this device's …";
+    3. on a fresh profile with no accounts: the same toolbar and the same
+       table headers, "No accounts yet" in the table's body.
+    Success: one layout in all three; nothing else changes than the line or
+    banner and the table's body.
+
 ** AL45: Weekly-depleted accounts by their weekly reset, and the by-provider order within a provider
    :PROPERTIES:
    :status: partially_completed
