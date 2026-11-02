@@ -1,0 +1,52 @@
+#+TITLE: A direct session on the hub has no label unless launched with --description, and never shows its branch or commit
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 6b292044f5 (agents)
+  :area: crates/ah-server/src/direct_upstream.rs (AppStateLocalSessions::describe), crates/ah-rest-api-contract/src/direct_sessions.rs (DirectSessionRegistration), specs/Auto-Daemonization.md § Daemon as local proxy item 6 and § AHR streaming upstream step 2, specs/REST-Service/API.md (PUT /api/v1/sessions/{id}/direct)
+  :END:
+
+* Observed
+
+  Since 6b292044f5 the hub's record of a session launched directly on a
+  fleet host names its host, the agent's version and model, and the
+  operator's =--description=. The working directory, the prompt and the
+  repository are shown as withheld. Two gaps stay, each blocked on a
+  decision the specs have not made:
+
+  - A launch without =--description= has no label on the hub. Several such
+    sessions on one host, each with the same agent, read alike in
+    =ah session list --server <hub>=.
+  - The VCS branch and commit are never sent, so =vcs= stays null on the
+    hub.
+
+* Why they are withheld
+
+  - specs/Auto-Daemonization.md § Daemon as local proxy, item 6: what the
+    server learns is the agent, its version and model, the machine's name,
+    the operator's description, the times, the status and the events;
+    "never its working directory or prompt".
+  - specs/Auto-Daemonization.md § AHR streaming upstream, step 2: the
+    uploaded =session_metadata= "keeps only the agent and the kind of
+    workspace: its working directory, prompt, starting point and LLM proxy
+    stay on this machine."
+  - specs/REST-Service/API.md, =PUT /api/v1/sessions/{id}/direct=: "no
+    working directory, prompt, repository or environment".
+  - The operator's decision of 2026-10-27, recorded in the Resolution of
+    =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=.
+
+* Decisions needed (not made here)
+
+  1. Should a launch without =--description= disclose a default label
+     derived from its working directory, such as the checkout's directory
+     name? It is information from the working directory, which item 6
+     withholds.
+  2. May the branch and commit, without the repository URL or path, be
+     disclosed? Step 2 withholds the "starting point" and API.md the
+     "repository"; both are read as covering them today.
+
+  Either one, once decided, is a spec change to item 6 and the API.md
+  request, a field in =DirectSessionRegistration=, and the daemon filling it
+  in =AppStateLocalSessions::describe=.
