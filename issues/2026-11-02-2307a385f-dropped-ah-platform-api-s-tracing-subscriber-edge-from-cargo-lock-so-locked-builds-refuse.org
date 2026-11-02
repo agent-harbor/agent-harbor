@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved by db7a9cada (2026-11-02)
   :recorded: 2026-11-02
   :observed_in: agent-harbor agents @ 14e0ad51c (platform pin 158415fc)
   :area: Cargo.lock, the platform submodule pin
@@ -58,17 +58,17 @@
   The lock line is present at =1f0ed7a81= and in the two merges that
   followed it on the first-parent history, and absent from =2307a385f= on.
 
-* Fix
+* Resolution
 
-  Restore the line: run any non-=--locked= cargo command on the =agents= tip
-  with the pinned =platform= checked out, and commit the one-line
-  =Cargo.lock= change.
+  =db7a9cada= ("fix(fs-snapshots): the machine-wide socket refusal is not
+  Linux-only") restores exactly the missing line. On the =agents= tip
+  (=7521d7f30=), with the pinned =platform= checked out,
+  =cargo metadata --locked --offline= succeeds and a regeneration leaves
+  =Cargo.lock= unchanged.
 
-  To keep it from recurring: a lockfile refresh in a tree whose =platform=
-  checkout differs from the pin (=git submodule status platform= shows a
-  =+=) produces a lock for the wrong platform. The pre-commit guard for
-  =Cargo.lock= could refuse a staged lock while the submodule is out of
-  step with its pin.
+  Why the existing =cargo-lock-is-locked= hook let =2307a385f= through, and
+  the guard that would stop it recurring, are a follow-up:
+  =2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org=.
 
 * Verification
 
