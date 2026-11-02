@@ -22,12 +22,10 @@ Canonical invocations for starting tasks with the Antigravity GUI launcher:
   ah antigravity --model "Gemini 4 Argon (High)" "Refactor core loop"
   ```
 
-Without `--model`, Agent Harbor passes the AntiGravity policy model
-(`AH_MODEL_DEFAULT_ANTIGRAVITY`, see
-[Configuration § Quality-first model defaults](../Configuration.md#quality-first-model-defaults))
-only when `agy` has no native choice: no `AGY_MODEL`, and no `model` in the
-`settings.json` of the app data directory the launch's last `--app_data_dir`
-selects (`.gemini/antigravity-cli` without one).
+Without `--model`, Agent Harbor passes no model
+([Model-Selection.md](../Model-Selection.md)): `agy` uses its own choice,
+`AGY_MODEL` or the `model` in the `settings.json` of the app data directory the
+launch's last `--app_data_dir` selects (`.gemini/antigravity-cli` without one).
 
 For a managed task, Agent Harbor launches `agy` with `--new-project` and
 `--add-dir <workspace>`. AntiGravity does not infer an active workspace from

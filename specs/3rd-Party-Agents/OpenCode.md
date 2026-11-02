@@ -276,11 +276,12 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   (decision Q106 of [Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md#decisions)):
   an explicit `--model` (Agent Harbor's, or after `--`) stands, and so does a
   configured or recent model already on that provider; otherwise the launch
-  passes `--model openai/<policy model>` for a held ChatGPT login (`xai/…` for
+  passes `--model openai/<built-in model>` for a held ChatGPT login (`xai/…` for
   SuperGrok, and `openai/…`, `anthropic/…` or `google/…` for an `opencode`
   account that is that provider's API key, whose placeholder is filed under
-  the provider's id). Without it a fresh OpenCode configuration picks an
-  OpenCode Zen model, which the proxy does not present the account on.
+  the provider's id), the one exception to
+  [Model-Selection.md](../Model-Selection.md). Without it a fresh OpenCode configuration picks an OpenCode Zen
+  model, which the proxy does not present the account on.
 - Verified with the real OpenCode 1.19.4 on Linux (`held_login_remote_launch_e2e.rs`): a turn on a
   held ChatGPT login with a forced placeholder refresh, a turn on a Zen key (reaching
   `opencode.ai/inference/openai/v1/responses`, the Zen path since 1.19.4; 1.19.0 used

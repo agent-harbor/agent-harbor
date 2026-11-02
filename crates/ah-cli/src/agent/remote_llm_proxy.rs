@@ -2412,9 +2412,9 @@ mod tests {
 
     /// Decision Q106 as amended: a session on an OpenCode account that is a
     /// provider API key names that provider through its `opencode-key`
-    /// descriptor, so `policy_model` pins `<provider>/<policy model>` as it
-    /// does for a held ChatGPT login (`ah_agents::native_model_policy` has a
-    /// policy model for each of these providers; the real-OpenCode run is
+    /// descriptor, so `remote_proxy_model` pins `<provider>/<built-in model>`
+    /// as it does for a held ChatGPT login (`ah_agents::opencode_model_for_provider`
+    /// has a built-in model for each of these providers; the real-OpenCode run is
     /// `e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider`).
     #[test]
     #[serial_test::parallel(env)]

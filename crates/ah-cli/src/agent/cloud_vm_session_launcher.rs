@@ -1313,6 +1313,40 @@ where
     Arc::new(AsyncSafeCloudOrchestratorDrop::new(Box::new(orchestrator)))
 }
 
+/// The Nomad HTTP API address `nomad-job` targets when `NOMAD_ADDR` is not
+/// set: the local agent's default
+/// (<https://developer.hashicorp.com/nomad/docs/commands#nomad_addr>).
+pub(crate) const NOMAD_DEFAULT_ADDR: &str = "http://127.0.0.1:4646";
+
+/// Whether the cloud orchestrator `id` resolves (in
+/// [`resolve_cloud_orchestrator`]) to a built-in default endpoint rather than
+/// one the deployment configured.
+///
+/// Every other cloud orchestrator needs explicit configuration to resolve at
+/// all (credentials, a project, or `KUBE_API_SERVER` / the in-cluster
+/// `KUBERNETES_SERVICE_HOST` for `kube-pod` and `kubevirt`), so resolving one
+/// means somebody set it up. `nomad-job` alone resolves with no configuration:
+/// with `NOMAD_ADDR` unset (or blank) it targets the local agent's default
+/// address, so a launch on a host that runs a local agent needs no setup. That
+/// resolution says nothing about whether this host runs Nomad, so the
+/// periodic reconciler inventories such an orchestrator only once a lease has
+/// named it (`specs/Durable-Execution-State-and-HA.md` §3).
+pub fn cloud_orchestrator_endpoint_is_default(id: &str) -> bool {
+    match id {
+        "nomad-job" => configured_nomad_addr().is_none(),
+        _ => false,
+    }
+}
+
+/// `NOMAD_ADDR`, unless it is unset, blank, or not valid Unicode — each of
+/// which leaves `nomad-job` on [`NOMAD_DEFAULT_ADDR`]. The Nomad CLI and API
+/// client likewise treat an empty `NOMAD_ADDR` as unset. Every place that
+/// builds a `nomad-job` orchestrator reads the address through this, so a
+/// launch and the reconciler always target the same agent.
+pub(crate) fn configured_nomad_addr() -> Option<String> {
+    std::env::var("NOMAD_ADDR").ok().filter(|addr| !addr.trim().is_empty())
+}
+
 /// Construct the [`CloudOrchestrator`] for a cloud orchestrator id from
 /// the deployment's environment, mirroring
 /// `agent::start::Args::create_vm_orchestrator`'s cloud arm. The `*_ENDPOINT`
@@ -1469,7 +1503,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
         }
         "nomad-job" => {
             use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
-            let addr = var("NOMAD_ADDR").unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+            let addr = configured_nomad_addr().unwrap_or_else(|| NOMAD_DEFAULT_ADDR.to_string());
             let mut cfg = NomadConfig::new(addr);
             cfg.token = var("NOMAD_TOKEN").ok();
             cfg.datacenter = var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());

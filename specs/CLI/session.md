@@ -1532,6 +1532,39 @@ unavailable repository is reported as "capture failed at end" with its path; ins
 Live responses may reuse a capture for up to two seconds, with capture locks scoped
 to the workspace and session.
 
+**Answering while a capture runs.** The first capture of a large working copy
+can take longer than any client should wait (a 40,000-file working copy took
+over 30 s), so a request never waits for a capture beyond the **answer
+deadline**: 10 s by default, set by `AH_INSPECTION_ANSWER_DEADLINE_MS` on the
+machine that holds the workspace and capped at 20 s, so the answer always
+reaches a server relaying it for a direct session within that server's 30 s
+wait. Every request that needs the live capture (`files`, one file's metadata
+or content, the session diff and a per-file diff) starts the capture if none is
+running for the session, or joins the one that is, and then answers with the
+result if the capture finishes within the deadline. Otherwise it answers at
+once `503 Service Unavailable` with a `Retry-After` header and the problem
+document `{"type": "…/errors/inspection-in-progress", "code":
+"inspection_in_progress", "detail": "the session's changes are still being
+captured; retry shortly", "retryAfterSeconds": N}`. A wait on a host cache lock
+that runs out answers the same way, never as an internal error. The capture
+keeps running in the background after the refusal. When it finishes with no
+request still waiting for it, the first request that comes back is answered from
+it if it finished within the last minute, even when it is older than the
+two-second reuse window, and every later request follows that window again. A
+capture that fails is reported, as before, to the requests that were waiting
+for it; the next request starts a new one. Through a server the
+origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
+included, so the answer is the same through the server as on the host and is
+never `origin_no_answer` while the machine is still capturing.
+
+`ah session files`, `file` and `diff` do not retry on their own: the answer
+deadline already bounds how long one invocation waits, and a caller that wants
+to wait longer reruns the command. They print the server's sentence, for
+example `Error: the session's changes are still being captured; retry shortly`,
+and exit non-zero. `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` holds every live
+capture for at least that many milliseconds; it is a test seam for the
+behaviour above, honoured only by a debug build, and has no other use.
+
 Inspection runs outside the agent sandbox and must never execute repository-selected
 clean or process filters. It hashes ordinary worktree bytes without filters and
 reads Git attributes as data. LFS-tracked content is represented by its SHA-256 OID

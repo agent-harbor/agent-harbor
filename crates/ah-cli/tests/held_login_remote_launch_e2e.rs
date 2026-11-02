@@ -3712,8 +3712,9 @@ async fn e2e_real_opencode_reports_a_refused_account_at_once() {
 /// as `ai --ah-lite` does (`--home-isolation host` on a scratch HOME whose
 /// `opencode.json` and `model.json` choose an OpenCode Zen model) on an
 /// OpenCode account that is an **OpenAI API key**, with no `--model` and no
-/// OpenAI key exported, runs Agent Harbor's `openai/` policy model: the
-/// capture session names the key's provider in its `opencode-key`
+/// OpenAI key exported, runs Agent Harbor's built-in `openai/` model (the
+/// remote-proxy exception of `specs/Model-Selection.md`): the capture
+/// session names the key's provider in its `opencode-key`
 /// descriptor, so the device's OpenCode runs with the `openai` placeholder
 /// entry alone. Its turn reaches the simulated `api.openai.com` with the
 /// proxy host's key, which never reaches the device; nothing reaches the
@@ -3732,7 +3733,7 @@ async fn e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider() {
     let server = Server::start().await;
     let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
     let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
-    let policy_model = ah_domain_types::model_defaults::provider_model("openai");
+    let pinned_model = ah_domain_types::model_defaults::provider_model("openai");
     let device = Device::new(&server, &proxy);
     write_opencode_zen_choice(&device);
     let launched = launch_with(
@@ -3773,8 +3774,8 @@ async fn e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider() {
         "opencode printed the simulated model's answer",
     );
     log.check(
-        launched.stderr.contains(&format!("\u{b7} {policy_model}\n")),
-        format!("opencode ran Agent Harbor's openai/{policy_model}, not the configured Zen model"),
+        launched.stderr.contains(&format!("\u{b7} {pinned_model}\n")),
+        format!("opencode ran Agent Harbor's openai/{pinned_model}, not the configured Zen model"),
     );
     log.check(
         openai.iter().any(|record| {

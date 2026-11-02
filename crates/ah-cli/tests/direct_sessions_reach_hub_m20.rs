@@ -73,6 +73,8 @@ struct Machine {
     session_ids: PathBuf,
     received: PathBuf,
     log: PathBuf,
+    /// Extra environment for every `ah` this machine runs, its daemon included.
+    env: Vec<(String, String)>,
 }
 
 impl Machine {
@@ -88,6 +90,7 @@ impl Machine {
             session_ids: base.join("ids"),
             received: base.join("received"),
             log: log.process_log(&format!("{label}-ah")),
+            env: Vec::new(),
             root: base,
         };
         for dir in [
@@ -170,6 +173,7 @@ impl Machine {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_API_BASE_URL")
             .env_remove("IN_AGENT_SHELL");
+        command.envs(self.env.iter().map(|(name, value)| (name, value)));
         command
     }
 
@@ -1007,6 +1011,144 @@ async fn direct_launch_files_file_and_file_diff_are_answered_through_the_hub() -
         "ah session files --server hub must fail as unreachable while the host is offline; {}",
         log.context()
     );
+    hub_process.stop();
+    Ok(())
+}
+
+/// How long the host's seam holds every live capture of the session's working
+/// copy: longer than the hub waits for an answer (`DAEMON_ANSWER_TIMEOUT`,
+/// 30 s), as the first capture of a 40,000-file working copy was.
+const SLOW_CAPTURE: Duration = Duration::from_secs(35);
+
+/// What `ah` prints while the session's changes are still being captured.
+const STILL_CAPTURING: &str = "still being captured";
+
+/// Run `ah args` on `machine` from a blocking thread: the command, its output
+/// and how long it took.
+fn run_timed(
+    machine: &Machine,
+    args: &[&str],
+) -> std::thread::JoinHandle<Result<(Output, Duration)>> {
+    let mut command = machine.ah(&machine.work);
+    command.args(args);
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let output = command.output().context("run ah")?;
+        Ok((output, started.elapsed()))
+    })
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        stdout(output),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// The first inspection of a direct session whose working copy takes longer
+/// to capture than the hub waits (issue
+/// `2026-10-31-ah-session-diff-of-a-large-working-copy-runs-out-the-hubs-30-second-wait-and-blames-the-host`;
+/// `specs/CLI/session.md` § "ah session files/file/diff"). Through the hub,
+/// `ah session diff` used to wait 30 s and fail `origin_no_answer`, and `ah
+/// session files` on the host failed with a bare 500 after 5 s. Both now say,
+/// within the host's answer deadline, that the changes are still being
+/// captured; the capture keeps running, and a later diff through the hub
+/// shows the change. The capture is held in progress by the host daemon's
+/// `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` seam; the answer deadline is the
+/// production default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_first_capture_says_so_through_the_hub_and_on_the_host() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "slow_first_capture")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20c")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let mut host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.env.push((
+        "AH_TEST_INSPECTION_CAPTURE_DELAY_MS".to_string(),
+        SLOW_CAPTURE.as_millis().to_string(),
+    ));
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let (session_id, _) = host.launch_detached(&mut log)?;
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+    std::fs::write(host.work.join("subject.txt"), "base\nchanged-on-the-host\n")?;
+
+    // The first inspection, from another machine through the hub, starts the
+    // capture; the host's own `files` arrives while it runs.
+    let through_hub = run_timed(&other, &["session", "diff", &session_id, "--server", "hub"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let on_host = run_timed(&host, &["session", "files", &session_id]);
+    let (host_files, host_took) = on_host.join().expect("host files thread")?;
+    log.record(format!(
+        "host files during the capture, {host_took:?}: {}\n{}",
+        host_files.status,
+        said(&host_files)
+    ));
+    let (hub_diff, hub_took) = through_hub.join().expect("hub diff thread")?;
+    log.record(format!(
+        "diff through the hub during the capture, {hub_took:?}: {}\n{}",
+        hub_diff.status,
+        said(&hub_diff)
+    ));
+
+    ensure!(
+        !host_files.status.success()
+            && said(&host_files).contains(STILL_CAPTURING)
+            && !said(&host_files).contains("Internal Server Error"),
+        "ah session files on the host during the capture must say the changes are still being \
+         captured, not fail with an internal error; {}",
+        log.context()
+    );
+    ensure!(
+        !hub_diff.status.success()
+            && said(&hub_diff).contains(STILL_CAPTURING)
+            && !said(&hub_diff).contains("origin_no_answer"),
+        "ah session diff --server hub during the capture must relay the host's answer, not \
+         report that the machine did not answer; {}",
+        log.context()
+    );
+    // The host's answer deadline (10 s by default) and the CLI's start-up,
+    // with slack for a loaded host; well short of the hub's 30 s.
+    ensure!(
+        hub_took < Duration::from_secs(25) && host_took < Duration::from_secs(25),
+        "both must answer within the host's answer deadline ({hub_took:?}, {host_took:?}); {}",
+        log.context()
+    );
+
+    // The capture kept running; once it finishes the diff is there.
+    let deadline = Instant::now() + SLOW_CAPTURE + Duration::from_secs(60);
+    loop {
+        let output = other.run(
+            &["session", "diff", &session_id, "--server", "hub"],
+            &mut log,
+        )?;
+        if output.status.success() {
+            ensure!(
+                stdout(&output).contains("+changed-on-the-host"),
+                "the diff through the hub must show the host's change; {}",
+                log.context()
+            );
+            break;
+        }
+        ensure!(
+            said(&output).contains(STILL_CAPTURING) && Instant::now() < deadline,
+            "ah session diff --server hub must succeed once the capture finished; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     hub_process.stop();
     Ok(())
 }

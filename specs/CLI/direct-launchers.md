@@ -339,10 +339,10 @@ and `ah code` follow the same rule.
   environment convention belongs only to `ah agent start --agent-flags`, which
   is unchanged.
 - **Model.** When these arguments already choose the model, Agent Harbor adds no
-  model argument of its own: neither the policy default
-  ([Configuration.md](../Configuration.md) §"Quality-first model defaults")
-  nor an explicit `--model`, which would put two conflicting model arguments on
-  one argv (a warning is logged). An argument chooses the model when, before
+  model argument of its own, neither a default nor an explicit `--model`, which
+  would put two conflicting model arguments on one argv (a warning is logged).
+  With no model requested at all, Agent Harbor adds none and the agent chooses
+  ([Model-Selection.md](../Model-Selection.md)). An argument chooses the model when, before
   any inner `--`, it is the agent's model option — `--model <m>` or
   `--model=<m>`; also `-m <m>`, `-m=<m>` or `-m<m>` for Codex, Gemini CLI, Qwen
   Code, Grok and OpenCode, whose CLIs define `-m` — or, for Codex, a

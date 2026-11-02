@@ -577,9 +577,9 @@ opencode.ai`), surfaced only by the one-shot silence watchdog after
      the working directory's `opencode.json(c)`, `OPENCODE_CONFIG`, the
      global configuration files), else the first `model.json` recent whose
      provider the session can use (the login's, or the keyless Zen).
-  3. Otherwise the launch passes `--model <provider>/<policy model>`
-     (`specs/Configuration.md`, Model defaults; `AH_MODEL_DEFAULT_<PROVIDER>`
-     overrides it) for `openai` and `xai` (and `anthropic` and `google`,
+  3. Otherwise the launch passes `--model <provider>/<built-in model>`
+     (the one exception to [Model-Selection.md](Model-Selection.md);
+     `AH_MODEL_DEFAULT_<PROVIDER>` overrides the built-in name) for `openai` and `xai` (and `anthropic` and `google`,
      should a login of theirs be served to OpenCode). The gateways and
      Copilot have no policy model, so OpenCode's own choice stands; on a
      fresh configuration with only a Zen key that is a Zen model.
@@ -597,11 +597,12 @@ opencode.ai`), surfaced only by the one-shot silence watchdog after
   for it, `remote_proxy_provider_not_routed`) now also carries an
   `opencode-key` descriptor naming that provider, so the device's OpenCode
   runs with that provider's placeholder entry alone and the launch passes
-  `--model <provider>/<policy model>` as for a held ChatGPT login. Before, such
-  a session carried no descriptor: the device's OpenCode ran with the
-  placeholder keys of every provider, the environment-keyed policy applied,
-  and a configured or remembered Zen model was sent to `opencode.ai`, where
-  the proxy refused it. The status of that refusal is decision Q111.
+  `--model <provider>/<built-in model>` as for a held ChatGPT login (the one
+  exception to [Model-Selection.md](Model-Selection.md)). Before, such a
+  session carried no descriptor: the device's OpenCode ran with the
+  placeholder keys of every provider and chose its own model, and a configured
+  or remembered Zen model was sent to `opencode.ai`, where the proxy refused
+  it. The status of that refusal is decision Q111.
 
 - **Which status a policy refusal is answered with (decision Q111,
   2026-11-02).** Until Q111 every `InjectionError` but the transient kinds

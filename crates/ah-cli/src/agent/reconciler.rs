@@ -362,6 +362,9 @@ pub struct ReconcileReport {
 pub struct Reconciler {
     pool: AnyPool,
     orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
+    /// Orchestrators inventoried only once the lease store holds a lease for
+    /// them (see [`Self::with_lease_gated_orchestrators`]).
+    lease_gated: std::collections::HashSet<String>,
     liveness: Arc<dyn SessionLiveness>,
     config: ReconcileConfig,
     metrics: Arc<ReconcileMetrics>,
@@ -378,10 +381,54 @@ impl Reconciler {
         Self {
             pool,
             orchestrators,
+            lease_gated: std::collections::HashSet::new(),
             liveness,
             config,
             metrics: Arc::new(ReconcileMetrics::default()),
         }
+    }
+
+    /// Inventory the orchestrators `ids` in the periodic pass only once the
+    /// lease store holds a lease for them, in any state, deciding afresh on
+    /// every pass (so a lease a launch writes after startup brings its
+    /// orchestrator in on the next pass, and it stays in from then on).
+    ///
+    /// For an orchestrator that resolved only because of a built-in default
+    /// endpoint ([`crate::agent::cloud_vm_session_launcher::cloud_orchestrator_endpoint_is_default`]):
+    /// nothing configured it, so if this deployment never launched on it
+    /// there is nothing of ours to find there, and polling an endpoint the
+    /// host may not even run would fail and warn every pass
+    /// (`specs/Durable-Execution-State-and-HA.md` §3). Terminal leases keep
+    /// the gate open because a `failed` create can still leave a resource
+    /// that only the inventory finds. Once open, the orchestrator is
+    /// inventoried exactly as an ungated one, and a failure is reported and
+    /// deferred as usual. The DB-restore runbook ignores the gate: a restored
+    /// database lacks exactly the leases the gate would consult.
+    pub fn with_lease_gated_orchestrators(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.lease_gated.extend(ids);
+        self
+    }
+
+    /// The lease gate of [`Self::with_lease_gated_orchestrators`]: whether
+    /// this pass should inventory `orchestrator_id`. `Ok(true)` for an ungated
+    /// orchestrator without touching the store; `Err` carries a lease-store
+    /// failure, which the caller handles as its own lease-list error.
+    async fn passes_lease_gate(
+        &self,
+        orchestrator_id: &str,
+    ) -> Result<bool, ah_local_db::LeaseError> {
+        if !self.lease_gated.contains(orchestrator_id) {
+            return Ok(true);
+        }
+        if LeaseStore::new(&self.pool).any_for_orchestrator(orchestrator_id).await? {
+            return Ok(true);
+        }
+        tracing::debug!(
+            orchestrator = %orchestrator_id,
+            "M3: orchestrator resolved only to its built-in default endpoint and no lease has \
+             ever named it; not inventoried this pass"
+        );
+        Ok(false)
     }
 
     /// Shared metrics handle (exported via the existing metrics facility).
@@ -444,6 +491,9 @@ impl Reconciler {
         let mut all_inventoried = true;
 
         for (orchestrator_id, adapter) in &self.orchestrators {
+            // No lease gate here: the runbook must inventory every provider
+            // account (§3 "Database restore"), and a restored database lacks
+            // precisely the post-horizon leases the gate would consult.
             // Step 2: inventory THIS provider account/region.
             let filter = ListFilter {
                 tags: owner_tags(&self.config.deployment_id).into_iter().collect(),
@@ -665,6 +715,21 @@ impl Reconciler {
         report.salvage_window_secs = salvage_window.as_secs();
 
         for (orchestrator_id, adapter) in &self.orchestrators {
+            // --- Lease gate for an orchestrator nobody configured (§3). ---
+            // The gate only decides WHETHER to inventory; the leases this pass
+            // reconciles are still read after the inventory below, so a lease
+            // and resource created between the two reads are matched rather
+            // than the resource looking unknown.
+            match self.passes_lease_gate(orchestrator_id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!(orchestrator = %orchestrator_id, error = %e, "M3: lease list failed");
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    continue;
+                }
+            }
+
             // --- Inventory ONCE per (provider, account, region), filtered by
             //     ah-owner (§3). ---
             let filter = ListFilter {
@@ -1538,7 +1603,9 @@ impl SessionLiveness for PresenceLiveness {
 /// `interval`. Returns the metrics handle so the daemon can export it.
 ///
 /// Orchestrators without configured credentials are simply not inventoried;
-/// any resolved adapter that has no tagged-list wired returns `StateUnknown`
+/// one that resolved only to a built-in default endpoint (`nomad-job` with
+/// `NOMAD_ADDR` unset) is inventoried only once a lease has named it.
+/// Any resolved adapter that has no tagged-list wired returns `StateUnknown`
 /// (exit 47) and is deferred — never treated as "everything is gone".
 pub fn spawn_reconciler(
     pool: AnyPool,
@@ -1597,7 +1664,30 @@ pub fn spawn_reconciler(
             }
             None => presence_liveness,
         };
-        let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
+        // "Orchestrators without configured credentials are simply not
+        // inventoried" (Durable-Execution-State-and-HA §3). `nomad-job` with
+        // `NOMAD_ADDR` unset resolved to the local agent's default address
+        // without anyone configuring it, so it is inventoried only once a
+        // lease has named it — not polled every pass on a host that never
+        // launched on Nomad.
+        let lease_gated: Vec<String> = orchestrators
+            .keys()
+            .filter(|id| {
+                crate::agent::cloud_vm_session_launcher::cloud_orchestrator_endpoint_is_default(id)
+            })
+            .cloned()
+            .collect();
+        if !lease_gated.is_empty() {
+            info!(
+                orchestrators = ?lease_gated,
+                "M3: orchestrators on a built-in default endpoint are inventoried only once a \
+                 lease has named them"
+            );
+        }
+        let reconciler = Arc::new(
+            Reconciler::new(pool, orchestrators, liveness, config)
+                .with_lease_gated_orchestrators(lease_gated),
+        );
         let metrics = reconciler.metrics();
 
         // --- Startup pass: runs BEFORE the daemon admits new launches. ---
@@ -1797,6 +1887,29 @@ mod tests {
             (false, true, true),
             "a multi-tenant lease is live only on its own organization's presence row"
         );
+    }
+
+    /// `nomad-job` is on its built-in default endpoint exactly while
+    /// `NOMAD_ADDR` is unset or blank; no other cloud orchestrator ever is.
+    #[test]
+    #[serial_test::serial(env)]
+    fn nomad_default_endpoint_follows_nomad_addr() {
+        use crate::agent::cloud_vm_session_launcher::cloud_orchestrator_endpoint_is_default;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let observe = || {
+            (
+                cloud_orchestrator_endpoint_is_default("nomad-job"),
+                cloud_orchestrator_endpoint_is_default("kube-pod"),
+                cloud_orchestrator_endpoint_is_default("aws-ec2"),
+            )
+        };
+
+        std::env::remove_var("NOMAD_ADDR");
+        assert_eq!(observe(), (true, false, false), "NOMAD_ADDR unset");
+        std::env::set_var("NOMAD_ADDR", "  ");
+        assert_eq!(observe(), (true, false, false), "NOMAD_ADDR blank");
+        std::env::set_var("NOMAD_ADDR", "http://nomad.internal:4646");
+        assert_eq!(observe(), (false, false, false), "NOMAD_ADDR configured");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

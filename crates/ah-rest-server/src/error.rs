@@ -151,6 +151,13 @@ pub enum ServerError {
     #[error("Session inspection incomplete: {0}")]
     SessionInspectionIncomplete(String),
 
+    /// A live session's Git capture did not finish within the answer
+    /// deadline (`specs/CLI/session.md` § "ah session files/file/diff").
+    /// Retryable: `503` with `Retry-After`, problem type
+    /// `…/errors/inspection-in-progress` and `code: "inspection_in_progress"`.
+    #[error("Session inspection in progress; retry after {retry_after_secs}s")]
+    InspectionInProgress { retry_after_secs: u64 },
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -271,6 +278,11 @@ pub enum ServerError {
         problem: Box<ah_rest_api_contract::ProblemDetails>,
     },
 }
+
+/// The `detail` of [`ServerError::InspectionInProgress`]: what `ah session
+/// files|file|diff` print for it.
+pub const INSPECTION_IN_PROGRESS_DETAIL: &str =
+    "the session's changes are still being captured; retry shortly";
 
 /// The `422` body for [`ServerError::AdmissionRefused`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -560,6 +572,13 @@ impl ServerError {
                 detail: message.clone(),
                 errors: Default::default(),
             },
+            ServerError::InspectionInProgress { .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/inspection-in-progress".to_string(),
+                title: "Inspection In Progress".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: INSPECTION_IN_PROGRESS_DETAIL.to_string(),
+                errors: Default::default(),
+            },
             ServerError::Internal(_msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/internal".to_string(),
                 title: "Internal Server Error".to_string(),
@@ -753,6 +772,27 @@ impl IntoResponse for ServerError {
             )
                 .into_response();
         }
+        // A capture still running is retryable, and says so twice: in the
+        // standard `Retry-After` header for HTTP clients, and in the body
+        // (RFC 9457 extension members) because a server relaying the answer
+        // for a direct session carries the body, not the origin's headers.
+        if let ServerError::InspectionInProgress { retry_after_secs } = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), "inspection_in_progress".into());
+                fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(*retry_after_secs),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
         let problem = self.to_problem();
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -812,6 +852,32 @@ impl From<ah_core::onboard::config::OnboardConfigError> for ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `503`, `Retry-After`, and a problem document carrying the stable code
+    /// and the retry delay a relaying server needs without the header.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn inspection_in_progress_is_a_retryable_503() {
+        let response = ServerError::InspectionInProgress {
+            retry_after_secs: 5,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+            "5"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "inspection_in_progress");
+        assert_eq!(body["retryAfterSeconds"], 5);
+        assert_eq!(body["status"], 503);
+        assert_eq!(body["detail"], INSPECTION_IN_PROGRESS_DETAIL);
+        assert_eq!(
+            body["type"],
+            "https://docs.example.com/errors/inspection-in-progress"
+        );
+    }
 
     #[test]
     #[serial_test::parallel(env)]

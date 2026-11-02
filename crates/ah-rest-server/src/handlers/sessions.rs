@@ -1516,7 +1516,7 @@ fn default_session_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: ah_domain_types::model_defaults::provider_model("claude"),
+        model: "default".to_string(),
         count: 1,
         settings: HashMap::new(),
         display_name: None,
@@ -8358,6 +8358,11 @@ fn git_worktree_session_diff(
 ) -> ServerResult<GitWorktreeDiff> {
     let workspace = git_worktree_workspace(session)?;
     let captured = inspection.diff(&workspace, session.status.is_terminal()).map_err(|error| {
+        if let Some(busy) = error.downcast_ref::<crate::session_git::CaptureInProgress>() {
+            return ServerError::InspectionInProgress {
+                retry_after_secs: busy.retry_after.as_secs().max(1),
+            };
+        }
         match error.downcast_ref::<crate::session_git::IncompleteInspection>() {
             Some(reason) => ServerError::SessionInspectionIncomplete(reason.to_string()),
             None => ServerError::Internal(error.to_string()),
@@ -10073,7 +10078,18 @@ fn direct_session_answer<T: serde::de::DeserializeOwned>(
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
     if !status.is_success() {
-        return Ok(Err((status, Json(answer.body)).into_response()));
+        // The answer carries the origin's body, not its headers: a retryable
+        // refusal (`503 inspection_in_progress`) names its delay in the body,
+        // and the client gets it back as the `Retry-After` the origin sent.
+        let retry_after = answer.body.get("retryAfterSeconds").and_then(serde_json::Value::as_u64);
+        let mut response = (status, Json(answer.body)).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(seconds),
+            );
+        }
+        return Ok(Err(response));
     }
     serde_json::from_value(answer.body).map(Ok).map_err(|err| {
         ServerError::Internal(format!(
