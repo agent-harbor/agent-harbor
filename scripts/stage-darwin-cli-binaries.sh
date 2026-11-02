@@ -40,7 +40,7 @@ readonly TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 readonly SOURCE_DIR="$TARGET_ROOT/$TRIPLE/release"
 readonly STAGE_DIR="$REPO_ROOT/target/$TRIPLE/release"
 
-# Keep in step with the `--package` list in the `build-cli-darwin-*` recipes and
+# Keep in step with the `--package` lists in the `build-cli-darwin-*` recipes and
 # with the `cli/` entries in electron-app/electron-builder.yml.
 # ah-background is the Background Process (tray icon, global shortcuts);
 # afterPack.cjs moves it into Contents/Library/LoginItems. Dropping it is the
@@ -58,9 +58,12 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     echo "  (CARGO_TARGET_DIR=$CARGO_TARGET_DIR)" >&2
   fi
-  echo "  Build them first: cargo build --release --target $TRIPLE \\" >&2
-  echo "    --package ah-cli --package ah-background --package ah-fs-snapshots-daemon \\" >&2
-  echo "    --package llm-api-proxy" >&2
+  echo "  Build them first:" >&2
+  echo "    cargo build --release --target $TRIPLE \\" >&2
+  echo "      --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy" >&2
+  echo "    cargo build --release --target $TRIPLE --package ah-background" >&2
+  echo "  (ah-background on its own, so it does not link ONNX Runtime; see the" >&2
+  echo "  build-cli-darwin-* recipes in the Justfile)" >&2
   exit 1
 fi
 
