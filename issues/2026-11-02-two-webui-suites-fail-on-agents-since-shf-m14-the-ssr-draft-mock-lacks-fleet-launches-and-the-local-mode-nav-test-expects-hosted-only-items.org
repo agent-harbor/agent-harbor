@@ -1,0 +1,81 @@
+#+TITLE: Two WebUI vitest suites fail on =agents= since Self-Hosted-Fleet M14 (=cb9e9b274d9=): the SSR test's =useDrafts= mock has no =fleetLaunches=, and the local-mode shell test still expects the portal items M14 made hosted-only
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ bfbb39a9283 (origin/agents), Linux, the repo's direnv environment (vitest from =webui/app=), while reviewing Account-Limits-Dashboard AL46
+  :area: webui/app/src/test/ssr-rendering.test.tsx, webui/app/src/routes/__tests__/local-mode-shell.test.tsx, webui/app/src/components/task-feed/FleetLaunchNotices.tsx, webui/app/src/lib/nav-registry.ts
+  :END:
+
+  Seven tests of the WebUI app's vitest suite fail on =agents=. Neither suite
+  is touched by AL46; both started failing with one commit,
+  =cb9e9b274d9= (2026-11-01, "feat(fleet): launch on the fleet from the
+  workstation (SHF M14)"), which changed the code under test and not the two
+  tests. The M14 commit records "WebUI vitest, seven touched suites, 65/65",
+  which did not include these two.
+
+* Observed
+
+  =npx vitest run= in =webui/app= at =bfbb39a9283=: 7 failed, 6884 passed.
+  The same two files at =cb9e9b274d9^=: 9 of 9 pass; at =cb9e9b274d9=: 7 of
+  9 fail.
+
+** =src/test/ssr-rendering.test.tsx= (six tests)
+
+  =test_ssr_session_cards_render=, =test_ssr_session_initialization_is_stable=,
+  =test_ssr_repo_filter_options_render=, =test_ssr_activity_rows_render=,
+  =test_ssr_live_store_hydration=, =test_ssr_focus_state_restore=:
+
+  #+begin_example
+  TypeError: fleetLaunches is not a function
+   ❯ Object.get when [as when] src/components/task-feed/FleetLaunchNotices.tsx:19:17
+       17|   const { fleetLaunches } = useDrafts();
+       19|     <Show when={fleetLaunches().length > 0}>
+  #+end_example
+
+  M14 added =FleetLaunchNotices= to the task feed and =fleetLaunches= to
+  =DraftContext=; the test replaces =DraftContext= with a hand-written
+  =mockUseDrafts= that has no =fleetLaunches=, so the feed throws while
+  rendering.
+
+** =src/routes/__tests__/local-mode-shell.test.tsx= (one test)
+
+  =e2e_local_mode_nav_core_only > shows only core sidebar sections and hides
+  every platform nav item=:
+
+  #+begin_example
+  TestingLibraryElementError: Unable to find an element with the text: Dashboard.
+  #+end_example
+
+  The test expects the portal sidebar to show Dashboard, API Keys, Usage,
+  Documentation and Support in local mode. M14 marked Dashboard, API Keys,
+  Usage and Support =hostedOnly= in =nav-registry.ts= (an open-source server
+  hides them and =HostedOnlyRoute= guards their routes), so in local mode the
+  sidebar shows Credentials, Account limits and Documentation.
+
+* Expected
+
+  - Self-Hosted-Fleet M14
+    (=milestones/2026-10-13-Self-Hosted-Fleet.milestones.org=, "Hosted-only
+    routes"): the portal's dashboard, API keys, usage and support pages are
+    hosted-only and their nav items are hidden outside =mode hosted=. The
+    local-mode shell test should assert that set (those four hidden, the
+    remaining core items shown), not the pre-M14 one.
+  - M14 ("A launch on the fleet is reported in the task feed
+    (FleetLaunchNotices)"): the SSR test's =DraftContext= mock should carry
+    the context's current shape, including =fleetLaunches= (an empty list), so
+    it tests SSR hydration rather than failing on a missing accessor.
+
+  Both are test updates; no product behaviour is in question.
+
+* Reproduction
+
+  In the agent-harbor dev shell on Linux:
+
+  #+begin_example
+  cd webui/app && npx vitest run src/test/ssr-rendering.test.tsx src/routes/__tests__/local-mode-shell.test.tsx
+  #+end_example
+
+  7 of 9 fail at =bfbb39a9283= and at =cb9e9b274d9=; 9 of 9 pass at
+  =cb9e9b274d9^=.
