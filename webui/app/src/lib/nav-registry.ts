@@ -204,6 +204,23 @@ export function getPortalNavSections(capabilities: PlatformCapabilities): NavSec
   );
 }
 
+/**
+ * The portal pages linked from the tasks view's top bar (the app's home
+ * screen), in this order. AL46 links the account limits page; a page is
+ * added by adding its `href` here (AL47 extends this to every portal page).
+ */
+const HOME_PORTAL_HREFS: readonly string[] = ['/portal/account-limits'];
+
+/**
+ * The portal pages the tasks view's top bar links to: the portal navigation's
+ * own items (name, icon, capability gates), so the two never disagree, in
+ * {@link HOME_PORTAL_HREFS} order. A page the capabilities hide is left out.
+ */
+export function getHomePortalNavItems(capabilities: PlatformCapabilities): NavItem[] {
+  const portalItems = getPortalNavSections(capabilities).flatMap(section => section.items);
+  return HOME_PORTAL_HREFS.flatMap(href => portalItems.filter(item => item.href === href));
+}
+
 // =============================================================================
 // Admin navigation
 // =============================================================================

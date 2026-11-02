@@ -4,13 +4,15 @@
  */
 
 import { A, useLocation } from '@solidjs/router';
-import { Show, type JSX } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 
 import agentHarborLogo from '../../assets/agent-harbor-logo.svg';
 import { Breadcrumbs } from './Breadcrumbs';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { ExecutorSummary } from './ExecutorSummary';
+import { usePlatform } from '../../contexts/PlatformContext';
+import { getHomePortalNavItems } from '../../lib/nav-registry';
 
 /** Default workspace shown when no workspace data is loaded yet. */
 const defaultWorkspace: Workspace = {
@@ -43,6 +45,8 @@ export const Navbar = (props: NavbarProps) => {
   const location = useLocation();
 
   const isActive = (path: string) => location.pathname === path;
+  const { capabilities } = usePlatform();
+  const homePortalItems = () => getHomePortalNavItems(capabilities());
 
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;
@@ -118,6 +122,55 @@ export const Navbar = (props: NavbarProps) => {
             reached through the LOGIN REQUIRED blocked-bucket card, not a global
             nav destination.
           */}
+          {/*
+            Portal pages reachable from the tasks view (Account-Limits-Dashboard
+            AL46: Account limits). The list is data, `getHomePortalNavItems` in
+            the nav registry, which names and gates each page as the portal's
+            own side navigation does; a page is added there, not here. The
+            label hides on narrow screens like its neighbours', so each link
+            carries its name.
+          */}
+          <div class="flex items-center gap-1" role="group" aria-label="Portal">
+            <For each={homePortalItems()}>
+              {item => (
+                <A
+                  href={item.href}
+                  class={`
+                    inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
+                    transition-all duration-200 sm:px-4
+                    focus-visible:ring-2 focus-visible:ring-cyan-400
+                    focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+                  `}
+                  classList={{
+                    'bg-surface-hover text-heading': isActive(item.href),
+                    'text-secondary hover:text-heading hover:bg-surface-hover/50': !isActive(
+                      item.href,
+                    ),
+                  }}
+                  aria-current={isActive(item.href) ? 'page' : undefined}
+                  aria-label={item.name}
+                  title={item.name}
+                  data-testid={`nav-portal-${item.href.replace(/^\/portal\/?/, '') || 'home'}`}
+                >
+                  <svg
+                    class="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d={item.icon}
+                    />
+                  </svg>
+                  <span class="hidden md:inline">{item.name}</span>
+                </A>
+              )}
+            </For>
+          </div>
           <A
             href="/analytics"
             class={`
