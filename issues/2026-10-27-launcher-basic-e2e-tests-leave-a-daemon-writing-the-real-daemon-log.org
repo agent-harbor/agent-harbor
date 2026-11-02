@@ -62,3 +62,24 @@
   launcher test shares one recipe. A suite-level check that no
   =ah server start= started from the run's directory survives the run would
   catch the next test that forgets.
+
+* Also observed (2026-11-02, Linux fleet host)
+
+  =crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=
+  leaks the same way: its worlds set =HOME=, =_AH_TEST_HOME= and =AH_HOME=
+  under a temporary directory, but nothing stops the local daemon a launch
+  starts. After a day of runs of that binary (and other =ah= launches from
+  one cargo target directory) 37 =ah server= daemons from that target
+  directory were still running, about 10.9 GB resident in all; once the
+  binary was rebuilt they kept the deleted executables' disk space allocated
+  until they were killed. A reviewer also saw such daemons write the real
+  =~/.local/share/agent-harbor/agent-harbor.log= although =HOME= and
+  =AH_HOME= were isolated (see the related issue below).
+
+  =tests/e2e-tests/launcher-commands/tests/launcher_foreground_report.rs=
+  (6dd9b4987b) shows the shape that does not leak: its =Fixture= stops the
+  daemon named by =AH_HOME/server.pid= on drop, pass or fail.
+
+* Related
+
+  - issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org
