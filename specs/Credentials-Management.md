@@ -828,6 +828,12 @@ as live.
 
 ### Remote proxy accounts
 
+> 🚧 **Open for the operator (UCP-Q1).** Whether a remote-mode session starts
+> with a credential the agent presents itself, as
+> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows)
+> requires for switching, or with the proxy's substitution described below:
+> [Unified-Capture-Path.md § UCP-Q1](Unified-Capture-Path.md#ucp-q1-what-credential-does-a-remote-mode-session-start-with).
+
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The
 precedence above therefore changes in remote mode:

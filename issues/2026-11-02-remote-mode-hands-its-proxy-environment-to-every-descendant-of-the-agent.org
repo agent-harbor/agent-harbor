@@ -63,8 +63,9 @@
 
 * Direction (not decided here)
 
-  - The planned unified capture path (UCP-AREQ1, one transparent capture
-    path for local and remote mode, being specified) removes the proxy variables
+  - The planned unified capture path
+    (=specs/Unified-Capture-Path.md=, UCP-AREQ1, and its open question
+    UCP-Q2 on whose traffic belongs to the session) removes the proxy variables
     from remote mode for every agent but Codex. The question of which
     processes' traffic belongs to the session then moves to the shim's
     redirection, and has to be answered there too: which descendants are

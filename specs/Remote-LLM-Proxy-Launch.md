@@ -5,6 +5,13 @@
 
 ## Client side
 
+> ☐ **To be replaced.** How the agent's traffic reaches the proxy (the device
+> relay and `HTTPS_PROXY`, steps 3-5 below) is replaced by the local capture
+> listener with the remote proxy as its upstream
+> ([Unified-Capture-Path.md](Unified-Capture-Path.md), UCP-AREQ1). The rest of
+> this section (the token, the CA, the capture session, the placeholders)
+> describes what runs today.
+
 ```toml
 [llm-proxy]
 url = "https://proxy.example.internal:18443"
@@ -500,14 +507,14 @@ and authority, without user information, path or query), the host, the route (`r
 the status the agent was answered and, for a refusal, the reason code and a
 detail:
 
-| Refusal                                                            | Status              | Code                                                                                          |
-| ------------------------------------------------------------------ | ------------------- | --------------------------------------------------------------------------------------------- |
-| A non-provider target the device cannot reach (dial, timeout)      | `502`               | `remote_relay_tunnel_failed` (detail: the dial error)                                         |
-| The remote proxy cannot be reached, or closes before answering     | `502`               | `remote_relay_proxy_unreachable`                                                              |
-| The remote proxy's name does not resolve, and no last address works | `502`              | `remote_relay_proxy_lookup_failed` (Q112)                                                     |
-| The remote proxy's certificate is not the verified CA's            | `502`               | `remote_relay_proxy_tls_failed`                                                               |
-| A refusal of the remote proxy, passed on verbatim                  | proxy's             | the proxy's JSON `error` (`remote_proxy_capture_session_rejected`, …)                         |
-| Not `CONNECT`; a malformed head or target; a guest without its key | `405`, `400`, `407` | `remote_relay_connect_only`, `remote_relay_bad_request`, `remote_relay_guest_access_required` |
+| Refusal                                                             | Status              | Code                                                                                          |
+| ------------------------------------------------------------------- | ------------------- | --------------------------------------------------------------------------------------------- |
+| A non-provider target the device cannot reach (dial, timeout)       | `502`               | `remote_relay_tunnel_failed` (detail: the dial error)                                         |
+| The remote proxy cannot be reached, or closes before answering      | `502`               | `remote_relay_proxy_unreachable`                                                              |
+| The remote proxy's name does not resolve, and no last address works | `502`               | `remote_relay_proxy_lookup_failed` (Q112)                                                     |
+| The remote proxy's certificate is not the verified CA's             | `502`               | `remote_relay_proxy_tls_failed`                                                               |
+| A refusal of the remote proxy, passed on verbatim                   | proxy's             | the proxy's JSON `error` (`remote_proxy_capture_session_rejected`, …)                         |
+| Not `CONNECT`; a malformed head or target; a guest without its key  | `405`, `400`, `407` | `remote_relay_connect_only`, `remote_relay_bad_request`, `remote_relay_guest_access_required` |
 
 Where it is recorded:
 
@@ -830,13 +837,13 @@ because the next 100 lookups all fail; the remembered address below can.
 When the budget is spent, the tunnel is refused `502`, and the code says
 which step failed:
 
-| Failure                                                         | Code                               | Detail                                                                    |
-| --------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------- |
-| The lookup failed, and no remembered address could be reached   | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
-| The connection failed or timed out                              | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note |
-| The handshake timed out                                         | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`    |
+| Failure                                                       | Code                               | Detail                                                                                                                                                          |
+| ------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The lookup failed, and no remembered address could be reached | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
+| The connection failed or timed out                            | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note                                                                                      |
+| The handshake timed out                                       | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`                                                                                         |
 
-The retry note is ` (retried N times over S s as a transient connection
+The retry note is `(retried N times over S s as a transient connection
 failure)`, as in Q103. It is left out when the tunnel was not retried. Each
 retry is logged at `warn` (the proxy, the attempt, the failure and the next
 delay). A dial that falls back to the remembered address logs it at `warn`.
