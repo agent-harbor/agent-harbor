@@ -972,7 +972,9 @@ fn render_status_bar(
 /// too narrow to keep room for the rest of the footer.
 fn render_passive_right_hint(frame: &mut Frame<'_>, area: Rect, hint: &str, theme: &Theme) -> Rect {
     let margin = crate::view::status_bar::FOOTER_MARGIN_X;
-    let carved = hint.chars().count() as u16 + margin;
+    let carved = u16::try_from(unicode_width::UnicodeWidthStr::width(hint))
+        .unwrap_or(u16::MAX)
+        .saturating_add(margin);
     // Leave at least half the row to the health spine and the switch.
     if hint.is_empty() || carved.saturating_mul(2) > area.width {
         return area;
@@ -999,6 +1001,11 @@ fn render_passive_right_hint(frame: &mut Frame<'_>, area: Rect, hint: &str, them
 
 /// Render the exit-confirmation footer special state: the session-health
 /// indicators followed by the "Press ESC again to exit" prompt in error color.
+///
+/// The prompt has priority: on a narrow row the health group degrades by whole
+/// segments to leave it room (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When
+/// the row is too narrow"), and only a row narrower than the prompt itself
+/// clips it.
 fn render_exit_confirmation_footer(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1007,23 +1014,25 @@ fn render_exit_confirmation_footer(
     theme: &Theme,
 ) {
     let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
-    let halts_color = if indicators.halts_prevented > 0 {
-        theme.success
-    } else {
-        theme.muted
-    };
     let msg = view_model
         .status_bar
         .exit_confirmation_message
         .as_deref()
         .unwrap_or("Press ESC again to exit");
-    let spans = vec![
-        Span::raw(" ".repeat(margin)),
-        Span::styled(indicators.halts_label(), Style::default().fg(halts_color)),
-        Span::styled(" • ".to_string(), Style::default().fg(theme.border)),
-        Span::styled(indicators.changes_label(), Style::default().fg(theme.text)),
-        Span::styled(format!(" • {msg}"), Style::default().fg(theme.error)),
-    ];
+    let prompt = format!(" \u{2022} {msg}");
+    // Both gutters and the prompt (with its separator) come off the row first.
+    let health_budget = (area.width as usize)
+        .saturating_sub(2 * margin + unicode_width::UnicodeWidthStr::width(prompt.as_str()));
+    let health = crate::view::status_bar::fitted_health_spans(indicators, theme, health_budget);
+    // Without a health group the prompt needs no leading separator.
+    let prompt = if health.is_empty() {
+        msg.to_string()
+    } else {
+        prompt
+    };
+    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    spans.extend(health);
+    spans.push(Span::styled(prompt, Style::default().fg(theme.error)));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         area,
