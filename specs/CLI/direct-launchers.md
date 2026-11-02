@@ -585,6 +585,17 @@ caller's result:
   injection of queued events.
 - The notification hook stays: it adds context to a tool call of the running
   turn and starts nothing.
+- No terminal handling on a stdout that is not a terminal. What the headless
+  recorder does to its copy of the agent's output is for a terminal,
+  normally a tmux pane ([ah-agent-record.md § 7.2](../ah-agent-record.md),
+  "Alternate screen in the headless mirror"): the emulated alternate-screen
+  switches, and, once the agent has ended, the restore of the terminal's
+  modes (leave the alternate screen, mouse tracking off, full scrolling
+  region) and the re-dump of a full-screen agent's frames. On a pipe or a
+  file these would be bytes in and after the answer, so there the caller
+  gets the agent's bytes unchanged and nothing after them. Verified by
+  `one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`
+  (`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
 
 The live Anti-Halting Monitor still supervises the commands the agent runs;
 its conclusions reach a one-shot launch only through the hook. This applies

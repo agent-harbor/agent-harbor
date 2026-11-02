@@ -709,6 +709,19 @@ launch opens does. In a terminal that already showed something, the redraw
 replaces that with the agent's own main screen (under tmux the earlier
 content is in the pane's history).
 
+When the agent has ended, the recorder leaves the pane fit for a dead pane:
+it leaves the alternate screen (in case the agent was killed on it), turns
+mouse tracking off, resets the scrolling region, and, when the agent drew
+full-screen frames, writes the captured frames again so the pane's main
+screen has them to scroll.
+
+All of this is for a terminal. When the recorder's stdout is not one (a pipe
+or a file, such as a one-shot launch's caller reads), there is no pane: the
+mirror writes the agent's bytes unchanged, switches included, and nothing is
+written after the agent has ended
+([CLI/direct-launchers.md](CLI/direct-launchers.md) § "One-shot launches end
+after the answer").
+
 ### 7.3 Key Methods
 
 - **`process_data(bytes)`**: Feeds PTY output through the vt100 parser, updating terminal state

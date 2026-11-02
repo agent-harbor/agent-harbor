@@ -9667,6 +9667,94 @@ enum PendingState {
     NotStrippedSequence,
 }
 
+/// The headless recorder's copy of the agent's output on its own stdout.
+///
+/// Everything the recorder does to that copy is for a terminal, normally a
+/// tmux pane: the [`HeadlessPaneFilter`] keeps the pane on its main screen,
+/// and at the end [`Self::write_teardown`] restores the pane's modes and
+/// re-dumps a full-screen agent's frames into the dead pane. A stdout that is
+/// not a terminal (a pipe or a file, as a one-shot launch's caller reads) is
+/// the caller's result, so it gets the agent's bytes unchanged and nothing
+/// after them (`specs/CLI/direct-launchers.md` § "One-shot launches end after
+/// the answer", `specs/ah-agent-record.md` § 7.2).
+enum HeadlessMirror {
+    /// stdout is a terminal: the copy is filtered for the pane.
+    Pane(Box<HeadlessPaneFilter>),
+    /// stdout is not a terminal: the copy is the agent's bytes, verbatim.
+    Verbatim,
+}
+
+impl HeadlessMirror {
+    /// The mirror for a stdout that is a terminal (`stdout_is_terminal`) of
+    /// `rows` x `cols` cells, or that is not one.
+    fn new(stdout_is_terminal: bool, rows: u16, cols: u16) -> Self {
+        if stdout_is_terminal {
+            Self::Pane(Box::new(HeadlessPaneFilter::new(rows, cols)))
+        } else {
+            Self::Verbatim
+        }
+    }
+
+    /// The agent's PTY, and the pane with it, now has `rows` x `cols` cells.
+    fn resize(&mut self, rows: u16, cols: u16) {
+        if let Self::Pane(filter) = self {
+            filter.resize(rows, cols);
+        }
+    }
+
+    /// Append to `out` what the mirror writes for the agent's output `data`.
+    fn mirror_chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Self::Pane(filter) => filter.filter_chunk(data, out),
+            Self::Verbatim => out.extend_from_slice(data),
+        }
+    }
+
+    /// Write what the mirror leaves on stdout after the agent has ended.
+    ///
+    /// On a pane: the agent may have been killed (SIGKILL) or crashed without
+    /// leaving the alternate screen, and tmux would then still think the pane
+    /// is in alternate screen mode: the frame dump would go to the alternate
+    /// buffer (no scrollback), and WheelUpPane would see `alternate_on=1` and
+    /// send C-Up to the dead pane (a no-op) instead of entering copy-mode.
+    /// So the pane leaves the alternate screen (DEC private mode 1049), mouse
+    /// tracking goes off (so tmux's drag-to-select and wheel bindings work on
+    /// the dead pane) and the scrolling region is reset. Then, when the agent
+    /// drew frames (`frames.frame_scrollback_line_count() > 0`), the captured
+    /// frames are dumped so the dead pane's primary screen fills with
+    /// scrollable content; a line-oriented agent never draws a frame, and its
+    /// output is already in tmux's native scrollback.
+    ///
+    /// Anywhere else: nothing.
+    ///
+    /// Ref: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+    fn write_teardown(&self, out: &mut impl Write, frames: &TerminalState) {
+        if matches!(self, Self::Verbatim) {
+            return;
+        }
+        // Leave alternate screen (DEC private mode 1049).
+        let _ = out.write_all(b"\x1b[?1049l");
+        // Disable all mouse tracking modes.
+        let _ = out.write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+        // Reset scrolling region to full screen.
+        let _ = out.write_all(b"\x1b[r");
+
+        let fs_count = frames.frame_scrollback_line_count();
+        if fs_count > 0 {
+            let total = frames.total_output_lines_in_memory();
+            for i in 0..total {
+                let _ = writeln!(out, "{}", frames.line_content(InMemoryLineIndex(i)));
+            }
+            info!(
+                frame_scrollback_lines = fs_count,
+                total_lines = total,
+                "Dumped frame scrollback to stdout for scrollable dead pane"
+            );
+        }
+        let _ = out.flush();
+    }
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
     // Reject programmatically constructed invalid arguments before trace files,
@@ -11626,8 +11714,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // In headless mode, strip mouse tracking and alternate screen escape
     // sequences from the stdout mirror so tmux handles mouse events via its
     // own bindings (drag-to-select, wheel scroll) and keeps the pane in
-    // primary screen (preserving scrollback for dead-pane scroll).
-    let mut headless_filter = HeadlessPaneFilter::new(pty_rows, pty_cols);
+    // primary screen (preserving scrollback for dead-pane scroll). A stdout
+    // that is not a terminal gets the agent's bytes unchanged.
+    let mut headless_mirror =
+        HeadlessMirror::new(std::io::stdout().is_terminal(), pty_rows, pty_cols);
     let mut filtered_buf = Vec::with_capacity(4096);
 
     // Overlay state for headless mode. When `record_mode` is `Overlay`, the session
@@ -13150,7 +13240,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // The headless mirror's model of the pane follows
                             // it too: the redraw at an alternate-screen leave
                             // is of the pane's size.
-                            headless_filter.resize(*rows, *cols);
+                            headless_mirror.resize(*rows, *cols);
                             if let Some(pipe) = question_pipe.as_mut() {
                                 pipe.resize(*cols, *rows);
                             }
@@ -13212,7 +13302,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         if viewer_setup.is_none() && record_mode == RecordMode::Headless {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
-                                headless_filter.filter_chunk(data, &mut filtered_buf);
+                                headless_mirror.mirror_chunk(data, &mut filtered_buf);
                                 if !filtered_buf.is_empty() {
                                     let _ = std::io::stdout().write_all(&filtered_buf);
                                     let _ = std::io::stdout().flush();
@@ -13678,51 +13768,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     } else {
         // In headless mode, the agent's native TUI rendered directly in the tmux
         // pane. When the agent exits it sends LeaveAlternateScreen, restoring the
-        // (empty) primary screen. Dump captured TUI frames to stdout so the dead
-        // pane's primary screen fills with scrollable content.
-        //
-        // Only dump when frame_scrollback_line_count > 0 — line-oriented agents
-        // never trigger frame boundaries, so their output is already in tmux's
-        // native scrollback and doesn't need re-dumping.
-
-        // Explicitly reset terminal state before the frame scrollback dump.
-        // If the agent was killed (SIGKILL) or crashed without sending
-        // LeaveAlternateScreen, tmux still thinks the pane is in alternate
-        // screen mode. This causes two problems:
-        //   1. The frame dump writes to the alternate buffer (no scrollback).
-        //   2. WheelUpPane sees `alternate_on=1` and sends C-Up to the dead
-        //      pane (a no-op), instead of entering copy-mode for scrollback.
-        // Also disable mouse tracking to ensure tmux bindings work on the
-        // dead pane (drag-to-select, wheel scroll).
-        //
-        // Ref: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-        {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            // Leave alternate screen (DEC private mode 1049).
-            let _ = out.write_all(b"\x1b[?1049l");
-            // Disable all mouse tracking modes.
-            let _ = out.write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
-            // Reset scrolling region to full screen.
-            let _ = out.write_all(b"\x1b[r");
-            let _ = out.flush();
-        }
-
-        let ts = recording_terminal_state.borrow();
-        let fs_count = ts.frame_scrollback_line_count();
-        if fs_count > 0 {
-            let total = ts.total_output_lines_in_memory();
-            let stdout = std::io::stdout();
-            let mut out = std::io::BufWriter::new(stdout.lock());
-            for i in 0..total {
-                let _ = writeln!(out, "{}", ts.line_content(InMemoryLineIndex(i)));
-            }
-            info!(
-                frame_scrollback_lines = fs_count,
-                total_lines = total,
-                "Dumped frame scrollback to stdout for scrollable dead pane"
-            );
-        }
+        // (empty) primary screen. The mirror restores the pane's modes and dumps
+        // the captured TUI frames so the dead pane's primary screen fills with
+        // scrollable content; on a stdout that is not a terminal it writes
+        // nothing (see `HeadlessMirror::write_teardown`).
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        headless_mirror.write_teardown(&mut out, &recording_terminal_state.borrow());
     }
 
     // Optional post-recording session viewer playback. Session-Viewer-UI-
@@ -17091,6 +17143,80 @@ mod headless_pane_filter_tests {
         assert!(
             !text.contains(BANNER),
             "the banner is not on the pane:\n{text}"
+        );
+    }
+
+    /// The restore the headless teardown writes on a pane.
+    const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
+
+    /// An agent's output that draws two full-screen frames, and the recorded
+    /// terminal state it leaves, which has frame scrollback to dump.
+    fn framed_agent() -> (&'static [u8], ah_recorder::TerminalState) {
+        let output: &[u8] = b"\x1b[?1049h\x1b[HFRAME-ONE\r\n\x1b[HFRAME-TWO\x1b[?1049lANSWER\r\n";
+        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 0);
+        state.process_data(output);
+        assert!(
+            state.frame_scrollback_line_count() > 0,
+            "the stand-in output draws frames"
+        );
+        (output, state)
+    }
+
+    /// A stdout that is not a terminal (a pipe or a file, a one-shot launch's
+    /// result) gets the agent's bytes unchanged, and nothing at the end: no
+    /// restore of a pane's modes, no frame dump
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches end after the
+    /// answer"). Fails with the mirror filtering, or the teardown writing,
+    /// regardless of what stdout is.
+    #[test]
+    fn headless_mirror_off_a_terminal_writes_only_the_agents_bytes() {
+        let mut log = TestLog::new("headless_mirror_off_a_terminal_writes_only_the_agents_bytes");
+        let (agent_output, state) = framed_agent();
+        let mut mirror = super::HeadlessMirror::new(false, 5, 40);
+        let mut out = Vec::new();
+        for chunk in agent_output.chunks(7) {
+            mirror.mirror_chunk(chunk, &mut out);
+        }
+        mirror.write_teardown(&mut out, &state);
+        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            out,
+            agent_output,
+            "stdout holds exactly the agent's bytes; got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// On a terminal (a tmux pane) the mirror still filters for the pane and
+    /// the teardown still restores the pane's modes and dumps the frames.
+    #[test]
+    fn headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames() {
+        let mut log =
+            TestLog::new("headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames");
+        let (agent_output, state) = framed_agent();
+        let mut mirror = super::HeadlessMirror::new(true, 5, 40);
+        let mut mirrored = Vec::new();
+        mirror.mirror_chunk(agent_output, &mut mirrored);
+        let mut teardown = Vec::new();
+        mirror.write_teardown(&mut teardown, &state);
+        let _ = writeln!(
+            log.file,
+            "mirrored={:?}\nteardown={:?}",
+            String::from_utf8_lossy(&mirrored),
+            String::from_utf8_lossy(&teardown)
+        );
+        assert!(
+            !mirrored.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "the pane's mirror strips the alternate-screen switch"
+        );
+        assert!(
+            teardown.starts_with(PANE_RESTORE),
+            "the teardown restores the pane's modes first"
+        );
+        let dump = String::from_utf8_lossy(&teardown[PANE_RESTORE.len()..]).into_owned();
+        assert!(
+            dump.contains("FRAME-ONE"),
+            "the teardown dumps the captured frames: {dump:?}"
         );
     }
 }
