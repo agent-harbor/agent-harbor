@@ -4577,6 +4577,14 @@ test-collect-windows-artifacts:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Build the actual custody crate for musl and run its real ancillary-message tests.
+test-key-custody-musl:
+    nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
+# Exercise a production Background Process binary on private X11 and D-Bus.
+test-background-linux-dbus binary:
+    python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -7967,7 +7975,7 @@ build-cli-darwin-current-arch:
     fi; \
     set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
-    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)

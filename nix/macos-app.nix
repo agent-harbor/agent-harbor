@@ -30,9 +30,12 @@
 #     standalone `ah` package built from the same revision, the one other
 #     CLI its ad-hoc-signed daemon accepts on the control socket
 #     (`same-build-cli`, specs/Sensitive-Data-Sources.md § SDS5).
-#   - The FSKit extension and the Tier-1 background-process login item are not
-#     built here; see the spec for why, and `fskitExtension` below for
-#     supplying a separately built and signed extension.
+#   - `backgroundApp` is the Tier-1 Background Process (`ah-background`) in
+#     its own bundle at Contents/Library/LoginItems, made relocatable the
+#     same way and signed with its own entitlements.
+#   - The FSKit extension is not built here; see the spec for why, and
+#     `fskitExtension` below for supplying a separately built and signed
+#     extension.
 
 {
   pkgs,
@@ -271,6 +274,68 @@ let
         cp -R cli "$out/cli"
       '';
 
+  # ---- The Background Process (Contents/Library/LoginItems) ---------------
+  # `ah-background` owns the tray icon, the global launcher and hold-to-talk
+  # shortcuts and voice entry; the app only starts it (specs/Auto-Daemonization.md
+  # § "Tier 1", specs/Agent-Harbor-GUI.md § "Native OS Integration"). On macOS it
+  # runs from its own bundle, which gives it a notification identity and its own
+  # microphone prompt; electron-builder's afterPack.cjs assembles the same
+  # bundle for the DMG, and electron-app/src/main/background-process.ts starts
+  # it from there. Without it the app has no tray and no global shortcuts.
+  #
+  # Slint draws with Skia, and skia-bindings' build script downloads a prebuilt
+  # Skia library, which the sandbox forbids; this is the exact archive it asks
+  # for (skia-bindings 0.87.0 with Slint's features). A skia-bindings upgrade
+  # changes the name, and the build then fails asking for the new one.
+  skiaBinaries = pkgs.fetchurl {
+    url = "https://github.com/rust-skia/skia-binaries/releases/download/0.87.0/skia-binaries-e551f334ad5cbdf43abf-aarch64-apple-darwin-gl-metal-pdf-textlayout.tar.gz";
+    hash = "sha256-ZkT/SK/h5qgB2H00DdwbANyYZoL9eFuP8yg6CJGmRwM=";
+  };
+
+  backgroundBinary = ah-binary-unwrapped.overrideAttrs (old: {
+    pname = "agent-harbor-background${variant.nameSuffix}";
+    cargoBuildFlags = [
+      "--package"
+      "ah-background"
+      "--bin"
+      "ah-background"
+    ];
+    env = old.env // {
+      SKIA_BINARIES_URL = "file://${skiaBinaries}";
+    };
+    meta = old.meta // {
+      description = "Agent Harbor Background Process (tray, global shortcuts, voice entry)";
+      mainProgram = "ah-background";
+    };
+  });
+
+  backgroundAppName = "Agent Harbor Background Process.app";
+  backgroundAppRel = "Contents/Library/LoginItems/${backgroundAppName}";
+
+  # The bundle crates/ah-background/macos/make-app-bundle.sh describes, with the
+  # binary made relocatable the way `cliPortable` is.
+  backgroundApp =
+    pkgs.runCommand "agent-harbor-background-app${variant.nameSuffix}"
+      {
+        nativeBuildInputs = [
+          pkgs.darwin.cctools # otool + install_name_tool
+          pkgs.file
+        ];
+      }
+      ''
+        set -euo pipefail
+        app="$out/${backgroundAppName}"
+        mkdir -p tools/lib "$app/Contents/MacOS" "$app/Contents/Resources"
+        cp ${../scripts/bundle-macos-dylib-closure.sh} tools/bundle-macos-dylib-closure.sh
+        cp ${../scripts/lib/macos-binary-utils.sh} tools/lib/macos-binary-utils.sh
+        install -m 0755 ${backgroundBinary}/bin/ah-background "$app/Contents/MacOS/ah-background"
+        bash tools/bundle-macos-dylib-closure.sh "$app/Contents/MacOS"
+        sed 's/@VERSION@/${appVersion}/g' ${../crates/ah-background/macos/Info.plist.in} \
+          > "$app/Contents/Info.plist"
+        printf 'APPL????' > "$app/Contents/PkgInfo"
+        cp ${../electron-app/assets/icon.icns} "$app/Contents/Resources/icon.icns"
+      '';
+
   # Entitlements for ad-hoc signing: only the unrestricted Hardened Runtime
   # exceptions Electron's V8 needs. The restricted FSKit/system-extension and
   # app-group entitlements of entitlements.mac.plist need a Developer ID
@@ -331,6 +396,7 @@ let
             --resource ${sandbox-tools-portable}/bin=sandbox-tools/bin \
             --resource ${sandbox-tools-portable}/lib=sandbox-tools/lib \
             --contents-file ${../electron-app/build-resources/daemons/com.agentharbor.daemon.plist}=Resources/daemons/com.agentharbor.daemon.plist \
+            --contents-file ${lib.escapeShellArg "${backgroundApp}/${backgroundAppName}=Library/LoginItems/${backgroundAppName}"} \
             ${lib.optionalString (
               fskitExtension != null
             ) "--contents-file ${fskitExtension}=Extensions/AgentHarborFSKitExtension.appex"}
@@ -349,6 +415,7 @@ let
                 lib.escapeShellArg "--entitlements-xml-file=Contents/Frameworks/${builderConfig.productName} Helper${suffix}.app:${adHocEntitlements}"
               ) helperSuffixes
             } \
+            ${lib.escapeShellArg "--entitlements-xml-file=${backgroundAppRel}:${../crates/ah-background/macos/entitlements.plist}"} \
             ${lib.optionalString (fskitExtension != null) "--exclude ${fskitExtensionRel}"} \
             "$app"
           runHook postBuild
@@ -368,6 +435,8 @@ let
             electronZip
             cliBinaries
             cliPortable
+            backgroundBinary
+            backgroundApp
             sourceRevision
             sameBuildCliExecutable
             ;
@@ -386,6 +455,8 @@ in
     electronAppDist
     cliBinaries
     cliPortable
+    backgroundBinary
+    backgroundApp
     electronZip
     ;
   agent-harbor-macos-app = mkMacosApp { };

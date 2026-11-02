@@ -221,6 +221,11 @@ then DATA, then the plan; the windows, the reset times and the reset count stay.
 terminal it is unstyled and never truncated. Color, where used, always comes
 with the words above.
 
+A list without accounts is the same table: the header line, then `No accounts.`
+in the rows' place (one adaptive layout, Account-Limits-Dashboard.md § WebUI
+dashboard, "One adaptive layout"; before the AL44 addendum of 2026-11-02 the
+line was printed alone). `--json` is unchanged.
+
 ### One account
 
 The detail lists every window (kind, scope, status, used share and raw numbers,

@@ -881,6 +881,7 @@ impl SessionStore for ScenarioSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],

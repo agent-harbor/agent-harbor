@@ -2501,6 +2501,28 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        # Compile the production custody crate against musl's ancillary-header
+        # field widths and execute the real recvmsg/SCM_RIGHTS kernel tests.
+        # The rest of the crate's integration suite runs natively via just;
+        # its external keyring/Nix-store fixtures do not belong in this sandbox.
+        key-custody-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-key-custody-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "ah-key-custody"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "ah-key-custody"
+            "--test"
+            "ancillary_messages"
+          ];
+          doCheck = true;
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {

@@ -4,6 +4,7 @@
 //! Agent start command implementation
 
 use crate::agent::launch_wait::LaunchWait;
+use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -18130,57 +18131,8 @@ async fn cleanup_prepared_workspace_with(
         "successfully cleaned up workspace: {}",
         workspace.exec_path.display()
     );
-    if is_launch_owned_git_worktree(workspace) {
-        super::launch_wait::LAUNCH_WORKTREE.forget(&workspace.cleanup_token);
-    }
+    super::launch_worktree::forget_removed_worktree(workspace);
     Ok(())
-}
-
-/// Whether `workspace` is a Git worktree the launch prepared for itself (as
-/// opposed to a reused branch worktree, which outlives the session).
-fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
-    workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Git
-        && (workspace.cleanup_token.starts_with("git:worktree:")
-            || workspace.cleanup_token.starts_with("git:branch:"))
-}
-
-/// Removes a Git worktree the launch prepared if it is still there when the
-/// guard drops: `AgentStartArgs::run` returned (an error after preparation)
-/// without reaching the cleanup of the path that runs the agent. A path that
-/// already removed it leaves nothing to do; `process::exit` and `exec` skip
-/// the guard, and those paths remove the worktree themselves (or, for `exec`,
-/// are not taken with one). A stop signal before the agent is spawned ends
-/// the process from another task, where the guard cannot run either: arming
-/// the guard registers the worktree for that path
-/// (`super::launch_wait::LAUNCH_WORKTREE`), and the guard removes it through
-/// the same slot, so the two never remove it twice.
-struct GitWorktreeRemovedOnReturn {
-    cleanup_token: Option<String>,
-}
-
-impl GitWorktreeRemovedOnReturn {
-    fn new(workspace: Option<&PreparedWorkspace>) -> Self {
-        let worktree = workspace.filter(|workspace| is_launch_owned_git_worktree(workspace)).map(
-            |workspace| super::launch_wait::LaunchOwnedWorktree {
-                cleanup_token: workspace.cleanup_token.clone(),
-                path: workspace.exec_path.clone(),
-            },
-        );
-        let cleanup_token = worktree.as_ref().map(|worktree| worktree.cleanup_token.clone());
-        if let Some(worktree) = worktree {
-            super::launch_wait::LAUNCH_WORKTREE.register(worktree);
-        }
-        Self { cleanup_token }
-    }
-}
-
-impl Drop for GitWorktreeRemovedOnReturn {
-    fn drop(&mut self) {
-        if let Some(cleanup_token) = self.cleanup_token.take() {
-            super::launch_wait::LAUNCH_WORKTREE
-                .remove_registered(Some(&cleanup_token), "after an early return");
-        }
-    }
 }
 
 /// `AH_TEST_HOLD_BEFORE_SPAWN_UNTIL`: a debug-build-only seam for the test of

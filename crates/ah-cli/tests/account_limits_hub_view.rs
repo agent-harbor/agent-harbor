@@ -364,6 +364,54 @@ async fn e2e_al39_facts_roster_and_device_status_reach_the_hub() {
     }
 }
 
+/// No test daemon reaches a real provider (spec § Tests and fixtures): the
+/// AL39 situation of daemon B, whose registry holds an invented OAuth login
+/// no collection has seen, so its scheduler's first, stale turn at start-up
+/// calls `anthropic.oauth_usage`. That call lands on the node's loopback
+/// provider sink (`ProviderSink`, which every collector's base-URL override
+/// names) and goes nowhere else. The harness has already checked that the
+/// daemon logged that it confines its collectors to loopback
+/// (`AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY`), the guard that holds even when the
+/// `ah` at `CARGO_BIN_EXE_ah` is a build without `test-support`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_stale_accounts_refresh_lands_on_the_loopback_sink() {
+    let now = now_ms();
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let work_a = claude("work-a", now - DAY_MS);
+    let mut b = Node::new(
+        "alsink-b-",
+        &workstation_config(&hub.url(), KEY_B),
+        vec![work_a.clone()],
+    )
+    .await;
+    ah_credentials::storage::write_account_credentials(
+        &credentials_of(b.home()),
+        &work_a,
+        &serde_json::json!({"claudeAiOauth": {
+            "accessToken": "alsink-invented-oauth-access-not-a-secret",
+            "refreshToken": "alsink-invented-oauth-refresh-not-a-secret",
+            "expiresAt": now + 6 * HOUR_MS
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the OAuth fixture");
+    start_as_workstation(&mut b, DEVICE_B, 0, &[]).await;
+
+    wait_until(
+        "B's start-up refresh of work-a reaches its provider sink",
+        &[&hub.node, &b],
+        || async { b.sink.requests().iter().any(|request| request == "GET /api/oauth/usage") },
+    )
+    .await;
+    assert!(
+        hub.node.sink.requests().is_empty(),
+        "the hub runs no refresh scheduler and calls no provider: {:?}",
+        hub.node.sink.requests()
+    );
+}
+
 /// AL39, push on write: with the round raised to 60 s, a reading recorded on
 /// daemon A is on the hub within 2 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

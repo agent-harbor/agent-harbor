@@ -7,7 +7,9 @@
 //! queued → provisioning → running → completed/failed
 
 use crate::feedback_relay::{HandoffFeedbackRelay, RelayedFeedback, RemoteFeedbackError};
-use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
+use crate::models::{
+    DatabaseSessionStore, InternalSession, ProvisionedWorkspaceCleanup, SessionStore,
+};
 use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
     ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
@@ -373,17 +375,6 @@ enum WorkspaceProvisioningOutcome {
         target_rest_url: String,
         target_workspace_identity: String,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProvisionedWorkspaceCleanup {
-    exec_path: PathBuf,
-    cleanup_token: String,
-    provider: String,
-    /// Cache root used by providers whose cleanup token resolves paths relative
-    /// to process configuration. AntiGravity needs this to retain the visible
-    /// worktree root selected during provisioning.
-    workspace_cache_home: Option<PathBuf>,
 }
 
 impl ProvisionedWorkspaceCleanup {
@@ -2039,6 +2030,11 @@ pub struct TaskExecutor {
     launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
+    /// The fast path: every handle here is also on its session's record
+    /// ([`InternalSession::provisioned_workspace_cleanup`]), which is what a
+    /// release consults when this map — empty in a restarted server — has
+    /// nothing for the session, and what [`Self::reconcile_provisioned_workspaces`]
+    /// re-establishes it from on start.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
     /// Sessions whose provisioned workspace was handed over to a continuation
     /// ([`Self::transfer_provisioned_workspace`]). A workspace is handed over
@@ -4301,6 +4297,17 @@ impl TaskExecutor {
                 e
             );
         }
+        match self.reconcile_provisioned_workspaces().await {
+            Ok(released) if released > 0 => info!(
+                released,
+                "Released the provisioned workspaces of sessions a restart left stopped or cancelled"
+            ),
+            Ok(_) => {}
+            Err(e) => error!(
+                "Error reconciling provisioned workspaces on executor start: {}",
+                e
+            ),
+        }
 
         loop {
             // Check for queued tasks and start them
@@ -5225,23 +5232,32 @@ impl TaskExecutor {
             .task
             .labels
             .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL);
-        if let Some(cleanup) = provisioned_cleanup.filter(|_| !requested_by_spawner) {
-            self.provisioned_workspace_cleanups
-                .lock()
-                .await
-                .insert(session_id.to_string(), cleanup);
-        }
+        let held = match provisioned_cleanup.filter(|_| !requested_by_spawner) {
+            Some(cleanup) => {
+                self.hold_provisioned_workspace(session_id, &mut internal_session, cleanup)
+                    .await;
+                true
+            }
+            None => false,
+        };
 
         // If workspace was provisioned, update session's mount_path with the new path
         if let Some(ref workspace_path) = provisioned_workspace {
             internal_session.session.workspace.mount_path =
                 workspace_path.to_string_lossy().to_string();
+        }
+        // The mount path and the cleanup handle reach the record in one write,
+        // before the agent starts: from here on a stop or cancel releases the
+        // workspace whichever server process receives it.
+        if held || provisioned_workspace.is_some() {
             self.session_store.update_session(session_id, &internal_session).await?;
-            info!(
-                "Updated session {} mount_path to: {}",
-                session_id,
-                workspace_path.display()
-            );
+            if let Some(ref workspace_path) = provisioned_workspace {
+                info!(
+                    "Updated session {} mount_path to: {}",
+                    session_id,
+                    workspace_path.display()
+                );
+            }
         }
 
         // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
@@ -7550,17 +7566,155 @@ impl TaskExecutor {
         reconcile_parent_task_after_session_terminal(&self.db, session_id).await
     }
 
+    /// Hold `cleanup` for `session_id` until a stop or cancel releases the
+    /// workspace: in this executor's memory, the fast path, and on `session`,
+    /// the record the caller persists next, which is what lets the executor
+    /// of a later server process release the workspace.
+    async fn hold_provisioned_workspace(
+        &self,
+        session_id: &str,
+        session: &mut InternalSession,
+        cleanup: ProvisionedWorkspaceCleanup,
+    ) {
+        session.provisioned_workspace_cleanup = Some(cleanup.clone());
+        self.provisioned_workspace_cleanups
+            .lock()
+            .await
+            .insert(session_id.to_string(), cleanup);
+    }
+
+    /// The cleanup handle this executor holds in memory for `session_id`.
+    pub async fn held_provisioned_workspace(
+        &self,
+        session_id: &str,
+    ) -> Option<ProvisionedWorkspaceCleanup> {
+        self.provisioned_workspace_cleanups.lock().await.get(session_id).cloned()
+    }
+
+    /// The cleanup handle `session_id`'s record holds.
+    async fn recorded_provisioned_workspace(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ProvisionedWorkspaceCleanup>> {
+        Ok(self
+            .session_store
+            .get_session(session_id)
+            .await?
+            .and_then(|session| session.provisioned_workspace_cleanup))
+    }
+
+    /// Put `cleanup` on `session_id`'s record, or take the handle off it with
+    /// `None`. A session without a record (a continuation not yet created)
+    /// has nothing to write to; its row is created holding the handle
+    /// ([`crate::dependencies::TaskController::held_workspace_cleanup`]).
+    async fn record_provisioned_workspace(
+        &self,
+        session_id: &str,
+        cleanup: Option<ProvisionedWorkspaceCleanup>,
+    ) -> Result<()> {
+        let Some(mut session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+        if session.provisioned_workspace_cleanup == cleanup {
+            return Ok(());
+        }
+        session.provisioned_workspace_cleanup = cleanup;
+        self.session_store.update_session(session_id, &session).await
+    }
+
+    /// Re-establish, from the session records, the cleanup handles a previous
+    /// server process held (`specs/REST-Service/API.md`, "Stop / Cancel"):
+    /// a session already `stopped` or `cancelled` whose record still holds one
+    /// had its release interrupted by the restart and is released here; every
+    /// other session's handle is remembered in memory again, as the executor
+    /// that provisioned the workspace remembered it. Idempotent: a handle
+    /// leaves the record only with a successful cleanup, and a failed one is
+    /// logged and left for the next stop, cancel or start. Returns how many
+    /// workspaces were released.
+    ///
+    /// A deployment that runs no session on this server provisions none and
+    /// has nothing to reconcile.
+    pub(crate) async fn reconcile_provisioned_workspaces(&self) -> Result<usize> {
+        if !self.local_execution_allowed {
+            return Ok(0);
+        }
+        let sessions = self
+            .session_store
+            .list_sessions(&ah_rest_api_contract::FilterQuery::default())
+            .await?;
+        let mut released = 0usize;
+        for session in sessions {
+            let Some(internal) = self.session_store.get_session(&session.id).await? else {
+                continue;
+            };
+            let Some(cleanup) = internal.provisioned_workspace_cleanup else {
+                continue;
+            };
+            let session_id = session.id.as_str();
+            match internal.session.status {
+                // The states a successful release leaves a session in: the
+                // release itself was interrupted.
+                SessionStatus::Stopped | SessionStatus::Cancelled => {
+                    info!(
+                        session_id,
+                        status = %internal.session.status,
+                        workspace = %cleanup.exec_path.display(),
+                        "A restart interrupted the release of the session's provisioned workspace; finishing it"
+                    );
+                    self.provisioned_workspace_cleanups
+                        .lock()
+                        .await
+                        .insert(session_id.to_string(), cleanup);
+                    match self.cleanup_provisioned_workspace(session_id).await {
+                        Ok(true) => released += 1,
+                        Ok(false) => {}
+                        Err(error) => error!(
+                            session_id,
+                            error = %format!("{error:#}"),
+                            "Failed to release the provisioned workspace a restart left held; \
+                             the handle stays on the session record for the next attempt"
+                        ),
+                    }
+                }
+                // Running, completed, failed, parked: the workspace is kept
+                // until a stop or cancel, as it was before the restart.
+                _ => {
+                    self.provisioned_workspace_cleanups
+                        .lock()
+                        .await
+                        .entry(session_id.to_string())
+                        .or_insert(cleanup);
+                }
+            }
+        }
+        Ok(released)
+    }
+
     /// Release a locally provisioned workspace after the task owner explicitly
     /// stops or cancels the session.
     ///
     /// Completed sessions retain their workspace until that lifecycle action so
     /// clients can inspect results. The cleanup token remains executor-owned and
     /// is removed only after the provider confirms successful cleanup; failures
-    /// are reinserted for a later retry.
+    /// are reinserted for a later retry. A handle this executor never held in
+    /// memory — recorded by the executor of a previous server process — is read
+    /// off the session record, so a stop or cancel after a restart releases
+    /// the workspace too; `Ok(false)` only when neither holds one.
     async fn cleanup_provisioned_workspace(&self, session_id: &str) -> Result<bool> {
-        let Some(cleanup) = self.provisioned_workspace_cleanups.lock().await.remove(session_id)
-        else {
-            return Ok(false);
+        let remembered = self.provisioned_workspace_cleanups.lock().await.remove(session_id);
+        let cleanup = match remembered {
+            Some(cleanup) => cleanup,
+            None => match self.recorded_provisioned_workspace(session_id).await? {
+                Some(cleanup) => {
+                    info!(
+                        session_id,
+                        workspace = %cleanup.exec_path.display(),
+                        "Releasing a provisioned workspace recorded by a previous server process"
+                    );
+                    cleanup
+                }
+                None => return Ok(false),
+            },
         };
 
         let cleanup_result = async {
@@ -7607,6 +7761,17 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // The workspace is gone: the record no longer holds it. A record that
+        // cannot be updated is logged; the cleanup is idempotent, so a later
+        // release or reconciliation re-running it is harmless.
+        if let Err(error) = self.record_provisioned_workspace(session_id, None).await {
+            warn!(
+                session_id = %session_id,
+                error = %format!("{error:#}"),
+                "Released the provisioned workspace but could not clear its handle off the session record"
+            );
+        }
+
         info!(
             session_id = %session_id,
             provider = %cleanup.provider,
@@ -7629,10 +7794,17 @@ impl TaskExecutor {
     /// or when `to` already holds one, which would otherwise be leaked. Handing
     /// a workspace back to the session it came from (undoing a hand-over whose
     /// continuation was never created) is allowed.
+    ///
+    /// The record follows the hand-over: `from`'s loses the handle and `to`'s
+    /// gains it — when `to` has a record yet; a continuation handed the
+    /// workspace before its row is created is created holding it
+    /// ([`crate::dependencies::TaskController::held_workspace_cleanup`]).
+    /// After a restart `from` holds the handle on its record alone, and the
+    /// hand-over reads it from there.
     pub async fn transfer_provisioned_workspace(&self, from: &str, to: &str) -> Result<bool> {
         let mut cleanups = self.provisioned_workspace_cleanups.lock().await;
         let mut handed_over = self.handed_over_workspaces.lock().await;
-        if cleanups.contains_key(to) {
+        if cleanups.contains_key(to) || self.recorded_provisioned_workspace(to).await?.is_some() {
             return Err(crate::dependencies::WorkspaceTransferRefused(format!(
                 "session '{to}' already holds a provisioned workspace; it cannot also inherit \
                  session '{from}''s"
@@ -7646,9 +7818,19 @@ impl TaskExecutor {
             ))
             .into());
         }
-        let Some(cleanup) = cleanups.remove(from) else {
-            return Ok(false);
+        let cleanup = match cleanups.get(from).cloned() {
+            Some(cleanup) => cleanup,
+            None => match self.recorded_provisioned_workspace(from).await? {
+                Some(cleanup) => cleanup,
+                None => return Ok(false),
+            },
         };
+        // `to`'s record takes the handle before `from`'s lets it go, and this
+        // executor's memory follows the records: a record write that fails
+        // leaves the handle held by at least one session, never by none.
+        self.record_provisioned_workspace(to, Some(cleanup.clone())).await?;
+        self.record_provisioned_workspace(from, None).await?;
+        cleanups.remove(from);
         info!(
             from_session = %from,
             to_session = %to,

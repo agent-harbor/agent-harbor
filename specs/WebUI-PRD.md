@@ -1875,6 +1875,18 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   relative, with a friendly local time on hover ("Thu 15:00"). The least important columns collapse
   first on narrow screens. The account's name opens its **row detail**, one at
   a time (`aria-expanded`, Enter or Space), which holds everything below.
+- **One adaptive layout (AL44 addendum, operator principle of 2026-11-02).**
+  The dense table is the page's only layout, in every data state: the hub's
+  view, the local fallback copy, a device without a hub, a daemon that sends
+  no `view`, fresh, stale or rolled-over readings, an account with no
+  reading yet, an empty list, every account filtered out, loading, an
+  unreadable list, an older server that omits the newer fields, a single
+  account and a narrow screen. Only the view line or banner, the cells and
+  a placeholder row in the table's body (under the same column headers)
+  change; there is no card list, separate empty page or loading page
+  ([Account-Limits-Dashboard.md § One adaptive layout](Account-Limits-Dashboard.md#one-adaptive-layout-operator-principle-2026-11-02),
+  which holds the state matrix). The `ah tui` limits page and the
+  `ah account-limits` table follow the same rule.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
   `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
   provider gives counts, and a reset countdown that ticks every second against
