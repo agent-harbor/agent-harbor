@@ -5803,7 +5803,13 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   "The ETA to a limit"). Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
-  (the default) is the spec's four-group order. `changed_since` keeps the
+  (the default) is the spec's four-group order. `sort=provider` groups by
+  limit provider id and, within one, lists the weekly-depleted accounts by
+  their weekly reset, then the 5h-depleted ones by their 5-hour reset, then
+  the rest by weekly remaining share, most first (milestone AL45; before it,
+  by account id;
+  [Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  "The other orders"). `changed_since` keeps the
   accounts with a row written after it. An unknown `sort` is `400`; other
   query fields are ignored. An unreadable registry is `503`.
 - `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;

@@ -115,6 +115,7 @@ wait-out, which today read the merged snapshot.
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | TUI limits page                                         | ⚠     | AL43 implemented: the page `ah_tui::account_limits` (Model, ViewModel, View) reachable from the "Limits" header button and `keys:open-account-limits` (`F7`), its `AccountLimitsApi` over the hub-view reader `ah account-limits` uses (`HubAccountLimitsApi`, `hub_view::display_reader`), the stream applied in place, the WebUI dense table with the rules shared through `ah_account_limits_hub::dense`, the view line, the sort kept in `tui-state.toml`; [As implemented (AL43)](#as-implemented-al43). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Depleted groups and the by-provider order               | ⚠     | AL45 (operator request 2026-11-02) implemented: within the depleted accounts, weekly-depleted first by the weekly reset (none last), then 5h-depleted by the 5-hour reset, in the default order; by provider, each provider's weekly-depleted, then 5h-depleted, then the rest by weekly remaining share descending (`ah_account_limits::depletion_key`, `depleted_order`, `provider_member_order`; `dense::sort_accounts` for the CLI, the TUI and REST `sort=provider`; the WebUI view model; shared `order_vectors.json`). See [Pacing and the underutilization score](#pacing-and-the-underutilization-score). The `just` legs and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Electron deep link and top-bar entry                    | ⚠     | AL46 implemented: `agent-harbor://account-limits` opens the dashboard whether the app is running or not (a launch link waits for the first WebUI page instead of being replaced by it, `electron-app/src/main/deep-link-navigation.ts`), on the launch command line, a second instance's argv and macOS `open-url`; the tasks view's top bar has a data-driven "Portal" group holding "Account limits". See [As implemented (AL46)](#as-implemented-al46). Its unit and Electron tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Goals `[status:proposed]`
@@ -1045,9 +1046,21 @@ expected_fraction (e, as the score divides by it, so score = u / e exactly), dep
 nearest_reset_at_ms}`. JSON has no infinity, so a depleted account's score is `null` and its
   `state` says why.
 
-**Order.** `paced` by score ascending, then `unknown`, then `depleted`, each tie broken by
-`account_id` in byte order (`pacing_order`, then the id). The order is total and deterministic on
-every surface.
+**Order.** `paced` by score ascending, then `unknown`, then `depleted`. The depleted accounts are
+ordered by their **depleted group** (milestone AL45, operator request 2026-11-02):
+
+1. **weekly-depleted** accounts first: the account-wide `weekly` window is depleted (`limited`, or at
+   least 100 % used), whatever the 5-hour window reads. They are ordered by the weekly window's
+   `reset_at`, soonest first, the ones whose provider states no weekly reset last;
+2. then **5h-depleted** accounts: the account-wide `rolling_5h` window is depleted and the weekly
+   is not. They are ordered by the 5-hour window's `reset_at`, soonest first, no stated reset last.
+
+The group is not `depleted_window`, which names `rolling_5h` when both windows are: an account
+whose weekly window is depleted cannot be used until the weekly reset, whatever its 5-hour window
+does, so that reset is the one it waits for. Every remaining tie, in every class, is broken by
+`account_id` in byte order (`pacing_order`, then `depleted_order`, then the id). The order is total
+and deterministic on every surface. The windows are read as served at `now`, so a weekly window
+that rolls over leaves the group at its reset, without a new reading.
 
 **The ideal-burn marker.** The dense table draws, on the 5-hour and the weekly bar, a line at
 `expected_pct = elapsed / L × 100` (`expected_fraction` without the one-minute floor, clamped to
@@ -1065,12 +1078,42 @@ window's start is not known.
 - **Account age**: by the registry account's creation time (`created_at_ms`, from `accounts.toml`
   `created`), oldest first. An account the server knows only from stored observations has no age
   and goes last.
-- **Soonest available** (AL5, [Availability](#availability)) and **by provider** (grouped, then by
-  account id), as before.
+- **Soonest available** (AL5, [Availability](#availability)), as before.
+- **By provider** (AL5; the order within a provider is AL45's, operator request 2026-11-02): the
+  accounts are grouped by limit provider, and within a provider they are listed in three tiers:
+  1. the weekly-depleted accounts, by the weekly reset, soonest first, no stated reset last;
+  2. the 5h-depleted accounts, by the 5-hour reset, soonest first, no stated reset last (the two
+     depleted groups and their order are the default order's, above);
+  3. every other account, by the **weekly remaining share** (`100 - used_percent` of the
+     account-wide weekly window as shown at `now`, a rolled-over window's presumed 0 % included,
+     a negative reading counting as 0 used), most remaining first. An account with no weekly
+     share (no weekly window, or one without `used_percent`) goes last.
+
+  The groups are ordered by the limit provider's id on the terminal surfaces and on REST
+  (`sort=provider`), and by its label on the WebUI, which heads each group with the label. Before
+  AL45 a provider's accounts were ordered by account id.
 
 Ties fall to `account_id` in every order. The chosen order is a per-browser preference, kept in
 `localStorage` under `agent-harbor.account-limits.sort` like the WebUI's theme. A value the page
 does not know reads as the default.
+
+**As implemented (AL45).** The rules are `ah_account_limits::depletion_key` (the group, its
+reset, the weekly remaining share, from the windows as served), `depleted_order` (applied after
+`pacing_order` in the default order) and `provider_member_order` (applied after the provider in
+the by-provider order), in `crates/ah-account-limits/src/pacing.rs`. Every Rust surface sorts
+through `ah_account_limits_hub::dense::sort_accounts`: `ah account-limits`, `ah credentials
+status`, the `ah tui` limits page, and the REST list's `sort=provider` (which `ah credentials
+status` asks for by default). The CLI evaluates `provider` again at its own clock, as it evaluates
+the other orders except `availability`, so a watched table re-orders as windows change and a hub
+that predates AL45 lists the same as a current one. The WebUI view model evaluates the same rules
+at render time (`depletionKeyOf`, `compareDepleted`, `compareProviderMembers` in
+`account-limits-vm.ts`). Shared vectors,
+`crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json`, give each case's expected
+default and by-provider orders and are checked by the tests of both. The served `pacing` is
+unchanged: the depleted group is evaluated where the order is, never stored. The 5-hour-depleted
+tier's reset order is the manager's reading of the request, which named the weekly-depleted level
+only, and the default order's depleted tail is structured the same way so that every surface's
+default view shows the new level.
 
 **The ETA to a limit (AL44, operator request 2026-10-30).** From the same inputs as the score, the
 dashboard says when a window runs out at the current burn rate. It is defined per window, for the
@@ -4497,8 +4540,10 @@ Question 22 stays open). Where the text above left a choice open, it was made so
   daemon, not a usage error.
 - **The order at the command's clock.** `underutilization`, `nearest-reset`, `alphabetical` and
   `age` are evaluated by the command at its own clock, with the presumed reset of a rolled-over
-  window applied there too; `availability` and `provider` are the server's orders. The `--json`
-  list is in the chosen order.
+  window applied there too; `availability` and `provider` are the server's orders, and since AL45
+  `provider` is evaluated again at the command's clock (its order within a provider reads the
+  windows; [Pacing and the underutilization score](#pacing-and-the-underutilization-score)). The
+  `--json` list is in the chosen order.
 - **The table.** The columns are ACCOUNT, 5H, WEEKLY, RESETS IN, RESETS, DATA: the WebUI's
   "Resets in" and "Resets" (AL44 renamed the bankable column, at the operator's request). The
   ideal-burn word compares the used share with the elapsed share of the window, without the score's floor (the
@@ -4528,7 +4573,8 @@ billing usage. Its parts:
 The page shows:
 
 - **Sorting (AL28).** A "Sort" control orders the accounts. The default is **5h
-  underutilization**, most underutilized first, with unknown and then depleted accounts last.
+  underutilization**, most underutilized first, with unknown and then depleted accounts last
+  (weekly-depleted by the weekly reset, then 5h-depleted by the 5-hour reset; AL45).
   The other orders are nearest reset, alphabetical, account age (oldest first), soonest available
   and by provider; [Pacing and the underutilization score](#pacing-and-the-underutilization-score)
   defines each. The column headers "Account", "5h limit" and "Resets in" select their orders too
@@ -5542,6 +5588,13 @@ the collectors follow:
    refreshes every account it accepts and says per row why it skipped the
    others ([Refresh scheduler](#refresh-scheduler)); the element the
    operator questioned waits for Open Question 23.
+9. **The depleted groups (AL45, operator request 2026-11-02).** Within
+   the depleted accounts, weekly-depleted ones by their weekly reset,
+   soonest first, then 5h-depleted ones by their 5-hour reset, in the
+   default order and within each provider of the by-provider order, whose
+   other accounts go by weekly remaining share, most first; on the WebUI,
+   the TUI, `ah account-limits` and `ah credentials status`
+   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)).
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

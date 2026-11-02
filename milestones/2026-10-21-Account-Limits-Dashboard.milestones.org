@@ -9352,6 +9352,222 @@
     - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
 
+** AL45: Weekly-depleted accounts by their weekly reset, and the by-provider order within a provider
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL28 AL42 AL43
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's request of 2026-11-02, verbatim: "add a sort level —
+    within the weekly-DEPLETED group, order accounts by their weekly reset
+    time, soonest-to-reset first. Keep the existing spec ordering otherwise
+    (provider, weekly-depleted, 5h-depleted, weekly-remaining desc); this new
+    level sits inside the weekly-depleted group. Applies to WebUI + TUI +
+    `ah credentials status`."
+
+    The base ordering the request names was not written anywhere: searched
+    =specs/= (=Account-Limits-Dashboard.md=, =CLI/account-limits.md=,
+    =CLI/credentials.md=, =REST-Service/API.md=), =milestones/=, the TUI,
+    CLI and WebUI code and =../platform/specs=. The spec's "by provider"
+    was grouped, then by account id (AL5), and the default underutilization
+    order's depleted tail tied by account id (AL28). The manager's
+    interpretation, implemented here and recorded in spec § "Pacing and the
+    underutilization score" ("Order", "The other orders", "As implemented
+    (AL45)"):
+    - (a) *by provider*: grouped by limit provider; within a provider the
+      weekly-depleted accounts (weekly window =limited= or at least 100 %,
+      whatever the 5-hour window reads) by the weekly reset, soonest first,
+      none stated last; then the 5h-depleted (5-hour depleted, weekly not)
+      by the 5-hour reset, soonest first, none stated last; then the rest by
+      weekly remaining share (=100 - used_percent=) descending, no weekly
+      reading last; ties by account id;
+    - (b) *the default underutilization order*: paced and unknown accounts
+      unchanged; the depleted tail gets the same two groups and the same
+      reset order, so every surface's default view shows the new level;
+    - (c) nearest reset, alphabetical, account age and soonest available are
+      unchanged.
+
+*** Status
+    Partially completed (2026-11-02). Everything is implemented and its
+    automated verification passes; the just-recipe legs, clippy, the
+    Playwright leg, mutation R6 and the NEEDS-LIVE step have not run.
+
+    Runs (2026-11-02, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
+    =scripts/nix-env.sh=, 463 GB free on =/home=): ah-account-limits and
+    ah-account-limits-hub complete with the ah-tui =account_limits_page=
+    and =account_limits_view_tests= binaries and its =account_limits= lib
+    tests, 202 of 202 after the golden update; ah-rest-server
+    =account_limits_api= with its =account_limits= lib tests, and ah-cli
+    (=account-limits-test-support=) =account_limits_cli_hub=,
+    =credentials_status= and the =credentials::= lib tests, 269 of 269
+    after one test update (below); the new and changed tests again with
+    =--status-level pass=, 41 of 41. WebUI: =account-limits-vm.test.ts=
+    and =AccountLimitsDashboard.test.tsx= 151 of 151; =tsc -b --noEmit=
+    (app) clean; eslint clean on the changed files; prettier clean after
+    =--write= on the view model. =yarn tsc --noEmit= in =webui/shared=
+    reports 5 errors, all in =src/components/task-feed/draft/= (files AL45
+    does not touch), none in the account-limits view model.
+
+    Falsifying mutations (Rust, one script; each applied, the AL45 set,
+    the =account_limits_page= binary, the REST list test and the vector
+    test of =dense_table.rs= run, 12 tests): R1, the depleted groups tied
+    by id instead of by reset: 5 red (both dense tests, the pacing order
+    test, the CLI provider test, the e2e); R2, the default order without
+    the groups: 6 red (both dense tests, both TUI golden tests, the CLI
+    vector test, the e2e); R3, no weekly-remaining level: 3 red; R4, the
+    CLI keeping =provider= as served: 1 red (the CLI provider test); R5,
+    the server's =sort=provider= by provider then id: 2 red (the REST list
+    test and the e2e's hub list). R6 (the 5-hour window deciding the group
+    first) was applied but its run was cut off when =/home= filled (10 GB
+    free, not by this campaign), and the script's restore copies left the
+    four mutated sources empty; they were restored from the copies taken
+    before the first mutation (sizes and the AL45 text checked, =cargo fmt
+    --check= clean), so R6 is not verified. View-model mutations (vitest):
+    the groups tied by id, the default order without =compareDepleted=,
+    =compareProviderMembers= returning 0, and weekly remaining ascending:
+    each red (2 to 3 tests each). Every mutation restored.
+
+    Not run: the Playwright spec (its AL45 assertion is added) and clippy,
+    because =/home= had 10 GB free when they were due (AL45 BLOCKED: disk);
+    =cargo fmt --check= is clean on every touched crate.
+
+    *Changed expectations, each the order legitimately changing*:
+    - The four AL43 golden frames
+      (=crates/ah-tui/tests/snapshots/account_limits_page__al43_dense_table_{160,100,70}.snap=,
+      =..._al43_fallback_detail_100.snap=): the shared pacing vectors' two
+      depleted accounts swap. =claude:v07= ("depleted weekly window
+      overrides a light five-hour window") now comes before =claude:v06=
+      ("depleted five-hour window"), weekly-depleted before 5h-depleted; in
+      the fallback-detail frame, which shows only the table's last visible
+      row, that row is now =claude:v07=. No other line changed.
+    - The expected-order helpers that rank the shared pacing vectors
+      (=expected_vector_order= in =crates/ah-tui/tests/account_limits_page.rs=,
+      the AL42 table test in =crates/ah-cli/tests/account_limits_cli_hub.rs=
+      and =the_default_order_is_the_shared_vectors_underutilization_order=
+      in =crates/ah-cli/src/credentials/dense_table.rs=) rank weekly-depleted
+      before 5h-depleted (each vector has one depleted window, so
+      =depleted_window= names its group).
+    - =e2e_account_limits_list_and_account_over_rest=
+      (=crates/ah-rest-server/tests/account_limits_api.rs=): =sort=provider=
+      now lists =claude:work-a= (weekly held until tomorrow) before
+      =claude:idle= (no weekly reading); the Codex pair has no weekly
+      reading and stays by id.
+    - The view model's "orders finite scores, then unknown, then depleted"
+      test: =claude:weekly-out= before =claude:depleted-5h=, and the
+      "depleted (weekly)" card is the seventh, not the eighth.
+
+    *Design decisions* (recorded in the spec):
+    - The depleted group is not =pacing.depleted_window=, which names
+      =rolling_5h= when both windows are: a weekly-depleted account waits
+      for its weekly reset whatever its 5-hour window does. The served
+      =pacing= is unchanged; the group is evaluated where the order is.
+    - One comparator set in =ah_account_limits= (=depletion_key=,
+      =depleted_order=, =provider_member_order=), sorted through
+      =ah_account_limits_hub::dense::sort_accounts= on every Rust surface,
+      the REST list's =sort=provider= included (ah-rest-server already
+      depends on the hub crate).
+    - The CLI now evaluates =provider= at its own clock too (it asked the
+      server and kept its order before): a watched =ah credentials status=
+      re-orders as windows change, and a hub that predates AL45 prints the
+      same order as a current one.
+    - The 5h-depleted tier's reset order is the manager's reading ("keep it
+      simple and deterministic"); the request named the weekly level only.
+    - The WebUI's groups stay ordered by provider label (the terminal
+      surfaces and REST by provider id, AL43's recorded difference); the
+      order within a group is the same everywhere.
+
+*** Deliverables
+    - [X] Spec: =specs/Account-Limits-Dashboard.md= § "Pacing and the underutilization score" ("Order": the depleted groups; "The other orders": by provider; "As implemented (AL45)"), § CLI ("The order at the command's clock"), § WebUI dashboard ("Sorting"), Implementation Status, Planned Changes; =specs/CLI/account-limits.md= § The table; =specs/CLI/credentials.md= (=--sort=); =specs/REST-Service/API.md= (=sort=provider=).
+    - [X] Data layer: =ah_account_limits::{DepletedGroup, DepletionKey, depletion_key, depleted_order, provider_member_order}= in =pacing.rs=, re-exported.
+    - [X] Shared vectors: =crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json= (three vectors: four weekly-depleted accounts with different resets and one with none, a weekly-depleted account whose 5-hour window is depleted too, two 5h-depleted, paced, unknown and weekly-only accounts; two providers with weekly remaining descending, a negative share, a rolled-over weekly window and a 5h-depleted Codex; equal weekly resets falling to the id).
+    - [X] Terminal surfaces and REST: =dense::sort_accounts= (underutilization and provider) and =dense::depletion_key_at=; =ah_cli::credentials::dense_table::sort_accounts= evaluates =provider= locally; the REST list's =sort=provider= sorts through =dense::sort_accounts=; the =AccountLimitsSort::Provider=, =StatusSort::Provider= and =LimitsSort::Provider= docs (=--help=).
+    - [X] WebUI view model: =depletionKeyOf=, =compareDepleted=, =compareProviderMembers=; =compareAccounts= (underutilization and provider), =toDashboardModel='s provider groups in the =provider= order.
+    - [ ] Run clippy =-D warnings= on the touched crates and the Playwright spec once =/home= has more than 60 GB free.
+    - [ ] Run =just test-rust-package ah-account-limits=, =just test-rust-package ah-account-limits-hub= and =just test-rust-package ah-tui account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: test_al45_the_depleted_group_is_weekly_whatever_the_five_hour_window_reads
+      file: crates/ah-account-limits/src/pacing.rs
+      description: A depleted weekly window with a light, an unused or a depleted 5-hour window is the weekly group with the weekly reset; only the 5-hour depleted is the 5-hour group with its reset and the weekly remaining share; not depleted has no group; a negative weekly share counts as 0 used; a scoped weekly window is not the account's.
+      status: passing
+      falsifying_mutation: the 5-hour window deciding the group first (R6): not verified (the run was cut off, see Status); R1 is red on the order tests.
+    - test_name: test_al45_weekly_depleted_accounts_order_by_weekly_reset_then_five_hour_depleted
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Seven depleted accounts: weekly by reset (equal resets by id), none last, then 5-hour by reset, none last; two accounts that are not depleted compare equal and after the depleted.
+      status: passing
+      falsifying_mutation: the groups tying by id instead of by reset (R1): red.
+    - test_name: test_al45_a_providers_rest_orders_by_weekly_remaining_descending
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Within one provider: weekly-depleted, 5h-depleted, then weekly remaining 95, 60, 60 (by id), 20, and no weekly reading last.
+      status: passing
+      falsifying_mutation: no weekly-remaining level (R3): red.
+    - test_name: test_al45_the_shared_order_vectors_hold_for_the_dense_orders
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: Every vector of =order_vectors.json=, through =dense::sort_accounts=, gives its expected underutilization order and its by-provider order (the groups flattened in provider id order). The WebUI view model's test reads the same file.
+      status: passing
+      falsifying_mutation: R1, R2 (the default order without the groups) and R3: red.
+    - test_name: test_al45_a_weekly_reset_that_passes_leaves_the_weekly_depleted_group
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: Two weekly-depleted accounts and a 5h-depleted one in reset order; two minutes on, the soonest one's weekly window has rolled over, so it is no longer depleted and the by-provider order moves it after the depleted (the most weekly remaining).
+      status: passing
+      falsifying_mutation: R1: red.
+    - test_name: test_al45_the_provider_order_is_evaluated_at_the_commands_clock
+      file: crates/ah-cli/src/credentials/dense_table.rs
+      description: A list as a pre-AL45 hub serves it (by provider, then id) prints each provider's weekly-depleted accounts first by reset, then the rest by weekly remaining; =availability= keeps the server's order.
+      status: passing
+      falsifying_mutation: the CLI keeping =provider= as served (R4): red.
+    - test_name: e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: The first order vector's nine accounts with windows recorded on a workstation that syncs to a real hub (=ah server start=, SQLite), times moved to now. The hub's own =GET /api/v1/account-limits?sort=provider=, =ah account-limits=, =ah account-limits --sort provider=, =ah credentials status= and =ah credentials status --json= list the four weekly-depleted accounts in weekly reset order (none last), then the 5h-depleted ones by their reset, in the vector's orders.
+      status: passing
+      falsifying_mutation: R1, R2, R5 (the server's =sort=provider= by provider, then id; red on the hub's own list): red.
+    - test_name: e2e_account_limits_list_and_account_over_rest (AL45 update)
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: (Updated.) =sort=provider= lists the weekly-depleted =claude:work-a= before =claude:idle=.
+      status: passing
+      falsifying_mutation: R5: red.
+    - test_name: tui_al43_limits_page_renders_the_dense_table_in_pacing_order and tui_al43_the_fallback_header_and_the_open_detail_render (AL45 update)
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: (Updated.) The golden frames and =expected_vector_order= put the weekly-depleted =claude:v07= before the 5h-depleted =claude:v06=; see Status.
+      status: passing
+      falsifying_mutation: R2: red.
+    - test_name: account-limits view model orders the depleted groups (AL45)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Two tests and one update. "agrees with the terminal surfaces on every shared order vector (AL45)": every vector's underutilization order, its flat =provider= order and the page's provider groups (laid out by label) with their members in order. "puts weekly-depleted accounts first by weekly reset, whatever the 5-hour window reads (AL45)": the keys, =compareDepleted=, and a weekly window rolling over while the page is open moving its account. "orders finite scores, then unknown, then depleted (weekly first, AL45), ties by account id" (updated).
+      status: passing
+      falsifying_mutation: in =account-limits-vm.ts=, the groups tying by id instead of by reset; the default order without =compareDepleted=; =compareProviderMembers= returning 0 (by id); weekly remaining ascending: each red.
+    - test_name: lists weekly-depleted rows by weekly reset, before 5h-depleted ones, in both orders (AL45)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The rendered rows of six accounts in the default order (paced, then the weekly-depleted by reset with none last, then the 5h-depleted) and in "By provider" (the depleted, then weekly remaining descending).
+      status: passing
+      falsifying_mutation: the same four view-model mutations: each red.
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts (AL45 addition)
+      description: In "By provider" the Claude group lists the weekly-depleted =claude:work-b= before =claude:work-a=.
+      status: pending (not run: /home had 10 GB free, below the 60 GB the rule requires)
+    - test_name: just test-rust-package ah-account-limits / ah-account-limits-hub / ah-tui account_limits
+      description: The new tests through the just recipe.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries AL45, with several weekly-depleted accounts; reported by account kind and provider only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= in the default order ("5h underutilization"). Success: the depleted accounts are last; among them the weekly-depleted ones come first, the one whose weekly reset is soonest at the top (hover the "wk" reset time to compare), any without a weekly reset after them, then the 5h-depleted ones by their 5-hour reset.
+    2. Choose "By provider". Success: in each provider's table the weekly-depleted accounts lead in the same weekly reset order, then the 5h-depleted, then the rest with the emptiest weekly bar first.
+    3. In =ah tui=, open the limits page (=F7=). Success: the same order as step 1; press =s= until "By provider": the same as step 2.
+    4. Run =ah credentials status= (its default is by provider). Success: the same order within each provider as step 2; =ah account-limits= shows step 1's order.
+    5. Wait past a weekly reset, or refresh an account whose weekly window reset. Success: it leaves the weekly-depleted group on every surface without a reload.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/pacing.rs= (=depletion_key=, =depleted_order=, =provider_member_order=); =tests/fixtures/pacing/order_vectors.json=.
+    - =crates/ah-account-limits-hub/src/dense.rs= (=sort_accounts=, =depletion_key_at=); =crates/ah-cli/src/credentials/dense_table.rs= (=sort_accounts=); =crates/ah-rest-server/src/handlers/account_limits.rs= (=list_view=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=depletionKeyOf=, =compareDepleted=, =compareProviderMembers=, =compareAccounts=, =toDashboardModel=).
+
 ** AL46: The agent-harbor://account-limits deep link reaches the dashboard, and the top bar links it
    :PROPERTIES:
    :status: partially_completed
