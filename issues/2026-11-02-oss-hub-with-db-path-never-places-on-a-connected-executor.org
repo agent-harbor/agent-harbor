@@ -94,6 +94,14 @@
   =--log-file= shows the gateway claim. The client daemon's log shows
   =Hello acknowledged; entering heartbeat loop … executor_id=byo-…=.
 
+  A deployment can avoid the split without code changes by naming one file
+  for both. Either set =AH_DAEMON_DB_PATH= to the =--db-path= file (what the
+  harness does; this moves the REST stack's data), or point =--db-path= at
+  the REST stack's own database (=AH_HOME/daemon.sqlite= by default; this
+  moves only the fleet tables, which a hub with no executors does not
+  need). The second was verified in the lab: placement succeeds and the
+  listing reads =linux/x86_64=.
+
 * Suggested direction
 
   Have the in-process gateway of =ah server start= share the REST stack's
