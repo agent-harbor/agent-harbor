@@ -271,10 +271,17 @@ async fn e2e_al39_facts_roster_and_device_status_reach_the_hub() {
         &[&hub.node, &a, &b],
         || async {
             let list = hub.list(KEY_A).await;
+            // A's collector row, not just any row of that collector: B holds
+            // work-a too, and its scheduler's first (stale) turn at start-up
+            // pushes B's own `anthropic.oauth_usage` row, which may reach
+            // the hub before A's status does.
             account(&list, "claude:work-a").is_some_and(|work_a| {
                 fact_devices(work_a) == [DEVICE_A, DEVICE_B]
                     && !work_a.windows.is_empty()
-                    && work_a.collectors.iter().any(|collector| collector.collector == COLLECTOR)
+                    && work_a.collectors.iter().any(|collector| {
+                        collector.collector == COLLECTOR
+                            && collector.device_id.as_deref() == Some(DEVICE_A)
+                    })
             }) && account(&list, "claude:fresh-b").is_some()
         },
     )
