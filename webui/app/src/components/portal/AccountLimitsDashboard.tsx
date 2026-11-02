@@ -1297,7 +1297,10 @@ const PLACEHOLDER_GROUP: ProviderGroupModel = { provider: 'all', label: 'All acc
 
 /**
  * The table body when there is no row to show: one row spanning every
- * column, under the same headers as the accounts' rows.
+ * column, under the same headers as the accounts' rows. Its words are a
+ * status region inside the cell (the cell keeps its table semantics), and
+ * the body stays mounted while the placeholder changes kind (loading, then
+ * empty or unavailable), so each change is announced in place.
  */
 function PlaceholderBody(props: { placeholder: TablePlaceholderModel }) {
   return (
@@ -1308,10 +1311,12 @@ function PlaceholderBody(props: { placeholder: TablePlaceholderModel }) {
           class="px-4 py-10 text-center"
           data-testid={PLACEHOLDER_TEST_ID[props.placeholder.kind]}
         >
-          <p class="text-sm text-secondary">{props.placeholder.title}</p>
-          <Show when={props.placeholder.hint}>
-            {hint => <p class="mt-1 text-xs text-muted">{hint()}</p>}
-          </Show>
+          <div role="status" data-testid="account-limits-placeholder-status">
+            <p class="text-sm text-secondary">{props.placeholder.title}</p>
+            <Show when={props.placeholder.hint}>
+              {hint => <p class="mt-1 text-xs text-muted">{hint()}</p>}
+            </Show>
+          </div>
         </td>
       </tr>
     </tbody>

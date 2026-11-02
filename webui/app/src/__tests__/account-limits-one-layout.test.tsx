@@ -49,6 +49,7 @@ import PortalAccountLimitsPage from '../routes/portal/account-limits';
 import {
   DEFAULT_FILTERS,
   toDashboardModel,
+  tablePlaceholder,
   toPendingDashboardModel,
   type DashboardModel,
   type TablePlaceholderKind,
@@ -331,6 +332,13 @@ function expectOneLayout(expected: Expected): void {
     expect(placeholder?.getAttribute('data-kind')).toBe(expected.placeholder);
     expect(placeholder?.closest('table')).not.toBeNull();
     expect(placeholder?.querySelector('td')?.getAttribute('colspan')).toBe(String(HEADERS.length));
+    // Announced: its words are a status region inside the cell, which keeps
+    // its table semantics.
+    const status = placeholder?.querySelector('td [role="status"]');
+    expect(status?.textContent).toContain(
+      tablePlaceholder(expected.placeholder).title.replace('…', ''),
+    );
+    expect(placeholder?.querySelector('td')?.getAttribute('role')).toBeNull();
   }
 }
 
