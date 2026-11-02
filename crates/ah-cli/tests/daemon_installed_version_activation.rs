@@ -23,21 +23,13 @@ static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The machine-wide socket directory the CLI resolves on Linux.
 ///
-/// On Linux this IS `ah_domain_types::LINUX_SYSTEM_SOCKET_DIR`, which is the
-/// point: the assertions below cross-check that the packaged NixOS module
-/// listens exactly where the CLI looks, so reading the constant rather than a
-/// literal is what makes them a check and not a restatement.
-///
-/// The constant is `#[cfg(target_os = "linux")]` — it names a `/run` path that
-/// does not exist elsewhere — so referring to it unconditionally stopped this
-/// whole test binary compiling on macOS. The non-Linux arm repeats the value so
-/// the file builds; it is not a second source of truth, because the arm that
-/// can disagree with the module is the Linux one, and that arm still reads the
-/// constant.
-#[cfg(target_os = "linux")]
+/// This IS `ah_domain_types::LINUX_SYSTEM_SOCKET_DIR`, which is the point: the
+/// assertions below cross-check that the packaged NixOS module listens exactly
+/// where the CLI looks, so reading the constant rather than a literal is what
+/// makes them a check and not a restatement. The constant is defined on every
+/// platform (only its *resolution* is Linux-only), so there is one source of
+/// truth here and no per-platform arm to drift.
 const CLI_SYSTEM_SOCKET_DIR: &str = ah_domain_types::LINUX_SYSTEM_SOCKET_DIR;
-#[cfg(not(target_os = "linux"))]
-const CLI_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 
 #[test]
 fn daemon_activate_installed_version_cli_parses_contract_flags() {

@@ -249,6 +249,64 @@ mod tests {
         .expect("a test-pool snapshot through a checkout daemon is allowed");
     }
 
+    /// The machine-wide socket is recognised as machine-wide on *every*
+    /// platform, not only on the one that resolves it.
+    ///
+    /// Regression (the break came from 2307a385f): the directory constant was
+    /// `#[cfg(target_os = "linux")]`, so this predicate — and with it the whole
+    /// crate — did not compile off Linux. The repair had to be the constant and
+    /// not the predicate: answering `false` on macOS, or `#[cfg]`-ing the check
+    /// out, would make the refusal in [`isolated_snapshots_socket`] and
+    /// [`check_zfs_mutation_under_test`] silently disappear on the platform
+    /// where it was never exercised — fail-open in the one place whose job is
+    /// to keep a test away from a daemon that snapshots the host's `/home`.
+    /// So this test asserts the answer, not the platform, and it runs
+    /// everywhere.
+    #[test]
+    fn the_machine_wide_socket_is_recognised_on_every_platform() {
+        for machine_wide in [
+            "/run/agentharborfsd",
+            "/run/agentharborfsd/ah-fs-snapshots-daemon",
+            "/run/agentharborfsd/wt/ah-fs-snapshots-daemon",
+        ] {
+            assert!(
+                is_machine_wide_snapshots_socket(Path::new(machine_wide)),
+                "{machine_wide} is the machine-wide daemon's socket on every platform"
+            );
+        }
+        for other in [
+            // A daemon the user started: per-user runtime dir, never /run.
+            "/run/user/1000/agentharborfsd/wt/ah-fs-snapshots-daemon",
+            // A different directory that merely shares a name prefix: the
+            // predicate matches whole path components, not bytes.
+            "/run/agentharborfsd-other/ah-fs-snapshots-daemon",
+            // The enrollment daemon's directory, which is deliberately not it.
+            "/run/agent-harbor/ah-fs-snapshots-daemon",
+            // This checkout's dev-mode socket on macOS.
+            "/Users/dev/Library/Caches/agent-harbor/run/wt/ah-fs-snapshots-daemon",
+        ] {
+            assert!(
+                !is_machine_wide_snapshots_socket(Path::new(other)),
+                "{other} is not the machine-wide daemon's socket"
+            );
+        }
+    }
+
+    /// The refusal that predicate feeds is likewise platform-independent: a
+    /// test-pool dataset through the machine-wide socket is refused here on
+    /// macOS exactly as on Linux.
+    #[test]
+    fn the_machine_wide_socket_refusal_is_platform_independent() {
+        let error = check_zfs_mutation_under_test_with(
+            "snapshot",
+            &["zfs_root/AH_test_zfs/test_dataset@ah_snapshot_x"],
+            Some(Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon")),
+            env(&[("NEXTEST", "1")]),
+        )
+        .expect_err("the machine-wide socket must be refused on every platform");
+        assert!(error.contains("machine-wide"), "{error}");
+    }
+
     #[test]
     fn production_processes_are_not_restricted() {
         check_zfs_mutation_under_test_with(

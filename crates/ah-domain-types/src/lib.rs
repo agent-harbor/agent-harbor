@@ -129,10 +129,13 @@ pub use task::{
 
 // Re-export workspace utilities
 pub use workspace::{
-    DaemonPaths, ah_run_dir, ah_state_base_dir, detect_workspace_root,
+    DaemonPaths, LINUX_SYSTEM_SOCKET_DIR, ah_run_dir, ah_state_base_dir, detect_workspace_root,
     get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
     get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
     zfs_clone_mount_component,
 };
+// Only Linux resolves the machine-wide socket, so the selector is Linux-only;
+// the directory it selects from is not (see `LINUX_SYSTEM_SOCKET_DIR`: every
+// platform must be able to *recognise* and refuse that socket).
 #[cfg(target_os = "linux")]
-pub use workspace::{LINUX_SYSTEM_SOCKET_DIR, select_linux_production_socket};
+pub use workspace::select_linux_production_socket;
