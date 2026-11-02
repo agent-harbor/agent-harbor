@@ -1014,6 +1014,81 @@ export function comparePacing(a: PacingModel, b: PacingModel): number {
 }
 
 // =============================================================================
+// The depleted groups and the by-provider order (AL45, operator request
+// 2026-11-02; spec § "Pacing and the underutilization score", "Order" and
+// "The other orders")
+// =============================================================================
+//
+// `ah_account_limits::depletion_key`, `depleted_order` and
+// `provider_member_order`, evaluated here at the render time like the pacing.
+// The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json`) are
+// checked against both implementations.
+
+/** The figures the depleted-group and by-provider orders read. */
+export interface DepletionKey {
+  /**
+   * `weekly` when the account-wide weekly window is depleted, whatever the
+   * 5-hour window reads; `rolling_5h` when only the 5-hour window is; `null`
+   * when neither is. (Unlike {@link PacingModel.depletedWindow}, which names
+   * `rolling_5h` when both are.)
+   */
+  group: 'weekly' | 'rolling_5h' | null;
+  /** The depleted window's `reset_at_ms`; `null` when none is stated or nothing is depleted. */
+  resetAtMs: number | null;
+  /** `100 - used_percent` of the weekly window (a negative share counts as 0); `null` without one. */
+  weeklyRemainingPercent: number | null;
+}
+
+/** The {@link DepletionKey} of `windows` at `nowMs` (a rolled-over window is not depleted). */
+export function depletionKeyOf(windows: AccountLimitWindow[], nowMs: number): DepletionKey {
+  const fiveHour = accountWideWindow(windows, 'rolling_5h');
+  const weekly = accountWideWindow(windows, 'weekly');
+  let group: DepletionKey['group'] = null;
+  let resetAtMs: number | null = null;
+  if (weekly && isWindowDepletedAt(weekly, nowMs)) {
+    group = 'weekly';
+    resetAtMs = weekly.reset_at_ms;
+  } else if (fiveHour && isWindowDepletedAt(fiveHour, nowMs)) {
+    group = 'rolling_5h';
+    resetAtMs = fiveHour.reset_at_ms;
+  }
+  const weeklyUsed = weekly ? windowUsedPercentAt(weekly, nowMs) : null;
+  const weeklyRemainingPercent =
+    weeklyUsed !== null && Number.isFinite(weeklyUsed) ? 100 - Math.max(0, weeklyUsed) : null;
+  return { group, resetAtMs, weeklyRemainingPercent };
+}
+
+const DEPLETED_GROUP_RANK = { weekly: 0, rolling_5h: 1, none: 2 } as const;
+
+/**
+ * The order inside the depleted accounts (`ah_account_limits::depleted_order`):
+ * weekly-depleted first by the weekly reset soonest, then 5-hour-depleted by
+ * the 5-hour reset soonest, no stated reset last in its group. Two accounts
+ * that are not depleted compare equal; callers break ties by account id.
+ */
+export function compareDepleted(a: DepletionKey, b: DepletionKey): number {
+  const rank = DEPLETED_GROUP_RANK[a.group ?? 'none'] - DEPLETED_GROUP_RANK[b.group ?? 'none'];
+  if (rank !== 0) return rank;
+  return compareOptional(a.resetAtMs, b.resetAtMs);
+}
+
+/**
+ * The order of one provider's accounts in the by-provider order
+ * (`ah_account_limits::provider_member_order`): {@link compareDepleted}'s
+ * groups first, then the rest by the weekly remaining share, most first, no
+ * weekly reading last. Callers break ties by account id.
+ */
+export function compareProviderMembers(a: DepletionKey, b: DepletionKey): number {
+  const depleted = compareDepleted(a, b);
+  if (depleted !== 0 || a.group !== null) return depleted;
+  const [ra, rb] = [a.weeklyRemainingPercent, b.weeklyRemainingPercent];
+  // Descending: the most remaining first, a missing reading last.
+  if (ra !== null && rb !== null) return rb - ra;
+  return ra === rb ? 0 : ra !== null ? -1 : 1;
+}
+
+// =============================================================================
 // The ETA to a limit (AL44; spec § "Pacing and the underutilization score",
 // "The ETA to a limit")
 // =============================================================================
@@ -1069,12 +1144,15 @@ export function limitEtaOf(window: AccountLimitWindow, nowMs: number): LimitEta 
  * a new key needs a comparator in {@link compareAccounts}, an entry in
  * {@link SORT_OPTIONS}, and nothing else):
  * - `underutilization` (the default): the 5-hour underutilization score,
- *   most underutilized first; unknown, then depleted, last;
+ *   most underutilized first; unknown, then depleted, last: weekly-depleted
+ *   by the weekly reset, then 5-hour-depleted by the 5-hour reset (AL45);
  * - `nearest_reset`: the soonest reset of any window first; none last;
  * - `alphabetical`: by account id;
  * - `account_age`: the oldest registry account first; unknown age last;
  * - `availability`: soonest available (AL5);
- * - `provider`: grouped by limit provider, accounts by id (AL5).
+ * - `provider`: grouped by limit provider (AL5); within one, weekly-depleted
+ *   by the weekly reset, then 5-hour-depleted by the 5-hour reset, then the
+ *   most weekly remaining first (AL45).
  */
 export type AccountLimitsSortMode =
   | 'underutilization'
@@ -1112,9 +1190,14 @@ export function parseSortPreference(stored: string | null | undefined): AccountL
   return known ? known.value : DEFAULT_SORT;
 }
 
-/** A total order of account ids: code-unit order, as the server's `Ord` of strings. */
+/** A total order of strings: code-unit order, as the server's `Ord` of strings. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A total order of account ids ({@link compareText}). */
 function compareIds(a: AccountLimits, b: AccountLimits): number {
-  return a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0;
+  return compareText(a.account_id, b.account_id);
 }
 
 /** Ascending by a key, a missing key last. */
@@ -1127,8 +1210,8 @@ function compareOptional(a: number | null | undefined, b: number | null | undefi
 
 /**
  * Compare two accounts in `sort` at `nowMs`; ties fall to the account id, so
- * every order is total and deterministic. `provider` compares as
- * `alphabetical` here; the grouping is {@link toDashboardModel}'s.
+ * every order is total and deterministic. `provider` compares the limit
+ * provider id first; the page's grouping by label is {@link toDashboardModel}'s.
  */
 export function compareAccounts(
   sort: AccountLimitsSortMode,
@@ -1139,7 +1222,9 @@ export function compareAccounts(
   let order = 0;
   switch (sort) {
     case 'underutilization':
-      order = comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs));
+      order =
+        comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs)) ||
+        compareDepleted(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
       break;
     case 'nearest_reset':
       order = compareOptional(
@@ -1152,8 +1237,14 @@ export function compareAccounts(
       break;
     case 'availability':
       return compareByAvailability(a, b, nowMs);
-    case 'alphabetical':
     case 'provider':
+      // The provider id, as `ah_account_limits_hub::dense::sort_accounts`;
+      // the page lays the groups out by label (`toDashboardModel`).
+      order =
+        compareText(a.limit_provider, b.limit_provider) ||
+        compareProviderMembers(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
+      break;
+    case 'alphabetical':
       break;
   }
   return order !== 0 ? order : compareIds(a, b);
@@ -2641,7 +2732,8 @@ export function toAccountCardModel(
 
 /**
  * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
- * filter, then either group by provider (accounts by id within a group) or
+ * filter, then either group by provider (each group's accounts in the
+ * `provider` order, AL45) or
  * list flat in the chosen order ({@link compareAccounts}; AL28).
  */
 export function toDashboardModel(
@@ -2669,10 +2761,7 @@ export function toDashboardModel(
       .map(([provider, members]) => ({
         provider,
         label: providerLabel(provider),
-        cards: members
-          .slice()
-          .sort((a, b) => (a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0))
-          .map(card),
+        cards: sortAccounts(members, 'provider', nowMs).map(card),
       }))
       .sort((a, b) => a.label.localeCompare(b.label));
   }

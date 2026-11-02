@@ -272,6 +272,14 @@ test.describe('Account limits dashboard', () => {
     await expect(anthropic.getByRole('heading', { name: 'Claude subscription' })).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-a')).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-b')).toBeVisible();
+    // AL45: within a provider the weekly-depleted account comes first.
+    await expect
+      .poll(() =>
+        anthropic
+          .locator('[data-testid^="account-limits-card-"]')
+          .evaluateAll(cards => cards.map(card => card.getAttribute('data-account-id') ?? '')),
+      )
+      .toEqual(['claude:work-b', 'claude:work-a']);
     const openai = page.getByTestId('account-limits-group-openai-chatgpt');
     await expect(openai.getByTestId('account-limits-card-codex-work-a')).toBeVisible();
     await openRow(page, 'opencode-work-a');

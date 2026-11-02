@@ -501,6 +501,41 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     );
   });
 
+  it('lists weekly-depleted rows by weekly reset, before 5h-depleted ones, in both orders (AL45)', () => {
+    const weeklyOut = (resetAt: number | null) =>
+      weekly(100, { status: 'limited', reset_at_ms: resetAt });
+    const accounts = [
+      account('claude:a-late', {}, [fiveHour(10, HOUR), weeklyOut(NOW + 3 * DAY)]),
+      account('claude:b-none', {}, [fiveHour(10, HOUR), weeklyOut(null)]),
+      account('claude:c-five', {}, [fiveHour(100, HOUR, { status: 'limited' }), weekly(30)]),
+      account('claude:d-soon', {}, [fiveHour(10, HOUR), weeklyOut(NOW + DAY)]),
+      account('claude:e-fresh', {}, [fiveHour(50, HOUR), weekly(10)]),
+      account('claude:f-used', {}, [fiveHour(5, HOUR), weekly(70)]),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    expect(rowOrder()).toEqual([
+      'claude:f-used',
+      'claude:e-fresh',
+      'claude:d-soon',
+      'claude:a-late',
+      'claude:b-none',
+      'claude:c-five',
+    ]);
+    cleanup();
+    renderDashboard(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC), 'provider');
+    expect(rowOrder()).toEqual([
+      'claude:d-soon',
+      'claude:a-late',
+      'claude:b-none',
+      'claude:c-five',
+      'claude:e-fresh',
+      'claude:f-used',
+    ]);
+  });
+
   it('keeps the bar and reset-time elements across the one-second rebuild, so the hover text stays', () => {
     // The route rebuilds the model every second. A cell element replaced on
     // each rebuild drops the browser's hover tooltip (the absolute reset
