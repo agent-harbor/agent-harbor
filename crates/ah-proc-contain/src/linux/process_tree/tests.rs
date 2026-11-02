@@ -149,17 +149,27 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
     // settled it the same way: assert the REASON the conclusion is out of
     // reach, not the conclusion.
     //
-    // Reproducible on any Linux host, which is how this was finally pinned
-    // (2026-11-02) after two sessions of only seeing it on a runner:
+    // And the latch is deliberate, not a defect to route around.
+    // `ah-plugin-host`'s `process::tests::namespace` builds a `hidepid`
+    // `/proc` and asserts exactly it (review item RR4-1): "the walk never
+    // calls such a listing complete -- so a kill is answered 'unconfirmed'
+    // and a retirement is never reported clean under it, EVEN FOR A TREE THAT
+    // DID DIE". A tree cannot be called dead through a listing this process
+    // is not allowed to trust, and the 25 seconds is that rule's price.
+    //
+    // To exercise this by hand, use that pattern and the job built for it --
+    // those tests remount their own namespace's `/proc` and CI runs them in
+    // `sandbox-isolation`, whose prerequisite check verifies
+    // `unshare -Urmn --pid --fork --mount-proc` first. A quick one-off is
     //
     //   unshare --user --map-root-user --mount --pid --fork --mount-proc \
     //     bash -c 'mount -o remount,hidepid=2 /proc; <this test binary>'
     //
-    // Plain `/proc` passed three for three; under `hidepid=invisible` it was
-    // 25.0009s, 25.0011s, 25.0023s. The remaining defect is a production one
-    // and is NOT this assertion's subject: on such a host every `ah` that
-    // stops a tree pays both grace periods. See
-    // `issues/2026-10-13-a-restricted-proc-makes-every-leftover-stop-take-both-grace-periods.org`.
+    // which is how this was pinned on 2026-11-02: plain `/proc` ok three for
+    // three, `hidepid=invisible` 25.0009s / 25.0011s / 25.0023s before this
+    // change and ok at 25.02s after. Whether paying both graces is the right
+    // price on such a host is a question for the containment spec, not a bug;
+    // see `issues/2026-10-13-a-restricted-proc-makes-every-leftover-stop-take-both-grace-periods.org`.
     if restricted {
         assert!(
             started.elapsed() >= escalation.term_grace,

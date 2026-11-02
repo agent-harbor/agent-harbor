@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: PARTLY resolved -- one of the two tests in this family still takes both graces (see 2026-10-30)
+  :status: the TESTS are resolved; the behaviour this file calls a defect is a tested invariant (see 2026-11-02)
   :recorded: 2026-10-13
   :observed_in: code inspection after moving ProcessTree::stop onto Retirement (branch fix/unsandboxed-stop-reaps-agent-tree)
   :area: crates/ah-proc-contain/src/retirement.rs; crates/ah-proc-contain/src/linux/process_tree/mod.rs
@@ -172,3 +172,56 @@
    restriction, and the second is probably the better artefact: this family
    has now cost two debugging sessions for want of a way to provoke it off a
    CI runner.
+
+* 2026-11-02: the behaviour in this file's title is an invariant, not a defect
+
+  I had this wrong twice over, and the second correction is the one that
+  matters.
+
+  `crates/ah-plugin-host/src/process/tests/namespace.rs` already builds a
+  `hidepid` `/proc` and asserts the thing this file calls a bug. Its own
+  module documentation, for review item RR4-1:
+
+  #+begin_quote
+  A second test (`a_hidepid_proc_makes_a_dead_tree_unprovable_...`, re-review
+  4's RR4-1) builds a `/proc` mounted `hidepid` and proves the walk never calls
+  such a listing complete -- so a kill is answered "unconfirmed" and a
+  retirement is never reported clean under it, even for a tree that did die.
+  #+end_quote
+
+  So `members_lost` latching on the first `Listing::Partial` is deliberate and
+  under test. The rule it enforces is that a tree cannot be called dead through
+  a listing the process is not allowed to trust, and "even for a tree that did
+  die" is stated outright. The 25 seconds is that rule costing what it costs.
+
+  Which means the title of this file is wrong, and so was the sentence I added
+  on 2026-10-30 calling the remaining work "a production defect". There is no
+  defect in the retirement path. There is a design question, which is a
+  different thing and belongs to whoever owns the containment spec: on a host
+  whose `/proc` cannot be trusted, is paying `term_grace + kill_grace` on every
+  tree stop the right price for an unprovable kill, or should the graces be
+  shortened when the listing is known untrustworthy? Either answer is
+  consistent with RR4-1; neither is a bug fix.
+
+** What was actually wrong, and is now fixed
+
+   Two tests asserted conclusions that a `hidepid` `/proc` puts out of reach.
+   `retirement.rs`'s
+   `retirement_cont_delivers_pending_term_and_spares_an_excluded_neighbor`
+   found that first and settled it by asserting the reason; `7a2e05a8a7` does
+   the same for
+   `a_stopped_leftover_is_continued_so_it_can_act_on_sigterm`, verified on
+   both host conditions (plain `/proc` ok in 0.03-0.04s; `hidepid` ok at
+   25.02s twice).
+
+** And the reproduction is already in the repository
+
+   My 2026-10-30 entry said this family wanted "a host with `hidepid` to
+   iterate on or a test that fakes the restriction". The second already
+   exists: `ah-plugin-host`'s namespace tests remount their own namespace's
+   `/proc`, they need unprivileged user namespaces, and CI runs them in the
+   `sandbox-isolation` job precisely because its prerequisite check verifies
+   `unshare -Urmn --pid --fork --mount-proc` first. Anything further in this
+   area should use that pattern and that job rather than a fresh recipe --
+   including the one I put in the test comment, which works but duplicates
+   machinery that was already here.
