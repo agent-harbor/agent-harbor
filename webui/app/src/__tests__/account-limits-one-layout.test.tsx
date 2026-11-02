@@ -228,6 +228,16 @@ function headerText(cell: Element): string {
 }
 
 /**
+ * A missing field's dash: the glyph hidden from assistive technology, the
+ * cell named by visually hidden text (a `title` alone is not reliably
+ * announced).
+ */
+function expectNamedDash(cell: Element, name: string): void {
+  expect(cell.querySelector('[aria-hidden="true"]')?.textContent).toBe('—');
+  expect(cell.querySelector('.sr-only')?.textContent).toBe(name);
+}
+
+/**
  * The structure every state shares (spec § WebUI dashboard, "One adaptive
  * layout"), then the state's own line and placeholder.
  */
@@ -300,6 +310,7 @@ function expectOneLayout(expected: Expected): void {
         const none = row.querySelector(`[data-testid="account-limits-${bar}-${id}-none"]`);
         expect(none, `${id} ${bar} placeholder`).not.toBeNull();
         expect(none!.getAttribute('title')).toMatch(/^No .* window reported$/);
+        expectNamedDash(none!, none!.getAttribute('title')!);
       }
     }
     // The reset times: compact, the friendly clock time on hover; or a
@@ -309,6 +320,7 @@ function expectOneLayout(expected: Expected): void {
     for (const reset of resets) {
       if (reset.getAttribute('data-testid')!.endsWith('-none')) {
         expect(reset.getAttribute('title')).toBe('No reset time reported');
+        expectNamedDash(reset, 'No reset time reported');
       } else {
         expect(reset.textContent).toMatch(/^(5h|wk) \S+$/);
         expect(reset.getAttribute('title')).toMatch(/resets at .*\d{2}:\d{2}$/);
@@ -664,6 +676,61 @@ describe('one adaptive layout: the page in every data state', () => {
 });
 
 describe('one adaptive layout: the transitions between states', () => {
+  it('keeps "Refresh all" in place but unusable until the list is read, then usable', async () => {
+    const now = Date.now();
+    let deliver: (response: Response) => void = () => {};
+    answer = () => new Promise<Response>(resolve => (deliver = resolve));
+    renderPage();
+    await settle();
+    const button = screen.getByTestId('account-limits-refresh-all');
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    // `aria-disabled`, not `disabled`: it keeps keyboard focus, and neither a
+    // click nor a keyboard activation (which a browser turns into a click)
+    // sends anything.
+    expect(button.hasAttribute('disabled')).toBe(false);
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    fireEvent.keyDown(button, { key: 'Enter' });
+    fireEvent.keyUp(button, { key: ' ' });
+    await settle();
+    expect(refreshPosts).toEqual([]);
+
+    deliver(list(now, mixedAccounts(now), HUB));
+    await settle();
+    expect(screen.getByTestId('account-limits-refresh-all')).toBe(button);
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
+    fireEvent.click(button);
+    await settle();
+    expect(refreshPosts).toEqual(['/api/v1/account-limits/refresh']);
+  });
+
+  it('keeps the last rows, not a placeholder, when a later read fails', async () => {
+    const now = Date.now();
+    answer = () => list(now, mixedAccounts(now), HUB);
+    renderPage();
+    await settle();
+    expectOneLayout({
+      rows: 4,
+      origin: 'hub',
+      banner: false,
+      viewText: 'Fleet view from hub hub-invented',
+    });
+
+    // The stream drops, the page polls, and the poll's read fails.
+    answer = () => json(503, { type: 'about:blank', title: 'Service Unavailable', status: 503 });
+    SilentEventSource.instances[0]!.fail();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(screen.getByTestId('account-limits-error').getAttribute('role')).toBe('alert');
+    expectOneLayout({
+      rows: 4,
+      origin: 'hub',
+      banner: false,
+      viewText: 'Fleet view from hub hub-invented',
+    });
+  });
+
   it('keeps the "could not be read" placeholder under the error while no list has arrived', async () => {
     answer = () => json(503, { type: 'about:blank', title: 'Service Unavailable', status: 503 });
     renderPage();
