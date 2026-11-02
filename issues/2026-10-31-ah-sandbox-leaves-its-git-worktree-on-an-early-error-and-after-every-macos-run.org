@@ -83,6 +83,18 @@
   in the real cache. HL16 moved them into scratch directories, so the test
   suite no longer exposes this. The production command still does.
 
+  Handed over from the stop-signal issue (closed, fixed in e97a2b478e0): a
+  stop signal that reaches =ah sandbox= between its worktree's preparation
+  and the moment it installs its signal forwarding (=with_launcher_lifecycle=,
+  when the sandbox is built) ends the process by the default signal action,
+  before any cleanup. The same holds for a sandboxed =ah agent start= whose
+  row the outer launch already registered, so it installs no handling of its
+  own. The stop-signal fix drains a process-wide worktree slot
+  (=LaunchWorktreeSlot= in =crates/ah-cli/src/agent/launch_wait.rs=) that
+  =GitWorktreeRemovedOnReturn= fills; a guard armed here can use the same
+  slot, and whatever signal handling this command installs before the build
+  should drain it.
+
 * Reproduction
 
   Use a scratch repository and cache root. Never use the operator's real
