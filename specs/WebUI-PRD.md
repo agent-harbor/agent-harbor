@@ -1183,8 +1183,8 @@ with the arrow keys of a
 - inside the panel ArrowDown and ArrowUp move between entries, wrapping, and
   Home and End go to the first and last; Tab moves through them in order;
 - Escape closes the panel and returns focus to the button;
-- focus leaving the menu, a pointer press outside it, or following an entry
-  closes it;
+- focus leaving the menu, a pointer press outside it, following an entry, or
+  any other change of route (browser Back, a redirect) closes it;
 - each section's list is labelled by its title (the core list as "Portal");
   the current page's entry carries `aria-current="page"`; the focused entry
   is highlighted (`focus-visible`), and the button has the top bar's focus

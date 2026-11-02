@@ -19,14 +19,17 @@
  * - In the panel, ArrowDown / ArrowUp move between links (wrapping), Home and
  *   End go to the first and last.
  * - Escape closes the panel and returns focus to the button.
- * - Tabbing out of the menu, clicking outside it or following a link closes it.
+ * - Tabbing out of the menu, clicking outside it or following a link closes it,
+ *   and so does any other change of route (browser Back, a redirect): the
+ *   `(app)` layout keeps one top bar mounted across `/`, `/analytics` and
+ *   `/settings`, so the menu would otherwise stay open over the next page.
  *
  * The entries are the caller's: `Navbar` passes the nav registry's
  * `getHomePortalNavSections`, already gated by the deployment's capabilities.
  */
 
-import { A } from '@solidjs/router';
-import { createSignal, createUniqueId, For, onCleanup, Show } from 'solid-js';
+import { A, useLocation } from '@solidjs/router';
+import { createEffect, createSignal, createUniqueId, For, on, onCleanup, Show } from 'solid-js';
 
 import type { NavSection } from '../../lib/nav-registry';
 
@@ -73,6 +76,17 @@ export const PortalMenu = (props: PortalMenuProps) => {
   };
 
   onCleanup(() => document.removeEventListener('pointerdown', onDocumentPointerDown));
+
+  // Any navigation closes the menu, not only a click on one of its entries.
+  // `defer` skips the first run, so mounting the menu does not close it.
+  const location = useLocation();
+  createEffect(
+    on(
+      () => location.pathname,
+      () => close(),
+      { defer: true },
+    ),
+  );
 
   /** Focuses the link at `index`, wrapping around both ends. */
   const focusLink = (index: number) => {

@@ -20,7 +20,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { For } from 'solid-js';
+import { For, type JSX } from 'solid-js';
 
 import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
 import { PlatformProvider, type PlatformCapabilities } from '../../../contexts/PlatformContext';
@@ -241,6 +241,40 @@ describe('Navbar Portal menu (AL47)', () => {
     expect(document.activeElement).toBe(within(panel()!).getAllByRole('link').at(-1));
     fireEvent.keyDown(button, { key: 'Escape' });
     expect(panel()).toBeNull();
+  });
+
+  it('closes when the route changes under a top bar that stays mounted', async () => {
+    // The app's `(app)` layout keeps one Navbar across `/`, `/analytics` and
+    // `/settings`, so a navigation that is not a click on an entry (browser
+    // Back, a keyboard shortcut, a programmatic redirect) must close the menu
+    // too, or it stays open over the next page.
+    serveCapabilities(LOCAL);
+    const history = createMemoryHistory();
+    history.set({ value: '/' });
+    const Layout = (props: { children?: JSX.Element }) => (
+      <BreadcrumbProvider>
+        <Navbar />
+        {props.children}
+      </BreadcrumbProvider>
+    );
+    render(() => (
+      <PlatformProvider>
+        <MemoryRouter history={history} root={Layout}>
+          <Route path="/" component={() => <p data-testid="route-marker">tasks</p>} />
+          <Route path="/analytics" component={() => <p data-testid="route-marker">analytics</p>} />
+        </MemoryRouter>
+      </PlatformProvider>
+    ));
+    const button = menuButton();
+    button.focus();
+    fireEvent.keyDown(button, { key: 'ArrowDown' });
+    expect(panel()).not.toBeNull();
+
+    history.set({ value: '/analytics' });
+    await waitFor(() => expect(screen.getByTestId('route-marker').textContent).toBe('analytics'));
+    expect(menuButton()).toBe(button); // the same top bar, not a remount
+    expect(panel()).toBeNull();
+    expect(button.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('closes when focus leaves it or a pointer presses outside it', async () => {
