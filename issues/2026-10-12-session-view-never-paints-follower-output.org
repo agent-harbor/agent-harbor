@@ -47,3 +47,101 @@
   Add a rendered-frame assertion (the `script(1)` harness in
   `recorder_daemon_channel.rs` already drives the real binary in a sized pty),
   then find where `feed_pty_bytes` output fails to trigger a redraw.
+
+* 2026-10-31: recurrence through `ai --ah-lite`, and the Agent Activity half
+
+  Observed by the fleet manager on the pinned build (0.6.16, agent-harbor
+  4ee2688b): `ah session view <id> --server <hub>` of a running
+  `ai --ah-lite claude` session (`ah claude --no-sandbox --working-copy
+  in-place --fs-snapshots disable --home-isolation host -- ...` in a tmux
+  window) shows an empty `Terminal (114x28)` box above a `New Task` composer,
+  with `F4 Switch to AH TUI` in the footer. F4 lands on an empty Agent
+  Activity view titled `mock-agent session` whose footer offers
+  `F4 Switch to Native TUI`. `ah session attach <id> --server <hub>
+  --read-only`, `ah session logs` and `ah session timeline` show the same
+  session correctly.
+
+  Reproduced locally in a private tmux server with an isolated `AH_HOME`: a
+  stand-in `claude` printing 40 marker lines, launched with the flags above,
+  then `ah session view <id> --server <daemon REST origin>`. After 8 s the
+  native pane is blank; F4 shows `Agent Activity  mock-agent session` and
+  `Switch to Native TUI`.
+
+  So beyond the native view not painting, the Agent Activity view of
+  `ah session view` is never fed: `build_follower_session_view_deps` passes no
+  activity entries, no structured event stream and no agent name, and the
+  Activity model keeps its placeholder title.
+
+  Expected, in addition to the native view following the terminal:
+  `specs/ah-agent-record.md` §6.0.2 — "When the Agent Activity view is opened
+  for an already-running or recorded session, it catches up by reconstructing
+  the timeline from the recorded session events (... the daemon's paginated
+  events API ...), then follows live — the same catch-up path the WebUI uses",
+  and the Activity footer names the recorded agent ("`<key> Switch to Claude
+  TUI`"); the view's title names the session's agent, not a placeholder.
+
+  Reproduced on origin/agents d64b90934f (a debug `ah` built from it): after
+  40 s the native view shows the empty terminal box (scroll `28/80 ↕`) with
+  none of the 40 marker lines the session printed; F4 shows `Agent Activity
+  mock-agent session` and the footer label renders as `Switch to Na ive TUI`
+  (a dropped glyph in the right-docked label, in a 140-column pane).
+
+* Cause
+
+  Three defects, all in how `ah session view` assembled its viewer.
+
+  - The native view was built as a *review* of a finished recording.
+    `build_follower_session_view_deps` set `is_replay_mode: true`, so the
+    native model ran in `SessionReview` mode: a `New Task` composer shown by
+    default, which also suspends auto-follow. The viewport stayed on row 0,
+    and `run_session_viewer` had seeded the grid with a dump of an empty
+    40-row terminal, so the first screenful was blank rows and every follower
+    byte was fed (`feed_pty_bytes`) and redrawn below the viewport —
+    `28/80 ↕` is 40 seeded blank rows plus the session's 40 lines.
+  - The Agent Activity view had no source. `build_follower_session_view_deps`
+    passed no event stream and no agent name, and `run_session_viewer` tied
+    "has a native view" to "has no structured event stream", so feeding one
+    would have removed the native view. The title was the hard-coded
+    `mock-agent session` of `build_agent_activity_view_model`.
+  - The dropped glyph is ours. The follower's native view is on the
+    alternate screen and its Activity view on the primary one; after the
+    switch ratatui drew only the cells that differed from the previous
+    frame, which was on the other screen, so every cell the two frames
+    share kept the primary screen's old content (the `t` of `Native` sat
+    where the native footer had a `t`).
+
+* Fix
+
+  The follower's native view is a live terminal (`LiveRecording`: no
+  composer, auto-follow) over an empty grid; "has a native view" is an
+  explicit `AgentSessionDependencies::has_native_view`, false only for a
+  joined shared view; `ah session view` feeds the Activity view from
+  `GET /sessions/{id}/events` (history replay from cursor 0, then live) and
+  names the agent from `GET /sessions/{id}`; the Activity title names the
+  agent (`<agent> session`) wherever the switch label does; and a switch
+  that changes screens clears the terminal so the next frame is drawn
+  whole. Regression tests:
+  `recorder_daemon_channel::session_view_paints_the_terminal_and_catches_up_the_activity_view`
+  (ah-cli, real binaries in a private tmux) and the
+  `follower_*` / `switching_screens_*` tests in
+  `crates/ah-tui/tests/session_view_follower.rs`.
+
+* Observed alongside, not fixed here
+
+  While writing the regression test: a session's third and later
+  `ah session prompt` deliveries are recorded in its history
+  (`GET /sessions/{id}/events/history` lists them) but are not broadcast on
+  the live `GET /sessions/{id}/events` stream. Measured with a plain `curl`
+  of the stream and no viewer attached: `p-one` and `p-two` arrive live,
+  `p-three` and `p-four` never do. The Activity view of `ah session view`
+  therefore misses such prompts until it is reopened (which replays the
+  history). The regression test sends two prompts for that reason.
+
+  A session on a connected server viewed through the local daemon
+  (`session_broker::view_remote_session`, taken when the session has no
+  socket here and no `--server` names its REST server) gets the live native
+  view, but its Agent Activity view is still not fed: the CLI holds no REST
+  connection to the session's server, so that path attaches no event stream
+  and no agent name, and the view stays empty and untitled with the generic
+  `Switch to Native TUI`. Feeding it needs the daemon to broker the session's
+  event stream and record as it brokers its terminal.

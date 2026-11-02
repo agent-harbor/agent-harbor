@@ -358,7 +358,14 @@ When the Agent Activity view is opened for an already-running or recorded
 session, it catches up by reconstructing the timeline from the recorded session
 events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
 [`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
-catch-up path the WebUI uses.
+catch-up path the WebUI uses. The Agent Activity view's header names the
+session's agent (`Agent Activity  <agent> session`, e.g. `Claude session`, in
+the same concise form as the footer); it never shows a placeholder, and shows no
+name when the agent is unknown. When a switch moves between the alternate and
+the primary screen (a viewer whose two views use different terminal modes, such
+as `ah session view`), the newly shown view is drawn whole on its screen: the
+screen it lands on still holds whatever it showed before, so drawing only the
+cells that differ from the previous frame would leave stale glyphs behind.
 
 **The live recorder offers the switch too.** The viewer `ah agent record`
 shows while it records (and so every `ah <agent>` launch that records the same

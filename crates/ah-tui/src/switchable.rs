@@ -114,6 +114,12 @@ pub fn encode_key_to_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// The Agent Activity view's header title for a session of `agent` (e.g.
+/// `"Claude session"`), the same concise name the footer switch uses.
+pub fn activity_title(agent: &str) -> String {
+    format!("{agent} session")
+}
+
 /// Build the footer affordance label shown by the **Agent Activity** UI —
 /// clicking it (or pressing the bound key) flips to the native third-party agent
 /// TUI. The copy names the destination agent's TUI (e.g. `Codex`, `Claude Code`)
@@ -431,6 +437,11 @@ pub struct SwitchableSession {
     /// ([`acp_info_label`]) in place of the switch affordance. `None` for
     /// record/replay sessions, which draw the switch affordance instead.
     acp_agent_name: Option<String>,
+
+    /// Set when a switch moved between the alternate and the primary screen,
+    /// until the outer loop takes it ([`Self::take_screen_switched`]) and
+    /// clears the terminal so the next frame is drawn whole on the new screen.
+    screen_switched: bool,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -581,6 +592,7 @@ impl SwitchableSession {
             has_native_view,
             keystroke_tx: None,
             acp_agent_name: None,
+            screen_switched: false,
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
         // and push them onto both view models, so the render sites draw the copy
@@ -669,9 +681,25 @@ impl SwitchableSession {
     /// Set the recorded agent's display name (e.g. "Codex", "Claude Code") used
     /// to name the destination TUI in the Activity view's footer switch
     /// affordance, and recompute the labels. `None`/empty falls back to "Native".
+    /// A known agent also names the Activity view's header (`<agent> session`,
+    /// `specs/ah-agent-record.md` §6.0.2); an unknown one leaves the title as
+    /// it was.
     pub fn set_agent_display_name(&mut self, name: Option<String>) {
         self.agent_display_name = name.filter(|n| !n.is_empty());
+        if let Some(agent) = self.agent_display_name.as_deref() {
+            let title = activity_title(agent);
+            self.activity.set_title(title);
+        }
         self.refresh_switch_labels();
+    }
+
+    /// Whether a switch moved between the alternate and the primary screen
+    /// since the last call. The outer loop clears the terminal when it did, so
+    /// the next frame is drawn whole: the screen it lands on still shows its
+    /// own old content, which a diff against the previous frame (drawn on the
+    /// other screen) would leave in every cell the two frames share.
+    pub fn take_screen_switched(&mut self) -> bool {
+        std::mem::take(&mut self.screen_switched)
     }
 
     /// Attach a live-follower keystroke sink (Session-Sharing M12). When set,
@@ -1153,7 +1181,12 @@ impl SwitchableSession {
         // Keep the status-bar switcher's current entry in sync.
         self.switcher.set_active_primary(self.active.is_activity());
         let target_modes = self.target_modes();
-        reconfigure_terminal(switch, &mut self.modes, &target_modes)
+        let was_alternate = self.modes.alternate_screen;
+        let result = reconfigure_terminal(switch, &mut self.modes, &target_modes);
+        if self.modes.alternate_screen != was_alternate {
+            self.screen_switched = true;
+        }
+        result
     }
 
     // ── M3: status-bar view switcher input ───────────────────────────────

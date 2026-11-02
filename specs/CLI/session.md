@@ -1451,6 +1451,23 @@ encoded and forwarded to the remote agent's PTY. History navigation uses the
 viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
 Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
 
+The native view of a followed session is a **live** terminal, as in the
+recorder's own viewer: it has no task-entry composer, its grid starts empty
+(the follower's backlog replays the session's terminal from its start), and it
+stays scrolled to the newest output until the user scrolls away. The Agent
+Activity view is fed from the same REST server: `ah session view` opens the
+session's event stream (`GET /api/v1/sessions/{id}/events`, which replays the
+recorded history from the start and then follows live) when the viewer opens,
+so the timeline is caught up whichever view is shown and keeps following while
+hidden (`ah-agent-record.md` §6.0.2). It reads the session record
+(`GET /api/v1/sessions/{id}`) to name the session's agent in the Activity
+view's title (`<agent> session`) and its switch affordance (e.g.
+`F4 Switch to Claude TUI`). Both are best effort: a server that does not know
+the session leaves the Activity view empty and the generic `Switch to Native
+TUI`, and never stops the terminal view. Having a structured event stream does
+not take the native view away: the switch is offered because the session has a
+terminal to follow.
+
 Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with

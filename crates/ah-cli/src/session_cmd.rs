@@ -3149,7 +3149,20 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         }
     }
 
-    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
+    // The Agent Activity view's sources (`specs/ah-agent-record.md` §6.0.2):
+    // the session's agent, from its record, and its structured events, caught
+    // up from history and then followed live. Both come from the REST server
+    // the follower already talks to, and both are best effort — the terminal
+    // view does not depend on them.
+    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let event_feed = tokio::spawn(feed_session_view_events(
+        client.as_ref().clone(),
+        args.session_id.clone(),
+        event_tx,
+    ));
+
+    let mut deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
         args.session_id.clone(),
         pty_rx,
@@ -3158,11 +3171,66 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         recording_seek_rpc,
         backlog_floor_rx,
     );
+    deps.agent_display_name = agent_display_name;
+    deps.live_session_event_rx = Some(event_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The event stream follows a live session indefinitely; the viewer is gone.
+    event_feed.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
     result
+}
+
+/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
+/// session record — the form the recorder's own viewer names it in
+/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
+async fn session_agent_display_name(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Option<String> {
+    match client.get_session(session_id).await {
+        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Err(error) => {
+            tracing::debug!(%error, "session view: the session record names no agent");
+            None
+        }
+    }
+}
+
+/// Feed `ah session view`'s Agent Activity view: the session's event stream
+/// (`GET /api/v1/sessions/{id}/events` from cursor 0), which replays the
+/// recorded history and then follows live — the catch-up path the WebUI and
+/// `ah session join` take — converted to the viewer's `ah_core` events. Ends
+/// when the stream does or the viewer is gone; a server that cannot stream the
+/// session leaves the Activity view empty, never the terminal view.
+pub async fn feed_session_view_events(
+    client: ah_rest_client::RestClient,
+    session_id: String,
+    events: crossbeam_channel::Sender<ah_core::SessionEvent>,
+) {
+    use futures_util::StreamExt;
+
+    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(%error, "session view: cannot stream the session's events");
+            return;
+        }
+    };
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                if events.send(ah_core::session_event_from_contract(event)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "session view: the session's event stream ended");
+                return;
+            }
+        }
+    }
 }
 
 /// Resolve the transport stream to the recorder session socket and drive the
