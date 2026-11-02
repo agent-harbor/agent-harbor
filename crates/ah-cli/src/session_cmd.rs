@@ -1911,11 +1911,16 @@ fn session_id_slots(
             slots.push(same(&a.rest, &mut a.session_id));
         }
         SessionCommands::Report(a) => slots.push((RestTargetArgs::default(), Report, &mut a.id)),
-        // Each pane runs `ah session logs --follow <id>`; resolving here means
-        // an ambiguity is reported once, up front, instead of in every pane.
+        // Each pane runs `ah session logs --follow [--server <s>] <id>`;
+        // resolving here means an ambiguity is reported once, up front, instead
+        // of in every pane, and on the server the panes will ask.
         SessionCommands::Watch(a) => {
+            let target = RestTargetArgs {
+                server: a.server.clone(),
+                ..RestTargetArgs::default()
+            };
             for id in &mut a.session_ids {
-                slots.push((RestTargetArgs::default(), Rest { spawn: false }, id));
+                slots.push((target.clone(), Rest { spawn: false }, id));
             }
         }
         SessionCommands::Logs(a) | SessionCommands::Tail(a) => {
@@ -5424,6 +5429,38 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
         ));
     }
     out
+}
+
+/// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
+/// resolved on the server `ah session watch --server` names, the one its
+/// panes will follow them on.
+#[cfg(test)]
+mod watch_server_slot_tests {
+    use super::*;
+
+    #[test]
+    fn watch_resolves_its_session_ids_on_the_server_it_was_given() {
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string(), "c3d4".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: Some("lab".to_string()),
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots.len(), 2);
+        for (rest, _, _) in &slots {
+            assert_eq!(rest.server.as_deref(), Some("lab"));
+        }
+
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: None,
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots[0].0.server, None);
+    }
 }
 
 #[cfg(test)]

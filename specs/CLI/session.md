@@ -816,9 +816,19 @@ DESCRIPTION
   loop that launches its sessions one by one (as `ah review` does for its
   reviewers) still ends up with one window.
 
+  With --server, each pane runs `ah session logs <SESSION_ID> --follow
+  --server <NAME|URL>`: the sessions are looked up on that server, which
+  is resolved and authenticated as for every session command
+  (Self-Hosted-Fleet.md §3.5), and a short session id is resolved there
+  too, before any pane opens. A pane is given the server's name or URL,
+  never a credential.
+
 OPTIONS
   --title <TITLE>              Window to add the panes to [default: ah-sessions]
   --multiplexer <MULTIPLEXER>  Multiplexer to use; detected when omitted
+  --server <NAME|URL>          Server the sessions are on: a [servers.<name>]
+                               catalog name or a URL [default: the
+                               configured / logged-in server]
 ```
 
 ### ah session pause
