@@ -1625,6 +1625,141 @@ installation; `ah health` keeps reporting it.
 | Homebrew formula (CLI)               | ⚠ A formula cannot make a privileged change (its `post_install` runs sandboxed), so the formula's `caveats` name `ah health fix-proxy-trust` |
 | DMG drag-install, Nix-built app, Nix | ☐ No installer step exists; until the app's first-launch setup runs the command, `ah health` names it                                         |
 
+### Per-host CA selection
+
+_Decision Q113 (2026-10-30)._ 🚧 `serve-remote` is wired: `RemoteProxyServer::bind`
+loads or generates the second CA under the same key store as the fleet CA
+(a sibling state directory, `second_ca_state`), non-fatally — a second CA
+that fails to load or generate is logged and simply routes none of
+[`remote_proxy_second_ca_hosts`] until fixed, the fleet CA and its hosts
+unaffected — and `Generation::build` signs agy's Unleash host under it
+whenever it is loaded. No new `serve-remote` flag: it reuses the existing
+`--state-dir` and CA key-store configuration. **Not done here:** the local
+`raw-tls-mitm-launch`/`ah` launch path. `device_ca::second_ca_state` (the
+same custody machinery, a local-proxy state directory) exists, but nothing
+yet calls it from `ah agent start` or `raw-tls-mitm-launch`'s CLI handling,
+and the macOS Keychain hand-off of its key — parallel to the device CA's,
+decision Q108 — is not implemented or verified on a Mac. Until that wiring
+lands, a local launch behaves exactly as before this decision: one CA (the
+device CA, or a per-session fallback), loaded as today.
+
+**The problem.** [§ Keychain access after an upgrade](#keychain-access-after-an-upgrade)'s
+operator decision 3 queued this: `agy` verifies TLS only against the system
+trust settings, which trust the device CA (or, on the remote proxy, the
+fleet CA every device pins); agy also reaches its Unleash feature catalog
+(`antigravity-unleash.goog`), a host neither CA's name constraints permit
+(`specs/3rd-Party-Agents/AntiGravity.md` § Observed behavior,
+`specs/Remote-LLM-Proxy-Google-Logins.md` § agy). Two ways to fix that were
+on the table:
+
+1. **Widen the one CA's name constraints to also permit
+   `antigravity-unleash.goog`.** Rejected. A device CA or fleet CA's key
+   leaking (a stolen laptop's Keychain, a compromised proxy host) already
+   lets the holder impersonate every host the CA permits to every device
+   that trusts it; widening the one CA to cover a host none of the other
+   agents need only grows that blast radius for no other agent's benefit.
+   The CA's name constraints exist precisely to bound this (module
+   `crates/llm-api-proxy/src/remote/ca.rs`'s own rationale), and growing them
+   for one agent's one host defeats that bound for everyone.
+2. **A second, narrowly-scoped CA, chosen per host.** Chosen. A CA scoped to
+   exactly `antigravity-unleash.goog` leaking exposes only that one host;
+   the existing CA, unchanged, still covers everything it did before. Least
+   privilege: each CA's blast radius is the smallest set of hosts it has to
+   cover, not the union of everything the proxy ever intercepts.
+
+**Which hosts get a second CA.** A fixed, explicit list,
+[`remote_proxy_second_ca_hosts`](../crates/ah-domain-types/src/agent.rs) —
+today just [`REMOTE_PROXY_AGY_UNLEASH_HOST`](../crates/ah-domain-types/src/agent.rs)
+(`antigravity-unleash.goog`), the only close relative of agy's other hosts
+that neither carries a credential the proxy injects (so it needs no
+allowlist entry, `remote/path_policy.rs`'s "Matching" documentation: an
+allowlist exists only for hosts with an injection rule) nor is already one
+of the fleet's optional CA hosts. `remote_proxy_second_ca_hosts` is
+disjoint from `remote_proxy_intercept_hosts` by construction and by test
+(`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`): a host's
+CA is never ambiguous, and `remote_proxy_all_routed_hosts` (their union) is
+what the route table is built from, so a host is never routed without
+either CA covering it.
+
+**Mapping a host to a CA, at issuance time.** The mapping is never a
+separate lookup table re-deriving what each CA may sign: it reads each
+CA's **own certificate's name-constraints extension**
+([`crate::remote::state::dns_name_permitted`]), the same check
+[`ca::require_name_constrained_scoped`] already uses to refuse a CA that
+claims more than its state directory's scope, so a listener can never be
+made to sign outside what the certificate it was actually handed permits,
+however it was configured — not even by a caller error in the host tables.
+[`mitm::multi_ca_server_config`] (via [`mitm::MitmInterceptor::from_config_with_cas`],
+[`mitm::TlsMitmProxy::bind_with_cas`]) takes the CAs in priority order
+(fleet first), and for each one issues a leaf naming exactly the routed
+hosts that CA's own name constraints permit **and** no earlier CA already
+claimed — so the first CA in order that permits a host signs for it, and
+two CAs never contend over the same SAN. [`mitm::MultiCaCertResolver`]
+then resolves the leaf certificate **per connection** by the TLS
+ClientHello's SNI, normalized the same way [`mitm::normalize_host`] already
+is (trimmed, trailing dot and port removed, lowercased), among the leaves
+built that way — because one TLS certificate can only be signed by one CA,
+unlike the single-CA path ([`from_config_with_ca`]), which puts every
+routed host into one certificate's SAN list under one CA. On the fleet
+side, [`Generation::build`] mirrors the same per-host permission check
+(`dns_name_permitted` against each CA's constraints) to decide which routes
+even reach the listener, so a host the loaded CAs do not cover is dropped
+from the route table before a `CONNECT` for it is ever accepted, not only
+refused later at the TLS handshake.
+
+**Fail closed.** A host that matches neither CA's constraints gets no
+certificate at all from this mechanism: [`mitm::multi_ca_server_config`]
+builds no leaf naming it, so [`mitm::MultiCaCertResolver::resolve`] finds no
+entry for its SNI and returns `None`, which aborts the TLS handshake
+(`rustls`'s `ResolvesServerCert::resolve` contract) rather than falling
+through to whichever CA was tried first or to an unconstrained catch-all.
+On the fleet side the same host is dropped from the route table before that
+(module documentation above), so the `CONNECT` for it is refused outright;
+either way nothing forwards. A caller that still wants a catch-all (the
+existing per-session, unconstrained CA a local launch falls back to today
+when the device CA does not cover every routed host) adds it explicitly as
+the last, lowest-priority entry — it is never implicit.
+
+**Custody.** The second CA fits the exact custody model
+[§ CA trust and key custody](#-ca-trust-and-key-custody) already describes,
+unchanged: [`remote::state::CaStateDir`] generates, loads, checks and
+rotates it exactly as the fleet or device CA, through the same `CaKeyStore`
+trait (the OS secret store, the systemd credential, or the key-file
+fallback), keyed by its own SHA-256 fingerprint like any other CA under
+service `agent-harbor.llm-proxy-ca` — there is no second, parallel secret
+scheme. The one addition is
+[`CaStateDir::with_scoped_hosts`](../crates/llm-api-proxy/src/remote/state.rs):
+a state directory built with it generates
+([`ca::generate_scoped`](../crates/llm-api-proxy/src/remote/ca.rs)) and
+checks ([`ca::require_name_constrained_scoped`]) its CA against the given
+host list instead of the fleet's intercepted hosts, so the fleet CA's own
+directory and checks are untouched.
+[`device_ca::second_ca_state`](../crates/llm-api-proxy/src/device_ca.rs) is
+this directory for the local proxy, a sibling of `device_ca_state`'s own
+(`<state dir>/second-ca`, never nested inside `device-ca`), so the two CAs'
+files and OS-store items (distinct fingerprints) never collide; a store
+holding both keeps them apart with no change to the store itself.
+
+**Tests.** `crates/ah-domain-types/src/agent.rs`
+(`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`: the
+second-CA host set is exactly agy's Unleash host, and disjoint from the
+fleet's intercepted and optional-CA hosts, so a host's CA is never
+ambiguous); `crates/llm-api-proxy/src/remote/ca.rs`
+(`second_ca_is_scoped_to_agy_unleash_host_and_nothing_else`: a CA generated
+for `remote_proxy_second_ca_hosts` signs for agy's Unleash host and real
+rustls verification refuses it for a fleet-covered host and for an
+unrelated one, symmetrically with the fleet CA refusing agy's Unleash host —
+no regression); `crates/llm-api-proxy/src/device_ca.rs`
+(`second_ca_shares_the_device_cas_custody_mechanism_without_colliding`: the
+second CA's key round-trips and rotates through the same mock-keystore path
+as the device CA's, under a distinct fingerprint, without disturbing it);
+`crates/llm-api-proxy/tests/raw_tls_mitm_multi_ca.rs` (a real
+`TlsMitmProxy::bind_with_cas` listener: a fleet-covered host's handshake
+still succeeds under the fleet CA, agy's Unleash host's succeeds only under
+the second CA and is refused under the fleet CA alone, and a third,
+unrelated host — present in the route table but outside both CAs — is
+refused under either CA alone: fail closed, not a silent fallback).
+
 ## Decisions
 
 Resolved open questions of this part. The index of every decision

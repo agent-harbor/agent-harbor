@@ -160,7 +160,9 @@ use super::injection::{
 };
 use super::observability::{RemoteStatus, StatusSources};
 use super::server_verifier::CaChangeSink;
-use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
+use super::state::{
+    CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted, second_ca_state,
+};
 use crate::admin::{AdminAuth, AdminRefusal, AdminRoute, PROMETHEUS_CONTENT_TYPE};
 use crate::mitm::{
     ConnectDecision, ConnectPolicy, Http11RequestHead, MitmInterceptor, MitmRoute, RawHttpRequest,
@@ -284,8 +286,8 @@ pub enum RemoteProxyError {
     },
     /// A `--route` names a host the remote proxy does not intercept.
     #[error(
-        "--route {0}: the remote proxy routes only the intercepted provider hosts \
-         (ah_domain_types::remote_proxy_intercept_hosts)"
+        "--route {0}: the remote proxy routes only the intercepted provider hosts and the \
+         second CA's own hosts (ah_domain_types::remote_proxy_all_routed_hosts)"
     )]
     RouteNotIntercepted(String),
     /// The CA state directory cannot be used.
@@ -316,10 +318,17 @@ pub enum RemoteProxyError {
 
 /// The remote proxy's route table: every intercepted host to its real
 /// `https://` origin, with `overrides` applied.
+///
+/// This is [`ah_domain_types::remote_proxy_all_routed_hosts`], the fleet's
+/// intercepted hosts plus the second CA's own hosts (decision Q113,
+/// "per-host CA selection"): a host the second CA covers is routed the same
+/// way as any fleet host, but [`Generation::build`] signs its leaf under
+/// that CA alone and removes the route entirely when the second CA did not
+/// load, rather than ever falling back to the fleet CA.
 pub fn remote_routes(
     overrides: &[RouteOverride],
 ) -> Result<HashMap<String, MitmRoute>, RemoteProxyError> {
-    let mut routes: HashMap<String, MitmRoute> = ah_domain_types::remote_proxy_intercept_hosts()
+    let mut routes: HashMap<String, MitmRoute> = ah_domain_types::remote_proxy_all_routed_hosts()
         .into_iter()
         .map(|host| {
             (
@@ -369,7 +378,20 @@ struct Generation {
 }
 
 impl Generation {
-    fn build(ca: ProxyCa, settings: &Settings) -> anyhow::Result<Self> {
+    /// `second_ca` is the second, narrowly-scoped CA (decision Q113,
+    /// "per-host CA selection", `specs/Remote-LLM-Proxy-Trust.md` § Per-host
+    /// CA selection), when one loaded at `bind()`: `None` (it failed to load,
+    /// or this proxy predates the feature) routes none of
+    /// [`ah_domain_types::remote_proxy_second_ca_hosts`], exactly like a
+    /// fleet CA that predates an optional host below. Unlike the fleet `ca`,
+    /// `second_ca` is not reloaded on rotation in this version: a `reload()`
+    /// (triggered by the fleet CA's own `ca.json` changing) carries the same
+    /// `second_ca` forward.
+    fn build(
+        ca: ProxyCa,
+        second_ca: Option<&ProxyCa>,
+        settings: &Settings,
+    ) -> anyhow::Result<Self> {
         // The interceptor issues one leaf for every routed host; a CA that
         // does not permit one of them would make every device reject it.
         // The auth hosts are the exception (decision Q26): a CA from before
@@ -392,7 +414,19 @@ impl Generation {
                  ({CA_ROTATION_REQUIRED}) until `llm-api-proxy serve-remote rotate-ca`"
             );
         }
-        if let Some(host) = routes.keys().find(|host| !dns_name_permitted(constraints, host)) {
+        // The second CA's own hosts (decision Q113): routed only while that
+        // CA is loaded, so a missing or unavailable second CA fails the
+        // `CONNECT` for its host up front rather than at the TLS handshake
+        // (which `multi_ca_server_config` would also refuse, but with a less
+        // legible error) — fail closed, never fall back to the fleet CA.
+        let second_ca_hosts: Vec<&'static str> =
+            ah_domain_types::remote_proxy_second_ca_hosts().collect();
+        if second_ca.is_none() {
+            routes.retain(|host, _| !second_ca_hosts.contains(&host.as_str()));
+        }
+        if let Some(host) = routes.keys().find(|host| {
+            !dns_name_permitted(constraints, host) && !second_ca_hosts.contains(&host.as_str())
+        }) {
             return Err(anyhow!(
                 "the CA does not permit routed host {host}; rotate the CA"
             ));
@@ -419,34 +453,47 @@ impl Generation {
         // are parsed as HTTP/1.1. HTTP/2 is offered inside intercepted tunnels.
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-        let interceptor = MitmInterceptor::from_config_with_ca(
-            TlsMitmConfig {
-                listen_addr: settings.listen_addr,
-                ca_cert_path: PathBuf::new(),
-                ca_key_path: PathBuf::new(),
-                routes,
-                upstream_ca_cert_path: settings.upstream_ca_cert_path.clone(),
-                enable_http2: true,
-                capture_tx: None,
-                event_tx: None,
-                request_shield_runtime: None,
-                response_rehydrator: None,
-                shield_event_tx: None,
-                pattern_event_tx: None,
-                allowlist: None,
-                plaintext_artifacts: None,
-                credential_broker: None,
-                request_record_tee: None,
-                capture_attribution: Default::default(),
-                account_cache: Default::default(),
-                monitor_bootstrap: None,
-                notification_injector: None,
-                task_tracker: None,
-                collection_mode: None,
-            },
-            ca.cert_pem(),
-            ca.key_pem(),
-        )?
+        let tls_mitm_config = TlsMitmConfig {
+            listen_addr: settings.listen_addr,
+            ca_cert_path: PathBuf::new(),
+            ca_key_path: PathBuf::new(),
+            routes,
+            upstream_ca_cert_path: settings.upstream_ca_cert_path.clone(),
+            enable_http2: true,
+            capture_tx: None,
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: None,
+            plaintext_artifacts: None,
+            credential_broker: None,
+            request_record_tee: None,
+            capture_attribution: Default::default(),
+            account_cache: Default::default(),
+            monitor_bootstrap: None,
+            notification_injector: None,
+            task_tracker: None,
+            collection_mode: None,
+        };
+        // Additive (decision Q113): with no second CA this is the exact same
+        // call as before, unchanged. With one, the interceptor resolves the
+        // leaf per connection by SNI among both CAs
+        // (`MitmInterceptor::from_config_with_cas`), each signing only the
+        // hosts its own name constraints permit.
+        let interceptor = match second_ca {
+            None => {
+                MitmInterceptor::from_config_with_ca(tls_mitm_config, ca.cert_pem(), ca.key_pem())?
+            }
+            Some(second) => MitmInterceptor::from_config_with_cas(
+                tls_mitm_config,
+                &[
+                    (ca.cert_pem().to_string(), ca.key_pem().to_string()),
+                    (second.cert_pem().to_string(), second.key_pem().to_string()),
+                ],
+            )?,
+        }
         .pin_upstream_origin();
         let ca_json = serde_json::to_vec_pretty(ca.metadata()).context("serialise CA metadata")?;
         Ok(Self {
@@ -469,6 +516,12 @@ impl Generation {
 
 struct Shared {
     state: CaStateDir,
+    /// The second, narrowly-scoped CA (decision Q113, "per-host CA
+    /// selection"), loaded once at [`RemoteProxyServer::bind`]; `None` when
+    /// it failed to load (logged there) or this is a build without the
+    /// feature. Unlike `state`, it is not watched for rotation in this
+    /// version: [`Shared::reload`] carries it forward unchanged.
+    second_ca: Option<ProxyCa>,
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
     credentials: Arc<dyn UpstreamCredentialSource>,
@@ -582,7 +635,7 @@ impl Shared {
             .state
             .load(&self.settings.public_names)
             .map_err(anyhow::Error::from)
-            .and_then(|ca| Generation::build(ca, &self.settings));
+            .and_then(|ca| Generation::build(ca, self.second_ca.as_ref(), &self.settings));
         match loaded {
             Ok(generation) => {
                 tracing::info!(
@@ -673,6 +726,7 @@ impl RemoteProxyServer {
             issuers: Arc::new(issuers),
         };
         let capture_root = config.state_dir.clone();
+        let second_ca_key_store = config.ca_key_store.clone();
         let state = match config.ca_key_store {
             Some((store, file_fallback)) => {
                 CaStateDir::new(config.state_dir).with_key_store(store, file_fallback)
@@ -682,6 +736,25 @@ impl RemoteProxyServer {
         .with_systemd_credential(config.ca_key_credential);
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
         report_key_source(&state, &ca);
+        // The second, narrowly-scoped CA (decision Q113, "per-host CA
+        // selection"): the same custody machinery (key store, key-file
+        // fallback, atomic rotation) as the fleet CA above, under a sibling
+        // directory, never the systemd credential (that is the fleet CA's
+        // alone; decision Q62 names one credential, not two). A failure here
+        // is logged and non-fatal: the fleet proxy still starts, and the
+        // second CA's hosts are simply not routed
+        // ([`Generation::build`]) until it is fixed.
+        let second_ca = second_ca_state(&capture_root, second_ca_key_store)
+            .load_or_generate(&[])
+            .map(|(ca, _generated)| ca)
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "the second, narrowly-scoped proxy CA (decision Q113) could not be loaded or \
+                     generated; its hosts are not routed until this is fixed"
+                );
+            })
+            .ok();
         // After the CA load: that checked the state directory is private.
         let capture_sessions = Arc::new(
             CaptureSessions::open(&capture_root, config.capture_session_limits)
@@ -701,7 +774,8 @@ impl RemoteProxyServer {
         if let Some(dir) = config.credentials.health_store() {
             accounts.book.health().attach_store(dir);
         }
-        let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
+        let generation =
+            Generation::build(ca, second_ca.as_ref(), &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
                 addr: config.listen_addr,
@@ -727,6 +801,7 @@ impl RemoteProxyServer {
             admin_listener,
             shared: Arc::new(Shared {
                 state,
+                second_ca,
                 settings,
                 verifier: config.verifier,
                 credentials: config.credentials,
@@ -1992,9 +2067,18 @@ mod tests {
     fn remote_routes_cover_exactly_the_intercepted_hosts() {
         let routes = remote_routes(&[]).expect("routes");
         let hosts: std::collections::BTreeSet<&str> = routes.keys().map(String::as_str).collect();
+        // Decision Q113 ("per-host CA selection"): the table is the fleet's
+        // intercepted hosts plus the second CA's own hosts, not the fleet's
+        // intercepted hosts alone — a route exists for agy's Unleash host
+        // even though its leaf is signed by a different, narrowly-scoped CA
+        // ([`Generation::build`]), never the fleet CA.
         let expected: std::collections::BTreeSet<&str> =
-            ah_domain_types::remote_proxy_intercept_hosts().into_iter().collect();
+            ah_domain_types::remote_proxy_all_routed_hosts().into_iter().collect();
         assert_eq!(hosts, expected);
+        assert!(
+            hosts.contains(ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST),
+            "agy's Unleash host is routed"
+        );
         for (host, route) in &routes {
             assert_eq!(route.upstream_base_url, format!("https://{host}"));
         }

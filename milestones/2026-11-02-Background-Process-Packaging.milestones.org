@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents.
+  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents. BPP-M2 on home-pc: review and land Windows CLI staging, then implement and verify Linux packaging.
   :last_updated: 2026-11-02
   :current_milestone: BPP-M0
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, but the Nix-built macOS app that home-manager installs never included that bundle, so the installed app shows no tray and no shortcuts. Branch fix/background-in-macos-app (10f743f54, 834cb1666) adds it to nix/macos-app.nix, stages it for the DMG path and re-signs it with its own entitlements in release.yml. None of this has been built yet.
@@ -93,7 +93,7 @@
 
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :requires: linux
@@ -103,12 +103,58 @@
     - [ ] A portable Linux =ah-background= (with GTK and fontconfig) is built by =build-cli-linux-x64/arm64= and placed by =build-electron-linux-*=. This resolves =TODO(linux-background-package)= in =electron-app/electron-builder.yml=.
     - [ ] The Nix Linux packages include it. =background-process.ts= finds it in the installed layout.
     - [ ] The AppImage starts it on a desktop session (home-pc).
-    - [ ] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
+    - [x] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
 
 *** Verification
     - test_name: linux_appimage_ships_ah_background
       description: Linux AppImage/deb/rpm and Nix Linux package contain ah-background and the GUI starts it (home-pc evidence)
       status: pending
+    - test_name: just test-stage-windows-cli
+      file: Justfile
+      description: Six tests run the production staging script on real files for x64 and arm64, covering relocated and relative Cargo directories with spaces, default same-file outputs, stale destinations, each missing required artifact, and release recipe ordering.
+      status: passing (home-pc, 2026-11-02)
+      vacuity_guard: Each of the five destination files must contain the fresh architecture-specific bytes; missing sources fail before any stale destination is replaced.
+      falsifying_mutation: Removing ah-background.exe from the production artifact list makes the relocated-target test fail for both architectures.
+      allowed_mocks: Fixture payload bytes stand in for PE files because this checks copying and recipe wiring on Linux; the filesystem, subprocess, staging script and just recipe expansion are real.
+    - test_name: just test-windows-ggml-portable
+      file: Justfile
+      description: Existing Windows portable-CPU recipe contract still passes and rejects all six negative mutations after adding staging.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Windows finding (source inspection at =c39d5f7cd=): both
+      =build-cli-windows-x64= and =build-cli-windows-arm64= already compile
+      =ah-background=, but Cargo honors =CARGO_TARGET_DIR= while
+      =electron-app/electron-builder.yml= reads the repository's fixed
+      =target/<triple>/release/ah-background.exe=. There was no staging step,
+      so a relocated build omitted the helper or used a stale prior output.
+    - The two CLI recipes now invoke =scripts/stage-windows-cli-binaries.py=
+      after Cargo succeeds. It stages all five compiled CLI artifacts,
+      including =ah-background.exe= and =ah_sandbox_interpose_shim.dll=,
+      before the existing ONNX Runtime provisioning step. All source files
+      are required even when a destination from an older build exists.
+    - Release evidence: =.github/workflows/release.yml= jobs
+      =build-windows-x64= and =build-windows-arm64= invoke
+      =build-electron-windows-x64= and =build-electron-windows-arm64=;
+      those depend on the corresponding CLI recipes. The regression asks
+      =just --dry-run= to expand both actual build paths and asserts Cargo
+      builds the helper before staging, and staging precedes electron-builder.
+      Both architecture-specific =extraResources= entries already copy the
+      staged helper to =resources/cli/ah-background.exe=.
+    - Windows result: relocated Cargo output now reaches the paths consumed
+      by packaging, verified on home-pc with real staging operations. No
+      Windows host session, native Windows build, installer run or CI run was
+      needed or claimed for this source-and-staging deliverable.
+
+*** Key Source Files
+    - Justfile - Windows CLI staging after Cargo, and focused regression target.
+    - scripts/stage-windows-cli-binaries.py - Required Windows artifact staging from Cargo's effective target directory.
+    - tests/stage_windows_cli_test.py - Real filesystem staging and actual release recipe expansion checks.
+
+*** Outstanding Tasks
+    - [ ] Build and stage the portable Linux helper for x64 and arm64.
+    - [ ] Include the helper in Nix Linux packages and verify installed discovery.
+    - [ ] Build and launch the AppImage on home-pc's desktop; verify the helper and clean up the test's processes and login registration.
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:
