@@ -933,6 +933,19 @@ written after the agent has ended
 ([CLI/direct-launchers.md](CLI/direct-launchers.md) § "One-shot launches end
 after the answer").
 
+The headless overlay (`--overlay-key`, default F2) is terminal handling too:
+it switches the recorder's terminal to the alternate screen, turns mouse
+capture on and draws the session viewer there. With stdin a terminal and
+stdout not one (`ah claude --no-viewer > out`), the recorder still reads the
+keys from stdin and writes them to the agent, but the overlay key does
+nothing special: it reaches the agent like any other key, nothing is drawn
+and no terminal mode is written to stdout, which keeps only the agent's
+bytes. The key is forwarded rather than swallowed because there is no
+overlay to open there, and a key that is silently eaten is indistinguishable
+from a dropped one. Verified by
+`overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal`
+(`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
+
 ### 7.3 Key Methods
 
 - **`process_data(bytes)`**: Feeds PTY output through the vt100 parser, updating terminal state

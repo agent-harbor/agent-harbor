@@ -5867,6 +5867,8 @@ pub struct RecordArgs {
     ///
     /// The overlay provides frame scrollback, snapshot navigation, and search
     /// while headless mode provides native terminal rendering. Default: 2 (F2).
+    /// The overlay is drawn on stdout, so when stdout is not a terminal (a
+    /// pipe or a file) the key does nothing special and reaches the agent.
     #[arg(long, default_value = "2", value_name = "N")]
     pub overlay_key: u8,
 
@@ -9688,6 +9690,18 @@ enum PendingState {
     NotStrippedSequence,
 }
 
+/// Whether `key` toggles the headless overlay (`--overlay-key`, F`overlay_key`)
+/// rather than going to the agent. The overlay is drawn on the recorder's
+/// stdout, so it exists only when stdout is a terminal; otherwise the key is
+/// the agent's like any other (`specs/ah-agent-record.md` § 7.2).
+fn is_headless_overlay_toggle(
+    key: &crossterm::event::KeyEvent,
+    overlay_key: u8,
+    stdout_is_terminal: bool,
+) -> bool {
+    stdout_is_terminal && key.code == crossterm::event::KeyCode::F(overlay_key)
+}
+
 /// The headless recorder's copy of the agent's output on its own stdout.
 ///
 /// Everything the recorder does to that copy is for a terminal, normally a
@@ -11658,6 +11672,21 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     }
 
+    // The overlay draws on stdout, so it needs stdout to be a terminal. With
+    // stdin a terminal and stdout a pipe or a file (`ah claude --no-viewer >
+    // out`) the key reader above still forwards typing to the agent, but the
+    // overlay key is forwarded like any other key: opening the overlay would
+    // write its alternate screen, mouse capture and frames into the file
+    // while the invisible overlay took the keys (`specs/ah-agent-record.md`
+    // § 7.2).
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    if headless_with_overlay && !stdout_is_terminal {
+        info!(
+            "Headless overlay key F{} is forwarded to the agent: stdout is not a terminal",
+            overlay_key_num
+        );
+    }
+
     let enable_input_reader = viewer_setup.is_some() || headless_with_overlay;
     let mut input_rx = if enable_input_reader {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -11736,8 +11765,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // own bindings (drag-to-select, wheel scroll) and keeps the pane in
     // primary screen (preserving scrollback for dead-pane scroll). A stdout
     // that is not a terminal gets the agent's bytes unchanged.
-    let mut headless_mirror =
-        HeadlessMirror::new(std::io::stdout().is_terminal(), pty_rows, pty_cols);
+    let mut headless_mirror = HeadlessMirror::new(stdout_is_terminal, pty_rows, pty_cols);
     let mut filtered_buf = Vec::with_capacity(4096);
 
     // Overlay state for headless mode. When `record_mode` is `Overlay`, the session
@@ -12142,9 +12170,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // F<N> toggles between headless passthrough and overlay view.
                         match event {
                             Event::Key(key) => {
-                                let is_overlay_toggle = matches!(
-                                    key.code,
-                                    crossterm::event::KeyCode::F(n) if n == overlay_key_num
+                                let is_overlay_toggle = is_headless_overlay_toggle(
+                                    &key,
+                                    overlay_key_num,
+                                    stdout_is_terminal,
                                 );
 
                                 if is_overlay_toggle {
@@ -17136,6 +17165,42 @@ mod headless_pane_filter_tests {
             "the stand-in output draws frames"
         );
         (output, state)
+    }
+
+    /// The overlay key toggles the headless overlay only when stdout is a
+    /// terminal; on a pipe or a file it is the agent's key like any other
+    /// (`specs/ah-agent-record.md` § 7.2). Other keys are never the toggle.
+    #[test]
+    fn headless_overlay_key_toggles_only_on_a_terminal_stdout() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut log = TestLog::new("headless_overlay_key_toggles_only_on_a_terminal_stdout");
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        let f3 = KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE);
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        // (key, overlay key, stdout is a terminal, toggles)
+        let rows = [
+            (f2, 2, true, true),
+            (f2, 2, false, false),
+            (f3, 3, true, true),
+            (f3, 2, true, false),
+            (x, 2, true, false),
+            (x, 2, false, false),
+        ];
+        for (key, overlay_key, stdout_is_terminal, toggles) in rows {
+            let got = super::is_headless_overlay_toggle(&key, overlay_key, stdout_is_terminal);
+            let _ = writeln!(
+                log.file,
+                "key={:?} overlay_key={overlay_key} stdout_is_terminal={stdout_is_terminal} \
+                 toggles={got}",
+                key.code
+            );
+            assert_eq!(
+                got, toggles,
+                "{:?} with --overlay-key {overlay_key}, stdout a terminal: {stdout_is_terminal}",
+                key.code
+            );
+        }
     }
 
     /// A stdout that is not a terminal (a pipe or a file, a one-shot launch's
