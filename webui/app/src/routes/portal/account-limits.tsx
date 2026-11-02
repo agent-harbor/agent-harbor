@@ -56,6 +56,13 @@
  *   or many. While the page shows a named hub's view, a manual refresh's
  *   outcome line waits for the daemon's `refresh_pushed` before it says the
  *   hub has the reading.
+ * - One adaptive layout (operator principle of 2026-11-02; spec § WebUI
+ *   dashboard, "One adaptive layout"): the page draws the one dashboard in
+ *   every data state. Before the first list it is the same table with a
+ *   loading placeholder, and after a failed first read an "unavailable"
+ *   one under the error banner; there is no separate loading or error
+ *   layout. Only the sign-in notice replaces it: without a signed-in
+ *   window there is no data to adapt to.
  */
 
 import { Title } from '@solidjs/meta';
@@ -99,6 +106,7 @@ import {
   type RefreshStates,
   stateFromList,
   toDashboardModel,
+  toPendingDashboardModel,
   type AccountLimitsFilters,
   type AccountLimitsSortMode,
   type AccountLimitsState,
@@ -465,7 +473,10 @@ export default function PortalAccountLimitsPage() {
 
   const model = createMemo(() => {
     const state = data();
-    if (state === null) return null;
+    // No list yet: the same dashboard with the table's loading placeholder,
+    // or, once the first read failed, its "could not be read" one.
+    if (state === null)
+      return toPendingDashboardModel(status() === 'error' ? 'unavailable' : 'loading');
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
       ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
@@ -477,12 +488,17 @@ export default function PortalAccountLimitsPage() {
   const refreshAllModel = createMemo(() => {
     const state = data();
     const now = state === null ? localNow() : serverNowMs(state, localNow());
-    return toRefreshAllModel(refreshAllState(), refreshStates(), now);
+    const button = toRefreshAllModel(refreshAllState(), refreshStates(), now);
+    // Until the list is read there is nothing to refresh: the button stays
+    // in its place (one layout), unusable.
+    return state === null ? { ...button, disabled: true } : button;
   });
 
   createEffect(() => {
     const target = focusAccountId();
-    if (model() === null || target === null || target === scrolledTo) return;
+    // Tracks the model (rebuilt every second, and on a filter change) as
+    // before; no row exists while it is a placeholder.
+    if (model().placeholder !== null || target === null || target === scrolledTo) return;
     // After this render, so the card exists. An account the page does not
     // list (removed from the registry, or filtered out) is not scrolled to.
     queueMicrotask(() => {
@@ -530,27 +546,26 @@ export default function PortalAccountLimitsPage() {
           </div>
         </Show>
 
-        <Show when={status() === 'loading'}>
-          <p class="text-sm text-muted" data-testid="account-limits-loading">
-            Loading account limits…
-          </p>
-        </Show>
-
-        <Show when={status() !== 'sign-in' && model()}>
-          {current => (
-            <AccountLimitsDashboard
-              model={current()}
-              sort={sort()}
-              onSortChange={setSort}
-              filters={filters()}
-              onFiltersChange={setFilters}
-              live={live()}
-              focusAccountId={focusAccountId()}
-              onRefresh={accountId => void refreshAccount(accountId)}
-              onRefreshAll={() => void refreshAll()}
-              refreshAll={refreshAllModel()}
-            />
-          )}
+        {/*
+          One adaptive layout (spec § WebUI dashboard, "One adaptive
+          layout"): the dashboard is drawn in every data state, loading and
+          an unreadable list included; only its banners, lines, cells and
+          the table body's placeholder change. The sign-in notice is not a
+          data state: it is the page's gate, and shows instead.
+        */}
+        <Show when={status() !== 'sign-in'}>
+          <AccountLimitsDashboard
+            model={model()}
+            sort={sort()}
+            onSortChange={setSort}
+            filters={filters()}
+            onFiltersChange={setFilters}
+            live={live()}
+            focusAccountId={focusAccountId()}
+            onRefresh={accountId => void refreshAccount(accountId)}
+            onRefreshAll={() => void refreshAll()}
+            refreshAll={refreshAllModel()}
+          />
         </Show>
       </div>
     </>

@@ -45,6 +45,15 @@
  * the same element, so a switch is announced. The AL16 sync line stays below
  * it only while this device's own readings are not reaching the hub.
  *
+ * **One adaptive layout** (operator principle of 2026-11-02; spec § WebUI
+ * dashboard, "One adaptive layout"): this dense table is the page's only
+ * layout. Where the data comes from (hub, local fallback, local only), how
+ * fresh it is, and what an older server leaves out change the banners,
+ * lines, cells and placeholders, never the structure: the toolbar, the view
+ * line region and the table's column headers are drawn in every state, and
+ * a table without rows (loading, unreadable, no account, all filtered out)
+ * holds the model's `placeholder` in its body.
+ *
  * Manual refresh (AL11b): each row with a limit source has a Refresh button in
  * its detail, and the toolbar a "Refresh all". A button that cannot be used
  * now is `aria-disabled`, not `disabled`, so it keeps keyboard focus.
@@ -69,10 +78,13 @@ import type {
   LimitEtaState,
   LimitTone,
   PaceTone,
+  ProviderGroupModel,
   ProviderMarkModel,
   RefreshAllModel,
   RefreshButtonModel,
   RefreshTone,
+  TablePlaceholderKind,
+  TablePlaceholderModel,
   WindowFreshness,
   WindowMeterModel,
   AccountGuidanceModel,
@@ -142,6 +154,9 @@ const PACE_FILL: Record<PaceTone, string> = {
   depleted: 'bg-status-error',
   unknown: 'bg-status-neutral',
 };
+
+/** The hover text of an ETA the window cannot give (`unknown`): nothing is printed. */
+const NO_ETA_TITLE = "No ETA: this window's share, reset or length is not known";
 
 /** The ETA phrase under a bar (AL44): amber when the limit comes before the reset. */
 const ETA_TEXT: Record<LimitEtaState, string> = {
@@ -264,15 +279,25 @@ function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
  * the elapsed share of the window, with the window's ETA to its limit under
  * it (AL44). No percentage is printed (the bar shows the consumption); the
  * share is the meter's `aria-valuenow`, value text and hover text, and the
- * row detail prints it. A dash without the window.
+ * row detail prints it. Each missing field has its placeholder in the same
+ * cell (spec § WebUI dashboard, "One adaptive layout"): a dash, named for
+ * assistive technology and on hover, when the account has no such window,
+ * and an empty ETA line named "No ETA" when the window states no share,
+ * reset or length (an older server's account included: the ETA is
+ * evaluated from `windows`, never read from `limit_eta` alone).
  */
-function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
+function LimitBar(props: { bar: LimitBarModel | null; label: string; testId: string }) {
   return (
     <Show
       when={props.bar}
       fallback={
-        <span class="text-muted" data-testid={`${props.testId}-none`}>
-          —
+        <span
+          class="text-muted"
+          title={`No ${props.label} window reported`}
+          data-testid={`${props.testId}-none`}
+        >
+          <span aria-hidden="true">—</span>
+          <span class="sr-only">No {props.label} window reported</span>
         </span>
       }
     >
@@ -311,11 +336,11 @@ function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
           </div>
           <span
             class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta.state]}`}
-            title={bar().eta.title ?? undefined}
+            title={bar().eta.title ?? NO_ETA_TITLE}
             data-testid={`${props.testId}-eta`}
             data-state={bar().eta.state}
           >
-            {bar().eta.label ?? ''}
+            {bar().eta.label ?? <span class="sr-only">No ETA</span>}
           </span>
         </div>
       )}
@@ -359,7 +384,14 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
       />
       <ResetEntry bar={() => props.card.weekly} short="wk" testId={`${props.testId}-weekly`} />
       <Show when={!props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn}>
-        <span class="text-muted">—</span>
+        <span
+          class="text-muted"
+          title="No reset time reported"
+          data-testid={`${props.testId}-none`}
+        >
+          <span aria-hidden="true">—</span>
+          <span class="sr-only">No reset time reported</span>
+        </span>
       </Show>
     </div>
   );
@@ -1138,10 +1170,18 @@ function AccountRow(props: {
           </button>
         </th>
         <td class="px-3 py-2">
-          <LimitBar bar={props.card.fiveHour} testId={`account-limits-5h-${testId()}`} />
+          <LimitBar
+            bar={props.card.fiveHour}
+            label="5h limit"
+            testId={`account-limits-5h-${testId()}`}
+          />
         </td>
         <td class="px-3 py-2">
-          <LimitBar bar={props.card.weekly} testId={`account-limits-weekly-${testId()}`} />
+          <LimitBar
+            bar={props.card.weekly}
+            label="weekly limit"
+            testId={`account-limits-weekly-${testId()}`}
+          />
         </td>
         <td class="px-3 py-2">
           <ResetTimes card={props.card} testId={`account-limits-reset-${testId()}`} />
@@ -1195,6 +1235,89 @@ function SortHeader(props: {
   );
 }
 
+/** The dense table's column headers, the same in every data state. */
+function TableHead(props: {
+  sort: AccountLimitsSortMode;
+  onSortChange: (sort: AccountLimitsSortMode) => void;
+}) {
+  return (
+    <thead class="border-b border-bdr bg-surface-inset text-[10px] tracking-wide text-muted">
+      <tr>
+        <SortHeader
+          label="Account"
+          sort="alphabetical"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <SortHeader
+          label="5h limit"
+          sort="underutilization"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <th scope="col" class="px-3 py-2 text-left font-semibold uppercase">
+          Weekly limit
+        </th>
+        <SortHeader
+          label="Resets in"
+          sort="nearest_reset"
+          current={props.sort}
+          onSortChange={props.onSortChange}
+        />
+        <th
+          scope="col"
+          class="px-3 py-2 text-left font-semibold uppercase"
+          title="Rate-limit resets the provider lets you bank and spend"
+          data-testid="account-limits-resets-header"
+        >
+          Resets
+        </th>
+        <th scope="col" class="hidden px-3 py-2 text-left font-semibold uppercase md:table-cell">
+          Data
+        </th>
+      </tr>
+    </thead>
+  );
+}
+
+/**
+ * The test id of each placeholder: the AL5 ones (`account-limits-loading`,
+ * `account-limits-empty`, `account-limits-filtered-empty`) are kept, so
+ * the page's and the e2e's assertions still find them.
+ */
+const PLACEHOLDER_TEST_ID: Record<TablePlaceholderKind, string> = {
+  loading: 'account-limits-loading',
+  unavailable: 'account-limits-unavailable',
+  empty: 'account-limits-empty',
+  filtered: 'account-limits-filtered-empty',
+};
+
+/** The group that carries the placeholder: the flat table's. */
+const PLACEHOLDER_GROUP: ProviderGroupModel = { provider: 'all', label: 'All accounts', cards: [] };
+
+/**
+ * The table body when there is no row to show: one row spanning every
+ * column, under the same headers as the accounts' rows.
+ */
+function PlaceholderBody(props: { placeholder: TablePlaceholderModel }) {
+  return (
+    <tbody data-testid="account-limits-placeholder" data-kind={props.placeholder.kind}>
+      <tr>
+        <td
+          colSpan={COLUMN_COUNT}
+          class="px-4 py-10 text-center"
+          data-testid={PLACEHOLDER_TEST_ID[props.placeholder.kind]}
+        >
+          <p class="text-sm text-secondary">{props.placeholder.title}</p>
+          <Show when={props.placeholder.hint}>
+            {hint => <p class="mt-1 text-xs text-muted">{hint()}</p>}
+          </Show>
+        </td>
+      </tr>
+    </tbody>
+  );
+}
+
 // =============================================================================
 // Component
 // =============================================================================
@@ -1209,6 +1332,12 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
   });
   const toggle = (accountId: string) =>
     setOpenAccountId(open => (open === accountId ? null : accountId));
+  // The tables to draw: the model's groups, or, while there is no row to
+  // show, the one flat table that carries the placeholder (the "By
+  // provider" order has no group without accounts).
+  const tableGroups = createMemo(() =>
+    props.model.placeholder === null ? props.model.groups : [PLACEHOLDER_GROUP],
+  );
 
   return (
     <div class="space-y-4" data-testid="account-limits-dashboard">
@@ -1357,82 +1486,33 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         )}
       </Show>
 
-      <Show
-        when={props.model.totalAccounts > 0}
-        fallback={
-          <div
-            class="rounded-lg border border-bdr bg-surface-card px-4 py-12 text-center"
-            data-testid="account-limits-empty"
+      {/*
+        One adaptive layout (spec § WebUI dashboard, "One adaptive layout";
+        operator principle of 2026-11-02): the dense table with its column
+        headers is drawn in every data state. With no row to show (loading,
+        the list unreadable, no account, everything filtered out) one
+        table's body holds the placeholder instead; there is no second
+        layout, card list or bare message.
+      */}
+      <KeyedFor each={tableGroups()} keyOf={group => group.provider}>
+        {group => (
+          <section
+            class="space-y-2"
+            data-testid={`account-limits-group-${testIdOf(group().provider)}`}
+            aria-label={group().label}
           >
-            <p class="text-sm text-secondary">No accounts yet</p>
-            <p class="mt-1 text-xs text-muted">
-              Add an agent account on the Credentials page to see its limits here.
-            </p>
-          </div>
-        }
-      >
-        <Show
-          when={props.model.shownAccounts > 0}
-          fallback={
-            <p class="text-sm text-muted" data-testid="account-limits-filtered-empty">
-              No account matches these filters.
-            </p>
-          }
-        >
-          <KeyedFor each={props.model.groups} keyOf={group => group.provider}>
-            {group => (
-              <section
-                class="space-y-2"
-                data-testid={`account-limits-group-${testIdOf(group().provider)}`}
-                aria-label={group().label}
+            <Show when={props.sort === 'provider' && props.model.placeholder === null}>
+              <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
+            </Show>
+            <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
+              <table
+                class="w-full border-collapse text-xs"
+                data-testid={`account-limits-table-${testIdOf(group().provider)}`}
               >
-                <Show when={props.sort === 'provider'}>
-                  <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
-                </Show>
-                <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
-                  <table
-                    class="w-full border-collapse text-xs"
-                    data-testid={`account-limits-table-${testIdOf(group().provider)}`}
-                  >
-                    <thead class="border-b border-bdr bg-surface-inset text-[10px] tracking-wide text-muted">
-                      <tr>
-                        <SortHeader
-                          label="Account"
-                          sort="alphabetical"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <SortHeader
-                          label="5h limit"
-                          sort="underutilization"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <th scope="col" class="px-3 py-2 text-left font-semibold uppercase">
-                          Weekly limit
-                        </th>
-                        <SortHeader
-                          label="Resets in"
-                          sort="nearest_reset"
-                          current={props.sort}
-                          onSortChange={props.onSortChange}
-                        />
-                        <th
-                          scope="col"
-                          class="px-3 py-2 text-left font-semibold uppercase"
-                          title="Rate-limit resets the provider lets you bank and spend"
-                          data-testid="account-limits-resets-header"
-                        >
-                          Resets
-                        </th>
-                        <th
-                          scope="col"
-                          class="hidden px-3 py-2 text-left font-semibold uppercase md:table-cell"
-                        >
-                          Data
-                        </th>
-                      </tr>
-                    </thead>
+                <TableHead sort={props.sort} onSortChange={props.onSortChange} />
+                <Show
+                  when={props.model.placeholder}
+                  fallback={
                     <KeyedFor each={group().cards} keyOf={card => card.accountId}>
                       {card => (
                         <AccountRow
@@ -1444,13 +1524,15 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                         />
                       )}
                     </KeyedFor>
-                  </table>
-                </div>
-              </section>
-            )}
-          </KeyedFor>
-        </Show>
-      </Show>
+                  }
+                >
+                  {placeholder => <PlaceholderBody placeholder={placeholder()} />}
+                </Show>
+              </table>
+            </div>
+          </section>
+        )}
+      </KeyedFor>
     </div>
   );
 };
