@@ -50,6 +50,12 @@ pub struct PtyRecorderConfig {
     pub capture_input: bool,
     /// Environment variables to set for the spawned process
     pub env_vars: Vec<(String, String)>,
+    /// Variables the spawned process must NOT inherit from this one, unless
+    /// `env_vars` sets them explicitly. For values that belong to whoever
+    /// launched the recorder rather than to the recorded session, e.g. the
+    /// per-session variables of the session a daemon was started from (see
+    /// the executor launches in `ah-cli`'s `in_vm_local_services`).
+    pub env_remove: Vec<String>,
     /// Working directory for the spawned child. When `None`, the child inherits
     /// the launching process's current directory. Setting this per-spawn avoids
     /// mutating the process-global cwd, which is essential for concurrent
@@ -141,13 +147,15 @@ pub(crate) fn withhold_vault_secret_env(
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
+    withheld: &[String],
 ) -> bool {
     let Some(key) = key.to_str() else {
         return true;
     };
 
     !(ambient_command_trace_env_keys().contains(&key)
-        || ambient_vault_secret_env_keys().contains(&key))
+        || ambient_vault_secret_env_keys().contains(&key)
+        || withheld.iter().any(|name| name.eq_ignore_ascii_case(key)))
         || has_env_var(explicit_env, key)
 }
 
@@ -187,6 +195,7 @@ impl Default for PtyRecorderConfig {
             read_buffer_size: 8192,
             capture_input: false,
             env_vars: Vec::new(),
+            env_remove: Vec::new(),
             cwd: None,
             non_interactive: false,
         }
@@ -431,7 +440,13 @@ impl PtyRecorder {
         // Agent Harbor's own tracing controls unless this recording explicitly
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
-        for key in ambient_command_trace_env_keys().iter().chain(ambient_vault_secret_env_keys()) {
+        // So are the variables this spawn's caller withholds (`env_remove`).
+        for key in ambient_command_trace_env_keys()
+            .iter()
+            .chain(ambient_vault_secret_env_keys())
+            .copied()
+            .chain(config.env_remove.iter().map(String::as_str))
+        {
             if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
@@ -455,7 +470,7 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            if should_inherit_ambient_env_var(&key, &env_vars) {
+            if should_inherit_ambient_env_var(&key, &env_vars, &config.env_remove) {
                 cmd_builder.env(key, value);
             }
         }
@@ -1978,17 +1993,42 @@ mod tests {
         for key in ambient_vault_secret_env_keys() {
             assert!(!should_inherit_ambient_env_var(
                 std::ffi::OsStr::new(key),
+                &[],
                 &[]
             ));
             let explicit = vec![((*key).to_string(), "named-by-the-caller".to_string())];
             assert!(should_inherit_ambient_env_var(
                 std::ffi::OsStr::new(key),
-                &explicit
+                &explicit,
+                &[]
             ));
         }
         assert!(should_inherit_ambient_env_var(
             std::ffi::OsStr::new("HOME"),
+            &[],
             &[]
+        ));
+    }
+
+    /// A key the spawn withholds (`env_remove`) is not inherited, unless the
+    /// spawn also sets it explicitly; other keys are unaffected.
+    #[test]
+    fn a_withheld_variable_is_not_inherited_unless_set_explicitly() {
+        let withheld = vec!["AH_SESSION_ID".to_string()];
+        assert!(!should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("AH_SESSION_ID"),
+            &[],
+            &withheld
+        ));
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("AH_SESSION_ID"),
+            &[("AH_SESSION_ID".to_string(), "mine".to_string())],
+            &withheld
+        ));
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("HOME"),
+            &[],
+            &withheld
         ));
     }
 
@@ -2000,7 +2040,7 @@ mod tests {
 
         for key in ambient_command_trace_env_keys() {
             let should_inherit =
-                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env, &[]);
             log.push_str(&format!("{key}: {should_inherit}\n"));
             assert!(
                 !should_inherit,
@@ -2014,7 +2054,7 @@ mod tests {
         }
 
         assert!(
-            should_inherit_ambient_env_var(std::ffi::OsStr::new("PATH"), &explicit_env),
+            should_inherit_ambient_env_var(std::ffi::OsStr::new("PATH"), &explicit_env, &[]),
             "ordinary parent env vars should continue to be inherited; log={}",
             write_test_log(
                 "ambient-command-trace-env-is-not-inherited-without-explicit-request",
@@ -2039,7 +2079,7 @@ mod tests {
 
         for key in ambient_command_trace_env_keys() {
             let should_inherit =
-                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env, &[]);
             log.push_str(&format!("{key}: {should_inherit}\n"));
             assert!(
                 should_inherit,

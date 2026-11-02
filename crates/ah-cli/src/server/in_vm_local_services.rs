@@ -2182,6 +2182,41 @@ fn ensure_launch_env(env_vars: &mut Vec<(String, String)>, key: &str, value: &st
     env_vars.push((key.to_string(), value.to_string()));
 }
 
+/// Bind the agent to the session this executor runs it as, and return the
+/// variables its recorder must withhold (`PassthroughRecorderConfig::env_remove`).
+///
+/// The recorder's child starts from this daemon's own environment, and the
+/// daemon may have been started from inside another Agent Harbor session (an
+/// agent that ran `ah login` spawned it), so it can carry that session's
+/// `AH_SESSION_ID`, fork endpoint, supervisor socket, task-manager socket and
+/// notification endpoints. An agent's `ah` commands default to them
+/// (`specs/Agent-Notification-Channel.md`), so inherited ones would make them
+/// act on another session. A placed agent is therefore given what a local
+/// `ah agent start` gives its agent: every variable that launch scrubs
+/// ([`crate::agent::start::INTERNAL_ENV_VARS`], the daemon locators such as
+/// `AH_HOME` included, for the same reasons — DS-159/DS-167: an agent's test
+/// suite must not reach the daemon running it) is withheld. `session_id`, when
+/// the request names one, is set explicitly as `AH_SESSION_ID`, which wins
+/// over the withholding; a request that names no session (the VM fallback id
+/// names none) gets no `AH_SESSION_ID` at all.
+fn bind_placed_session_identity_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_id: Option<&str>,
+) -> Vec<String> {
+    if let Some(session_id) = session_id {
+        upsert_launch_env(env_vars, "AH_SESSION_ID", session_id.to_string());
+    }
+    crate::agent::start::INTERNAL_ENV_VARS
+        .iter()
+        // The fork endpoint is not in that list (a local launch sets its own),
+        // but an inherited one is the launching session's just the same.
+        .chain(std::iter::once(
+            &crate::session_fork::ENV_SESSION_FORK_SOCKET,
+        ))
+        .map(|key| (*key).to_string())
+        .collect()
+}
+
 fn ensure_agent_git_identity_env(env_vars: &mut Vec<(String, String)>) {
     ensure_launch_env(env_vars, "GIT_AUTHOR_NAME", "Agent Harbor Agent");
     ensure_launch_env(env_vars, "GIT_AUTHOR_EMAIL", "agent@agent-harbor.local");
@@ -5319,6 +5354,9 @@ impl LocalServices for InVmLocalServices {
             resolve_agent_binary(request.agent)
         };
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
+        // The session the request names, if any: the fallback id below names
+        // no real session, so it is never bound as the agent's `AH_SESSION_ID`.
+        let requested_session_id = request.session_id.as_ref().map(ToString::to_string);
         let session_id = request
             .session_id
             .map(ToString::to_string)
@@ -5613,6 +5651,8 @@ impl LocalServices for InVmLocalServices {
             );
         }
         ensure_agent_git_identity_env(&mut env_vars);
+        let withheld_env =
+            bind_placed_session_identity_env(&mut env_vars, requested_session_id.as_deref());
         apply_agent_launch_env_overrides(&mut env_vars, &binary, request.non_interactive);
         if self.agentharborfs_sessions.read().await.contains_key(&session_id) {
             propagate_agentharborfs_interpose_launch_env(&mut env_vars, &session_id);
@@ -5994,6 +6034,7 @@ impl LocalServices for InVmLocalServices {
             args: spawn_args,
             spawn_identity,
             env_vars,
+            env_remove: withheld_env,
             // M12: an unattended launch gets the proactive non-interactive
             // defaults, so every command the agent runs in the VM inherits
             // the prompt-suppressing environment
@@ -13727,6 +13768,46 @@ diff --git a/y b/y
             Some("new")
         );
         assert_eq!(env.len(), 2);
+    }
+
+    /// issues/2026-11-02-a-placed-agent-inherits-the-executor-daemons-ah-session-id.org:
+    /// the placed agent's `AH_SESSION_ID` is its own session (set explicitly,
+    /// so it wins over the withholding), the per-session variables a local
+    /// launch scrubs are withheld from what it inherits, the daemon locators
+    /// are not, and a request that names no session binds none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_placed_agent_is_bound_to_its_own_session_not_an_inherited_one() {
+        let get = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        let mut env = vec![(
+            "AH_SESSION_ID".to_string(),
+            "someone-elses-session".to_string(),
+        )];
+        let withheld = super::bind_placed_session_identity_env(&mut env, Some("placed-session-1"));
+        assert_eq!(get(&env, "AH_SESSION_ID"), ["placed-session-1"]);
+        // The per-session variables, and the daemon locators a local launch
+        // scrubs as well.
+        for key in [
+            "AH_SESSION_ID",
+            crate::session_fork::ENV_SESSION_FORK_SOCKET,
+            crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
+            "AH_TASK_MANAGER_SOCKET",
+            "AH_HOME",
+            "AH_DAEMON_DB_PATH",
+        ] {
+            assert!(
+                withheld.iter().any(|k| k == key),
+                "{key} must be withheld: {withheld:?}"
+            );
+        }
+
+        // A request that names no session (the VM fallback id names none).
+        let mut env = Vec::new();
+        let withheld = super::bind_placed_session_identity_env(&mut env, None);
+        assert!(get(&env, "AH_SESSION_ID").is_empty());
+        assert!(withheld.iter().any(|k| k == "AH_SESSION_ID"));
     }
 
     #[test]

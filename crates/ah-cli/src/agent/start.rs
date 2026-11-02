@@ -3630,7 +3630,7 @@ pub struct AgentStartArgs {
 /// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
 /// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
 /// See: DS-167 — nested daemon tests hijacked a dogfood campaign REST server.
-const INTERNAL_ENV_VARS: &[&str] = &[
+pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_DAEMON_CONTROL_SOCK",
     "AH_DAEMON_DB_PATH",
     "AH_DAEMON_PID_FILE",
