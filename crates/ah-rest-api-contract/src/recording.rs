@@ -123,6 +123,16 @@ pub struct SessionImportRequest {
     pub parent_native_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_relation: Option<ImportParentRelation>,
+    /// The Agent Harbor session id of the parent, when Agent Harbor recorded
+    /// it: the importing host's recorder ledger lists the parent's native id
+    /// with the session that recorded it, and such a parent is never
+    /// imported, so `parent_native_session_id` resolves to no imported
+    /// session. Given only beside `parent_native_session_id`. The server links
+    /// to it when it is a session of the caller's tenant, and otherwise
+    /// registers the session without that link (Fleet-Session-Archive.md §3,
+    /// "Sub-agents and forks").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     /// The native id of the session that continued this one (a Claude Code
     /// `continued-in` record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,12 +529,22 @@ mod tests {
         .expect("a minimal registration decodes");
         assert!(minimal.prefix_stable);
         assert!(minimal.native_prefix.is_none() && minimal.parent_relation.is_none());
+        assert!(minimal.parent_session_id.is_none());
+        assert!(
+            !serde_json::to_value(&minimal)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("parent_session_id"),
+            "an absent parent session id is not sent, so an older server reads the body"
+        );
 
         let full: SessionImportRequest = serde_json::from_value(serde_json::json!({
             "agent": "codex",
             "native_session_id": "child",
             "parent_native_session_id": "parent",
             "parent_relation": "sub_agent",
+            "parent_session_id": "recorded-parent",
             "converter_version": 2,
             "native_len": 20,
             "native_sha256": "1".repeat(64),
@@ -533,6 +553,7 @@ mod tests {
         }))
         .expect("a full registration decodes");
         assert_eq!(full.parent_relation, Some(ImportParentRelation::SubAgent));
+        assert_eq!(full.parent_session_id.as_deref(), Some("recorded-parent"));
         assert_eq!(ImportParentRelation::Fork.as_str(), "fork");
         assert!(!full.prefix_stable);
         let back: SessionImportRequest =
