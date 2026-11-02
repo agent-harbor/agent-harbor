@@ -55,12 +55,18 @@ export type DeepLinkOutcome =
  * Every route comes from `getWebuiRoute` or from the app itself, never from
  * link text, so this is a second line: a scheme-relative `//host`, a
  * backslash (which browsers read as `/`), whitespace or a control character
- * could change the origin `origin + route` names, and is refused.
+ * could change the origin `origin + route` names, and is refused. So is a
+ * `.` or `..` path segment, plain or percent-encoded (`%2e`), which the
+ * browser resolves away, so the route would name another page than it reads
+ * (WHATWG URL "single-dot / double-dot URL path segment",
+ * https://url.spec.whatwg.org/#double-dot-path-segment).
  */
 export function isSafeWebuiRoute(route: string): boolean {
   if (!route.startsWith('/') || route.startsWith('//')) return false;
   // eslint-disable-next-line no-control-regex
-  return !/[\\\s\u0000-\u001f\u007f]/.test(route);
+  if (/[\\\s\u0000-\u001f\u007f]/.test(route)) return false;
+  const path = route.split(/[?#]/, 1)[0] ?? '';
+  return !path.split('/').some(segment => /^(?:\.|%2e){1,2}$/i.test(segment));
 }
 
 /**

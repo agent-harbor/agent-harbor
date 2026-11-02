@@ -217,6 +217,32 @@ test.describe('DeepLinkNavigator (AL46)', () => {
     expect(isSafeWebuiRoute('/portal/account-limits#claude%3Awork-a')).toBe(true);
     expect(isSafeWebuiRoute('/tasks/abc123?feedback=fb-1')).toBe(true);
   });
+
+  test('a route whose path has a dot segment is refused, plain or percent-encoded', () => {
+    // The browser resolves `.` and `..` (and `%2e`, case-insensitively) before
+    // it loads the path, so such a route names another page than it reads.
+    const { host, nav } = setup();
+    nav.webuiLoaded(WEBUI);
+    for (const route of [
+      '/..',
+      '/tasks/..',
+      '/tasks/../portal/settings',
+      '/portal/./account-limits',
+      '/tasks/%2e%2e/admin',
+      '/tasks/.%2E/admin',
+      '/tasks/%2E/admin',
+      '/tasks/abc/..?feedback=fb-1',
+      '/tasks/abc/..#x',
+    ]) {
+      expect(isSafeWebuiRoute(route), JSON.stringify(route)).toBe(false);
+      expect(nav.openRoute(route).kind).toBe('refused');
+    }
+    expect(host.loaded).toEqual([]);
+    // Dots inside a segment, and in the query or fragment, are not segments.
+    expect(isSafeWebuiRoute('/tasks/a..b')).toBe(true);
+    expect(isSafeWebuiRoute('/tasks/abc123?feedback=../x')).toBe(true);
+    expect(isSafeWebuiRoute('/portal/account-limits#..')).toBe(true);
+  });
 });
 
 test.describe('findDeepLinkInArgv (AL46)', () => {
