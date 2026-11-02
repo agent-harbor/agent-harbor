@@ -2131,7 +2131,7 @@ them identically:
   - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent` and `fileDiff`: `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included, and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 30 s), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 30 s), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
 
   `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
@@ -3919,8 +3919,13 @@ successful empty diff. Files and diff requests return HTTP 500 with problem type
 `https://docs.example.com/errors/session-inspection-incomplete` when the ending
 manifest is not finalized or a repository capture failed. The public detail names
 the missing ending snapshot or reports `repository <path>: capture failed at end`;
-Git stderr remains in server diagnostics. Capture and retention rules are specified
-in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
+Git stderr remains in server diagnostics. A live session's capture that has not
+finished within the answer deadline (10 s by default) is answered `503` with a
+`Retry-After` header and problem type
+`https://docs.example.com/errors/inspection-in-progress`, extended with `code:
+"inspection_in_progress"` and `retryAfterSeconds`; the capture continues and a
+retry is answered from it. Capture and retention rules, and the answer deadline,
+are specified in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 

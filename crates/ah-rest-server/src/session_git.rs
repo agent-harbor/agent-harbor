@@ -47,7 +47,7 @@ pub(crate) struct Diff {
 }
 
 /// Public-safe inspection failures. Git stderr and host paths stay in logs.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum IncompleteInspection {
     #[error("terminal session has no captured ending snapshot (manifest not finalized)")]
     Unfinalized,
@@ -59,10 +59,136 @@ pub(crate) enum IncompleteInspection {
     Unavailable(PathBuf),
 }
 
-type LiveCapture = std::sync::Mutex<Option<(std::time::Instant, Diff)>>;
+/// The live capture a request needs did not finish within the answer
+/// deadline, or a host cache it needs stayed busy as long
+/// (`specs/CLI/session.md` § "ah session files/file/diff", "Answering while
+/// a capture runs"). Retryable: the capture keeps running, and a retry after
+/// `retry_after` is answered from it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("the session's changes are still being captured")]
+pub(crate) struct CaptureInProgress {
+    pub retry_after: std::time::Duration,
+}
 
-// Even short host-only cache critical sections use the same bounded wait as
-// a session capture. No cache holder can leave another request waiting forever.
+impl CaptureInProgress {
+    fn now() -> Self {
+        Self {
+            retry_after: RETRY_AFTER,
+        }
+    }
+}
+
+/// How long a request waits for a live capture by default: well under the
+/// 30 s a server relaying for a direct session waits for its origin
+/// (`daemon_channel::DAEMON_ANSWER_TIMEOUT`), leaving room for the relay.
+const DEFAULT_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The most `AH_INSPECTION_ANSWER_DEADLINE_MS` may ask for, so the answer
+/// still reaches a relaying server in time.
+const MAX_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+/// When a request refused with [`CaptureInProgress`] is told to retry.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long any request may reuse a finished live capture.
+const LIVE_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a capture that finished after its requests gave up waiting is
+/// kept for the first request that comes back for it.
+const UNCOLLECTED_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The answer deadline: `AH_INSPECTION_ANSWER_DEADLINE_MS` when set (capped at
+/// [`MAX_ANSWER_DEADLINE`]), else [`DEFAULT_ANSWER_DEADLINE`].
+fn answer_deadline() -> std::time::Duration {
+    std::env::var("AH_INSPECTION_ANSWER_DEADLINE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_ANSWER_DEADLINE, |ms| {
+            std::time::Duration::from_millis(ms).min(MAX_ANSWER_DEADLINE)
+        })
+}
+
+/// Test seam: `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` makes every live capture
+/// take at least that long, so a test can hold a capture in progress the way
+/// a working copy of tens of thousands of files does without building one.
+/// Capped at two minutes, and honoured only by a debug build: a release build
+/// cannot be slowed down by it.
+fn test_capture_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("AH_TEST_INSPECTION_CAPTURE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(120_000)));
+    }
+}
+
+/// One session's live capture. The mutex guards only the bookkeeping below
+/// and is never held during Git work; a request waits for a running capture
+/// on `done`, bounded by the answer deadline, while the capture itself runs
+/// on its own thread and outlives any request that gave up on it.
+#[derive(Default)]
+struct LiveCapture {
+    slot: std::sync::Mutex<LiveSlot>,
+    done: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct LiveSlot {
+    running: bool,
+    /// Captures finished so far. A request that arrived when this was `n`
+    /// takes the outcome of capture `n + 1` (or later) as its own answer.
+    finished: u64,
+    last: Option<FinishedCapture>,
+}
+
+struct FinishedCapture {
+    at: std::time::Instant,
+    number: u64,
+    outcome: std::result::Result<Diff, CaptureFailure>,
+    /// Whether a request has been answered from it.
+    collected: bool,
+}
+
+impl FinishedCapture {
+    /// Whether a request that arrived after this capture finished may be
+    /// answered from it.
+    fn reusable(&self) -> bool {
+        let age = self.at.elapsed();
+        self.outcome.is_ok() && (age < LIVE_REUSE || (!self.collected && age < UNCOLLECTED_REUSE))
+    }
+}
+
+/// A capture's failure, kept so every request that waited for it gets it
+/// with the same type the handlers map to a status.
+#[derive(Clone)]
+enum CaptureFailure {
+    Incomplete(IncompleteInspection),
+    InProgress(CaptureInProgress),
+    Other(String),
+}
+
+impl From<anyhow::Error> for CaptureFailure {
+    fn from(error: anyhow::Error) -> Self {
+        if let Some(reason) = error.downcast_ref::<IncompleteInspection>() {
+            Self::Incomplete(reason.clone())
+        } else if let Some(busy) = error.downcast_ref::<CaptureInProgress>() {
+            Self::InProgress(busy.clone())
+        } else {
+            Self::Other(format!("{error:#}"))
+        }
+    }
+}
+
+impl From<CaptureFailure> for anyhow::Error {
+    fn from(failure: CaptureFailure) -> Self {
+        match failure {
+            CaptureFailure::Incomplete(reason) => reason.into(),
+            CaptureFailure::InProgress(busy) => busy.into(),
+            CaptureFailure::Other(message) => anyhow::anyhow!(message),
+        }
+    }
+}
+
+// Even short host-only cache critical sections use a bounded wait. No cache
+// holder can leave another request waiting forever, and a wait that runs out
+// is the retryable "still being captured", never an internal error.
 fn cache_lock<T>(cache: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -72,10 +198,10 @@ fn cache_lock<T>(cache: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_
                 anyhow::bail!("inspection cache poisoned")
             }
             Err(std::sync::TryLockError::WouldBlock) => {
-                ensure!(
-                    std::time::Instant::now() < deadline,
-                    "inspection cache wait timed out"
-                );
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!("inspection cache wait timed out");
+                    return Err(CaptureInProgress::now().into());
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
@@ -86,14 +212,12 @@ fn live_capture(workspace: &Path, session_id: &str) -> Result<std::sync::Arc<Liv
     type Cache = std::collections::HashMap<(PathBuf, String), std::sync::Arc<LiveCapture>>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let mut cache = cache_lock(CACHE.get_or_init(Default::default))?;
-    // In-flight callers retain their slot even before they acquire its lock.
-    // Never wait on a session lock while holding the process-wide map lock.
+    // In-flight callers and running captures retain their slot. Never wait on
+    // a session lock while holding the process-wide map lock.
     cache.retain(|_, entry| {
         std::sync::Arc::strong_count(entry) > 1
-            || entry.try_lock().map_or(true, |cached| {
-                cached
-                    .as_ref()
-                    .is_some_and(|(time, _)| time.elapsed() < std::time::Duration::from_secs(2))
+            || entry.slot.try_lock().map_or(true, |slot| {
+                slot.running || slot.last.as_ref().is_some_and(FinishedCapture::reusable)
             })
     });
     Ok(cache
@@ -871,6 +995,86 @@ impl Inspection {
         Ok(tree)
     }
 
+    /// A live session's changes, from the session's one capture: a running
+    /// capture is joined, none running starts one, and a finished one is
+    /// reused as [`FinishedCapture::reusable`] allows. Waits at most
+    /// `deadline`, then answers [`CaptureInProgress`] and leaves the capture
+    /// running for a retry. Only the short lookup holds the process-wide map
+    /// lock; Git work serializes solely with this session's requests.
+    fn live_diff(&self, workspace: &Path, deadline: std::time::Duration) -> Result<Diff> {
+        let deadline = std::time::Instant::now() + deadline;
+        let entry = live_capture(&self.workspace, &self.session_id)?;
+        let mut slot = cache_lock(&entry.slot)?;
+        let arrived = slot.finished;
+        loop {
+            if let Some(last) = slot.last.as_mut() {
+                if last.number > arrived || last.reusable() {
+                    last.collected = true;
+                    return last.outcome.clone().map_err(anyhow::Error::from);
+                }
+            }
+            if !slot.running {
+                slot.running = true;
+                if let Err(error) = self.spawn_live_capture(&entry, workspace) {
+                    slot.running = false;
+                    return Err(error);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CaptureInProgress::now().into());
+            }
+            slot = entry
+                .done
+                .wait_timeout(slot, remaining)
+                .map_err(|_| anyhow::anyhow!("inspection cache poisoned"))?
+                .0;
+        }
+    }
+
+    /// Run one live capture on its own thread and publish its outcome to
+    /// `entry`, waking every request waiting for it. The caller has marked
+    /// the slot running and holds its lock, which this thread takes only to
+    /// publish.
+    fn spawn_live_capture(
+        &self,
+        entry: &std::sync::Arc<LiveCapture>,
+        workspace: &Path,
+    ) -> Result<()> {
+        let entry = std::sync::Arc::clone(entry);
+        let inspection = self.clone();
+        let workspace = workspace.to_path_buf();
+        std::thread::Builder::new()
+            .name("ah-session-capture".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    test_capture_delay();
+                    let mut inspection = inspection;
+                    inspection.retained = false;
+                    inspection.refresh()?;
+                    inspection.finalized = true;
+                    inspection.diff(&workspace, true)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("session capture panicked")));
+                if let Err(error) = &outcome {
+                    tracing::debug!(error = %format!("{error:#}"), "live session capture failed");
+                }
+                let mut slot = entry.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                slot.running = false;
+                slot.finished += 1;
+                slot.last = Some(FinishedCapture {
+                    at: std::time::Instant::now(),
+                    number: slot.finished,
+                    outcome: outcome.map_err(CaptureFailure::from),
+                    collected: false,
+                });
+                drop(slot);
+                entry.done.notify_all();
+            })
+            .context("start the session capture")?;
+        Ok(())
+    }
+
     pub(crate) fn diff(&self, workspace: &Path, terminal: bool) -> Result<Diff> {
         ensure!(
             self.workspace == dunce::canonicalize(workspace)?,
@@ -878,22 +1082,7 @@ impl Inspection {
         );
         if !terminal {
             self.verify_refs()?;
-            // Only the short lookup holds the process-wide map lock. Git work
-            // and cache refresh serialize solely with this session's requests.
-            let entry = live_capture(&self.workspace, &self.session_id)?;
-            let mut cached = cache_lock(entry.as_ref())?;
-            if let Some((time, diff)) = cached.as_ref() {
-                if time.elapsed() < std::time::Duration::from_secs(2) {
-                    return Ok(diff.clone());
-                }
-            }
-            let mut inspection = self.clone();
-            inspection.retained = false;
-            inspection.refresh()?;
-            inspection.finalized = true;
-            let diff = inspection.diff(workspace, true)?;
-            *cached = Some((std::time::Instant::now(), diff.clone()));
-            return Ok(diff);
+            return self.live_diff(workspace, answer_deadline());
         }
         if !self.finalized {
             return Err(IncompleteInspection::Unfinalized.into());
@@ -1863,7 +2052,7 @@ mod tests {
         second.repo("repo");
         second.start().await;
         let slot = live_capture(first.directory.path(), &first.session).unwrap();
-        let held = slot.lock().unwrap();
+        let held = slot.slot.lock().unwrap();
         assert!(std::sync::Arc::ptr_eq(
             &slot,
             &live_capture(first.directory.path(), &first.session).unwrap()
@@ -1880,6 +2069,77 @@ mod tests {
             completed.unwrap(),
             0,
             "another session must not wait for this capture"
+        );
+    }
+
+    /// A capture still running at the answer deadline is answered as
+    /// [`CaptureInProgress`], not waited for; it keeps running, and the next
+    /// request is answered from it once it finishes, however long after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn session_git_live_capture_past_its_deadline_is_in_progress_then_reused() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        fs::write(repo.join("file"), "changed\n").unwrap();
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        let slot = live_capture(f.directory.path(), &f.session).unwrap();
+        let workspace = f.directory.path().to_path_buf();
+        // A capture is running and has not finished: the slot says so, and
+        // nothing will publish until the test starts the worker below.
+        slot.slot.lock().unwrap().running = true;
+        let started = std::time::Instant::now();
+        let error = inspection
+            .live_diff(&workspace, std::time::Duration::from_millis(300))
+            .err()
+            .expect("a capture past its deadline is refused");
+        assert!(
+            error.downcast_ref::<CaptureInProgress>().is_some(),
+            "a capture past its deadline must be in progress, got {error:#}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the refusal must come at the deadline, not after a cache-lock wait"
+        );
+        // The running capture finishes after every request gave up on it.
+        inspection.spawn_live_capture(&slot, &workspace).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while slot.slot.lock().unwrap().running {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the capture never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Past the two-second reuse window only the uncollected capture is
+        // reusable; a zero deadline proves no new capture was awaited.
+        std::thread::sleep(LIVE_REUSE + std::time::Duration::from_millis(200));
+        let diff = inspection.live_diff(&workspace, std::time::Duration::ZERO).unwrap();
+        assert_eq!(diff.files.len(), 1, "the background capture's result");
+        assert!(
+            inspection
+                .live_diff(&workspace, std::time::Duration::ZERO)
+                .err()
+                .expect("refused")
+                .downcast_ref::<CaptureInProgress>()
+                .is_some(),
+            "a collected capture older than the reuse window is not reused"
+        );
+    }
+
+    /// A host cache lock that stays busy past its wait is the retryable
+    /// [`CaptureInProgress`], never an internal error.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_git_busy_cache_lock_is_in_progress() {
+        let cache = std::sync::Mutex::new(());
+        let _held = cache.lock().unwrap();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| cache_lock(&cache).map(|_| ()).unwrap_err()).join().unwrap()
+        });
+        assert!(
+            error.downcast_ref::<CaptureInProgress>().is_some(),
+            "got {error:#}"
         );
     }
 

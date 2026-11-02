@@ -301,6 +301,52 @@ async fn the_origins_refusal_is_relayed_as_it_is() {
     assert_eq!(body_json(response).await, refusal);
 }
 
+/// An origin still capturing the session's changes answers `503
+/// inspection_in_progress`; the client gets that answer, its retry delay
+/// back in `Retry-After` included, the same through the hub as on the
+/// origin (`specs/CLI/session.md` § "ah session files/file/diff").
+#[tokio::test]
+async fn an_origins_capture_in_progress_is_relayed_with_its_retry_after() {
+    let mut log = TestLog::new("in-progress");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let in_progress = serde_json::json!({
+        "type": "https://docs.example.com/errors/inspection-in-progress",
+        "title": "Inspection In Progress",
+        "status": 503,
+        "detail": "the session's changes are still being captured; retry shortly",
+        "code": "inspection_in_progress",
+        "retryAfterSeconds": 5,
+    });
+    let asked = tokio::spawn(list_files(state.clone(), ListSessionFilesQuery::default()));
+    answer_next(&state, &mut opened, 503, in_progress.clone()).await;
+    let response = asked.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after = response.headers().get(axum::http::header::RETRY_AFTER).cloned();
+    let body = body_json(response).await;
+    log.record(format!("relayed: {retry_after:?} {body}"));
+    assert_eq!(body, in_progress);
+    assert_eq!(
+        retry_after.as_ref().and_then(|value| value.to_str().ok()),
+        Some("5"),
+        "the origin's retry delay must reach the client; log {}",
+        log.path.display()
+    );
+
+    let asked = tokio::spawn(file_diff(
+        state.clone(),
+        "notes.txt",
+        SessionFileDiffQuery::default(),
+    ));
+    answer_next(&state, &mut opened, 503, in_progress.clone()).await;
+    let response = asked.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(axum::http::header::RETRY_AFTER));
+    assert_eq!(body_json(response).await, in_progress);
+}
+
 /// One file's metadata and per-file diff come from the origin, for the path
 /// (and diff context) the client asked about.
 #[tokio::test]

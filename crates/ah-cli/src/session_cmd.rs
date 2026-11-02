@@ -3856,6 +3856,53 @@ async fn owner_rest_target_after_failure(
     }
 }
 
+/// The server's `503 inspection_in_progress` (`specs/CLI/session.md` §
+/// "ah session files/file/diff"): the session's changes are still being
+/// captured. The server's sentence is the whole error, and asking the
+/// session's owner instead would only ask the same busy machine again. `ah
+/// session files|file|diff` do not retry on their own: the server already
+/// waited as long as its answer deadline allows.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InspectionInProgress(String);
+
+/// [`InspectionInProgress`] when `status` and `details` are that refusal.
+fn inspection_in_progress_problem(
+    status: reqwest::StatusCode,
+    details: &ah_rest_api_contract::ProblemDetails,
+) -> Option<anyhow::Error> {
+    (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && details.problem_type.ends_with("/errors/inspection-in-progress"))
+    .then(|| InspectionInProgress(details.detail.clone()).into())
+}
+
+/// [`InspectionInProgress`] when a REST client `error` is that refusal.
+fn inspection_in_progress(error: &anyhow::Error) -> Option<anyhow::Error> {
+    match error.downcast_ref::<ah_rest_client::RestClientError>()? {
+        ah_rest_client::RestClientError::ServerError { status, details } => {
+            inspection_in_progress_problem(*status, details)
+        }
+        _ => None,
+    }
+}
+
+/// [`RestTarget::get_raw`], except that the server's `503
+/// inspection_in_progress` is an [`InspectionInProgress`].
+async fn get_session_raw(target: &RestTarget, path: &str) -> Result<RawDocument> {
+    let document = target.get_raw_with_status(path).await?;
+    if document.status.is_success() {
+        return Ok(document);
+    }
+    let text = String::from_utf8_lossy(&document.bytes);
+    if let Some(busy) = serde_json::from_str(&text)
+        .ok()
+        .and_then(|details| inspection_in_progress_problem(document.status, &details))
+    {
+        return Err(busy);
+    }
+    bail!("REST request failed with HTTP {}: {text}", document.status)
+}
+
 async fn fetch_session_files(
     config: &Config,
     args: &SessionFilesArgs,
@@ -3866,6 +3913,9 @@ async fn fetch_session_files(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3897,9 +3947,12 @@ async fn fetch_session_file_content(
 ) -> Result<RawDocument> {
     let target = args.rest.client_or_observe_local_daemon(config).await?;
     let path = session_file_content_path(&args.session_id, &args.path, args.snapshot_id.as_deref());
-    match target.get_raw(&path).await {
+    match get_session_raw(&target, &path).await {
         Ok(response) => Ok(response),
         Err(err) => {
+            if err.is::<InspectionInProgress>() {
+                return Err(err);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3930,6 +3983,9 @@ async fn fetch_session_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3966,6 +4022,9 @@ async fn fetch_session_file_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -5292,6 +5351,40 @@ mod tests {
     };
     use chrono::TimeZone;
     use clap::FromArgMatches as _;
+
+    /// The capture-in-progress refusal is printed as the server's sentence;
+    /// any other refusal, even a 503, keeps its usual rendering.
+    #[test]
+    fn a_capture_in_progress_prints_the_servers_sentence() {
+        let problem = |problem_type: &str| ah_rest_api_contract::ProblemDetails {
+            problem_type: problem_type.to_string(),
+            title: "Inspection In Progress".to_string(),
+            status: Some(503),
+            detail: "the session's changes are still being captured; retry shortly".to_string(),
+            errors: Default::default(),
+        };
+        let refusal: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/inspection-in-progress",
+            )),
+        }
+        .into();
+        let busy = inspection_in_progress(&refusal).expect("recognised");
+        assert!(busy.is::<InspectionInProgress>());
+        assert_eq!(
+            format!("{busy:#}"),
+            "the session's changes are still being captured; retry shortly"
+        );
+        let other: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/service-unavailable",
+            )),
+        }
+        .into();
+        assert!(inspection_in_progress(&other).is_none());
+    }
 
     #[test]
     #[serial_test::parallel(env)]
