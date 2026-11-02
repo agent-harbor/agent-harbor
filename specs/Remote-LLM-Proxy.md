@@ -632,6 +632,7 @@ in the file named.
 | Q109 | A host-home `--account` Codex links the caller's `~/.codex` but `auth.json`; the user's hook trust is carried (Q101)                                        | [Credentials](Credentials-Management.md#stored-accounts-with-the-host-home)                      |
 | Q110 | `/status` and `/metrics` form an admin surface, disabled by default, whose tokens are disjoint from device tokens and session keys                          | [§ Observability: the admin surface](#observability-the-admin-surface)                           |
 | Q111 | A refusal the proxy decides from its own registry (no account, not served host, inactive, locked, …) is a final `403`; `502` only relays a provider verdict | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q112 | The relay dials the proxy's last working address when a lookup fails, and retries a transient dial per tunnel (Q103's schedule)                             | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 

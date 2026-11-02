@@ -504,6 +504,7 @@ detail:
 | ------------------------------------------------------------------ | ------------------- | --------------------------------------------------------------------------------------------- |
 | A non-provider target the device cannot reach (dial, timeout)      | `502`               | `remote_relay_tunnel_failed` (detail: the dial error)                                         |
 | The remote proxy cannot be reached, or closes before answering     | `502`               | `remote_relay_proxy_unreachable`                                                              |
+| The remote proxy's name does not resolve, and no last address works | `502`              | `remote_relay_proxy_lookup_failed` (Q112)                                                     |
 | The remote proxy's certificate is not the verified CA's            | `502`               | `remote_relay_proxy_tls_failed`                                                               |
 | A refusal of the remote proxy, passed on verbatim                  | proxy's             | the proxy's JSON `error` (`remote_proxy_capture_session_rejected`, …)                         |
 | Not `CONNECT`; a malformed head or target; a guest without its key | `405`, `400`, `407` | `remote_relay_connect_only`, `remote_relay_bad_request`, `remote_relay_guest_access_required` |
@@ -574,7 +575,10 @@ tunnel request reaching the relay at all. Open hypotheses, none favoured:
 - the relay's own refusals: `remote_relay_proxy_unreachable` (the relay
   opens a connection to the proxy per tunnel, and without the sandbox
   resolves the proxy's name each time) or `remote_relay_tunnel_failed` for a
-  non-provider host Claude Code waits on.
+  non-provider host Claude Code waits on. _Confirmed for the first one on
+  2026-10-31 and 2026-11-02 by the tunnel logs of fleet sessions: a device's
+  `.local` lookups failing for seconds at a time. Addressed by Q112
+  ([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112))._
 
 The same composition with the real Claude Code 2.1.312 and 2.1.300, on a
 held claude.ai login and on a setup token, completes its turn through the
@@ -665,6 +669,10 @@ The only direct launches in remote mode are the configured ones of
 
 A call that fails while connecting is first repeated within a bounded
 budget ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+Once the agent runs, each tunnel the relay opens to the proxy is repeated in
+the same way within a budget of its own, and a failed lookup falls back to the
+proxy's last working address
+([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112)).
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a
@@ -733,6 +741,175 @@ an immediate retry would have served. A short, bounded retry keeps the
 refusal for a server or proxy that is really down, with the same diagnostic,
 and does not repeat anything a retry could apply twice or that a retry
 cannot fix. No flag, configuration key or environment variable is added.
+
+### Transient failures while the agent runs (decision Q112)
+
+Q103 covers the calls a launch makes before its agent starts. Once the agent
+runs, the device relay opens a new connection to the remote proxy for every
+provider `CONNECT`, and unless the launcher gave it an address
+(`--remote-proxy-dial`, the sandboxed launch of Q93) it looks up the proxy's
+host name for each one. Before Q112 a single failed lookup or refused
+connection was answered `502` (`remote_relay_proxy_unreachable`) at once.
+Claude Code reports that as `ERR_PROXY_TUNNEL`; a burst of them uses up its
+own retries and ends the turn.
+
+That is what the fleet saw. On 2026-10-31 a Claude Code session on xps-nixos
+(Wi-Fi, `--no-sandbox`) had 94 refusals in 14 minutes. During the same
+period, 3 of 40 lookups of the proxy's `.local` name on that device answered
+"no such name", while TCP connections and TLS handshakes to the proxy
+completed. On 2026-11-02 sessions on nixos-ci-bare-001 and xps-nixos stopped
+with `ERR_PROXY_TUNNEL` while the proxy on macbook-2012 was up, with no
+restarts and no warnings. On xps-nixos the device's mDNS was failing after a
+system redeploy. The proxy was never the cause: no refusal in those windows is
+an answer of the proxy.
+
+**Why a long-running relay stays broken while a new launch works.** On a
+NixOS device, a Nix-built program such as the relay resolves names through
+`nscd`. It cannot load the host's mDNS module itself, so in-process it fails
+every `.local` lookup with `EBUSY` (`Device or resource busy (os error 16)`),
+while DNS names still resolve. After one failed or timed-out exchange with
+`nscd`, glibc stops asking `nscd` for that process's next 100 host lookups
+(`NSS_NSCD_RETRY`) and resolves them in-process. The count covers every host
+lookup the process makes, including those for the non-provider targets it
+tunnels from the device. So a single moment of
+`nscd` trouble costs a long-running relay about 100 failed tunnels in a row,
+while a process started meanwhile still asks `nscd` and resolves the name.
+
+The tunnel logs of the device's relays show exactly this, before and after
+the move of the proxy to macbook-2012:
+
+- every long run of `remote_relay_proxy_unreachable` spans 100 to 104 tunnel
+  log lines, or a multiple of 100 when the next attempt to use `nscd` failed
+  too;
+- runs in different relays start in the same second;
+- the device's `nscd` (`nsncd`, 8 workers) logged "timed out waiting for an
+  available worker" and restarted twice in the same hours.
+
+Hiding `nscd` from a process on that device reproduces the lookup failure:
+the `.local` name fails with `EBUSY`, and the `home.arpa` name of the same
+proxy resolves. Repeating the lookup within a few seconds cannot help here,
+because the next 100 lookups all fail; the remembered address below can.
+
+**Rule.** For each provider `CONNECT`, the relay reaches the proxy as follows:
+
+1. **It looks the name up.** When the launcher gave an address
+   (`--remote-proxy-dial`), there is no lookup, and that address is used.
+   Otherwise it tries each address the lookup returns, in order, with the
+   remembered address (below) first when it is among them. A lookup that has
+   not answered after 5 s counts as failed: an overloaded `nscd` can hold a
+   lookup for that long while the agent waits on its `CONNECT`.
+2. **It remembers the address that worked.** A connection whose TLS
+   handshake completed against the verified CA records the address it was
+   made to. When a later lookup fails (an error, or no address), the relay
+   dials the remembered address instead. The handshake still verifies the
+   URL's host against the verified CA, so this changes only the route, never
+   what is trusted, as in Q93. A lookup that succeeds is always used, so a
+   proxy that moved to a new address is followed. Every completed handshake
+   replaces the remembered address. Until one has completed, there is
+   nothing to fall back to.
+3. **It repeats a transient failure.** A lookup that failed (other than by
+   timing out) with no remembered address to fall back to, or a connection
+   that failed with one of Q103's transient I/O errors (refused, reset,
+   aborted, not connected, an unreachable host or network, an address not
+   available, a busy resource, an interrupted call), is repeated
+   after 250 ms, 500 ms, 1 s and 2 s (Q103's schedule). The budget belongs to
+   **each tunnel**: a session runs for hours and opens thousands of tunnels,
+   and one shared budget would be spent by the first blip. Each tunnel still
+   adds at most 3.75 s, plus the time of its attempts, before it is refused.
+4. **It repeats nothing else.** These are never repeated: a TLS failure (a
+   certificate that is not the verified CA's stays untrusted, and a handshake
+   the peer did not complete counts as one, as in Q103); a lookup that timed
+   out; a connection or handshake that timed out, since it has already waited
+   30 s, longer than the whole budget, and an attempt in which any of the
+   looked-up addresses timed out; and every failure after the relay sent its
+   `CONNECT` to
+   the proxy, including every answer of the proxy, as in Q103. The agent's
+   bytes are held until the tunnel is open, so a repeated dial never sends
+   anything twice.
+
+When the budget is spent, the tunnel is refused `502`, and the code says
+which step failed:
+
+| Failure                                                         | Code                               | Detail                                                                    |
+| --------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| The lookup failed, and no remembered address could be reached   | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
+| The connection failed or timed out                              | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note |
+| The handshake timed out                                         | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`    |
+
+The retry note is ` (retried N times over S s as a transient connection
+failure)`, as in Q103. It is left out when the tunnel was not retried. Each
+retry is logged at `warn` (the proxy, the attempt, the failure and the next
+delay). A dial that falls back to the remembered address logs it at `warn`.
+A tunnel that opens after retries logs it at `info`. As in Q103, nothing
+extra is printed while the agent runs, because a retry that succeeds changes
+nothing the user sees. The tunnel log and the end-of-session line (Q104)
+name the final refusals.
+
+The same dial serves the credential shim's link (`ShimLink`, which has its own
+reconnect back-off on top) and a guest relay (RLP-AREQ5).
+
+**Recovery.** The relay never needs a restart to recover:
+
+- While lookups fail, every tunnel goes to the remembered address at once,
+  without spending its retry budget. The ~100-lookup stretch of glibc's
+  in-process fallback therefore costs no tunnel.
+- When the proxy really moved and its old address refuses, the tunnel is
+  repeated within its budget. A lookup that works again is used at once,
+  and the next completed handshake remembers the new address.
+- Only a relay that has never completed a handshake has no address to fall
+  back to. A relay starts with `nscd` in use, so its first lookup is the
+  ordinary one.
+
+_Rationale._ The proxy's address rarely changes, while a device's name
+service fails for seconds or, through glibc's fallback, for a hundred lookups
+at a time (a busy mDNS responder, an overloaded `nscd`, a Wi-Fi reconnect, a
+redeploy that restarts the responder). The remembered address removes the
+dependency on the name service for every tunnel. The retry covers the
+moments when no address works, such as a reconnect or a restarted listener.
+
+- **Pinning the address for the whole session** (resolving once, as Q93 does
+  for the sandbox) was rejected. A proxy that moves to a new address would
+  then break every tunnel until the session is relaunched, whereas a lookup
+  that succeeds always wins here.
+- **A longer budget** was rejected. The agent retries on its own, and a proxy
+  that is really down must still be refused within seconds, so that the
+  agent's error and the tunnel log say so.
+- No flag, configuration key or environment variable is added.
+
+**Tests.**
+
+- `crates/llm-api-proxy/tests/device_relay.rs`
+  `device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment` runs
+  the real relay and `serve-remote` with the probe agent. The proxy's port
+  refuses connections until about a second after the relay starts, then
+  forwards to the proxy. The probe's provider request is served, the tunnel
+  log records it as opened, and the relay's log shows the retries. Before
+  Q112 the request was refused `502` (`remote_relay_proxy_unreachable`).
+- The dial's unit tests in `crates/llm-api-proxy/src/remote/relay_dial.rs`
+  run against real loopback listeners, with a scripted
+  lookup standing in for a resolver that fails on demand, which the system
+  resolver cannot be made to do:
+  - a failed lookup falls back to the remembered address;
+  - a lookup that fails for 150 dials in a row (glibc's fallback stretch)
+    costs none of them: each goes to the remembered address on its first
+    attempt, with no retry, and the dial follows the name as soon as it
+    resolves again;
+  - a successful lookup replaces the remembered address, and the remembered
+    address is tried first when a lookup returns it among several;
+  - a lookup that never answers falls back to the remembered address within
+    the lookup timeout, and without one is refused at once, not repeated;
+  - a timeout among an attempt's addresses is never repeated, in either
+    order;
+  - a failed lookup with no remembered address is repeated, then refused
+    with `remote_relay_proxy_lookup_failed` and the retry note;
+  - a refused connection is repeated within the tunnel's own budget;
+  - TLS failures and timeouts are classified as never repeated.
+- `crates/llm-api-proxy/src/remote/relay.rs`
+  `dial_remembers_only_an_address_that_completed_a_verified_handshake` runs
+  the relay's own dial against two loopback TLS listeners: an impostor with
+  another CA's `localhost` certificate is refused and not remembered, the
+  verified proxy is remembered, and a later failed lookup reaches it at that
+  address with the handshake verified again.
 
 ## 🚧 Devcontainer and VM guests
 
@@ -1098,3 +1275,30 @@ ah-guest:<key>`, required on every request (`407`
   ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
   No flag is added. A per-call budget was rejected: a launch makes up to five
   calls, so its added latency would not be bounded by one budget.
+
+- **A session stopped by a device's name service.** Q103 ended at the
+  agent's start. The relay looked up the proxy's name and opened a new
+  connection for every provider tunnel, and refused the tunnel at once when
+  either step failed. Claude Code sessions on xps-nixos (2026-10-31: 94
+  refusals in 14 minutes, while 3 of 40 `.local` lookups on the device
+  failed) and on nixos-ci-bare-001 and xps-nixos (2026-11-02) stopped with
+  `ERR_PROXY_TUNNEL` while the proxy was healthy. A long-running relay stayed
+  broken for about 100 tunnels at a time while new launches worked: after one
+  failed exchange with `nscd`, glibc resolves a process's next 100 lookups
+  in-process, where a Nix-built relay cannot resolve a `.local` name.
+
+  _Resolved (Q112, 2026-11-02):_ the relay remembers the address of its last
+  completed handshake with the proxy and dials it when a lookup fails; the
+  handshake still verifies the URL's host. A lookup that succeeds is always
+  used, with the remembered address first among its addresses, and a lookup
+  that takes over 5 s counts as failed. A failed lookup with no working
+  remembered address (unless it timed out), and a refused,
+  reset or unreachable connection, are repeated after 250 ms, 500 ms, 1 s and
+  2 s, with a budget for each tunnel. TLS failures, timeouts and everything
+  after the `CONNECT` is sent are not repeated. A failed lookup is refused as
+  `remote_relay_proxy_lookup_failed`, and both refusals carry the error and
+  the retry note
+  ([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112)).
+  No flag is added. Pinning the address for the session was rejected (it
+  cannot follow a proxy that moves), and so was one budget for the whole
+  relay (the first blip of a long session would spend it).
