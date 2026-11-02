@@ -9956,6 +9956,165 @@
     - =electron-app/src/main/deep-link-navigation.ts=, =protocol-handler.ts= (=parseAgentHarborUrl=, =getWebuiRoute=), =index.ts= (the =second-instance= and =open-url= listeners, =handleDeepLink=, =navigateToRoute=, =loadWebUI=).
     - =webui/app/src/lib/nav-registry.ts= (=getHomePortalNavItems=), =webui/app/src/components/layout/Navbar.tsx=.
 
+** AL47: Every portal page is reachable from the app home screen
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL46
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's request of 2026-11-02, verbatim: "the account-limits page
+    AND the rest of the PORTAL pages are NOT discoverable from the app HOME
+    screen. The home/tasks view top nav (No executors / Analytics / Settings)
+    does not surface the portal pages at all — this is a problem on its own.
+    Spec amendment: WebUI-PRD.md (+ the app-navigation spec) must require the
+    app home screen to surface navigation to ALL portal pages (account-limits
+    + the others). Then implement the nav so every portal page is reachable
+    from home. This is broader than, and complements, the account-limits
+    deep-link task. If portal-wide app navigation is outside the
+    account-limits campaign remit, flag it for reassignment."
+    Spec: =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" and
+    =specs/Agent-Harbor-GUI.md= § "App Navigation":
+    - (a) the tasks view's top bar reaches every portal page the deployment
+      offers, from a "Portal pages" menu beside the pinned AL46 "Account
+      limits" link;
+    - (b) gating: a page is listed exactly when the portal sidebar shows it
+      (hosted-only pages only in hosted mode, capability-gated pages only with
+      the capability): no dead link, and a hidden page stays hidden;
+    - (c) one source of truth: the home list is derived from the sidebar's
+      registry entries, and a test fails when a portal route is in neither
+      the registry nor the justified exclusion list;
+    - (d) keyboard, screen-reader and narrow-screen behaviour as specified.
+    *Remit:* portal-wide app navigation, done in this campaign at the
+    operator's request; the manager flagged the remit question to the
+    operator. It may be reassigned to the WebUI shell's owner.
+
+*** Status
+    Partially completed (2026-11-02). Every deliverable is implemented and its
+    automated verification passes; the NEEDS-LIVE step is open.
+
+    *Before* (=d5bc2ea6334=): the top bar's "Portal" group held one link,
+    =HOME_PORTAL_HREFS = ['/portal/account-limits']=; the fourteen other
+    portal pages were reachable only through the portal sidebar, itself
+    reached only by typing a =/portal= URL or through Account limits.
+
+    *Design decisions* (recorded in the spec):
+    - The sidebar already read =getPortalNavSections= from
+      =webui/app/src/lib/nav-registry.ts=, so the registry was already one
+      list for the sidebar; AL47 makes the home list a derivation of it
+      (=getHomePortalNavSections=: the sidebar's filtered sections minus
+      =HOME_PORTAL_EXCLUDED_HREFS=) instead of a hand-kept href list, and
+      names the section list =PORTAL_SECTIONS= so both read the same array.
+    - No exclusion: every portal page is suitable for the home screen; the
+      exclusion list is empty and an entry needs a reason in the spec.
+    - Presentation: up to fifteen entries, so a disclosure menu ("Portal
+      pages") with the sidebar's sections and titles, not a row of links; the
+      AL46 "Account limits" link stays pinned (=getHomePinnedPortalNavItems=,
+      gated through the same derivation).
+    - The WAI-ARIA disclosure navigation pattern (entries stay links) with a
+      menu button's arrow keys, Home/End and Escape; focus leaving the menu,
+      an outside pointer press or following an entry closes it.
+    - The Electron application menu and tray keep their single "Account
+      limits" entry: the main process cannot gate on the deployment's
+      capabilities.
+
+    *Defect found and fixed on the way* (the Playwright local-mode test, red
+    on the first run): the top bar's =backdrop-blur= makes the header a
+    stacking context with no z-index, so the page content after it painted
+    over any dropdown that reaches below the header; a click on
+    "Documentation" landed on the draft task text area. The header is now
+    =relative z-30=. The workspace switcher's dropdown had the same latent
+    defect.
+
+    Runs (2026-11-02, inside the repo's direnv environment, over 2600 GB free
+    on =/home=): the WebUI app vitest suite 6923 passed, 7 failed (the
+    pre-existing =ssr-rendering= 6 and =local-mode-shell= 1 of the SHF M14
+    issue); =webui/shared= vitest 153 of 153 and =tsc --noEmit= clean;
+    =webui/app= =tsc -b --noEmit= clean; eslint (=--max-warnings 0=) and
+    prettier clean on every touched file;
+    =just webui-test tests/portal/e2e_webui_portal_nav_from_home.spec.ts=
+    (inside =scripts/nix-env.sh=) 4 of 4; the Electron spec
+    =tests/account-limits.spec.ts= 6 of 6 under =scripts/xvfb-run-test.sh=
+    after =just electron-build-webui=, =just electron-build-mock-server= and
+    =vite build=, and the two top-bar tests with =--repeat-each=3=, 6 of 6;
+    Electron =tsc --noEmit= only the 2 pre-existing
+    =chat-history-gemini.test.ts= errors. The Electron unit project was not
+    run: no Electron source changed.
+
+    Falsifying mutations, each run against the four vitest files below (27
+    tests) and restored (=cmp=):
+    - M1, the Support entry removed from the registry: 4 red (completeness 2,
+      registry 1, Navbar menu 1).
+    - M2, sidebar and home desynced (the home list drops items with a
+      =requires= gate): 7 red (the 96-set equality, completeness, Navbar
+      hosted and navigation tests among them).
+    - M3, a gated page shown (hosted-only pages shown whenever the mode is
+      not local): 2 red; M3b, the home list built from the unfiltered
+      sections: 7 red.
+    - M4, keyboard opening broken (ArrowDown on the button does not open):
+      the keyboard test red.
+    - M5, a new route file =routes/portal/al47-mutation.tsx= with neither a
+      registry entry nor an exclusion: 3 red (completeness).
+    - M6, an exclusion naming no route: 1 red.
+    - Playwright: before the header fix the local-mode test was red (the
+      click intercepted); with M2 live in the dev server the hosted test was
+      red (the menu missing the seven gated entries).
+
+*** Deliverables
+    - [X] Spec: =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" (gating rule, per-page table, single registry and its test, presentation, keyboard and a11y, where it runs, remit note) and a "Portal" bullet in the Dashboard Layout header list; =specs/Agent-Harbor-GUI.md= § "App Navigation"; =specs/Account-Limits-Dashboard.md= § Electron app, "Every portal page from the home screen (AL47)", and an Implementation Status row.
+    - [X] Registry: =PORTAL_SECTIONS=, =getAllPortalNavItems=, =HOME_PORTAL_EXCLUDED_HREFS= (empty), =getHomePortalNavSections=, =getHomePortalNavItems= (derived) and =getHomePinnedPortalNavItems= in =webui/app/src/lib/nav-registry.ts=; =HOME_PORTAL_HREFS= retired.
+    - [X] Top bar: =webui/app/src/components/layout/PortalMenu.tsx= (the disclosure menu); =Navbar.tsx= renders the pinned links and the menu in the "Portal" group, and the header's stacking fix.
+    - [X] Tests: the unit, component, Playwright and Electron tests below.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    WebUI tests with the app's vitest; Playwright through =just webui-test= inside =scripts/nix-env.sh=; the Electron spec under =scripts/xvfb-run-test.sh= with the mock server and the CSR WebUI bundle. Invented fixtures only.
+
+    - test_name: portal navigation completeness (AL47), five tests
+      file: webui/app/src/lib/__tests__/portal-nav-completeness.test.ts
+      description: Reads the route files under =src/routes/portal/= (15), maps each to the path the router serves (=index=, =(group)= and =[param]= handled) and requires each to be in the registry or the exclusion list; every registry entry and exclusion names a route, and no href repeats; with every capability on, the home menu offers every route not excluded.
+      status: passing
+      falsifying_mutation: M1 (2 red here), M5 (3 red), M6 (1 red).
+    - test_name: home screen portal navigation (AL46, AL47), five tests
+      file: webui/app/src/lib/__tests__/nav-registry.test.ts
+      description: Local mode offers exactly Credentials, Account limits, Documentation; hosted with every capability every page in sidebar order; self-hosted with teams and billing the gated pages but no hosted-only one; for all 96 combinations of mode and portal capabilities the home sections equal the sidebar's, never a link the sidebar would not show; Account limits pinned under every set. (Replaces the two AL46 =getHomePortalNavItems= tests.)
+      status: passing
+      falsifying_mutation: M2, M3, M3b each red.
+    - test_name: Navbar Portal menu (AL47), seven tests
+      file: webui/app/src/components/layout/__tests__/Navbar-portal-menu.test.tsx
+      description: The real Navbar, PortalMenu, registry, =MemoryRouter= and =PlatformProvider= (capabilities served by a stubbed =fetch=, =ExecutorSummary= stubbed, both justified in the header): a collapsed disclosure button in the "Portal" group of the primary navigation; local, self-hosted-with-teams and hosted-with-everything lists equal the sidebar's, by titled section; each of the 15 entries opens its page, closes the menu and is then =aria-current="page"=; ArrowDown/ArrowUp/Home/End/Escape with wrap and focus return; focus leaving or an outside pointer press closes it.
+      status: passing
+      falsifying_mutation: M1, M2, M3, M3b, M4 each red.
+    - test_name: AL46 pinned Account limits link, re-run under AL47 (two tests)
+      file: webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx
+      description: Unchanged; the pinned link still passes.
+      status: passing
+      falsifying_mutation: as AL46.
+    - test_name: Portal navigation from the home screen (AL47), four tests
+      file: webui/e2e-tests/tests/portal/e2e_webui_portal_nav_from_home.spec.ts
+      description: A real browser on the SSR dev server and the mock server, the mode chosen by answering =/api/v1/platform/capabilities= (justified in the header): local mode lists exactly the three local pages and each opens; hosted with every capability lists all 15 and each entry navigates to its page (a page whose data the mock refuses goes on to the hosted sign-in with that page as =next=); keyboard open, move, Escape and Enter; at 375 px the panel stays on screen.
+      status: passing (2026-11-02, 4 of 4)
+      falsifying_mutation: before the header fix the local test red; M2 in the dev server the hosted test red.
+    - test_name: the top bar Portal pages menu lists the local portal pages and opens each (AL47)
+      file: electron-app/tests/account-limits.spec.ts
+      description: The real app over the mock server (local mode): the menu lists Credentials, Account limits, Documentation and each opens its page; ArrowDown focuses the first entry and Escape returns focus to the button.
+      status: passing (2026-11-02, 6 of 6 in the file; with the AL46 top-bar test, 6 of 6 with =--repeat-each=3=)
+      falsifying_mutation: not run separately (it rebuilds the bundle); the WebUI mutations above cover the same component.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on a build that carries AL47):
+
+    1. Local mode: open the desktop app (or =ah webui= in a browser) on the tasks view. Success: the top bar shows "Account limits" and a "Portal" menu button (on a narrow window, icons named on hover).
+    2. Open the menu and follow each entry in turn: Credentials, Account limits, Documentation. Success: each opens its page; no other entry is listed.
+    3. With the keyboard: Tab to the menu button, press ArrowDown, move with the arrows, press Escape, then Enter on an entry. Success: focus moves through the entries, Escape closes the menu with focus on the button, Enter opens the page.
+    4. Hosted mode, if a hosted deployment is available: sign in, open the tasks view and the menu. Success: the list matches the portal sidebar for that account (Dashboard, API Keys, Usage and Support among them, and the Organization, Compute and Billing sections as the plan allows), and each entry opens its page.
+    5. On a phone-width window or browser: the open menu stays on screen and scrolls if long.
+
+*** Modules to Study & Entry Points
+    - =webui/app/src/lib/nav-registry.ts= (=PORTAL_SECTIONS=, =getHomePortalNavSections=, =HOME_PORTAL_EXCLUDED_HREFS=), =webui/app/src/components/layout/PortalMenu.tsx=, =webui/app/src/components/layout/Navbar.tsx=, =webui/app/src/routes/portal.tsx= (the sidebar).
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.
