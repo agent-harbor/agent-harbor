@@ -568,4 +568,42 @@ test.describe('Account limits deep link (AL46)', () => {
     await entry.click();
     await expectDashboard(page);
   });
+
+  /**
+   * AL47 (`specs/WebUI-PRD.md` § "Portal navigation from the home screen",
+   * `specs/Agent-Harbor-GUI.md` § App Navigation): the app's home screen
+   * reaches every portal page the deployment offers. The mock server reports
+   * local mode, so the "Portal pages" menu lists exactly the local pages, and
+   * each one opens from it.
+   */
+  test('the top bar Portal pages menu lists the local portal pages and opens each', async () => {
+    const page = await launch([]);
+    await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
+    const button = page
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Portal pages' });
+    const panel = page.getByTestId('nav-portal-menu-panel');
+    const local: Array<[string, RegExp]> = [
+      ['Credentials', /\/portal\/credentials$/],
+      ['Account limits', /\/portal\/account-limits$/],
+      ['Documentation', /\/portal\/docs$/],
+    ];
+
+    for (const [name, url] of local) {
+      await expect(button).toBeVisible({ timeout: 30_000 });
+      await button.click();
+      await expect(panel.getByRole('link')).toHaveText(local.map(([entry]) => entry));
+      await panel.getByRole('link', { name, exact: true }).click();
+      await expect(page).toHaveURL(url, { timeout: 30_000 });
+      await backToTasks(page);
+    }
+
+    // The keyboard opens it too, and Escape closes it on the button.
+    await button.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(panel.getByRole('link', { name: 'Credentials' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+    await expect(button).toBeFocused();
+  });
 });

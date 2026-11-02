@@ -8,7 +8,10 @@ import type { PlatformCapabilities } from '~/contexts/PlatformContext';
 import {
   getPortalNavSections,
   getAdminNavSections,
+  getHomePinnedPortalNavItems,
   getHomePortalNavItems,
+  getHomePortalNavSections,
+  HOME_PORTAL_EXCLUDED_HREFS,
 } from '~/lib/nav-registry';
 
 const ALL_FALSE: PlatformCapabilities = {
@@ -193,19 +196,109 @@ describe('getAdminNavSections', () => {
   });
 });
 
-describe('getHomePortalNavItems (AL46)', () => {
-  it('links the account limits page from the home screen under every capability set', () => {
-    for (const capabilities of [ALL_FALSE, ALL_TRUE, TEAMS_AND_BILLING]) {
-      const items = getHomePortalNavItems(capabilities);
-      expect(items.map(item => item.href)).toEqual(['/portal/account-limits']);
-      expect(items[0]?.name).toBe('Account limits');
+/**
+ * Every combination of the capabilities the portal navigation reads, in each
+ * deployment mode: the home screen's portal entries must equal the sidebar's
+ * (AL47 § "Portal navigation from the home screen", the gating rule).
+ */
+function everyCapabilitySet(): PlatformCapabilities[] {
+  const flags = ['billing', 'teams', 'managedExecutors', 'byoExecutors', 'orgAccess'] as const;
+  const sets: PlatformCapabilities[] = [];
+  for (const mode of ['local', 'self_hosted', 'hosted'] as const) {
+    for (let bits = 0; bits < 1 << flags.length; bits++) {
+      const capabilities: PlatformCapabilities = { ...ALL_FALSE, mode, auth: mode !== 'local' };
+      flags.forEach((flag, index) => {
+        capabilities[flag] = (bits & (1 << index)) !== 0;
+      });
+      sets.push(capabilities);
+    }
+  }
+  return sets;
+}
+
+const hrefs = (items: { href: string }[]) => items.map(item => item.href);
+const sidebarItems = (capabilities: PlatformCapabilities) =>
+  getPortalNavSections(capabilities).flatMap(section => section.items);
+
+describe('home screen portal navigation (AL46, AL47)', () => {
+  it('local mode offers exactly the pages the local sidebar shows', () => {
+    expect(hrefs(getHomePortalNavItems(ALL_FALSE))).toEqual([
+      '/portal/credentials',
+      '/portal/account-limits',
+      '/portal/docs',
+    ]);
+  });
+
+  it('a hosted deployment with every capability offers every portal page', () => {
+    expect(hrefs(getHomePortalNavItems(ALL_TRUE))).toEqual([
+      '/portal',
+      '/portal/api-keys',
+      '/portal/credentials',
+      '/portal/account-limits',
+      '/portal/usage',
+      '/portal/docs',
+      '/portal/support',
+      '/portal/billing',
+      '/portal/team',
+      '/portal/team-management',
+      '/portal/settings',
+      '/portal/executors',
+      '/portal/subscription',
+      '/portal/marketplace',
+    ]);
+    // `orgAccess` is not in ALL_TRUE; with it the org editor joins too.
+    expect(hrefs(getHomePortalNavItems({ ...ALL_TRUE, orgAccess: true }))).toContain(
+      '/portal/org-config',
+    );
+  });
+
+  it('self-hosted with teams and billing shows the gated pages but no hosted-only one', () => {
+    const shown = hrefs(getHomePortalNavItems(TEAMS_AND_BILLING));
+    expect(shown).toEqual(
+      expect.arrayContaining([
+        '/portal/billing',
+        '/portal/team',
+        '/portal/team-management',
+        '/portal/settings',
+        '/portal/subscription',
+        '/portal/marketplace',
+      ]),
+    );
+    for (const hostedOnly of ['/portal', '/portal/api-keys', '/portal/usage', '/portal/support']) {
+      expect(shown).not.toContain(hostedOnly);
     }
   });
 
-  it('takes each item from the portal navigation, so name, icon and gates agree', () => {
-    const portalItems = getPortalNavSections(ALL_TRUE).flatMap(section => section.items);
-    for (const item of getHomePortalNavItems(ALL_TRUE)) {
-      expect(portalItems).toContainEqual(item);
+  it('shows exactly what the sidebar shows, in its order and sections, under every capability set', () => {
+    const sets = everyCapabilitySet();
+    expect(sets).toHaveLength(96);
+    for (const capabilities of sets) {
+      expect(getHomePortalNavSections(capabilities)).toEqual(
+        getPortalNavSections(capabilities)
+          .map(section => ({
+            ...section,
+            items: section.items.filter(item => !HOME_PORTAL_EXCLUDED_HREFS.includes(item.href)),
+          }))
+          .filter(section => section.items.length > 0),
+      );
+      // Never a link the sidebar would not show.
+      const sidebar = sidebarItems(capabilities);
+      for (const item of getHomePortalNavItems(capabilities)) {
+        expect(sidebar).toContainEqual(item);
+      }
+      // And with no exclusion, nothing the sidebar shows is missing.
+      expect(hrefs(getHomePortalNavItems(capabilities))).toEqual(
+        hrefs(sidebar).filter(href => !HOME_PORTAL_EXCLUDED_HREFS.includes(href)),
+      );
+    }
+  });
+
+  it('pins Account limits as a direct link under every capability set', () => {
+    for (const capabilities of everyCapabilitySet()) {
+      const pinned = getHomePinnedPortalNavItems(capabilities);
+      expect(hrefs(pinned)).toEqual(['/portal/account-limits']);
+      expect(pinned[0]?.name).toBe('Account limits');
+      expect(getHomePortalNavItems(capabilities)).toContainEqual(pinned[0]);
     }
   });
 });
