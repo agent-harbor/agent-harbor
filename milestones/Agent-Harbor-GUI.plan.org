@@ -1,4 +1,5 @@
 #+TITLE: Agent Harbor GUI Status
+# cspell:words HLTH PLCS tccutil hyprctl
 
 * Document
   :PROPERTIES:
@@ -318,6 +319,108 @@
 *** Key Source Files
     - crates/ah-cli/src/webui.rs - Port discovery and PID file management
     - electron-app/src/main/ah-webui-subprocess.ts - PID file checking and process reuse
+
+** M9: Electron Health page with fix buttons (HLTH-AREQ3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GA8
+   :END:
+
+   Proposed, unclaimed (recommended owner: the GUI/Electron owner). Design, data
+   source decision, fix states and accessibility:
+   [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Health Page"; the check registry and fix actions it calls
+   are [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Check registry and issues" (milestones GA8 and GA7 in
+   =2026-10-20-GuiAssert-Desktop-Substrate.milestones.org=). Cross-reference:
+   [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] § "Health Page (Electron only)".
+
+*** Deliverables
+    - [ ] A local renderer window (not a WebUI route) with its own preload, opened from the application menu and the tray.
+    - [ ] Main process: runs =ah health --checks all --json= through an injectable command runner, validates =schemaVersion: 1=, drops unknown fields, caps strings, sends the renderer only the allow-listed fields.
+    - [ ] Fix buttons by issue id; the main process resolves the argv from its own last validated reply and allows only =fix-accessibility=, =fix-screen-recording=, =fix-proxy-trust=, =fix-daemon=; runs with =--json --yes=; 120 s timeout and kill.
+    - [ ] States idle, running, succeeded, needs-user-action, failed; re-check of the issue's check after a fix, on focus and on demand; the synthetic issue when =ah= cannot be run.
+    - [ ] Accessibility: landmark, real list, accessible names, one polite live region, focus management, keyboard operation, AA contrast in both themes, reduced motion.
+
+*** Verification
+    - test_name: health page renders every fix state
+      file: electron-app/src/renderer/health/__tests__/health-page.test.tsx
+      description: Planned. Component tests with a fake bridge (justified in the header: the real bridge needs a spawned ah) over idle, running, succeeded, needs-user-action, failed and the empty state.
+      status: planned
+    - test_name: health main process contract
+      file: electron-app/src/main/__tests__/health.test.ts
+      description: Planned. Injected command runner: action allow-list, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer.
+      status: planned
+    - test_name: health page works without a daemon
+      file: electron-app/tests/health-page.spec.ts
+      description: Planned. Playwright against a fake ah script printing fixtures (daemon stopped, daemon of another build, grant missing, daemon-not-eligible); axe pass and a keyboard-only run.
+      status: planned
+    - NEEDS-LIVE: the packaged app on a Mac raises the real prompt through the fix button and the entry listed is "Agent Harbor".
+
+*** Key Source Files
+    - electron-app/src/main/daemon-ui-token.ts - the command runner pattern to reuse
+    - electron-app/src/main/onboarding-wizard/wizard-window.ts - the local renderer window pattern
+
+** M10: Portal deep links and the target surface (AUL-AREQ1, AUL-AREQ2, links)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   Proposed, unclaimed (recommended owner: the GUI/Electron owner for the app
+   side, the TUI owner for M11). Spec:
+   [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]] § "Portal pages and target surfaces" (decisions
+   L1-L7, recommended defaults, pending the operator). Note that
+   =agent-harbor://account-limits= already exists (AL21); this milestone
+   generalises it and keeps it as an alias. The door gate (PLCS-AREQ1, M18 of
+   =Platform-Login-and-Credential-Sync.milestones.org=) is what stops an
+   unauthenticated session at the page; this milestone relies on it and does not
+   duplicate it.
+
+*** Deliverables
+    - [ ] =portal/<page>= parsing against one =PORTAL_PAGES= table, route from the table only, alias =account-limits=, the refusal list of the spec.
+    - [ ] The =surface=app|tui= parameter, default surface and config key, the contradiction rule with =tui=1=, the per-surface allow-list and the fallback/refusal messages.
+    - [ ] The Rust mirror used by =ah open= and the standalone handler, from the same table.
+    - [ ] Rate limits and de-duplication of link events; notification texts.
+
+*** Verification
+    - test_name: portal link parsing and refusals
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
+      description: Planned. Every form, every refusal of the spec (open-redirect vectors, encodings, Unicode look-alikes, extra segments, query, fragment), alias, surface handling, and a property test that accepted links yield only table routes.
+      status: planned
+    - test_name: portal link ends at sign-in with a safe return_to
+      file: electron-app/tests/portal-deep-link.spec.ts
+      description: Planned. Against the mock server with a gate returning 303: no portal markup before sign-in; return_to is the table route; after sign-in the page opens.
+      status: planned
+    - NEEDS-LIVE: a link clicked in a real browser on each OS reaches the app and lands on the page after sign-in.
+
+** M11: Primary TUI dashboard and host-window focus (AUL-AREQ2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :END:
+
+   Proposed, unclaimed (recommended owner: the TUI owner, with the GA7 session for
+   the macOS raise through the daemon). Spec: the same section, "The primary
+   dashboard", "Finding and focusing the hosting window", "Security of surface
+   links". Recorded gaps: =ah desktop windows= has no pid or window id and no raise
+   (=windows.rs=, =macos_substrate.rs:1005-1028=), exists only on macOS natively;
+   =detect-windows= has no process identity.
+
+*** Deliverables
+    - [ ] Dashboard registry in the daemon (lease, liveness by pid and start time, primary selection, =ah tui --primary=), per user, attested clients only.
+    - [ ] =OpenTarget= delivery to the dashboard (follow view, limits page, joiner) before any focus.
+    - [ ] =HostWindowLocator= with macOS, Windows, X11 and compositor-specific Wayland implementations, the tmux-client walk and title beacon; =pid= and =windowId= in the window listing and an =ah desktop focus-window= verb (macOS through the daemon and its grant).
+    - [ ] Fail-soft result vocabulary and notifications; the focus throttle and coalescing.
+
+*** Verification
+    - test_name: primary selection
+      file: crates/ah-tui/tests/dashboard_registry.rs
+      description: Planned. Pure function over a registry table with a fake clock: earliest local live, remote-only, promotion, lease expiry, pid reuse, claims, two uids, unattested claim refused.
+      status: planned
+    - test_name: host window location
+      file: crates/ah-desktop-focus/tests/locator_fixtures.rs
+      description: Planned. A fake window-enumeration trait with a fixture of windows, process-tree fixtures and recorded tmux list-clients, swaymsg and hyprctl outputs; plain shell, tmux, nested tmux, ssh (none), duplicates (beacon, else app only); refused/unsupported results; throttling. Mocks justified in the header: no window manager or permission exists in CI.
+      status: planned
+    - NEEDS-LIVE: real raises on macOS (Terminal, iTerm2, Ghostty, inside tmux; with and without the Agent Harbor Accessibility grant), Windows Terminal and conhost, X11, sway, Hyprland, GNOME Wayland (expected unsupported), SSH-only host.
 
 * References
   - [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] - Full specification

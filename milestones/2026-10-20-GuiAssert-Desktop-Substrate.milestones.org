@@ -1,4 +1,5 @@
 #+TITLE: GuiAssert Desktop Substrate Milestones
+# cspell:words HLTH PLCS tccutil hyprctl
 
 * Document
 :PROPERTIES:
@@ -892,3 +893,122 @@ Harbor's policy layers, remote view, speech capture and
 - test_name: verify_ah_has_no_native_desktop_backends
   description: The computer-use suites are green on Linux, macOS and Windows with the native backends deleted, and no Agent Harbor source spawns grim, wf-recorder, wtype, wlrctl, screencapture or tesseract for desktop automation.
   status: pending
+
+** GA7: Daemon-mediated desktop input, and the Agent Harbor grant identity (DMI-AREQ1)
+:PROPERTIES:
+:status: planned
+:depends_on: GA3
+:external_prereqs: GuiAssert/GS12 for the GuiAssert backend; the NEEDS-LIVE items need a Mac
+:requires: os.macos desktop.automation
+:complexity: large
+:END:
+
+Proposed, unclaimed (recommended owner: the daemon and desktop-substrate
+campaign of this file, with the Auto-Daemonization owner for the launchd start).
+Design, current behavior (M1-M8), authorization model, lifecycle and the open
+decision D6 (recommended default, pending the operator) are in
+[[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] § "Daemon-mediated desktop input (DMI-AREQ1)"; the
+=ah= side is in [[file:../specs/CLI/desktop.md][CLI/desktop.md]] § "Daemon-mediated execution on macOS". The
+finding that motivates it is recorded in
+=issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=.
+Do not start on a decision still marked pending without the operator's answer;
+if none comes, implement the recommended default and record it.
+
+*** Deliverables
+
+- [ ] A =DesktopBackend= trait in the daemon with =NativeMacBackend= (today's =macos_substrate.rs= and =macos_capture.rs= code moved behind it), a =GuiAssertBackend= and an always-built =FakeBackend= selected by the daemon's test configuration only.
+- [ ] =ControlRequest::Desktop= and =ControlRequest::DesktopGrants= in =control_plane_wire.rs= with stable error codes (=grant-missing=, =daemon-not-eligible=, =not-authorized=, =rate-limited=, =kill-switch=, =backend-unavailable=); the daemon handler.
+- [ ] On macOS the =ah desktop= verbs of the spec become thin clients (auto-start the daemon, send, print in the unchanged output formats); no fallback to in-process input; Linux and Windows unchanged.
+- [ ] Authorization: same-uid only, attested Agent Harbor clients, per-session desktop capability (the =MintSessionCapability= pattern) for sandboxed callers, per-session native consent, audit log without typed text, per-session rate limit, kill switch (=ah desktop stop-all=, tray item, shortcut) and the visible "automating" indicator.
+- [ ] The desktop-serving daemon on macOS is started through launchd from the signed bundle, reports =daemon-not-eligible= otherwise; the identity rules (stable bundle path, signing identity, hardened runtime, entitlements) written down and checked; =identity-unstable= for a Nix-store or ad-hoc build; hot-upgrade hand-over starts the successor from the same bundle path and drains desktop requests.
+- [ ] Revocation while running is detected on the next request and emitted as an event.
+- [ ] Update =Computer-Use.md=, =CLI/desktop.md=, =Auto-Daemonization.md= and =Daemon-Hot-Upgrades.md= to flip the proposed markers once implemented.
+
+*** Verification
+
+Hermetic checklist (no Mac, no grant, no display):
+
+- test_name: the_cli_never_performs_desktop_input_on_macos
+  file: crates/ah-cli/tests/desktop_daemon_boundary.rs
+  description: Planned. A real daemon with the FakeBackend in a temp state dir; "ah desktop click/type/tree" is run as a process; the fake records the call under the daemon's pid; a spy backend installed in the CLI process panics if called; a build check that the CLI's macOS desktop path links no AX or CGEvent symbol. Mocks are justified in the header: real AX/CGEvent need a logged-in Mac and a grant.
+  status: planned
+- test_name: desktop_rpc_authorization_matrix
+  file: crates/ah-server/tests/desktop_rpc_authorization.rs
+  description: Planned. Other-uid peer, sandboxed peer without a capability, capability of another session, expired and wrong-verb capability, unattested peer: all refused; consent per session and not across sessions; rate limit and burst; kill switch and stop-all; audit holds lengths, never typed text.
+  status: planned
+- test_name: grant_missing_is_a_structured_error_not_a_fallback
+  file: crates/ah-cli/tests/desktop_grant_missing.rs
+  description: Planned. FakeBackend reports each grant denied; the CLI prints the Agent Harbor instruction, exits non-zero, and an unreachable daemon never makes the CLI act itself.
+  status: planned
+- test_name: desktop_daemon_identity_and_upgrade
+  file: crates/ah-cli/tests/desktop_daemon_identity.rs
+  description: Planned. With a fake signature reader: store-path and ad-hoc identities classified identity-unstable; the hand-over starts the successor from the recorded bundle path; in-flight events finish and new ones get a retry hint during drain.
+  status: planned
+
+*** NEEDS-LIVE (GA7)
+
+Needs a real Mac; nothing here is claimed until the operator runs it.
+- The real Accessibility and Screen Recording grant to the signed Agent Harbor bundle (System Settings lists "Agent Harbor").
+- A tmux-hosted "ah desktop click" and "ah desktop tree" succeed with no terminal or tmux grant; the same from iTerm, Terminal, a script and ssh into the user's session (consent shown).
+- M7: whether a daemon cold-started by a tmux-hosted CLI is its own responsible process or inherits tmux's; if it inherits, the launchd start becomes mandatory (the default) and the fallbacks of the spec are evaluated.
+- The grant surviving an upgrade of a signed build, and being lost on an ad-hoc build; revocation while running.
+
+** GA8: ah health desktop checks and grant fix actions; ah desktop doctor deprecated (HLTH-AREQ1, HLTH-AREQ2)
+:PROPERTIES:
+:status: planned
+:depends_on: GA7
+:requires: desktop.automation
+:complexity: medium
+:END:
+
+Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA7 session). Spec: [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Authoritative requirements for ah health", "Check registry and issues", "ah health fix-accessibility", "fix-screen-recording", "fix-daemon" and the open choices D1-D7; [[file:../specs/CLI/desktop.md][CLI/desktop.md]] § "ah desktop doctor (deprecated)". The registry is added beside the existing collectors (=health/mod.rs=), which are not rewritten.
+
+*** Deliverables
+
+- [ ] The =HealthCheck= registry, =Finding= / =Severity= / =FixRef=, the additive =issues= and =desktop_automation= JSON keys, =--checks= and =--skip-desktop=; registry entries =desktop=, =proxy-trust= (wrapped) and =daemon=.
+- [ ] The grant service (=DaemonGrants= on the CLI side, the daemon's backend inside, =NotApplicableGrants= elsewhere, the debug-only scripted fake), including the Screen Recording probe that the native report lacks.
+- [ ] =ah health fix-accessibility=, =fix-screen-recording= and =fix-daemon= with =--dry-run=, =--json=, =--yes=, =--no-open-settings=, idempotence, not-applicable on Linux and Windows, no escalation, the exit codes and JSON of the spec.
+- [ ] =ah desktop doctor= keeps printing exactly its present output (alias), exits as before, writes the deprecation notice to stderr only, and =--request-permissions= runs =fix-accessibility=; =tests/computer-use/*= and the docs page migrate to =ah health --checks desktop --json=.
+- [ ] Update =CLI/repo.md=, =CLI/desktop.md=, =Computer-Use.md=, the docs page and =CLI.md= anchors; flip the proposed markers.
+
+*** Verification
+
+- test_name: health_daemon_grants
+  file: crates/ah-cli/tests/health_daemon_grants.rs
+  description: Planned. Check and both fix actions against a real daemon with the FakeBackend: grants granted/denied/not-determined, daemon-not-eligible, identity-unstable, unreachable daemon (unknown, never denied), wrong-build daemon; issue text names Agent Harbor and no terminal; the OS request is recorded under the daemon's pid.
+  status: planned
+- test_name: fix_actions_options_and_exit_codes
+  file: crates/ah-cli/tests/health_desktop_grants.rs
+  description: Planned. Dry-run and no-terminal runs request nothing; a second run on granted makes no call; not-applicable exits 0; --yes conflicts with --dry-run; refused under root; no sudo, osascript or tccutil is ever spawned (spy runner).
+  status: planned
+- test_name: registry_json_contract
+  file: crates/ah-cli/tests/health_registry_json.rs
+  description: Planned. Desktop section equals "ah desktop doctor --json" on the Linux fixtures; --checks prints no credential, agent or file-system key; --skip-desktop; daemon check against PID-file fixtures connects to nothing.
+  status: planned
+- test_name: desktop_doctor_alias_regression
+  file: crates/ah-cli/tests/desktop_doctor_alias.rs
+  description: Planned. Same stdout and exit status as before in both formats (the assertions of desktop_substrate_selection.rs:234-282 pass unchanged), notice on stderr only, --request-permissions reaches the same service as fix-accessibility. Kept until GA9.
+  status: planned
+
+*** NEEDS-LIVE (GA8)
+
+- On a Mac: the real prompt raised by the daemon from a terminal, from tmux and from the Electron Health page lists "Agent Harbor"; the Screen Recording request is shown once and a later request opens the Settings pane; the restart requirement; the Settings panes open on the right entries.
+
+** GA9: Removal of the ah desktop doctor alias
+:PROPERTIES:
+:status: planned
+:depends_on: GA8 GA6
+:complexity: small
+:END:
+
+Proposed, unclaimed. Only after the period of decision D2 in [[file:../specs/CLI/repo.md][CLI/repo.md]] (GA6 landed, or two releases after GA8, whichever is later) and when no in-repo caller remains.
+
+*** Deliverables
+
+- [ ] The =Doctor= variant (=use_cmd/desktop/mod.rs=), =doctor.rs= entry point, the alias section of =CLI/desktop.md= and the alias regression test removed; the capability builders live on as the =desktop= health check.
+
+*** Verification
+
+- test_name: no_doctor_surface_remains
+  description: Planned. "ah desktop doctor" is an unknown subcommand; grep finds no in-repo caller; the health desktop check still passes its tests.
+  status: planned
