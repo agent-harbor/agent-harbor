@@ -499,7 +499,8 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--responder", default="local",
                         help="live responder in front of the agent: local[:mlx-model], anthropic[:model], "
-                             "openai:model[@base-url], or none (the agent answers every turn itself)")
+                             "openai:model[@base-url], a fleet preset (gpu-server-001, llm-proxy), "
+                             "or none (the agent answers every turn itself)")
     parser.add_argument("--name", default="Harbor", help="the Manager's name, as the responder calls itself")
     parser.add_argument("--model", help="model for the agent, e.g. haiku or sonnet (Claude: ANTHROPIC_MODEL)")
     parser.add_argument("--allow-all", action="store_true",

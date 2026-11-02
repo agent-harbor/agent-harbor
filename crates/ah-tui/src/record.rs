@@ -7,9 +7,10 @@
 // and provides a basic viewer for monitoring the session.
 
 use crate::agent_session_loop::run_session_viewer;
+use crate::live_mouse::{AgentMouseTracking, MouseMirror};
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use crate::switchable::{
-    ActiveUi, CrosstermModeSwitch, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession,
+    ActiveUi, CrosstermModeSwitch, LiveKeyOutcome, LiveMouseOutcome, SwitchableSession,
 };
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
@@ -72,6 +73,7 @@ fn scan_recorded_terminal_links(
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsStr;
@@ -79,6 +81,7 @@ use std::fs;
 use std::future;
 use std::io::{IsTerminal, Write};
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use std::sync::Mutex;
 // no std::os::fd items needed currently
 use std::path::{Path, PathBuf};
@@ -5604,29 +5607,6 @@ fn resolve_esc_action(task_entry_visible: bool, search_active: bool, exited: boo
     }
 }
 
-/// Whether `key` is `keys:close-session-to-dashboard` (default `F10`): close
-/// the live recorder, stopping the agent, and return to the dashboard. The
-/// recorder's own key for what a double ESC used to do, so ESC can stay the
-/// agent's. Only a press counts: a terminal reporting key releases must not
-/// close the session twice or on the release of a key pressed elsewhere.
-fn closes_session_to_dashboard(key: &crossterm::event::KeyEvent) -> bool {
-    key.kind == crossterm::event::KeyEventKind::Press
-        && crate::Settings::default().keymap().matches(
-            crate::settings::KeyboardOperation::CloseSessionToDashboard,
-            key,
-        )
-}
-
-/// The status row's hint for `keys:close-session-to-dashboard`, e.g.
-/// `" F10 Close session "`; `None` when the operation has no binding.
-fn close_session_hint() -> Option<String> {
-    crate::Settings::default()
-        .keymap()
-        .get_matchers(crate::settings::KeyboardOperation::CloseSessionToDashboard)
-        .first()
-        .map(|key| format!(" {key} Close session "))
-}
-
 /// Build the switchable session the live viewer drives: it co-owns the native
 /// view and the Agent Activity view through the same switchable session the
 /// post-record viewer uses, so the footer offers the runtime switch and
@@ -5676,70 +5656,45 @@ fn render_live_viewer(
     switchable.render(terminal)
 }
 
-/// Whether the live viewer hands `key` to the switchable session rather than
-/// to its own native-view key handling: every key while the Agent Activity
-/// view is shown, and the `keys:toggle-agent-activity-ui` press on the native
-/// view (unless the instruction overlay, which takes every key, is open).
-fn live_viewer_routes_key_to_switch(
-    switchable: &mut SwitchableSession,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    if !matches!(
-        key.kind,
-        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
-    ) {
-        // A release never reaches the agent either; the Activity view ignores it.
-        return switchable.active().is_activity();
+/// What the agent asks of the mouse, for the live viewer's mouse mirror and
+/// event forwarding (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8): read from
+/// its terminal state, and nothing once it has exited.
+fn live_agent_mouse_tracking(
+    recording_terminal_state: &Rc<RefCell<TerminalState>>,
+    exited: bool,
+) -> AgentMouseTracking {
+    if exited {
+        return AgentMouseTracking::default();
     }
-    switchable.active().is_activity()
-        || (!switchable.native().task_entry_visible && switchable.key_resolves_toggle(key))
+    AgentMouseTracking::from_terminal_state(&recording_terminal_state.borrow())
 }
 
-/// Dispatch a key the live viewer routed to the switchable session
-/// ([`live_viewer_routes_key_to_switch`]). The toggle flips views; other keys
-/// drive the Agent Activity view. The Activity view's dismiss / dashboard
-/// request returns to the agent's terminal: in the live recorder, leaving the
-/// AH view must never close the session (that is
-/// `keys:close-session-to-dashboard`).
-fn handle_live_switch_key(switchable: &mut SwitchableSession, key: crossterm::event::KeyEvent) {
-    if !matches!(
-        key.kind,
-        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
-    ) {
+/// Mirror the agent's mouse tracking onto the recorder's terminal
+/// (LRK-AREQ8): write whatever mode change `mirror` computes for `tracking`,
+/// recording what is enabled so every exit path disables it
+/// (`terminal::cleanup_terminal`).
+fn sync_live_mouse_mirror(mirror: &mut MouseMirror, tracking: AgentMouseTracking) {
+    let bytes = mirror.sync(tracking);
+    if bytes.is_empty() {
         return;
     }
-    let mut switch = CrosstermModeSwitch;
-    match switchable.handle_key(key, &mut switch) {
-        Ok(SwitchKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
-            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
-                warn!(%error, "Failed to return the live viewer to the agent's terminal");
-            }
-        }
-        Ok(outcome) => trace!(?outcome, "live viewer: switchable key handled"),
-        Err(error) => warn!(%error, "live viewer: runtime UI switch failed"),
+    debug!(
+        ?tracking,
+        "Mirroring the agent's mouse tracking onto the recorder's terminal"
+    );
+    if let Err(error) = terminal::write_mouse_mirror(&bytes, &mirror.enabled_modes()) {
+        warn!(%error, "Failed to mirror the agent's mouse tracking");
     }
 }
 
-/// Offer a left click to the switchable session first: a click on the footer
-/// switch affordance flips views, and while the Agent Activity view is shown
-/// every click is that view's. Returns whether the click was consumed, i.e.
-/// must not reach the native view's selection / gutter handling.
-fn handle_live_switch_click(switchable: &mut SwitchableSession, column: u16, row: u16) -> bool {
-    let was_activity = switchable.active().is_activity();
-    let mut switch = CrosstermModeSwitch;
-    match switchable.handle_mouse_click(column, row, &mut switch) {
-        Ok(SwitchMouseOutcome::Toggled) => true,
-        Ok(SwitchMouseOutcome::Activity(Some(AgentSessionMsg::QuitRequested))) => {
-            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
-                warn!(%error, "Failed to return the live viewer to the agent's terminal");
-            }
-            true
-        }
-        Ok(_) => was_activity,
-        Err(error) => {
-            warn!(%error, "live viewer: runtime UI switch failed");
-            true
-        }
+/// Disables the mouse modes the live viewer mirrored when dropped, so an early
+/// return or a panic unwinding out of the recorder loop leaves no mouse mode
+/// on the terminal.
+struct LiveMouseMirrorGuard;
+
+impl Drop for LiveMouseMirrorGuard {
+    fn drop(&mut self) {
+        terminal::release_mirrored_mouse_modes();
     }
 }
 
@@ -11601,10 +11556,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     };
 
     // Set up viewer if not in headless mode (including inside tmux panes).
-    // The session viewer provides mouse wheel scroll, keyboard scroll (PageUp/Down),
-    // frame scrollback for TUI agents, and text selection with clipboard copy.
-    // In tmux, users can still Shift+click to bypass application mouse tracking
-    // and access tmux features (standard terminal convention).
+    // The session viewer provides keyboard scroll (leader PgUp/PgDn) and frame
+    // scrollback for TUI agents; the mouse follows the agent's own mouse
+    // tracking (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8). In tmux, users can
+    // still Shift+click to bypass application mouse tracking and access tmux
+    // features (standard terminal convention).
     let mut viewer_setup = if !args.headless {
         info!("Setting up live viewer");
 
@@ -11618,7 +11574,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         };
         activity_viewer_config = Some(viewer_config.clone());
 
-        let mut view_model = build_session_viewer_view_model(
+        let view_model = build_session_viewer_view_model(
             recording_terminal_state.clone(),
             &viewer_config,
             Some(autocomplete_dependencies.clone()),
@@ -11628,8 +11584,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // Set up terminal for rendering.
         //
         // Keyboard-first agent panes: keep mouse capture off so the terminal/mux
-        // owns selection and scrollback. We also stay on the primary screen to
-        // preserve native scrollback.
+        // owns selection and scrollback; only the modes the agent itself tracks
+        // are mirrored, by the main loop (LRK-AREQ8). We also stay on the
+        // primary screen to preserve native scrollback.
         let mut config = TerminalConfig::minimal();
         debug!(in_multiplexer, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
@@ -11653,9 +11610,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // session shutdown. We handle terminal cleanup ourselves via
         // cleanup_terminal() which uses `let _ =` to silently ignore I/O errors.
         let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend)?);
-        // The status row names the key that closes the session; ESC is the
-        // agent's (HL22).
-        view_model.close_session_hint = close_session_hint();
 
         // The live viewer co-owns the native view and the Agent Activity view
         // (`specs/ah-agent-record.md` §6.0.2 / §6.0.4).
@@ -11853,6 +11807,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the session's loop and thinking-stall detectors' input.
     let mut agent_activity = ah_agents::AgentActivityReader::default();
     let mut llm_request_events_written: usize = 0;
+    // The live viewer mirrors the agent's mouse tracking onto its terminal
+    // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8); the guard disables it on
+    // every way out of this function.
+    let mut live_mouse_mirror = MouseMirror::new();
+    let _live_mouse_guard = LiveMouseMirrorGuard;
     loop {
         trace!("Main loop tick start");
 
@@ -11928,151 +11887,106 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         needs_redraw = true;
                         match event {
                             Event::Key(key) => {
-                                // Debug logging for key events
                                 debug!(
                                     key_code = ?key.code,
                                     modifiers = ?key.modifiers,
                                     key_kind = ?key.kind,
                                     focus_element = ?switchable.native().focus_element,
                                     active_ui = ?switchable.active(),
+                                    leader_pending = switchable.leader_pending(),
                                     "Key event received in recorder"
                                 );
+                                let pressed = matches!(
+                                    key.kind,
+                                    crossterm::event::KeyEventKind::Press
+                                        | crossterm::event::KeyEventKind::Repeat
+                                );
 
-                                // Whether the key should be forwarded to the agent PTY (interactive input).
-                                // Viewer/navigation keys (scroll, search, etc.) should NOT be forwarded.
-                                let mut forward_to_pty = true;
-                                let mut call_view_model_update = true;
-
-                                // `keys:close-session-to-dashboard` (default F10): the
-                                // recorder's own key for closing a running session, so
-                                // that ESC stays the agent's (HL22 of the Host-Home
-                                // Launch Composition milestones).
-                                if !switchable.native().task_entry_visible && closes_session_to_dashboard(&key) {
+                                // The recorder's own overlays (the instruction overlay,
+                                // a search, the recorded-changes modal) take every key
+                                // while open (`specs/ah-agent-record.md` §6.0.5
+                                // LRK-AREQ1); none of it reaches the agent.
+                                let overlay_open = {
+                                    let vm = switchable.native();
+                                    switchable.active().is_native()
+                                        && switchable.palette().is_none()
+                                        && !switchable.leader_pending()
+                                        && (vm.task_entry_visible
+                                            || vm.search_state.is_some()
+                                            || vm.changes_modal_open())
+                                };
+                                if overlay_open {
+                                    let view_model = switchable.native_mut();
+                                    if !pressed {
+                                        // A release drives nothing.
+                                    } else if view_model.changes_modal_open() {
+                                        let _ = view_model.update(SessionViewerMsg::Key(key));
+                                    } else if key.code == crossterm::event::KeyCode::Esc {
+                                        match resolve_esc_action(
+                                            view_model.task_entry_visible,
+                                            view_model.search_state.is_some(),
+                                            exited,
+                                        ) {
+                                            EscAction::DismissTaskEntryOverlay => {
+                                                view_model.cancel_instruction_overlay();
+                                            }
+                                            EscAction::ExitSearch => view_model.exit_search(),
+                                            // Unreachable while an overlay is open.
+                                            EscAction::ExitRecorder | EscAction::ForwardToAgent => {}
+                                        }
+                                    } else if view_model.task_entry_visible {
+                                        if !view_model.handle_instruction_key(&key)
+                                            && key.code == crossterm::event::KeyCode::Enter
+                                        {
+                                            if let Some(instruction) = view_model.instruction_text() {
+                                                let recording_state =
+                                                    view_model.recording_terminal_state.clone();
+                                                view_model.cancel_instruction_overlay();
+                                                let task_manager = task_manager
+                                                    .as_ref()
+                                                    .expect("task manager available when viewer is active");
+                                                launch_task_from_instruction(
+                                                    recording_state,
+                                                    Arc::clone(task_manager),
+                                                    session_launcher.clone(),
+                                                    instruction,
+                                                    &view_model.task_entry.selected_agents,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    } else {
+                                        // A search: viewer navigation keys still work.
+                                        let _ = view_model.update(SessionViewerMsg::Key(key));
+                                    }
+                                } else if pressed
+                                    && key.code == crossterm::event::KeyCode::Esc
+                                    && switchable.active().is_native()
+                                    && switchable.palette().is_none()
+                                    && !switchable.leader_pending()
+                                    && resolve_esc_action(false, false, exited)
+                                        == EscAction::ExitRecorder
+                                {
                                     info!(
-                                        "close-session-to-dashboard pressed, switching focus to dashboard and exiting recorder"
+                                        "ESC pressed after the agent exited, switching focus to dashboard and exiting recorder"
                                     );
                                     switch_to_dashboard_window_sync();
-                                    if !exited {
-                                        if let Err(e) = session.kill_child() {
-                                            error!("Failed to kill child process: {}", e);
-                                        }
-                                    }
+                                    // ESC once the agent has exited closes the
+                                    // recorder (§ "Keys in the live recorder"); while
+                                    // it runs, ESC is the agent's like every other key.
                                     esc_exit_requested = true;
-                                    exited = true;
                                     break;
-                                }
-
-                                // The runtime UI switch (`specs/ah-agent-record.md`
-                                // §6.0.2): the toggle key flips between the agent's
-                                // terminal and the Agent Activity view, and while the
-                                // Activity view is shown every key is that view's —
-                                // none reaches the agent or the native view.
-                                if live_viewer_routes_key_to_switch(switchable, key) {
-                                    handle_live_switch_key(switchable, key);
-                                    forward_to_pty = false;
-                                    call_view_model_update = false;
-                                }
-                                let view_model = switchable.native_mut();
-
-                                if call_view_model_update && key.code == crossterm::event::KeyCode::Esc {
-                                    // ESC (`specs/ah-agent-record.md` § "Keys in the live
-                                    // recorder"; HL22): it dismisses the recorder's own
-                                    // overlay or search when one is open, closes the
-                                    // recorder once the agent has exited, and is
-                                    // otherwise written to the agent, every press.
-                                    forward_to_pty = false;
-                                    call_view_model_update = false;
-                                    match resolve_esc_action(
-                                        view_model.task_entry_visible,
-                                        view_model.search_state.is_some(),
-                                        exited,
-                                    ) {
-                                        EscAction::DismissTaskEntryOverlay => {
-                                            view_model.cancel_instruction_overlay();
-                                        }
-                                        EscAction::ExitSearch => {
-                                            view_model.exit_search();
-                                        }
-                                        EscAction::ExitRecorder => {
-                                            // The agent already exited: return focus to the
-                                            // dashboard, then end this recorder pane.
-                                            info!(
-                                                "ESC pressed after the agent exited, switching focus to dashboard and exiting recorder"
-                                            );
-                                            switch_to_dashboard_window_sync();
-                                            esc_exit_requested = true;
-                                            break;
-                                        }
-                                        EscAction::ForwardToAgent => {
-                                            debug!("ESC pressed, forwarding ESC to agent");
-                                            view_model.refocus_on_agent_input();
-                                            write_operator_input(
-                                                &mut session,
-                                                &mut tui_injection,
-                                                &attended_at_ns,
-                                                OperatorInputSource::Human,
-                                                &[0x1b],
-                                            );
-                                        }
-                                    }
-                                }
-
-                                if call_view_model_update && view_model.task_entry_visible {
-                                    // Task entry overlay consumes all keys while visible.
-                                    forward_to_pty = false;
-                                    call_view_model_update = false;
-
-                                    if !view_model.handle_instruction_key(&key)
-                                        && key.code == crossterm::event::KeyCode::Enter
-                                    {
-                                        if let Some(instruction) = view_model.instruction_text() {
-                                            let recording_state =
-                                                view_model.recording_terminal_state.clone();
-                                            view_model.cancel_instruction_overlay();
-                                            let task_manager = task_manager
-                                                .as_ref()
-                                                .expect("task manager available when viewer is active");
-                                            launch_task_from_instruction(
-                                                recording_state,
-                                                Arc::clone(task_manager),
-                                                session_launcher.clone(),
-                                                instruction,
-                                                &view_model.task_entry.selected_agents,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                }
-
-                                if call_view_model_update {
-                                    // Check if this key maps to a session viewer operation
-                                    // (scroll, navigate, search, etc.). If so, let the view model
-                                    // handle it without forwarding to the agent PTY.
-                                    let key_is_viewer_operation = view_model.resolves_key(&key);
-
-                                    let msgs = view_model.update(SessionViewerMsg::Key(key));
-                                    if key_is_viewer_operation || !msgs.is_empty() {
-                                        // View model handled the key — do not forward to PTY
-                                        forward_to_pty = false;
-                                    }
-                                }
-
-                                if forward_to_pty {
-                                    // If the user is scrolled up, snap back to the live cursor so
-                                    // interactive input (prompt edits, history navigation, etc.)
-                                    // is visible immediately. TUIs like Codex/Claude update the
-                                    // command line in-place, so output growth may not re-engage
-                                    // auto-follow on its own.
-                                    view_model.refocus_on_agent_input();
-
-                                    // Forward unhandled key events to the PTY for interactive input
-                                    let app_cursor_mode = session.term_features().app_cursor_1;
-                                    if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(
-                                        &key,
-                                        app_cursor_mode,
-                                    ) {
+                                } else {
+                                // Every other key goes through the leader-key router
+                                // (§6.0.5): the agent's unless it follows the leader.
+                                let app_cursor_mode = session.term_features().app_cursor_1;
+                                let mut switch = CrosstermModeSwitch;
+                                match switchable.handle_live_key(key, app_cursor_mode, &mut switch) {
+                                    Ok(LiveKeyOutcome::Forward(key_bytes)) => {
+                                        // If the user is scrolled up, snap back to the live
+                                        // cursor so interactive input is visible immediately.
+                                        switchable.native_mut().refocus_on_agent_input();
                                         debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
-                                        // write_input writes directly to PTY
                                         write_operator_input(
                                             &mut session,
                                             &mut tui_injection,
@@ -12080,124 +11994,92 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             OperatorInputSource::Human,
                                             &key_bytes,
                                         );
-                                    } else {
-                                        debug!(
-                                            key_code = ?key.code,
-                                            modifiers = ?key.modifiers,
-                                            "Key has no byte encoding — not forwarded to PTY"
-                                        );
                                     }
+                                    Ok(LiveKeyOutcome::Operation(
+                                        crate::settings::KeyboardOperation::CloseSessionToDashboard,
+                                    )) => {
+                                        info!(
+                                            "close-session-to-dashboard requested, switching focus to dashboard and exiting recorder"
+                                        );
+                                        switch_to_dashboard_window_sync();
+                                        if !exited {
+                                            if let Err(e) = session.kill_child() {
+                                                error!("Failed to kill child process: {}", e);
+                                            }
+                                        }
+                                        esc_exit_requested = true;
+                                        exited = true;
+                                        break;
+                                    }
+                                    Ok(LiveKeyOutcome::Operation(operation)) => {
+                                        let _ = switchable.native_mut().run_operation(operation);
+                                    }
+                                    Ok(LiveKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+                                        // Leaving the AH view returns to the agent's
+                                        // terminal; it never closes the session.
+                                        if let Err(error) =
+                                            switchable.set_active(ActiveUi::Native, &mut switch)
+                                        {
+                                            warn!(%error, "Failed to return the live viewer to the agent's terminal");
+                                        }
+                                    }
+                                    Ok(outcome) => trace!(?outcome, "live viewer: key handled"),
+                                    Err(error) => warn!(%error, "live viewer: key handling failed"),
+                                }
                                 }
                             }
                             Event::Mouse(mouse_event) => {
-                                // A click on the footer switch affordance flips
-                                // views; the Agent Activity view owns every mouse
-                                // event while it is shown.
-                                let consumed = (matches!(
-                                    mouse_event.kind,
-                                    MouseEventKind::Down(MouseButton::Left)
-                                ) && handle_live_switch_click(
-                                    switchable,
-                                    mouse_event.column,
-                                    mouse_event.row,
-                                )) || switchable.active().is_activity();
-                                let view_model = switchable.native_mut();
-                                match mouse_event.kind {
-                                    _ if consumed => {}
-                                    MouseEventKind::Down(MouseButton::Left) => {
-                                        // Gutter click handling for snapshot navigation
-                                        handle_mouse_click_for_view(
-                                            view_model,
-                                            viewer_config,
-                                            mouse_event.column,
-                                            mouse_event.row,
+                                // The mouse follows the agent's mouse tracking
+                                // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+                                let tracking = live_agent_mouse_tracking(&recording_terminal_state, exited);
+                                let mut switch = CrosstermModeSwitch;
+                                match switchable.handle_live_mouse(mouse_event, tracking, &mut switch) {
+                                    Ok(LiveMouseOutcome::Forward(bytes)) => {
+                                        switchable.native_mut().refocus_on_agent_input();
+                                        write_operator_input(
+                                            &mut session,
+                                            &mut tui_injection,
+                                            &attended_at_ns,
+                                            OperatorInputSource::Human,
+                                            &bytes,
                                         );
-                                        // Start text selection
-                                        let _ = view_model.update(SessionViewerMsg::MouseDown {
-                                            column: mouse_event.column,
-                                            row: mouse_event.row,
-                                        });
                                     }
-                                    MouseEventKind::Drag(MouseButton::Left) => {
-                                        let _ = view_model.update(SessionViewerMsg::MouseDrag {
-                                            column: mouse_event.column,
-                                            row: mouse_event.row,
-                                        });
+                                    Ok(LiveMouseOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+                                        if let Err(error) =
+                                            switchable.set_active(ActiveUi::Native, &mut switch)
+                                        {
+                                            warn!(%error, "Failed to return the live viewer to the agent's terminal");
+                                        }
                                     }
-                                    MouseEventKind::Up(MouseButton::Left) => {
-                                        let _ = view_model.update(SessionViewerMsg::MouseUp {
-                                            column: mouse_event.column,
-                                            row: mouse_event.row,
-                                        });
-                                    }
-                                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
-                                    | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                                        // ScrollLeft/ScrollRight are included because some
-                                        // terminal+tmux combinations (notably Ghostty+tmux 3.6)
-                                        // encode vertical wheel events as SGR buttons 6/7
-                                        // (horizontal) instead of 4/5 (vertical).
-                                        let is_up = matches!(
+                                    Ok(LiveMouseOutcome::Native) => {
+                                        // A click on the snapshot gutter opens the
+                                        // instruction overlay at that snapshot.
+                                        if matches!(
                                             mouse_event.kind,
-                                            MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
-                                        );
-
-                                        // If the agent's terminal state has scrollback content
-                                        // beyond the visible screen, handle scrolling locally in the
-                                        // session viewer. Otherwise, forward the scroll event to the
-                                        // agent's PTY so TUI agents (Codex, Claude Code, etc.) that
-                                        // manage their own viewport can handle scrolling themselves.
-                                        let has_local_scrollback = {
-                                            let ts = view_model.recording_terminal_state.borrow();
-                                            ts.total_output_lines_in_memory()
-                                                > view_model.terminal_rows as usize
-                                        };
-
-                                        if has_local_scrollback {
-                                            let msg = if is_up {
-                                                SessionViewerMsg::MouseScrollUp
-                                            } else {
-                                                SessionViewerMsg::MouseScrollDown
-                                            };
-                                            let _ = view_model.update(msg);
-                                        } else {
-                                            // No local scrollback — the agent is a TUI app
-                                            // (Codex, Claude Code, etc.) that manages its own
-                                            // viewport via cursor positioning and never produces
-                                            // scrollback in the vt100 parser.
-                                            //
-                                            // Forward the scroll as keyboard Page Up / Page Down
-                                            // escape sequences directly to the agent's PTY,
-                                            // bypassing the session viewer's key handler. This
-                                            // works universally: the agent doesn't need to have
-                                            // enabled mouse tracking, and standard TUI frameworks
-                                            // respond to Page Up/Down for viewport scrolling.
-                                            //
-                                            // Page Up = ESC[5~, Page Down = ESC[6~
-                                            let key_seq: &[u8] = if is_up {
-                                                b"\x1b[5~"
-                                            } else {
-                                                b"\x1b[6~"
-                                            };
-                                            debug!(
-                                                is_up,
-                                                "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
-                                            );
-                                            write_operator_input(
-                                                &mut session,
-                                                &mut tui_injection,
-                                                &attended_at_ns,
-                                                OperatorInputSource::Human,
-                                                key_seq,
+                                            MouseEventKind::Down(MouseButton::Left)
+                                        ) {
+                                            handle_mouse_click_for_view(
+                                                switchable.native_mut(),
+                                                viewer_config,
+                                                mouse_event.column,
+                                                mouse_event.row,
                                             );
                                         }
                                     }
-                                    _ => {}
+                                    Ok(outcome) => trace!(?outcome, "live viewer: mouse event handled"),
+                                    Err(error) => warn!(%error, "live viewer: mouse handling failed"),
                                 }
                             }
                             Event::Paste(text) => {
+                                // The command palette's search takes a paste, and
+                                // one after the leader is discarded
+                                // (`specs/ah-agent-record.md` §6.0.5).
+                                let taken_by_leader = switchable.handle_live_paste(&text);
                                 let activity_shown = switchable.active().is_activity();
                                 let view_model = switchable.native_mut();
-                                if activity_shown {
+                                if taken_by_leader {
+                                    debug!("Paste taken by the command palette or leader mode");
+                                } else if activity_shown {
                                     // The Agent Activity view has no composer and
                                     // keys there never reach the agent.
                                     debug!("Paste ignored while the Agent Activity view is shown");
@@ -13552,6 +13434,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
         }
 
+        if viewer_setup.is_some() {
+            // Follow the agent's mouse modes as its output changes them.
+            sync_live_mouse_mirror(
+                &mut live_mouse_mirror,
+                live_agent_mouse_tracking(&recording_terminal_state, exited),
+            );
+        }
+
         if needs_redraw {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                 if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
@@ -13578,6 +13468,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
         }
     }
+
+    // The agent exited or the session closed: the recorder's terminal tracks
+    // the mouse no longer (LRK-AREQ8).
+    sync_live_mouse_mirror(&mut live_mouse_mirror, AgentMouseTracking::default());
 
     // The child PTY can exit in the same scheduling window as the expected
     // event listener accepts LLM request events or protocol ToolResult
@@ -15002,7 +14896,7 @@ mod runner_manifest_tests {
 
 #[cfg(test)]
 mod esc_action_tests {
-    use super::{EscAction, close_session_hint, closes_session_to_dashboard, resolve_esc_action};
+    use super::{EscAction, resolve_esc_action};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use std::io::Write;
     use std::time::SystemTime;
@@ -15134,17 +15028,24 @@ mod esc_action_tests {
         }
     }
 
-    /// `keys:close-session-to-dashboard` is F10 by default, a press only; ESC,
-    /// other function keys, modified F10 and the release of F10 are not it.
-    /// The status row names it.
+    /// `keys:close-session-to-dashboard` is F10 by default; ESC, other
+    /// function keys and modified F10 are not it. In the live recorder it is a
+    /// follower of the leader (`specs/ah-agent-record.md` §6.0.5): the
+    /// leader-mode status row and the command palette name it with the
+    /// leader, and the status row no longer carries the bare-key hint
+    /// " F10 Close session " of before (LRK-AREQ5). (The live key router, which
+    /// also drops key releases, is `SwitchableSession::handle_live_key`,
+    /// tested in `tests/live_recorder_leader_key.rs`.)
     #[test]
-    fn f10_closes_the_session_and_esc_does_not() {
-        let mut log = TestLog::new("f10_closes_the_session_and_esc_does_not");
+    fn f10_closes_the_session_as_a_follower_of_the_leader() {
+        use crate::live_keys::{leader_followers, palette_entries};
+        use crate::settings::{KeyboardOperation, KeymapConfig};
+        let mut log = TestLog::new("f10_closes_the_session_as_a_follower_of_the_leader");
+        let keymap = KeymapConfig::default();
         let press = KeyEventKind::Press;
         let none = KeyModifiers::NONE;
         let cases = [
             (key(KeyCode::F(10), none, press), true),
-            (key(KeyCode::F(10), none, KeyEventKind::Release), false),
             (key(KeyCode::Esc, none, press), false),
             (key(KeyCode::F(1), none, press), false),
             (key(KeyCode::F(9), none, press), false),
@@ -15152,13 +15053,21 @@ mod esc_action_tests {
             (key(KeyCode::F(10), KeyModifiers::SHIFT, press), false),
         ];
         for (event, expected) in cases {
-            let closes = closes_session_to_dashboard(&event);
+            let closes = keymap.matches(KeyboardOperation::CloseSessionToDashboard, &event);
             let _ = writeln!(log.file, "{event:?} -> {closes}");
             assert_eq!(closes, expected, "{event:?}");
         }
-        let hint = close_session_hint();
-        let _ = writeln!(log.file, "hint={hint:?}");
-        assert_eq!(hint.as_deref(), Some(" F10 Close session "));
+        let followers = leader_followers(&keymap);
+        let _ = writeln!(log.file, "followers={followers:?}");
+        assert!(
+            followers.iter().any(|f| f == "F10 Close session"),
+            "{followers:?}"
+        );
+        let close = palette_entries(&keymap, false)
+            .into_iter()
+            .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
+            .expect("the palette lists close session");
+        assert_eq!(close.keys, "Ctrl+^ F10");
     }
 }
 

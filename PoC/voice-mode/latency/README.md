@@ -21,7 +21,7 @@ generated with `say -o` + `afconvert` and fed in real time, 20 ms frames.
 ./run.sh --preset context --dry-run               # the conductor command lines only
 ```
 
-It reuses the conductor's environment (`../flake.nix` via direnv, the
+It reuses the conductor's environment (`../flake.nix` through `../dev-shell.sh`, the
 conductor's venv). Results go to `~/.cache/agent-harbor/voice-poc/latency/`
 (`results/runs/<stamp>-<preset>-<variant>-<utterance>-r<k>.{json,log,wav}`,
 `results/summary.md`). Each run's JSON also records the Mac's load average

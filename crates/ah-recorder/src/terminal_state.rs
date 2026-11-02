@@ -132,12 +132,30 @@ impl ColumnIndex {
 }
 
 /// Terminal feature flags that track which input-affecting modes are active
+///
+/// The mouse tracking modes (`?9`, `?1000`, `?1002`, `?1003`) are handled by
+/// the vt100 parser itself and are read from its screen by
+/// [`TerminalState::term_features`]. The parser keeps a single current mouse
+/// *encoding*, so a program that enables both `?1006` and `?1005` would lose
+/// one of them there; [`TerminalState`] therefore tracks those two encodings
+/// as independent flags by scanning the PTY data itself
+/// ([`MouseEncodingModes`]). The parser does not know `?1015` (URXVT
+/// encoding) or `?1016` (SGR-pixel encoding); those reach the
+/// `unhandled_csi` callback and are tracked here
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
 #[derive(Debug, Clone, Default)]
 pub struct TermFeatures {
     pub mouse_1000: bool, // click
     pub mouse_1002: bool, // button-motion
     pub mouse_1003: bool, // any-motion
+    /// `?1005`: UTF-8 mouse encoding.
+    pub utf8_mouse_1005: bool,
+    /// `?1006`: SGR mouse encoding (`CSI < b ; x ; y M/m`).
     pub sgr_mouse_1006: bool,
+    /// `?1015`: URXVT mouse encoding (`CSI 32+b ; x ; y M`).
+    pub urxvt_mouse_1015: bool,
+    /// `?1016`: SGR mouse encoding with pixel coordinates.
+    pub sgr_pixel_mouse_1016: bool,
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
@@ -195,6 +213,8 @@ impl vt100::Callbacks for TermCallbacks {
                             1003 => feats.mouse_1003 = set,
                             1004 => feats.focus_1004 = set,
                             1006 => feats.sgr_mouse_1006 = set,
+                            1015 => feats.urxvt_mouse_1015 = set,
+                            1016 => feats.sgr_pixel_mouse_1016 = set,
                             2004 => feats.bracketed_paste_2004 = set,
                             _ => {}
                         }
@@ -285,6 +305,122 @@ pub struct TerminalState {
     /// alternate screen does not stay visible under the program's next output
     /// (`specs/ah-agent-record.md` § 7.2).
     main_screen_before_alternate: Option<SavedMainScreen>,
+    /// The mouse encodings `?1005` and `?1006` the program has enabled, each
+    /// on its own (the parser keeps only the last one set).
+    mouse_encodings: MouseEncodingModes,
+}
+
+/// The mouse report encodings `?1005` (UTF-8) and `?1006` (SGR) a program has
+/// enabled, tracked as independent flags.
+///
+/// The vt100 parser handles both modes itself (they never reach the
+/// `unhandled_csi` callback) but keeps one current encoding, the last one set,
+/// and a reset of the other one leaves it at the default. A program that
+/// enables several encodings asks for the most capable one it knows, so the
+/// live recorder prefers SGR, then URXVT, then UTF-8
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8); that needs each flag. This
+/// scans the PTY data for `CSI ? Pm h` / `CSI ? Pm l`, keeping an incomplete
+/// sequence at the end of one chunk until the next
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
+#[derive(Debug, Clone, Default)]
+struct MouseEncodingModes {
+    utf8_1005: bool,
+    sgr_1006: bool,
+    /// The start of a DEC private mode sequence cut off at the end of the last
+    /// chunk.
+    pending: Vec<u8>,
+}
+
+/// The longest incomplete `CSI ? Pm` kept for the next chunk; a longer one is
+/// not a mode change any program sends and is dropped.
+const MAX_PENDING_DEC_MODE_BYTES: usize = 64;
+
+/// How a DEC private mode sequence starting at an ESC parses.
+enum DecModeScan<'a> {
+    /// `CSI ? Pm h|l`: its length, whether it sets, and its parameter bytes.
+    Complete {
+        len: usize,
+        set: bool,
+        params: &'a [u8],
+    },
+    /// A prefix of one, cut off by the end of the data.
+    Incomplete,
+    /// Not a DEC private mode set/reset.
+    Other,
+}
+
+impl MouseEncodingModes {
+    /// Scan a chunk of PTY data.
+    fn scan(&mut self, data: &[u8]) {
+        if self.pending.is_empty() {
+            let tail = self.scan_complete(data);
+            self.keep_pending(&data[tail..]);
+        } else {
+            let mut joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(data);
+            let tail = self.scan_complete(&joined);
+            self.keep_pending(&joined[tail..]);
+        }
+    }
+
+    /// Apply every complete DEC private mode change in `data`; return where an
+    /// incomplete one at its end starts (`data.len()` when there is none).
+    fn scan_complete(&mut self, data: &[u8]) -> usize {
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            match Self::parse(&data[i..]) {
+                DecModeScan::Complete { len, set, params } => {
+                    for param in params.split(|&b| b == b';') {
+                        match param {
+                            b"1005" => self.utf8_1005 = set,
+                            b"1006" => self.sgr_1006 = set,
+                            _ => {}
+                        }
+                    }
+                    i += len;
+                }
+                DecModeScan::Incomplete => return i,
+                DecModeScan::Other => i += 1,
+            }
+        }
+        data.len()
+    }
+
+    /// Parse the sequence at the start of `bytes`, which starts with ESC.
+    fn parse(bytes: &[u8]) -> DecModeScan<'_> {
+        const INTRODUCER: &[u8] = b"\x1b[?";
+        let prefix = bytes.len().min(INTRODUCER.len());
+        if bytes[..prefix] != INTRODUCER[..prefix] {
+            return DecModeScan::Other;
+        }
+        if bytes.len() < INTRODUCER.len() {
+            return DecModeScan::Incomplete;
+        }
+        let params_end = bytes[INTRODUCER.len()..]
+            .iter()
+            .position(|&b| !(b.is_ascii_digit() || b == b';'))
+            .map(|n| n + INTRODUCER.len());
+        match params_end {
+            None => DecModeScan::Incomplete,
+            Some(end) if bytes[end] == b'h' || bytes[end] == b'l' => DecModeScan::Complete {
+                len: end + 1,
+                set: bytes[end] == b'h',
+                params: &bytes[INTRODUCER.len()..end],
+            },
+            Some(_) => DecModeScan::Other,
+        }
+    }
+
+    fn keep_pending(&mut self, tail: &[u8]) {
+        self.pending.clear();
+        if tail.len() <= MAX_PENDING_DEC_MODE_BYTES {
+            self.pending.extend_from_slice(tail);
+        }
+    }
 }
 
 impl TerminalState {
@@ -312,6 +448,7 @@ impl TerminalState {
             last_captured_frame_plain: None,
             last_captured_frame_formatted: None,
             main_screen_before_alternate: None,
+            mouse_encodings: MouseEncodingModes::default(),
         }
     }
 
@@ -337,6 +474,7 @@ impl TerminalState {
     ///
     /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
     pub fn process_data(&mut self, data: &[u8]) {
+        self.mouse_encodings.scan(data);
         for segment in split_alternate_screen_sequences(data) {
             match segment {
                 AlternateScreenSegment::Data(bytes) => self.process_main_screen_data(bytes),
@@ -444,13 +582,22 @@ impl TerminalState {
     /// callback-tracked flag would stay `false` forever. (Bracketed paste was
     /// tracked by the callback until Agent Notification Channel M6 found it never
     /// set: the paste the recorder forwards, and the notice TUI injection types,
-    /// both depend on it.) The remaining flags are tracked via the `unhandled_csi`
-    /// callback.
+    /// both depend on it.) The mouse tracking modes `?1000`/`?1002`/`?1003` are
+    /// likewise the parser's, which keeps one current mode (xterm's model: a
+    /// later mode replaces an earlier one). The encodings `?1005`/`?1006` are
+    /// tracked independently of each other ([`MouseEncodingModes`]). The
+    /// remaining flags are tracked via the `unhandled_csi` callback.
     pub fn term_features(&self) -> TermFeatures {
         let mut feats = self.term_features.lock().unwrap().clone();
         let screen = self.parser.screen();
         feats.app_cursor_1 = screen.application_cursor();
         feats.bracketed_paste_2004 = screen.bracketed_paste();
+        let mode = screen.mouse_protocol_mode();
+        feats.mouse_1000 = mode == vt100::MouseProtocolMode::PressRelease;
+        feats.mouse_1002 = mode == vt100::MouseProtocolMode::ButtonMotion;
+        feats.mouse_1003 = mode == vt100::MouseProtocolMode::AnyMotion;
+        feats.utf8_mouse_1005 = self.mouse_encodings.utf8_1005;
+        feats.sgr_mouse_1006 = self.mouse_encodings.sgr_1006;
         feats
     }
 
@@ -6119,6 +6266,73 @@ mod tests {
             "Without filter, alt screen content should not accumulate scrollback. \
              Expected exactly screen height (5), got {lines_in_memory}"
         );
+    }
+
+    /// The mouse modes a program enables are reported by `term_features()`: the
+    /// tracking modes and SGR encoding from the vt100 parser (which never passed
+    /// them to the callback, so these flags used to stay `false`), and the
+    /// URXVT (`?1015`) and SGR-pixel (`?1016`) encodings, which the parser does
+    /// not know, from the callback. The live recorder mirrors them
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+    #[test]
+    fn term_features_report_mouse_tracking_modes_and_encodings() {
+        let _log = TestLog::new("mouse_modes");
+        let mut state = TerminalState::new(24, 80);
+        let f = state.term_features();
+        assert!(!f.mouse_1000 && !f.mouse_1002 && !f.mouse_1003 && !f.sgr_mouse_1006);
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016);
+
+        state.process_data(b"\x1b[?1000h\x1b[?1006h");
+        let f = state.term_features();
+        assert!(f.mouse_1000 && f.sgr_mouse_1006, "{f:?}");
+
+        state.process_data(b"\x1b[?1002h");
+        let f = state.term_features();
+        assert!(
+            f.mouse_1002 && !f.mouse_1000,
+            "a later mode replaces the earlier one: {f:?}"
+        );
+
+        state.process_data(b"\x1b[?1015h\x1b[?1016h");
+        let f = state.term_features();
+        assert!(f.urxvt_mouse_1015 && f.sgr_pixel_mouse_1016, "{f:?}");
+
+        state.process_data(b"\x1b[?1002l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
+        let f = state.term_features();
+        assert!(!f.mouse_1002 && !f.sgr_mouse_1006, "{f:?}");
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016, "{f:?}");
+    }
+
+    /// `?1005` (UTF-8) and `?1006` (SGR) are tracked as independent flags,
+    /// unlike the vt100 parser's single current encoding: enabling 1005 after
+    /// 1006 keeps 1006, resetting one leaves the other, compound parameter
+    /// lists count, and a sequence split across two chunks of PTY data is
+    /// still seen (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8: SGR wins when
+    /// several are on, which needs both flags).
+    #[test]
+    fn term_features_track_utf8_and_sgr_mouse_encodings_independently() {
+        let _log = TestLog::new("mouse_encodings_independent");
+        let mut state = TerminalState::new(24, 80);
+        state.process_data(b"\x1b[?1000h\x1b[?1006h\x1b[?1005h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1006l");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1005;1006");
+        state.process_data(b"l\x1b[?10");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+        state.process_data(b"06h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+
+        // Other DEC modes and other CSI sequences change neither.
+        state.process_data(b"\x1b[?25l\x1b[1006h\x1b[?2004h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
     }
 
     /// Regression: `term_features().app_cursor_1` must reflect the DECCKM state from the

@@ -208,8 +208,15 @@ class Conductor:
         return bool(self.requests or self.deferred) or self.active is not None or self.player.playing
 
     def conditions(self):
+        # The player's own record of when it went silent, not only the
+        # on_drained callback's update of quiet_since: the speaker can run dry
+        # (on the audio thread, or the file-mode clock) an event-loop turn or
+        # more before that callback runs, and in between "not playing" with a
+        # stale quiet_since would let a note in with no grace period at all.
+        playing, idle_since = self.player.snapshot()
+        busy = bool(self.requests or self.deferred) or self.active is not None or playing
         return Conditions(user_speaking=self.detector.speaking, user_turn_open=self.detector.turn_open,
-                          talker_busy=self.talker_busy, quiet_since=self.quiet_since)
+                          talker_busy=busy, quiet_since=max(self.quiet_since, idle_since))
 
     def settled(self):
         """Nothing left to happen without new input (file mode's end)."""

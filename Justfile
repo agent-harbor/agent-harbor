@@ -4573,6 +4573,14 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate Windows CLI staging, including a relocated Cargo target directory.
+test-stage-windows-cli:
+    @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
+
+# Build the actual custody crate for musl and run its real ancillary-message tests.
+test-key-custody-musl:
+    nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -8089,6 +8097,7 @@ build-cli-linux-arm64:
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
@@ -8106,18 +8115,23 @@ build-cli-linux-arm64:
 # see crates/ah-semantic-index/Cargo.toml), so the build places Microsoft's
 # pinned onnxruntime.dll, with its license and notices, beside ah.exe
 # (scripts/provision-onnxruntime-windows.py); electron-builder.yml ships them.
+# Stage Cargo outputs before provisioning: CARGO_TARGET_DIR may relocate the
+# build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 
 # ============================================================================

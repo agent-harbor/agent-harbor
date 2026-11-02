@@ -3513,14 +3513,85 @@ fn replay_terminal_state_from_recording(recording_path: &Path) -> anyhow::Result
         TerminalState::new_with_scrollback(replay.initial_rows, replay.initial_cols, 1_000_000);
 
     for event in replay.events {
-        match event {
-            AhrEvent::Data { data, .. } => state.process_data(&data),
-            AhrEvent::Resize { cols, rows, .. } => state.resize(cols, rows),
-            AhrEvent::Snapshot(snapshot) => {
-                state.record_snapshot(snapshot);
-            }
-            AhrEvent::AgentEvent { .. } => {}
+        apply_replay_event(&mut state, event);
+    }
+    state.compute_indicator_lines();
+    Ok(state)
+}
+
+/// Apply one replayed AHR event to `state`, as the live recorder applied it.
+fn apply_replay_event(state: &mut TerminalState, event: AhrEvent) {
+    match event {
+        AhrEvent::Data { data, .. } => state.process_data(&data),
+        AhrEvent::Resize { cols, rows, .. } => state.resize(cols, rows),
+        AhrEvent::Snapshot(snapshot) => {
+            state.record_snapshot(snapshot);
         }
+        AhrEvent::AgentEvent { .. } => {}
+    }
+}
+
+/// Replay `recording_path` up to the point of the stream that `screen`, a
+/// live viewer screen auto-following the agent, shows, with the snapshot
+/// indicator lines computed there.
+///
+/// That point is the last one whose state has `snapshot_count` snapshots,
+/// `total_rows` content lines (the scroll indicator's total) and, from
+/// `first_visible_line` (0-based) on, the text of the screen's first
+/// `viewport_rows` rows (without the gutter and the padding). The live viewer
+/// recomputes indicator lines from the contents on every render, so the marks
+/// on `screen` must be the ones computed at that point.
+fn replay_terminal_state_at_screen(
+    recording_path: &Path,
+    screen: &str,
+    snapshot_count: usize,
+    total_rows: usize,
+    first_visible_line: usize,
+    viewport_rows: usize,
+) -> anyhow::Result<TerminalState> {
+    let screen_rows = screen
+        .lines()
+        .take(viewport_rows)
+        .map(|row| row.replace('\u{25B6}', " ").trim().to_string())
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        screen_rows.len() == viewport_rows,
+        "screen has {} content rows, expected {viewport_rows}:\n{screen}",
+        screen_rows.len()
+    );
+    let shows_screen = |state: &TerminalState| {
+        state.all_snapshots().len() == snapshot_count
+            && state.total_output_lines_in_memory() == total_rows
+            && screen_rows.iter().enumerate().all(|(row, text)| {
+                state
+                    .line_content_by_line_index(LineIndex(first_visible_line + row))
+                    .is_some_and(|line| line.trim() == text)
+            })
+    };
+
+    let replay = replay_ahr_file(recording_path)
+        .with_context(|| format!("replay AHR recording {}", recording_path.display()))?;
+    let new_state =
+        || TerminalState::new_with_scrollback(replay.initial_rows, replay.initial_cols, 1_000_000);
+    let mut state = new_state();
+    let mut events_through_screen = None;
+    for (index, event) in replay.events.iter().enumerate() {
+        apply_replay_event(&mut state, event.clone());
+        if shows_screen(&state) {
+            events_through_screen = Some(index + 1);
+        }
+    }
+    let events_through_screen = events_through_screen.with_context(|| {
+        format!(
+            "no point of the AHR {} shows this screen ({snapshot_count} snapshots, \
+             {total_rows} content lines, line {first_visible_line} on the first row):\n{screen}",
+            recording_path.display()
+        )
+    })?;
+
+    let mut state = new_state();
+    for event in replay.events.into_iter().take(events_through_screen) {
+        apply_replay_event(&mut state, event);
     }
     state.compute_indicator_lines();
     Ok(state)
@@ -5298,6 +5369,103 @@ fn validate_qwen_tui_recording_snapshot_positions(
         "Validated Qwen TUI recording positions in {} (completed tool boundaries: {})",
         recording_path.display(),
         completed_tool_boundary_count
+    );
+    Ok(())
+}
+
+/// A live screen's gutter marks are checked against the recording replayed to
+/// the point the screen shows, not against the whole recording: a snapshot's
+/// indicator line is recomputed as later output arrives, so the final replay
+/// can put the newest mark elsewhere. This is what made
+/// `snapshot_indicator_gutter_line_correspondence` fail whenever Claude's
+/// third snapshot landed inside the settle window: the captured screen marked
+/// the blank row after its Bash block (content line 66) while the final
+/// replay had moved the mark below the later Agent block (line 73).
+#[test]
+fn gutter_marks_are_checked_against_the_replay_at_the_screen() -> anyhow::Result<()> {
+    let log =
+        SnapshotRegressionLog::new("gutter_marks_are_checked_against_the_replay_at_the_screen")?;
+    let recording = tempfile::NamedTempFile::new()?;
+    // The tool block, then the snapshot (the cursor rests on line 2, with no
+    // tool row after it yet), then later output: a blank separator row and the
+    // next tool row, before which the mark settles (line 3).
+    let tool_block = "\u{25CF} Bash(echo hi)\r\n  \u{23BF}  hi\r\n";
+    let later_output = "Done.\r\n\r\n\u{25CF} Agent(write tests)\r\n";
+    let mut writer = AhrWriter::create(recording.path(), WriterConfig::default())?;
+    writer.append_record(Record::Resize(RecResize::new(1, 40, 8)))?;
+    writer.append_record(Record::Data(RecData::new(
+        2,
+        0,
+        tool_block.as_bytes().to_vec(),
+    )))?;
+    writer.append_record(Record::Snapshot(RecSnapshot::new(
+        3,
+        1,
+        tool_block.len() as u64,
+        Some(0),
+        0,
+        "gutter-regression-snapshot".to_string(),
+    )))?;
+    writer.append_record(Record::Data(RecData::new(
+        4,
+        tool_block.len() as u64,
+        later_output.as_bytes().to_vec(),
+    )))?;
+    writer.finalize()?;
+
+    let final_lines = replay_terminal_state_from_recording(recording.path())?
+        .all_snapshots()
+        .iter()
+        .map(|snapshot| snapshot.effective_indicator_line())
+        .collect::<Vec<_>>();
+    // The screen the live viewer drew right after the snapshot: its mark on
+    // line 2, the 8 content rows, then the status row.
+    let screen_at_snapshot = [
+        "  \u{25CF} Bash(echo hi)",
+        "    \u{23BF}  hi",
+        "\u{25B6}",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " \u{26E8} 0 halts prevented \u{2022} \u{25F3} 1 changes recorded",
+    ]
+    .join("\n");
+    let at_screen =
+        replay_terminal_state_at_screen(recording.path(), &screen_at_snapshot, 1, 8, 0, 8)?;
+    let screen_lines = at_screen
+        .all_snapshots()
+        .iter()
+        .map(|snapshot| snapshot.effective_indicator_line())
+        .collect::<Vec<_>>();
+    // A screen no point of the recording shows is rejected, not matched to
+    // the nearest point.
+    let unrecorded_screen = screen_at_snapshot.replace("echo hi", "echo bye");
+    let unrecorded =
+        replay_terminal_state_at_screen(recording.path(), &unrecorded_screen, 1, 8, 0, 8);
+    log.replace(&format!(
+        "recording={}\nfinal_lines={final_lines:?}\nscreen_lines={screen_lines:?}\n\
+         unrecorded_screen_error={:?}\n",
+        recording.path().display(),
+        unrecorded.as_ref().err().map(|error| format!("{error:#}")),
+    ));
+
+    anyhow::ensure!(
+        final_lines == [LineIndex(3)],
+        "the final replay must have moved the mark to the separator before the \
+         next tool row; {}",
+        log.hint()
+    );
+    anyhow::ensure!(
+        screen_lines == [LineIndex(2)],
+        "the replay at the screen must mark line 2 as the screen does; {}",
+        log.hint()
+    );
+    anyhow::ensure!(
+        unrecorded.is_err(),
+        "a screen that no point of the recording shows must not match; {}",
+        log.hint()
     );
     Ok(())
 }
@@ -9616,9 +9784,9 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
     // gutter indicators this correspondence check must map. The current
     // status-bar spec intentionally shows session-health indicators
     // ("changes recorded") and a right-docked scroll position, not the
-    // legacy raw "Last snapshot at line N" counter. Durable gutter-line
-    // correspondence is verified from the AHR replay below, where every
-    // persisted snapshot retains its computed line.
+    // legacy raw "Last snapshot at line N" counter. The gutter rows are
+    // checked against the AHR replayed up to the point of the stream this
+    // screen shows (see `replay_terminal_state_at_screen`).
     let screen = best_screen;
     anyhow::ensure!(
         screen.contains("changes recorded"),
@@ -9681,12 +9849,6 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         );
     }
 
-    let snapshot_lines = state
-        .all_snapshots()
-        .iter()
-        .take(max_count)
-        .map(|snapshot| snapshot.effective_indicator_line())
-        .collect::<std::collections::HashSet<_>>();
     let first_visible = if terminal_rows == 0 {
         1
     } else if let Some((last_visible, total_rows)) = TestHarness::parse_scroll_position(&screen) {
@@ -9699,18 +9861,63 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
     } else {
         1
     };
-    for screen_row in visible_gutter_rows {
+    // The 0-based line shown on the first content row.
+    let first_visible_line = first_visible - 1;
+
+    // The `▶` marks on the screen are the indicator lines the live viewer
+    // computed from the terminal contents it had at that moment, and an
+    // indicator line is recomputed as later output arrives
+    // (`TerminalState::compute_indicator_lines`): the newest snapshot's mark
+    // moves once the agent prints the rows after its tool block. The final
+    // replay above can therefore place it elsewhere than this screen does
+    // (in Claude runs whose third snapshot lands inside the settle window,
+    // its mark is on the blank row after the Bash block at capture and after
+    // the later Agent block at the end). Compare the screen with the
+    // recording replayed up to the point of the stream the screen shows:
+    // its content rows, scroll range and snapshot count must all match it.
+    let at_capture = replay_terminal_state_at_screen(
+        &recording_path,
+        &screen,
+        max_count,
+        total_rows,
+        first_visible_line,
+        terminal_rows,
+    )?;
+    let capture_lines = at_capture
+        .all_snapshots()
+        .iter()
+        .map(|snapshot| snapshot.effective_indicator_line())
+        .collect::<std::collections::HashSet<_>>();
+    for &screen_row in &visible_gutter_rows {
         let line_number = first_visible + screen_row;
         let indicator_line = LineIndex(line_number.saturating_sub(1));
         anyhow::ensure!(
-            snapshot_lines.contains(&indicator_line),
+            capture_lines.contains(&indicator_line),
             "visible gutter row {} maps to content line {line_number}, \
-             but replayed AHR snapshots for {} did not contain that effective line. \
-             Snapshot lines: {:?}. Screen:\n{}",
+             but the AHR {} replayed to the point this screen shows has no snapshot \
+             at that effective line. Snapshot lines there: {:?}. Screen:\n{}",
             screen_row + 1,
             recording_path.display(),
-            snapshot_lines,
-            screen_prefix(&screen, 2000)
+            capture_lines,
+            screen
+        );
+    }
+    // And every snapshot whose indicator line is on screen shows its mark.
+    for indicator_line in &capture_lines {
+        let Some(screen_row) = indicator_line.0.checked_sub(first_visible_line) else {
+            continue;
+        };
+        if screen_row >= terminal_rows {
+            continue;
+        }
+        anyhow::ensure!(
+            visible_gutter_rows.contains(&screen_row),
+            "snapshot indicator line {} of the AHR {} replayed to the point this screen \
+             shows is on screen row {} but that row has no gutter mark. Screen:\n{}",
+            indicator_line.0,
+            recording_path.display(),
+            screen_row + 1,
+            screen
         );
     }
     Ok(())

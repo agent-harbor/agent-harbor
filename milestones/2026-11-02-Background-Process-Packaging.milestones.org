@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 is on agents; two operator steps remain: approve the specs/Packaging.md change in BPP-M0's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. Then BPP-M1 (DMG path) on m4 and BPP-M2 on home-pc.
+  :next_steps: BPP-M0 is on agents; two operator steps remain: approve the specs/Packaging.md change in BPP-M0's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. Then BPP-M1 (DMG path) on m4. BPP-M2a on home-pc: finish independent review and land the verified musl prerequisite, then resume BPP-M2 packaging.
   :last_updated: 2026-11-02
   :current_milestone: BPP-M0
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update.
@@ -160,10 +160,80 @@
       description: Release workflow step fails when the DMG lacks the Background Process bundle or its entitlements
       status: pending
 
+** BPP-M2a: Restore Linux musl custody-message portability
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Normalize Linux libc ancillary-header lengths for both glibc and musl without changing credentials, pidfd or SCM_RIGHTS handling.
+    - [x] Execute real kernel regression tests proving per-message identity and closure of all passed descriptors, including truncated ancillary data.
+    - [x] Prove the old source fails the focused musl build, the corrected source builds and executes the kernel tests under musl, and all native ah-key-custody package tests pass.
+
+*** Verification
+    - test_name: just test-key-custody-musl
+      file: Justfile
+      description: Build the actual custody crate with the pinned static musl toolchain and run its ancillary_messages integration target against the real kernel.
+      status: passing (home-pc, 2026-11-02; 3 tests passed, 0 ignored)
+      negative_control: The original sys.rs failed this same musl build with five E0308/E0277 errors before the ABI fix (qcrq8cjgc7nk1j8s6wr5a4gq80gjqjgk derivation).
+      vacuity_guard: Real passed socket peers remain open while rights are queued, then all reach EOF after the production receiver closes the installed descriptors. A truncated request also reaches the real broker and is refused NoSenderIdentity.
+      allowed_mocks: None; production crate, pinned musl compiler, Unix sockets, recvmsg, pidfds and broker are real.
+    - test_name: just test-rust-package-focused ah-key-custody
+      file: Justfile
+      description: Run the complete native custody package suite, including its real broker, peer-identity, service and private-keyring tests.
+      status: passing (home-pc, 2026-11-02; 38 tests passed, 0 skipped)
+    - test_name: cargo clippy --locked -p ah-key-custody --tests --all-targets --all-features --no-deps -- -D warnings
+      description: The ABI-portable casts and real syscall tests pass the pinned native Clippy toolchain without lint suppressions.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Interim prerequisite discovered by the real =build-electron-linux-x64=
+      build on home-pc. Its =ah-portable= dependency failed compiling
+      =ah-key-custody/src/linux/sys.rs= for =x86_64-unknown-linux-musl=:
+      =msg_controllen= expects =u32= while =size_of_val= returns =usize=;
+      =cmsg_len= similarly differs from the =usize= buffer/pointer arithmetic.
+      Five E0308/E0277 errors stopped =ah-musl= derivation
+      =2fqwk902xc8dih7522ihzs26d7vcm3lx=. The same source remains on
+      =origin/agents= at =31e67f192=.
+    - Scope is the existing Linux syscall boundary, governed by
+      [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]],
+      Local custody / Linux broker proof of concept: kernel-attached
+      =SCM_CREDENTIALS= and =SCM_PIDFD= identify each message, and unsolicited
+      =SCM_RIGHTS= descriptors are closed. No security-policy or protocol change
+      is intended.
+    - The fixed 256-byte receive buffer is assigned using the destination
+      libc field's type; =cmsg_len= is normalized to =usize= before bounded
+      header subtraction and pointer indexing. The fixed buffer fits both
+      glibc's =size_t= and musl's =socklen_t=. No control-message types,
+      descriptor-close rules or identity checks changed.
+    - The focused Nix check builds the actual package against musl and executes
+      three integration tests: intact per-message identity plus all-rights
+      closure, truncated-control closure plus real broker refusal, and ordinary
+      data without enabled credentials. Truncation may omit =SCM_PIDFD=, so
+      that case requires the broker's existing rejection contract; the intact
+      case still requires credentials, a live correct pidfd and =FD_CLOEXEC=.
+    - Successful musl execution: derivation =7ylld9qmp1z4bzns10g4mc620n4gsj79=,
+      output =plr3h4hgr6dxaczwm2hym5mq9g9xzm29-ah-key-custody-musl-check-static-x86_64-unknown-linux-musl-0.6.16=.
+      The native =just test-rust-package-focused ah-key-custody= command runs
+      all package tests; its probe is Cargo's own =CARGO_BIN_EXE= artifact and
+      requires no unrelated workspace helper pre-build.
+    - The same check evaluates for =aarch64-linux= to a static
+      =aarch64-unknown-linux-musl= derivation. Runtime evidence above is from
+      x86_64 home-pc; no ARM64 execution is claimed.
+
+*** Key Source Files
+    - crates/ah-key-custody/src/linux/sys.rs - Production recvmsg ancillary-header parsing and descriptor cleanup.
+    - crates/ah-key-custody/tests/ancillary_messages.rs - Real socket/pidfd/descriptor-lifetime regression tests.
+    - nix/packages.nix - Focused musl build and kernel-execution check.
+    - Justfile - Reproducible focused musl test entry point.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
-   :status: planned
-   :depends_on:
+   :status: in_progress
+   :depends_on: BPP-M2a
    :complexity: medium
    :requires: linux
    :END:
@@ -172,12 +242,58 @@
     - [ ] A portable Linux =ah-background= (with GTK and fontconfig) is built by =build-cli-linux-x64/arm64= and placed by =build-electron-linux-*=. This resolves =TODO(linux-background-package)= in =electron-app/electron-builder.yml=.
     - [ ] The Nix Linux packages include it. =background-process.ts= finds it in the installed layout.
     - [ ] The AppImage starts it on a desktop session (home-pc).
-    - [ ] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
+    - [x] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
 
 *** Verification
     - test_name: linux_appimage_ships_ah_background
       description: Linux AppImage/deb/rpm and Nix Linux package contain ah-background and the GUI starts it (home-pc evidence)
       status: pending
+    - test_name: just test-stage-windows-cli
+      file: Justfile
+      description: Six tests run the production staging script on real files for x64 and arm64, covering relocated and relative Cargo directories with spaces, default same-file outputs, stale destinations, each missing required artifact, and release recipe ordering.
+      status: passing (home-pc, 2026-11-02)
+      vacuity_guard: Each of the five destination files must contain the fresh architecture-specific bytes; missing sources fail before any stale destination is replaced.
+      falsifying_mutation: Removing ah-background.exe from the production artifact list makes the relocated-target test fail for both architectures.
+      allowed_mocks: Fixture payload bytes stand in for PE files because this checks copying and recipe wiring on Linux; the filesystem, subprocess, staging script and just recipe expansion are real.
+    - test_name: just test-windows-ggml-portable
+      file: Justfile
+      description: Existing Windows portable-CPU recipe contract still passes and rejects all six negative mutations after adding staging.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Windows finding (source inspection at =c39d5f7cd=): both
+      =build-cli-windows-x64= and =build-cli-windows-arm64= already compile
+      =ah-background=, but Cargo honors =CARGO_TARGET_DIR= while
+      =electron-app/electron-builder.yml= reads the repository's fixed
+      =target/<triple>/release/ah-background.exe=. There was no staging step,
+      so a relocated build omitted the helper or used a stale prior output.
+    - The two CLI recipes now invoke =scripts/stage-windows-cli-binaries.py=
+      after Cargo succeeds. It stages all five compiled CLI artifacts,
+      including =ah-background.exe= and =ah_sandbox_interpose_shim.dll=,
+      before the existing ONNX Runtime provisioning step. All source files
+      are required even when a destination from an older build exists.
+    - Release evidence: =.github/workflows/release.yml= jobs
+      =build-windows-x64= and =build-windows-arm64= invoke
+      =build-electron-windows-x64= and =build-electron-windows-arm64=;
+      those depend on the corresponding CLI recipes. The regression asks
+      =just --dry-run= to expand both actual build paths and asserts Cargo
+      builds the helper before staging, and staging precedes electron-builder.
+      Both architecture-specific =extraResources= entries already copy the
+      staged helper to =resources/cli/ah-background.exe=.
+    - Windows result: relocated Cargo output now reaches the paths consumed
+      by packaging, verified on home-pc with real staging operations. No
+      Windows host session, native Windows build, installer run or CI run was
+      needed or claimed for this source-and-staging deliverable.
+
+*** Key Source Files
+    - Justfile - Windows CLI staging after Cargo, and focused regression target.
+    - scripts/stage-windows-cli-binaries.py - Required Windows artifact staging from Cargo's effective target directory.
+    - tests/stage_windows_cli_test.py - Real filesystem staging and actual release recipe expansion checks.
+
+*** Outstanding Tasks
+    - [ ] Build and stage the portable Linux helper for x64 and arm64.
+    - [ ] Include the helper in Nix Linux packages and verify installed discovery.
+    - [ ] Build and launch the AppImage on home-pc's desktop; verify the helper and clean up the test's processes and login registration.
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:

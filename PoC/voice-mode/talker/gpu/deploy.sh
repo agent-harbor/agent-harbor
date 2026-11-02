@@ -60,7 +60,7 @@ echo "started $name on $host:$port; waiting for the model to load ..."
 for _ in $(seq 120); do
   if ssh "$host" "docker logs $name 2>&1 | grep -q 'listening on'"; then
     ssh "$host" "docker logs --tail 5 $name 2>&1"
-    echo "ready: ws://$host.local:$port/v1/realtime"
+    echo "ready: ws://$host.home.arpa:$port/v1/realtime"
     exit 0
   fi
   if ! ssh "$host" "docker ps -q --filter name=$name --filter status=running | grep -q ."; then

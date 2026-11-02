@@ -1954,6 +1954,14 @@ pub fn build_session_viewer_shortcuts(
         "Show sandbox execution follower pane",
         "View",
     );
+    // In the live recorder's agent terminal the keys above are the agent's;
+    // Agent Harbor's are reached after the leader, and leader `?` lists them
+    // all in the command palette (`specs/ah-agent-record.md` §6.0.5).
+    push(
+        key_of(Op::AhLeader),
+        "Leader in the live recorder (then ? lists all)",
+        "View",
+    );
 
     entries
 }

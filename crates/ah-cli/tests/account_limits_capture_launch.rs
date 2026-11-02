@@ -480,6 +480,10 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
         .env("AH_HOME", &ah_home)
         // This run's daemon sockets, never a suite-wide or another run's.
         .env("AH_SOCKET_DIR", &sockets)
+        // A daemon this launch starts holds the fixture account; its
+        // scheduler's refresh must not leave loopback, whichever `ah` runs
+        // (`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`).
+        .env(ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV, "1")
         .env("AH_CLAUDE_BINARY", &claude)
         // The capture wrapper is NOT forced on (`AH_REQUEST_CAPTURE` stays
         // unset): the launch takes the default decision, as a workstation's

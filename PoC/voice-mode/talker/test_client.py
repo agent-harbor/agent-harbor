@@ -6,7 +6,7 @@ Never plays or records audio: questions are generated with macOS `say -o`
 into files, replies are written to WAV files.
 
     python test_client.py ws://127.0.0.1:8770/v1/realtime
-    python test_client.py ws://gpu-server-002.local:8770/v1/realtime --whisper
+    python test_client.py ws://gpu-server-002.home.arpa:8770/v1/realtime --whisper
 
 Scenario (one conversation):
   1. small talk (audio)                  -> a direct answer
@@ -16,6 +16,17 @@ Scenario (one conversation):
   5. a follow-up (audio) after the cancel -> a normal answer again
 For each reply: commit (or response.create) -> first transcript delta, ->
 first audio delta, -> response.done, plus the transcript.
+
+The scenario is a test: after it, check() asserts what each step is for and
+the script exits 1 if any check fails (see CHECKS below):
+  - the server sends no error event;
+  - every reply carries audio (at least --min-audio seconds) and a transcript;
+  - every reply but the cancelled one completes;
+  - the finding is spoken (its transcript mentions the failed lint step);
+  - the long reply is still speaking when the cancel is sent, ends cancelled
+    within --max-cancel-s, and sends at most --max-audio-after-cancel seconds
+    of audio after the cancel (deltas already in flight);
+  - the follow-up after the cancel answers the new question (Paris).
 
 --prefill incremental|commit sets session.x_prefill. --bench N instead
 measures the prefill modes: short (~1.5 s), medium (~4 s) and long (~10 s)
@@ -79,6 +90,7 @@ class Client:
     def __init__(self, ws):
         self.ws = ws
         self.events: asyncio.Queue = asyncio.Queue()
+        self.errors: list[dict] = []  # every error event the server sent
         self.reader = asyncio.create_task(self._read())
 
     async def _read(self):
@@ -86,6 +98,7 @@ class Client:
             ev = json.loads(raw)
             ev["_t"] = time.monotonic()
             if ev["type"] == "error":
+                self.errors.append(ev["error"])
                 print("  server error:", ev["error"].get("code"), ev["error"].get("message"), flush=True)
             await self.events.put(ev)
 
@@ -148,6 +161,10 @@ class Client:
                 r["status"] = ev["response"]["status"]
                 if t_cancel is not None:
                     r["cancel_to_done"] = ev["_t"] - t_cancel
+                elif cancel_task is not None:
+                    # The reply ended before the cancel was due; a cancel
+                    # sent later would hit the next reply instead.
+                    cancel_task.cancel()
                 break
         pcm = np.concatenate(audio) if audio else np.zeros(0, "<i2")
         sf.write(str(out), pcm, SR, subtype="PCM_16")
@@ -168,7 +185,8 @@ def report(name: str, r: dict, since: str) -> None:
     print(f"    said: {r['transcript']!r}", flush=True)
 
 
-async def run(args) -> list[dict]:
+async def run(args) -> tuple[list[dict], list[dict]]:
+    """The scenario; returns each reply's result and the server's error events."""
     work = Path(args.out_dir)
     work.mkdir(parents=True, exist_ok=True)
     wavs = {}
@@ -210,7 +228,55 @@ async def run(args) -> list[dict]:
         await audio_turn("long", cancel_after=args.cancel_after)
         await audio_turn("followup")
         c.reader.cancel()
-    return results
+    return results, c.errors
+
+
+# What each step of the scenario is for. Words are matched in the reply's
+# transcript, case-insensitively; any one of them is enough.
+CHECKS = {
+    "brain": ("the finding is spoken", ["lint"]),
+    "followup": ("the follow-up after the cancel is answered", ["paris"]),
+}
+
+
+def check(results: list[dict], errors: list[dict], args) -> list[str]:
+    """Assert what the scenario is meant to show; returns the failures."""
+    failures = []
+
+    def expect(ok: bool, what: str) -> None:
+        print(f"  {'ok  ' if ok else 'FAIL'} {what}")
+        if not ok:
+            failures.append(what)
+
+    print("\nchecks:")
+    expect(not errors, f"no server error events (got {[e.get('code') for e in errors]})")
+    by_name = {r["name"]: r for r in results}
+    expect(list(by_name) == ["smalltalk", "work", "brain", "long", "followup"],
+           f"all five replies arrived (got {list(by_name)})")
+    for name, r in by_name.items():
+        expect(r["first_audio"] is not None and r["audio_s"] >= args.min_audio,
+               f"[{name}] reply has audio ({r['audio_s']:.2f} s, at least {args.min_audio} s)")
+        expect(bool(r["transcript"].strip()), f"[{name}] reply has a transcript")
+        if name != "long":
+            expect(r["status"] == "completed", f"[{name}] reply completed (status {r['status']})")
+    for name, (what, words) in CHECKS.items():
+        said = by_name.get(name, {}).get("transcript", "").lower()
+        expect(any(w in said for w in words), f"[{name}] {what}: transcript mentions one of {words}")
+    long = by_name.get("long")
+    if long is not None:
+        # Without a cancel sent while the reply was still speaking, the
+        # cancel checks below would pass vacuously.
+        expect(long["cancel_to_done"] is not None, "[long] the cancel was sent while the reply was still speaking")
+        expect(long["status"] == "cancelled", f"[long] reply ended cancelled (status {long['status']})")
+        took = long["cancel_to_done"]
+        expect(took is not None and took <= args.max_cancel_s,
+               f"[long] response.done within {args.max_cancel_s} s of response.cancel "
+               f"({'-' if took is None else f'{took:.2f} s'})")
+        expect(long["audio_after_cancel_s"] <= args.max_audio_after_cancel,
+               f"[long] at most {args.max_audio_after_cancel} s of audio after the cancel "
+               f"({long['audio_after_cancel_s']:.2f} s)")
+    print("PASS" if not failures else f"FAIL: {len(failures)} check(s) failed")
+    return failures
 
 
 def session_config(args, prefill=None) -> dict:
@@ -362,6 +428,11 @@ def main() -> None:
     ap.add_argument("--prefill", choices=["incremental", "commit"], help="session.x_prefill (default: the server's)")
     ap.add_argument("--bench", type=int, metavar="N", help="measure commit vs incremental prefill, N runs each")
     ap.add_argument("--json", help="write results here")
+    ap.add_argument("--min-audio", type=float, default=0.5, help="check: seconds of audio every reply must carry")
+    ap.add_argument("--max-cancel-s", type=float, default=1.0,
+                    help="check: response.cancel -> response.done at most this long")
+    ap.add_argument("--max-audio-after-cancel", type=float, default=0.25,
+                    help="check: seconds of reply audio that may still arrive after response.cancel (in flight)")
     args = ap.parse_args()
     if not shutil.which("say"):
         sys.exit("needs macOS `say` to generate the questions")
@@ -370,11 +441,13 @@ def main() -> None:
         if args.json:
             Path(args.json).write_text(json.dumps(results, indent=2))
         return
-    results = asyncio.run(run(args))
+    results, errors = asyncio.run(run(args))
     if args.whisper:
         whisper(results)
     if args.json:
         Path(args.json).write_text(json.dumps(results, indent=2))
+    if check(results, errors, args):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -27,8 +27,9 @@ cd PoC/voice-mode/livekit
 ./run.sh selftest       # headless: WAV in, WAV out, latency table; makes no sound
 ```
 
-`run.sh` gets `uv` and `livekit-server` from Nix, puts the virtual
-environment (Python 3.12) and all models under
+`run.sh` gets `uv`, Python 3.12 and `livekit-server` from `./flake.nix`
+(entered through `../dev-shell.sh`), puts the virtual environment and all
+models under
 `~/.cache/agent-harbor/voice-poc/livekit/`, and stops everything it started
 on Ctrl-C.
 

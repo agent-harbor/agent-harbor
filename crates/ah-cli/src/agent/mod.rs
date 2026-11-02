@@ -28,6 +28,9 @@ pub mod issue;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;
+/// The Git worktree a launch prepares for itself, removed on every exit of
+/// the launch (`ah agent start` and `ah sandbox` arm the same guard).
+pub(crate) mod launch_worktree;
 pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;

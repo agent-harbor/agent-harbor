@@ -7,6 +7,9 @@
 //!
 //! - [`ca`]: the proxy's name-constrained CA — generation, fingerprinting,
 //!   inspection and the check a device runs before trusting a fetched CA.
+//!   Also holds a second, narrowly-scoped CA's generation and checks
+//!   (decision Q113, `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+//!   selection).
 //! - [`state`]: the CA state directory (`ca.pem`, `ca-key.pem`, `ca.json`),
 //!   generated once and replaced by rotation.
 //! - [`auth`]: device-token authentication ([`auth::DeviceTokenVerifier`]).

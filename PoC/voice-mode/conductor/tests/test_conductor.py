@@ -1,10 +1,28 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """The conductor's flow with a scripted turn detector, the fake talker and a
-scripted brain: when notes are injected, and what the brain is told."""
+scripted brain: when notes are injected, and what the brain is told.
+
+Doubles, and why each is justified:
+- ScriptedDetector replaces Silero VAD + Smart Turn. These tests are about
+  what the conductor does once a turn starts or ends, so the turn boundaries
+  must be exact frame numbers; real VAD on generated speech would make them
+  depend on the models' judgement. The detector is covered by the file-mode
+  runs (run.sh --fake-talker --test) and the latency bench.
+- fake_talker.py (through test_realtime.Server) stands in for the GPU talker.
+  It speaks the same Realtime protocol over a real WebSocket, honours text
+  injection, cancel and truncate, and needs no GPU or network.
+- FakeSTT returns scripted transcripts; transcription quality is not under
+  test here.
+- FakeBrainClient / GatedBrain return scripted notes instead of running an
+  agent session. GatedBrain answers when the scenario says so rather than
+  after a wall-clock delay, so a scenario such as "the note arrives while the
+  user is speaking" holds however slowly a loaded host runs the frame loop.
+"""
 
 import asyncio
 import io
+import time
 
 from audio_io import FRAME_BYTES, ClockOutput
 from brain_client import FakeBrainClient
@@ -25,8 +43,6 @@ class ScriptedDetector:
         self.last_probability = 0.9
 
     async def process(self, frame):
-        import time
-
         now = time.time()
         kind = self.script.get(self.frame)
         self.frame += 1
@@ -51,7 +67,51 @@ class FakeSTT:
         return self.texts.pop(0)
 
 
-async def converse(script, frames, brain, stt_texts, canned="Let me check that for you."):
+class GatedBrain(FakeBrainClient):
+    """A scripted brain whose answers wait for the scenario, not for the clock.
+
+    Request i (0-based) sets asked[i] when it arrives and, if gated[i], waits
+    for release[i] before answering. Ungated requests answer at once.
+    """
+
+    def __init__(self, replies, gated):
+        super().__init__(replies, delay=0.0)
+        self.gated = list(gated)
+        self.asked = [asyncio.Event() for _ in replies]
+        self.release = [asyncio.Event() for _ in replies]
+
+    async def send(self, events, on_first=None):
+        i = len(self.requests)
+        if i < len(self.asked):
+            self.asked[i].set()
+            if self.gated[i]:
+                await self.release[i].wait()
+        return await super().send(events, on_first=on_first)
+
+
+async def until(predicate, what, timeout=30.0):
+    """Wait, without feeding frames, until predicate() holds.
+
+    A scenario precondition, not a tolerance: the frames the test feeds stop
+    while it waits, so the detector's state (speaking or not) is frozen, and
+    the timeout only turns a conductor that never gets there into a failure
+    instead of a hang.
+    """
+    try:
+        async with asyncio.timeout(timeout):
+            while not predicate():
+                await asyncio.sleep(0.01)
+    except TimeoutError:
+        raise AssertionError(f"scenario precondition never held: {what}") from None
+
+
+async def converse(script, frames, brain, stt_texts, canned="Let me check that for you.", at_frame=None):
+    """Feed `frames` frames of the script, then silence until the conductor settles.
+
+    at_frame maps a frame number to `async hook(conductor)`, awaited before
+    that frame is fed: the scenario's synchronisation points.
+    """
+    at_frame = at_frame or {}
     async with Server("subset", canned=canned) as server:
         server.args.speed = 20.0
         talker = RealtimeTalker(server.url, instructions="x")
@@ -65,7 +125,9 @@ async def converse(script, frames, brain, stt_texts, canned="Let me check that f
         tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.brain_loop()),
                  asyncio.create_task(c.ticker())]
         silence = bytes(FRAME_BYTES)
-        for _ in range(frames):
+        for i in range(frames):
+            if i in at_frame:
+                await at_frame[i](c)
             await c.on_frame(silence)
             await asyncio.sleep(0.02)
         for _ in range(500):  # until everything has happened
@@ -102,17 +164,67 @@ async def test_note_waits_for_the_talker_then_is_spoken():
 
 async def test_note_never_lands_while_the_user_speaks():
     # The brain answers turn 1 while the user is in the middle of turn 2.
-    brain = FakeBrainClient(["Five repositories.", None], delay=1.0)
+    # The brain's answer is released by the scenario, not by a wall-clock
+    # delay: with a fixed delay the note could arrive before turn 2 began
+    # whenever the host ran the frame loop slower than real time, and the
+    # test then exercised a different scenario (and failed on its order).
+    brain = GatedBrain(["Five repositories.", None], gated=[True, False])
     script = {0: "start", 20: "end", 90: "start", 200: "end"}
-    c, lines = await converse(script, 230, brain, ["Which repositories?", "And the branches?"])
+    blocked = []
+
+    async def before_turn_2(c):
+        # Turn 1 has gone to the brain on its own, before the user speaks again.
+        await until(brain.asked[0].is_set, "the brain was asked about turn 1 before turn 2")
+
+    async def mid_turn_2(c):
+        assert c.detector.speaking and c.detector.turn_open
+        brain.release[0].set()
+        await until(lambda: "note_at" in c.turns[1], "the brain's note for turn 1 arrived")
+        # The note is ready while the user speaks: still pending, and the
+        # scheduler says why it waits ("nothing pending" if it was injected).
+        blocked.append(c.scheduler.blocked_by(time.time(), c.conditions()))
+
+    c, lines = await converse(script, 230, brain, ["Which repositories?", "And the branches?"],
+                              at_frame={80: before_turn_2, 140: mid_turn_2})
+    assert blocked == ["user is speaking"]
+    assert len(brain.requests) == 2 and brain.replies == []
+    assert {"type": "user", "turn": 1, "text": "Which repositories?"} in brain.requests[0]
+    starts = [i for i, line in enumerate(lines) if line.startswith("speech detected")]
+    ends = [i for i, line in enumerate(lines) if line.startswith("turn complete")]
+    assert len(starts) == len(ends) == 2
+    note_line = index(lines, "brain note")
+    assert starts[1] < note_line < ends[1]  # it was ready while the user spoke, and waited
     injected = index(lines, "note injected")
-    second_turn_end = [i for i, line in enumerate(lines) if line.startswith("turn complete")][1]
-    assert injected > second_turn_end
-    note_line = next(line for line in lines if line.startswith("brain note"))
-    assert index(lines, note_line) < second_turn_end  # it was ready earlier, and waited
+    assert injected > ends[1]
+    assert len([line for line in lines if line.startswith("note injected")]) == 1
     # Turn 2's own reply came first; the note after it finished.
     finished = [i for i, line in enumerate(lines) if line.startswith("talker finished speaking")]
-    assert any(second_turn_end < i < injected for i in finished)
+    assert any(ends[1] < i < injected for i in finished), "\n".join(lines)
+    note = [r for r in c.responses.values() if r["kind"] == "note"]
+    assert note and not note[0].get("interrupted")
+    assert c.scheduler.pending == []
+
+
+async def test_grace_period_counts_from_the_end_of_playback():
+    # The speaker runs dry inside Player.take (the audio thread in live mode,
+    # the clock task in file mode); on_drained reaches the conductor only on a
+    # later event-loop turn. In between, the grace period must already count
+    # from that moment, not from the last quiet_since the conductor recorded
+    # (here the end of a user turn long ago), or a note lands the instant the
+    # talker's reply stops.
+    args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+    c = Conductor(args, None, None, None, Timeline(out=io.StringIO()), ScriptedDetector({}))
+    c.quiet_since = time.time() - 10.0
+    c.scheduler.add("Five repositories.", time.time(), 1)
+    c.player.enqueue(bytes(960), "reply")
+    c.player.take(960)  # its last sample plays
+    c.player.take(960)  # runs dry: on_drained is queued, not yet run
+    assert not c.player.playing
+    assert c.scheduler.blocked_by(time.time(), c.conditions()) == "grace period"
+    await c.maybe_deliver()  # must not inject (the talker is None: injecting would raise)
+    assert [n.text for n in c.scheduler.pending] == ["Five repositories."]
+    # Once the grace period has passed, the note may go.
+    assert c.scheduler.blocked_by(time.time() + 0.31, c.conditions()) is None
 
 
 async def test_nothing_to_add_injects_nothing():

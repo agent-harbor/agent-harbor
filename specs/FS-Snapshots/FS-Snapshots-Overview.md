@@ -478,7 +478,7 @@ This enables Agent Harbor to work correctly on NixOS and other systems that use 
 
 ## Operational Notes
 
-- Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks.
+- Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks. A stop signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that a launch handles itself and that arrives **before its agent is spawned** removes the launch's Git worktree too, before the launch ends by that signal; the Linux delegated-scope supervisor waits for the relaunched `ah`'s exit before it kills the scope, so that this teardown can run ([Task-Resource-Management.md § Processes](../Task-Resource-Management.md)). `ah sandbox` removes a launch-owned Git worktree on **every exit of the command**: after the sandboxed command succeeded or failed, after a launch that failed between the preparation and the sandbox's build, and on the macOS launcher path, which waits for the sandboxed command as its stand-in instead of replacing the owning process with it.
 - Providers must be concurrency‑safe; multiple sessions for the same repo are allowed.
 - Providers should emit human‑actionable errors (missing tools, insufficient privileges) and hints.
 

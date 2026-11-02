@@ -1827,6 +1827,47 @@ pub fn remote_proxy_provider_hosts() -> Vec<&'static str> {
     hosts.into_iter().collect()
 }
 
+/// agy's Unleash feature-flag catalog host
+/// (`specs/3rd-Party-Agents/AntiGravity.md` § Through the remote LLM proxy,
+/// "Before Cloud Code"): agy 1.4.5 reaches it (and `play.googleapis.com`, its
+/// updater and the Playwright download hosts) before its first model
+/// request, forward-only and needless to complete a turn, outside
+/// [`REMOTE_PROXY_AUTH_HOSTS`] and [`REMOTE_PROXY_IDENTITY_HOSTS`].
+///
+/// It is deliberately **not** one of [`remote_proxy_optional_ca_hosts`]: that
+/// would widen the single fleet CA's name constraints to cover it, which is
+/// the fleet-wide blast-radius increase decision Q113 rejects. A remote
+/// proxy instead signs a leaf for it under a second, narrowly-scoped CA
+/// ([`remote_proxy_second_ca_hosts`], `specs/Remote-LLM-Proxy-Trust.md`
+/// § Per-host CA selection).
+pub const REMOTE_PROXY_AGY_UNLEASH_HOST: &str = "antigravity-unleash.goog";
+
+/// The hosts a remote LLM proxy routes under a CA other than the fleet CA
+/// ([`remote_proxy_intercept_hosts`]): each is narrowly scoped to its own CA
+/// (least privilege — a leaked key signs for only that CA's own hosts), per
+/// decision Q113. Currently just [`REMOTE_PROXY_AGY_UNLEASH_HOST`].
+///
+/// Disjoint from [`remote_proxy_intercept_hosts`] by construction
+/// (`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`): a host
+/// never appears in both, so a host's CA is never ambiguous.
+pub fn remote_proxy_second_ca_hosts() -> impl Iterator<Item = &'static str> {
+    [REMOTE_PROXY_AGY_UNLEASH_HOST].into_iter()
+}
+
+/// Every host a remote LLM proxy routes (admits a `CONNECT` for and
+/// intercepts), under any CA: the fleet CA's [`remote_proxy_intercept_hosts`]
+/// plus [`remote_proxy_second_ca_hosts`]. Sorted and deduplicated.
+///
+/// This is the route-table source; the two name-constraint sets (one per CA)
+/// are built from the two functions it unions, never from this one, so a
+/// leaked key of either CA still covers only its own narrower host set.
+pub fn remote_proxy_all_routed_hosts() -> Vec<&'static str> {
+    let mut hosts: std::collections::BTreeSet<&'static str> =
+        remote_proxy_intercept_hosts().into_iter().collect();
+    hosts.extend(remote_proxy_second_ca_hosts());
+    hosts.into_iter().collect()
+}
+
 /// Software and version combination for an agent
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -3055,6 +3096,47 @@ mod tests {
             !all.contains(&"play.googleapis.com"),
             "telemetry is never intercepted"
         );
+    }
+
+    /// Decision Q113: agy's Unleash host is routed under a second, narrowly
+    /// scoped CA, not folded into the fleet CA's own permitted set, and the
+    /// two host sets never overlap (so a host's CA is never ambiguous).
+    #[test]
+    fn remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint() {
+        let fleet = super::remote_proxy_intercept_hosts();
+        let second: Vec<&str> = super::remote_proxy_second_ca_hosts().collect();
+        assert_eq!(
+            second,
+            vec![super::REMOTE_PROXY_AGY_UNLEASH_HOST],
+            "the second-CA host set is exactly agy's Unleash host"
+        );
+        assert_eq!(
+            super::REMOTE_PROXY_AGY_UNLEASH_HOST,
+            "antigravity-unleash.goog"
+        );
+        for host in &second {
+            assert!(
+                !fleet.contains(host),
+                "{host} must not also be a fleet-CA (intercepted) host"
+            );
+            assert!(
+                !super::remote_proxy_optional_ca_hosts().any(|h| h == *host),
+                "{host} must not be an optional fleet-CA host either"
+            );
+        }
+
+        let all = super::remote_proxy_all_routed_hosts();
+        let mut expected: Vec<&str> = fleet.iter().copied().chain(second.iter().copied()).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(all, expected);
+        for host in &second {
+            assert!(all.contains(host), "{host} is routed");
+        }
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(all, sorted, "result must be sorted and deduplicated");
     }
 
     /// Decision Q32: Google's OAuth and API hosts reach the proxy only for a

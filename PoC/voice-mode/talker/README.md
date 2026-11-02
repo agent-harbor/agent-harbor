@@ -40,11 +40,20 @@ only, port 8770 on 0.0.0.0, models in `~/voice-poc/hf` on the host):
 gpu/deploy.sh download  # once: weights into ~/voice-poc/hf (about 20 GB)
 gpu/deploy.sh           # copy sources, build the image, (re)start, wait until ready
 gpu/deploy.sh status | logs | stop
-./run.sh test ws://gpu-server-002.local:8770/v1/realtime --whisper
+./run.sh test ws://gpu-server-002.home.arpa:8770/v1/realtime --whisper
 ```
 
-URL: `ws://gpu-server-002.local:8770/v1/realtime` (NetBird:
+URL: `ws://gpu-server-002.home.arpa:8770/v1/realtime` (NetBird:
 `ws://100.83.55.181:8770/v1/realtime`). Any path works.
+
+`./run.sh test` is a test, not only a demo: after the scenario
+(`test_client.py`'s docstring) it checks that the server sent no error, that
+every reply has audio and a transcript, that the injected finding is spoken
+(it mentions the lint step), that the cancelled reply was still speaking when
+cancelled, ended `cancelled` within 1 s and sent at most 0.25 s of audio after
+the cancel, and that the follow-up answers the new question. It exits 1 when
+a check fails. Against `../conductor/fake_talker.py --hear none` (canned
+replies) five of the checks fail, as they should.
 
 Settings (environment): `TALKER_FLOW_STEPS` (MiniCPM token2wav flow steps,
 default 5), `TALKER_TTS_FP16` (default 0: fp16 breaks MiniCPM's prompt-cache

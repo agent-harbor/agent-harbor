@@ -26,7 +26,12 @@
             pkgs.uv
             pkgs.python312
           ];
+          # The repository shell's Apple SDK in place of nixpkgs' default
+          # 14.4 (see ../flake.nix: an SDK replaces the default only from
+          # buildInputs).
+          buildInputs = [ pkgs.apple-sdk_15 ];
           shellHook = ''
+            export VOICE_POC_SHELL=screen-context # checked by ../dev-shell.sh
             # uv uses the shell's Python instead of downloading its own.
             export UV_PYTHON_PREFERENCE=only-system
             export UV_PYTHON="${pkgs.python312}/bin/python3.12"

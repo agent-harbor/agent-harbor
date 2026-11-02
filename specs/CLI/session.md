@@ -491,6 +491,31 @@ DESCRIPTION
   torn down, and stored beside the daemon database. It therefore answers after
   an isolated workspace is gone, and it answers from the moment a run starts.
 
+  Every session a recorded `ah` launch starts has one, detached or not. (An
+  unrecorded `--no-record` launch that registers its own session row because
+  it runs under an `ah agent record` it did not start assembles none, and
+  `ah session report` says the daemon holds it, below.) A FOREGROUND direct
+  launch (`ah claude ...`, `ah session new ...` without `--detach`)
+  assembles its report when it registers its session, before its recorder
+  starts, and settles it when the agent ends, exactly as a detached launch
+  does: the same report, carrying the outcome (`succeeded`; `failed` for a
+  non-zero exit, including an agent ended by a signal; `cancelled` after an
+  operator's stop) and the failure text, and one `session.finished` published
+  on the session's queue. Holding the terminal is not a reason to publish
+  nothing: the caller of a foreground launch may itself be an agent waiting on
+  `ah agent monitor`.
+
+  An ID with no stored report is refused, and the refusal says which of two
+  things it is. When this installation's daemon database holds a session row
+  for ID, the session exists and no report was ever assembled for it (a
+  session recorded before foreground launches assembled reports, the
+  `--no-record` launch above, or one whose report store could not be
+  written); the refusal says so and names
+  `ah session show <ID>`. The database is read as a file, read-only: the
+  refusal neither starts nor waits for a daemon, and never creates or migrates
+  its database. Otherwise the id is unknown here: it is wrong, or the run was
+  started by another installation.
+
   Output is concise by default: the verdict, the retries and the next action.
   `--detail` adds the agent-written sections, which quote the reviewed material
   and are framed as external input rather than as substrate-authored text.
