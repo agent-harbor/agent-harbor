@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-03, b6d858a8c8)
   :recorded: 2026-10-31
   :observed_in: agent-harbor origin/agents d64b90934f; fleet build 0.6.16 (agent-harbor 4ee2688b)
   :area: crates/ah-tui/src/record.rs (CliGutterPosition, --gutter, compute_display_area_for_pty), crates/ah-tui/src/view/session_viewer.rs (gutter drawing), crates/ah-tui/src/view_model/session_viewer_model.rs (GutterConfig), specs/ah-agent-record.md §3, §6, §6.0.1, §6.1, §7.4, specs/CLI/server.md (ah agent record)
@@ -74,7 +74,7 @@
   - a left click in the column opened the instruction overlay at the nearest
     snapshot (=handle_mouse_click_for_view=, =crates/ah-tui/src/viewer.rs=).
 
-* Fix
+* Fix (b6d858a8c8)
 
   - The gutter is gone from the viewer: =GutterConfig=, =GutterPosition=,
     =ViewerConfig.gutter=, the =▶= drawing, the gutter click and
