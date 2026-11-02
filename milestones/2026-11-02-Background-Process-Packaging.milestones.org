@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a is landed; home-pc: finish integration checks and land the reviewed BPP-M2b runtime prerequisite, then resume BPP-M2 qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
-  :last_updated: 2026-11-02
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a and BPP-M2b are landed; home-pc: land BPP-M2d's Playwright archive prerequisite, then BPP-M2c's approved release-selector prerequisite, and resume BPP-M2 artifact qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :last_updated: 2026-11-03
   :current_milestone: BPP-M3
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
   :status: active
@@ -369,10 +369,124 @@
     - nix/package-sets/tools.nix - xwininfo for the real viewable-window assertion.
     - Justfile - Explicit regression entry point for an existing production binary.
 
+** BPP-M2c: Keep the Electron Linux x64 portable CLI on the release channel
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BPP-M2a
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [ ] Add the release variants needed for the three portable CLI outputs consumed by build-electron-linux-x64, preserving the existing dev variants.
+    - [ ] Select those release outputs when the authorized release build selects the release Background Process, so every bundled channel-bearing binary agrees.
+    - [ ] Add a channel-integrity regression covering the actual Nix variants and recipe selection, including dirty-tree refusal and unchanged dev selection.
+
+*** Verification
+    - test_name: just test-electron-linux-release-channels
+      description: Verify matching release channels across the x64 portable CLI and helper, with default dev selection unchanged and release outputs refusing dirty sources.
+      status: pending
+
+*** Implementation Details
+    - This is a narrow prerequisite from already approved work in
+      [[file:2026-10-24-Local-State-Isolation.milestones.org][Local-State-Isolation milestones]],
+      Introduction decision 2 and DBISO-M1's release-Linux-output deliverable
+      (operator approval, 2026-10-26). Its scope is the Electron x64 payload;
+      Docker and non-Electron distribution pipelines remain in DBISO-M1,
+      which this prerequisite does not complete.
+    - The existing x64 Electron recipe swaps in =ah-portable=,
+      =ah-fs-snapshots-daemon-portable= and =llm-api-proxy-portable=. Their Nix
+      builds use =devChannelEnv=, which a workflow's =AH_BUILD_CHANNEL=release=
+      cannot override. Pairing those with the new correctly selected release
+      helper would mix state channels, contrary to
+      [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]].
+    - This release-only prerequisite is isolated, reviewed and landed before BPP-M2
+      closes; the helper is not changed to dev to mask the existing gap.
+
+** BPP-M2d: Include Playwright's runtime dependency in the Electron archive
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The shared Electron archive rules include the already-declared playwright-core dependency and unpack its runtime assets alongside Playwright.
+    - [x] A self-contained regression uses real production packaging rules and dependencies, verifies ASAR headers and unpacked bytes, and successfully imports both extracted and unpacked Playwright outside the workspace.
+    - [x] Removing core inclusion or unpacking is rejected by independent archive/import negative controls, without launching a browser or accessing audio hardware.
+
+*** Verification
+    - test_name: just test-electron-playwright-package
+      file: tests/electron_playwright_package_test.cjs
+      description: Real electron-builder directory packaging from production files/asarUnpack rules and the actual workspace dependency graph; inspect core payload/header/integrity and import Playwright through real Node ESM from disposable paths outside the repository.
+      status: passing (home-pc, 2026-11-03; all 3 cases passed)
+      vacuity_guard: Imports resolve core inside the actual extracted or unpacked payload; NODE_PATH and NODE_OPTIONS are removed. Core files must be marked unpacked in the ASAR header and their on-disk SHA-256 must equal the archive integrity metadata.
+      falsifying_mutation: Removing core's inclusion produces a real ERR_MODULE_NOT_FOUND import failure; removing both applicable Playwright unpack rules leaves packed core entries and breaks import from the unpacked payload even when the fully extracted payload still imports.
+      allowed_mocks: No modules, dependencies, packagers, matchers, archive readers or loaders are mocked. Only archive main metadata is redirected to the existing Playwright entry point, avoiding unrelated GUI compilation. Native resource copying and signing belong to the separate full-installer gate.
+
+*** Implementation Details
+    - This blocking prerequisite was discovered by launching the actual
+      intermediate x64 AppImage on home-pc's isolated Sway/Waybar/private-D-Bus
+      desktop. Electron failed before GUI and resident startup with
+      =ERR_MODULE_NOT_FOUND: Cannot find package 'playwright-core'=. It directly
+      blocks the existing [[file:../specs/Agent-Harbor-GUI.md][GUI specification]]'s
+      Native OS Integration requirement that the GUI start the resident helper.
+    - The image's SHA-256 was
+      =6d4190ff2456f1fafca3ac9a830bd137f0d173701a1d119289ebb9ca69b0fce0=.
+      Its real ASAR contained 143 Playwright entries and no core entries;
+      packaged Playwright 1.59.1 declared core 1.59.1. An independent extraction
+      outside the repository reproduced the same real Node ESM import failure.
+      Logs: =.result/test-logs/appimage-background-kg7jqc3e/=,
+      =/tmp/bpp-appimage-playwright-dependencies.log= and
+      =/tmp/bpp-appimage-playwright-import-before.log=. The desktop evidence
+      confirms zero surviving test processes. That intermediate image was not
+      a fully qualified deliverable and is not described as one here.
+    - The existing shared file whitelist excluded node_modules and re-included
+      Playwright alone. The correction includes core and gives it the same
+      unpack treatment as Playwright. No dependency version, macOS-specific
+      bundle/signing rule, browser behavior or feature is changed.
+    - The independent test packages the actual installed workspace dependency
+      graph through electron-builder 25.1.8. It uses an explicit temporary
+      archive-stage configuration containing the production file/unpack rules,
+      so native CLI resources and signing are outside this focused test.
+      The final AppImage GUI/resident acceptance remains in BPP-M2.
+    - The production case packages 510 core entries and successfully imports
+      both the extracted archive and its real unpacked payload. It follows
+      electron-builder's actual nested dependency layout; every regular core
+      file must carry the unpacked ASAR header flag and match the on-disk hash.
+      Removing inclusion yields no core entries and a real missing-module
+      error. Removing both applicable unpack rules leaves packed core files
+      and fails the unpacked import, while the full extraction still imports.
+      Both patterns are removed in that control because the collector nests
+      core beneath Playwright, whose parent unpack rule also applies.
+    - The final regression was also run against the original YAML from
+      =b4634d9142= and failed with the same absent-core import error before the
+      corrected rules were restored. Before-fix evidence:
+      =/tmp/bpp-m2d-final-test-original-rules.log= and
+      =.result/test-logs/electron-playwright-package-5wZQYt/production.log=.
+      All three corrected cases pass in =/tmp/bpp-m2d-package-passing.log= and
+      =.result/test-logs/electron-playwright-package-cXErxW/=. All archive work
+      occurs in disposable temporary directories; retained logs are unique
+      per case. No browser, desktop, audio device or microphone is opened.
+    - Independent review (home-pc, 2026-11-03) repeated all three cases with
+      the same archive counts, successful contained imports and failing
+      negative controls. Logs: =/tmp/bpp-m2d-review-package.log= and
+      =.result/test-logs/electron-playwright-package-QUZJ82/=. Every applicable
+      changed-file hook passed without bypasses, and the current CLI passed
+      =lint --check-tests --check-paths= and =milestone check= for this plan
+      (=/tmp/bpp-m2d-review-hooks.log=,
+      =/tmp/bpp-m2d-review-milestone.log=).
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Shared Playwright dependency inclusion and unpacking.
+    - tests/electron_playwright_package_test.cjs - Real dependency archive and ESM import regression with negative controls.
+    - Justfile - Reproducible focused archive test entry point.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
-   :status: in_progress
-   :depends_on: BPP-M2a, BPP-M2b
+   :status: partially_completed
+   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d
    :complexity: medium
    :requires: linux
    :END:

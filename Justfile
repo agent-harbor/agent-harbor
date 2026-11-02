@@ -4577,6 +4577,11 @@ test-collect-windows-artifacts:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Package and import the real Playwright dependency closure with production rules.
+[positional-arguments]
+test-electron-playwright-package *cases:
+    @node "{{root-dir}}/tests/electron_playwright_package_test.cjs" "$@"
+
 # Build the actual custody crate for musl and run its real ancillary-message tests.
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
