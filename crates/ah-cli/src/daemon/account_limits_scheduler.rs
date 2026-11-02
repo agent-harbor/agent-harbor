@@ -52,7 +52,7 @@ use ah_rest_server::account_limits::scheduler::{
 };
 use ah_rest_server::account_limits::settings::settings_from_resolved_layers;
 use anyhow::{Context as _, Result};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Start the scheduler against the daemon database at `database_path`.
 /// `None` (logged) when it cannot be set up; the daemon serves on.
@@ -193,6 +193,15 @@ fn account_source(registry: &ah_credentials::CredentialsConfig) -> RegistryAccou
 /// throttle state it shares with the chat-history backfill in `database`,
 /// the daemon database; it is left out, with the reason logged, when the
 /// `ah` binary it runs cannot be found.
+///
+/// With `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+/// ([`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`], which every
+/// test daemon harness sets) each API collector calls only a loopback URL,
+/// and the agent-screen and browser collectors are left out: they reach the
+/// provider through an agent or a browser this process cannot confine to
+/// loopback. The daemon logs
+/// [`ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG`] so that a harness can
+/// check that the binary it started honours the confinement.
 fn collectors(
     registry: &ah_credentials::CredentialsConfig,
     database: &Arc<ah_local_db::Database>,
@@ -218,6 +227,10 @@ fn collectors(
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
         Arc::new(ah_account_limits::KimiCodeKeyCheckCollector::for_daemon()),
     ];
+    if ah_account_limits::api_collectors::loopback_only() {
+        info!("{}", ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG);
+        return collectors;
+    }
     #[cfg(unix)]
     collectors.push(Arc::new(
         crate::daemon::agent_screen_collector::AgentScreenCollector::for_daemon(registry.clone()),

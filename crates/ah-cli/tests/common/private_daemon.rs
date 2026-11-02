@@ -15,6 +15,17 @@
 //!
 //! Paths stay short: the control socket must fit `SUN_LEN`.
 //!
+//! # No real provider
+//!
+//! A daemon's account limits scheduler refreshes a stale account with no
+//! flag, sending the account's credential to the provider's usage endpoint.
+//! Every namespace therefore sets `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`, which
+//! confines those calls to loopback in every build of `ah`
+//! (`specs/Account-Limits-Dashboard.md` § Tests and fixtures). The
+//! `test-support` gate alone is not enough: it is compiled in, and the `ah`
+//! a test runs is the shared `target/debug/ah`, which a plain
+//! `cargo build -p ah-cli` replaces with a build that calls the real origins.
+//!
 //! # Outliving the test
 //!
 //! The daemon a command auto-starts is detached (`setsid()`, no idle
@@ -123,7 +134,12 @@ impl PrivateDaemon {
             .env("AH_RECORDINGS_DIR", self.home.join("recordings"))
             .env("AH_REST_HOST", "127.0.0.1")
             .env("AH_REST_PORT", "0")
-            .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+            .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+            // No test daemon reaches a real provider, whichever `ah` binary
+            // runs: the `test-support` gate is compiled in, and the shared
+            // `target/debug/ah` may have been replaced by a build without it
+            // (`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`).
+            .env(ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV, "1");
     }
 
     /// Stop the daemon this namespace started, if it did.
