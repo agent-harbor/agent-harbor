@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VMP-M0 (land the voice-mode branch on agents), then VMP-M1 (re-point the prototypes at the reorganized fleet) and VMP-M2 (the idle-host latency baseline from m4).
+  :next_steps: VMP-M1 (re-point the prototypes at the reorganized fleet: <host>.home.arpa, the macbook-2012 hub and LLM proxy, dev shells for every PoC), then VMP-M2 (the idle-host latency baseline from m4).
   :last_updated: 2026-11-02
-  :current_milestone: VMP-M0
+  :current_milestone: VMP-M1
   :executive_summary: Prototypes of every candidate voice stack exist under PoC/voice-mode (brain, pipecat, livekit, moshi, rust-call-core, wake-and-voice-id, speech, talker, conductor, latency, screen-context). The conductor drives a speech-to-speech talker (MiniCPM-o 4.5 on gpu-server-002, LFM2.5-Audio on MLX) with the brain (a warm Claude Code session over ACP) thinking in parallel. The talker prefills audio while it arrives. A real-time file-driven latency bench and the screen-context cost bench are built. Every measurement so far was taken on the overloaded m1-mini and must be repeated on an idle host.
   :status: active
   :END:
@@ -76,20 +76,93 @@
 
 ** VMP-M0: Land the prototype branch
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Merge =voice-mode= into =agents= (resolve conflicts; PoC paths only, plus this file).
-    - [ ] All PoC unit tests pass on m4: =conductor/tests=, =talker/test_client.py= against gpu-server-002, =speech/bench.py gpu=.
-    - [ ] =test_note_never_lands_while_the_user_speaks= passes on an idle host, or the cause of its timing flake is fixed.
+    - [x] Merge =voice-mode= into =agents= (resolve conflicts; PoC paths only, plus this file).
+    - [x] All PoC unit tests pass on m4: =conductor/tests=, =talker/test_client.py= against gpu-server-002, =speech/bench.py gpu=.
+    - [x] =test_note_never_lands_while_the_user_speaks= passes on an idle host, or the cause of its timing flake is fixed.
 
 *** Verification
-    - test_name: test_note_never_lands_while_the_user_speaks
-      description: Conductor never injects a brain note while the user is speaking (failed under load on m1-mini)
-      status: pending
+    - test_name: bash PoC/voice-mode/conductor/run.sh pytest tests/test_conductor.py::test_note_never_lands_while_the_user_speaks
+      file: PoC/voice-mode/conductor/tests/test_conductor.py
+      description: Conductor never injects a brain note while the user is speaking (failed under load on m1-mini; the flake's cause is fixed)
+      status: passing 2026-11-02 on m4; 40 of 40 consecutive runs passed at load average 41-68 (the original failed on its first run at load 45)
+      vacuity_guard: the test asserts the note reached the scheduler between turn 2's speech start and its end, that the scheduler then reported "user is speaking", and that exactly one note was injected after turn 2's reply finished, uninterrupted
+      falsifying_mutation: removing the user_speaking/user_turn_open check from NoteScheduler.blocked_by makes the test fail ('nothing pending' != 'user is speaking')
+      allowed_mocks: scripted turn detector, fake_talker.py over a real WebSocket, scripted STT and brain; justified in the test file's header
+    - test_name: bash PoC/voice-mode/conductor/run.sh pytest tests/test_conductor.py::test_grace_period_counts_from_the_end_of_playback
+      file: PoC/voice-mode/conductor/tests/test_conductor.py
+      description: The note grace period counts from the moment the speaker ran dry, before the drained callback reaches the event loop
+      status: passing 2026-11-02 on m4; no sleeps or frame loop (its only time margin is the 0.3 s grace window)
+      falsifying_mutation: counting the grace period from quiet_since alone (the old conditions()) fails the test (blocked_by returns None, not 'grace period')
+    - test_name: bash PoC/voice-mode/conductor/run.sh pytest
+      description: All conductor unit tests on m4
+      status: passing 2026-11-02 on m4; 22 passed, 2 skipped (live cloud tests, no API keys), 5 of 5 runs at load average 41-68
+    - test_name: bash PoC/voice-mode/talker/run.sh test ws://gpu-server-002.home.arpa:8770/v1/realtime
+      description: Silent end-to-end talker scenario against MiniCPM-o 4.5 on gpu-server-002 (small talk, work request, injected finding, cancel, follow-up)
+      status: passing 2026-11-02 on m4; all five replies sensible, the long reply cancelled 0.06 s after response.cancel with no audio after it
+    - test_name: python PoC/voice-mode/speech/bench.py gpu
+      description: STT and TTS bench against voice-stt :8771 and voice-tts :8772 on gpu-server-002 (run with uv run --no-project --with httpx==0.28.1; see Implementation Details)
+      status: passing 2026-11-02 on m4; WER 0.00-0.08, STT 0.26-0.42 s warm, TTS first byte 0.08-0.10 s warm (a functional check: load average 40, not a measurement)
+
+*** Implementation Details
+    - The flake had two causes. The first was in the test. The scenario is "the
+      brain answers turn 1 while the user is in the middle of turn 2", but the
+      test mixed two clocks: the user's turns were scripted in frame numbers
+      (turn 2 starts at frame 90, nominally 1.8 s), while the brain answered
+      after a wall-clock =delay=1.0= counted from its request. On an idle host
+      the note arrived only about 0.1 s before turn 2 began. A loaded host
+      runs the 20 ms frame loop slower than real time, so the note arrived
+      before turn 2 started; the conductor then injected it at a genuine
+      pause (correctly) and turn 2's barge-in cancelled it, and the test's
+      ordering assertions failed (reproduced on m4 at load average 45:
+      =assert 14 > 22=). The user-speaking half of the guarantee already held
+      structurally: =NoteScheduler.blocked_by= reads the detector's
+      =speaking= / =turn_open= synchronously on the event loop at each
+      delivery attempt, so no interleaving can inject a note while a turn is
+      open.
+    - With the scenario made deterministic, 2 of 30 runs under load exposed a
+      real conductor race in the grace period after the talker stops. The
+      player clears =playing= inside =Player.take= (the PortAudio thread live,
+      the clock task in file mode), but the conductor moved =quiet_since=
+      only when =on_drained= ran, on a later event-loop turn. A delivery
+      check in between saw "talker idle" with =quiet_since= still at the end
+      of the user's turn, seconds earlier, and injected the note the instant
+      the reply stopped, with no grace period (the timeline showed "note
+      injected" before turn 2's "talker finished speaking"). Fix:
+      =Player.idle_since= is written under the player's lock together with
+      =current=, =Player.snapshot()= reads both at once, and
+      =Conductor.conditions()= uses that snapshot and counts the grace period
+      from =max(quiet_since, idle_since)=. This holds live as well as in file
+      mode. =test_grace_period_counts_from_the_end_of_playback= checks it
+      without timing: it drains the player and asks the scheduler before any
+      callback runs.
+    - Fix: the test now synchronises on scenario events instead of time. A
+      =GatedBrain= double records when each request arrives and answers a
+      gated request only when the scenario releases it. =converse()= takes
+      =at_frame= hooks, awaited before a given frame is fed (no frames flow
+      while a hook waits, so the detector's state is frozen). At frame 80
+      the test waits until the brain has been asked about turn 1; at frame
+      140 (mid turn 2) it releases the answer and waits until the note has
+      arrived, then asserts the scheduler reports "user is speaking". The
+      timeouts in those waits only turn a conductor that never reaches the
+      precondition into a failure instead of a hang; they do not bound the
+      invariant. The test's assertions are stronger than before (see the
+      vacuity guard and mutation above).
+    - =talker/test_client.py= was run through =talker/run.sh test= with the
+      =home.arpa= name. =speech/bench.py gpu= was run with an ephemeral uv
+      environment holding only its one dependency (=httpx==0.28.1=, the
+      locked version), not the speech server's venv: that venv pulls torch,
+      spaCy and MLX (several GB) and m4 had 7 GB free.
+
+*** Key Source Files
+    - PoC/voice-mode/conductor/audio_io.py - =Player.idle_since= / =snapshot()=: when the speaker went silent, recorded atomically with the playing state
+    - PoC/voice-mode/conductor/conductor.py - =Conductor.conditions()= takes the talker's quiet time from the player's snapshot
+    - PoC/voice-mode/conductor/tests/test_conductor.py - conductor flow tests; =GatedBrain=, =until()= and =at_frame= hooks make the note-scheduling scenario deterministic; header justifies each test double
 
 ** VMP-M1: Point the prototypes at the reorganized fleet
    :PROPERTIES:

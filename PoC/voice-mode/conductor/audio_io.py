@@ -70,10 +70,21 @@ class Player:
         self.played = {}  # tag -> bytes played
         self.queued_bytes = 0
         self.marks = {}  # tag -> [(byte offset, callback)]: callback(tag, t) once playback passes it
+        # When the speaker last went silent (ran dry or was flushed). Written
+        # under the lock together with `current`, so a reader of snapshot()
+        # sees "not playing" and the moment it stopped as one fact; on_drained
+        # reaches the event loop only later, and a scheduler that waited for
+        # it could take "not playing" for "quiet for a long time".
+        self.idle_since = time.time()
 
     @property
     def playing(self):
         return self.current is not None or self.queued_bytes > 0
+
+    def snapshot(self):
+        """(playing, idle_since), read atomically with respect to take() and flush()."""
+        with self.lock:
+            return self.playing, self.idle_since
 
     def enqueue(self, pcm: bytes, tag):
         if not pcm:
@@ -92,6 +103,7 @@ class Player:
             self.chunks.clear()
             self.queued_bytes = 0
             self.current = None
+            self.idle_since = time.time()
         return tag, self.played.get(tag, 0) / 2 / OUT_RATE
 
     def mark(self, tag, offset_bytes, callback):
@@ -134,6 +146,8 @@ class Player:
             if not self.chunks and self.current is not None and len(out) < nbytes:
                 drained.append(self.current)
                 self.current = None
+                # The rest of this block is silence, so the speaker is quiet from now.
+                self.idle_since = time.time()
         now = time.time()
         if out and self.recorder is not None:
             self.recorder.add("talker", now, bytes(out))
