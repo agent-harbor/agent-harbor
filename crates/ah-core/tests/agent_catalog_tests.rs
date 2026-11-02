@@ -406,10 +406,7 @@ async fn test_default_catalog_contents() {
         .filter(|a| a.agent.software == AgentSoftware::Claude)
         .collect();
     assert_eq!(claude_agents.len(), 1);
-    assert_eq!(
-        claude_agents[0].default_model,
-        "default"
-    );
+    assert_eq!(claude_agents[0].default_model, "default");
     for claude in &claude_agents {
         assert!(
             !claude.experimental,
@@ -660,8 +657,7 @@ async fn test_copilot_default_model() {
         .expect("Copilot should be present in default catalog");
 
     assert_eq!(
-        copilot.default_model,
-        "default",
+        copilot.default_model, "default",
         "Agent Harbor must not choose Copilot's model"
     );
 }

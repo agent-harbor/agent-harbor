@@ -527,28 +527,25 @@ async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig)
         },
     );
 
-    let result = match agent_cli_invocation(
-        agent_name,
-        question,
-        config.agent_llm_endpoint.as_ref(),
-    ) {
-        Some((command, args)) => {
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_agent_command(command, &arg_refs, &env, config.timeout_secs)
-                .await
-                .map(|output| agent_answer(agent_name, output))
-        }
-        None => {
-            return ProviderResult {
-                provider: agent_name.to_string(),
-                content: String::new(),
-                model: None,
-                duration_ms: Some(start.elapsed().as_millis() as u64),
-                error: Some(format!("Unknown agent: {}", agent_name)),
-                conversation_id: None,
-            };
-        }
-    };
+    let result =
+        match agent_cli_invocation(agent_name, question, config.agent_llm_endpoint.as_ref()) {
+            Some((command, args)) => {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_agent_command(command, &arg_refs, &env, config.timeout_secs)
+                    .await
+                    .map(|output| agent_answer(agent_name, output))
+            }
+            None => {
+                return ProviderResult {
+                    provider: agent_name.to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                    error: Some(format!("Unknown agent: {}", agent_name)),
+                    conversation_id: None,
+                };
+            }
+        };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -725,8 +722,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn test_copilot_uses_standalone_cli_not_removed_gh_extension() {
         let (command, args) =
-            agent_cli_invocation("copilot", "review this bundle", None)
-                .expect("copilot must map");
+            agent_cli_invocation("copilot", "review this bundle", None).expect("copilot must map");
         assert_eq!(
             command, "copilot",
             "must use the standalone copilot CLI, never `gh`"
@@ -1003,27 +999,16 @@ mod tests {
             agent_cli_invocation("gemini", "q", None).unwrap().0,
             "gemini"
         );
-        assert_eq!(
-            agent_cli_invocation("amp", "q", None).unwrap().0,
-            "amp"
-        );
+        assert_eq!(agent_cli_invocation("amp", "q", None).unwrap().0, "amp");
         // claude's one-shot is `--print <prompt>` (verified working in dogfooding).
-        let (claude_cmd, claude_args) =
-            agent_cli_invocation("claude", "q", None).unwrap();
+        let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q", None).unwrap();
         assert_eq!(claude_cmd, "claude");
-        assert_eq!(
-            claude_args,
-            vec!["--print".to_string(), "q".to_string()]
-        );
+        assert_eq!(claude_args, vec!["--print".to_string(), "q".to_string()]);
         // codex's one-shot is `codex exec <prompt>`; the removed `--quiet` must
         // never return (codex 0.128 rejects it as "unexpected argument").
-        let (codex_cmd, codex_args) =
-            agent_cli_invocation("codex", "q", None).unwrap();
+        let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q", None).unwrap();
         assert_eq!(codex_cmd, "codex");
-        assert_eq!(
-            codex_args,
-            vec!["exec".to_string(), "q".to_string()]
-        );
+        assert_eq!(codex_args, vec!["exec".to_string(), "q".to_string()]);
         assert!(
             !codex_args.iter().any(|a| a == "--quiet"),
             "removed codex flag"
@@ -1049,8 +1034,8 @@ mod tests {
             api_key: AgentCredential::Placeholder("proxy-placeholder".to_string()),
             model: None,
         };
-        let (command, args) = agent_cli_invocation("codex", "q", Some(&endpoint))
-            .expect("codex must map");
+        let (command, args) =
+            agent_cli_invocation("codex", "q", Some(&endpoint)).expect("codex must map");
         assert_eq!(command, "codex");
         assert_eq!(args.first().map(String::as_str), Some("exec"));
         assert_eq!(

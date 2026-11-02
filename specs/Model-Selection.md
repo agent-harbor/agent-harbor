@@ -40,11 +40,11 @@ The value `default`, and an empty value, mean no request.
 
 ## Where the rule applies
 
-| Route                                                              | Without a request                       |
-| ------------------------------------------------------------------ | --------------------------------------- |
+| Route                                                              | Without a request                                     |
+| ------------------------------------------------------------------ | ----------------------------------------------------- |
 | `ah <agent>` direct launchers and `ah agent start`                 | no `--model`; the agent chooses (one exception below) |
-| ACP bridges (`--acp`, TUI ACP client)                              | no model selection call after handshake |
-| `ah ask` and the commands built on it (planning, research, review) | no `--model`; the CLI chooses           |
+| ACP bridges (`--acp`, TUI ACP client)                              | no model selection call after handshake               |
+| `ah ask` and the commands built on it (planning, research, review) | no `--model`; the CLI chooses                         |
 
 A requested model that the agent or bridge cannot select fails visibly. It is
 never replaced by another model.

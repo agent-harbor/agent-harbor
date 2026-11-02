@@ -824,10 +824,7 @@ mod tests {
             "a provider alone does not choose a model"
         );
         let config = config.env("GOOSE_MODEL", "user-model");
-        assert_eq!(
-            GooseAgent::model(&config).as_deref(),
-            Some("user-model")
-        );
+        assert_eq!(GooseAgent::model(&config).as_deref(), Some("user-model"));
         let config = config.model("explicit-model");
         assert_eq!(
             GooseAgent::model(&config).as_deref(),
