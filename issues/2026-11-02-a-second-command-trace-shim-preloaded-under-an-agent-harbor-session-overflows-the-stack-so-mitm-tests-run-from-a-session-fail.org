@@ -1,0 +1,86 @@
+#+TITLE: A second command-trace shim preloaded under an Agent Harbor session overflows the stack, so the MITM tests fail when an agent runs them from its session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor agents @ 14e0ad51c (shim built from it) under an outer ah 0.6.16 session on xps-nixos (Linux, NixOS)
+  :area: crates/ah-command-trace-shim, crates/llm-api-proxy (raw-tls-mitm-launch, Redirector::Native)
+  :END:
+
+* Observed
+
+  Run from an agent's shell inside an =ah= session, the twelve
+  =llm-api-proxy::codex_overload_absorption non_transient_*_unchanged= tests
+  fail. The same 25 tests of that binary pass when the outer session's
+  preload is removed:
+
+  #+begin_example
+  # inside the session (LD_PRELOAD=…/agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so)
+  just test-rust-package llm-api-proxy non_transient_bio_policy_unchanged
+    1 test run: 0 passed, 1 failed
+  # same tree, same host, outer preload removed
+  env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET just test-rust-package llm-api-proxy --test codex_overload_absorption
+    25 tests run: 25 passed, 0 skipped
+  #+end_example
+
+  The failure message points elsewhere. The test compares the turn failure
+  Codex reports directly with the one it reports through
+  =raw-tls-mitm-launch=; the proxied run has none (=path=mitm-http
+  upstream_requests=0 absorbed=[] events=[]=). The direct run's events start
+  with Codex's harmless =Model metadata for `gpt-5.1-codex` not found= warning
+  item, which reads like the cause and is not.
+
+  What happens to the proxied run: the launcher preloads the repository's
+  shim into Codex (=Redirector::Native=, =AH_COMMAND_TRACE_SHIM=), on top of
+  the outer session's shim already in =LD_PRELOAD=. The child dies with
+  =SIGSEGV= before writing anything (empty =child.stdout.log=,
+  =child.stderr.log= and =captures.ndjson=), and the launcher exits =139=.
+  The kernel log places the fault in the shim, one word below the stack
+  pointer, the signature of a stack overflow:
+
+  #+begin_example
+  codex[384685]: segfault at 7fffff7fefd8 ip 00007ffff7e0cdb9 sp 00007fffff7fefe0 error 6 in libah_command_trace_shim.so[20bdb9,7ffff7cb1000+160000]
+  sh[395717]: segfault at 7ffc5b6b3fd8 ip 0000780d212106db sp 00007ffc5b6b3fe0 error 6 in libah_command_trace_shim.so[20f6db,780d210b1000+160000]
+  #+end_example
+
+  Reduced to the launcher and a trivial child, on the same host:
+
+  #+begin_example
+  AH_COMMAND_TRACE_SHIM=target/debug/deps/libah_command_trace_shim.so \
+    llm-api-proxy raw-tls-mitm-launch --origin 127.0.0.1:9 --out-dir D \
+      --route 'api.openai.com=http://127.0.0.1:1,backend=http://127.0.0.1:1' \
+      -- /bin/sh -c 'echo child-started'
+  # with the outer session's LD_PRELOAD and AH_CMDTRACE_SOCKET:  exit 139, no child output
+  # with both removed (env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET):  exit 0, "child-started"
+  #+end_example
+
+  Preloading the repository's shim alone into =/bin/sh= or =true= (with the
+  outer one still present, but without the launcher's configuration) runs
+  normally, so the overflow needs both shims and the launcher's redirect
+  configuration.
+
+* Why it matters
+
+  - Fleet agents run tests from inside their =ah= sessions, so every MITM
+    test that preloads the shim fails there, with a message that blames
+    Codex. This one was first taken for a pre-existing failure on =agents=.
+  - The same stacking happens to any agent an agent launches through =ah=
+    from inside an =ah= session (a nested =ah codex=, a fleet tool that runs
+    =ah= from a session): the nested agent would crash at its first hooked
+    call.
+
+* Not established
+
+  Which hook recurses, and whether the two shims' versions matter (outer
+  0.6.16, inner from =14e0ad51c=). Likely candidates are a hook that, when
+  the other copy of the shim is also loaded, resolves =RTLD_NEXT= to that
+  copy, which in turn calls back into this one. A backtrace of the core
+  (=coredumpctl= has both dumps on xps-nixos) names it.
+
+* Verification
+
+  The reduction above exits =0= with the child's output under an outer
+  session's preload, and
+  =just test-rust-package llm-api-proxy --test codex_overload_absorption=
+  passes when run from inside an =ah= session.

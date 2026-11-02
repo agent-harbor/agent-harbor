@@ -20,7 +20,8 @@
 //! * the `session_import` scope of the recording-upload token reaches only
 //!   the import route and its executor's imported sessions, in both modes,
 //!   with the tenant of its organization;
-//! * sub-agent, fork and continuation links resolve in either order;
+//! * sub-agent, fork and continuation links resolve in either order, and a
+//!   parent Agent Harbor recorded links by its session id within the tenant;
 //! * a re-import supersedes the upload in flight (recording generations),
 //!   and the QUIC ingest path, which carries no generation, refuses an
 //!   imported session (driven through `ingest_recording_stream` on the
@@ -1709,6 +1710,109 @@ async fn links_resolve_in_either_order() {
         session_row(&h, &org, &id_of(&next)).await.continues_from,
         Some(id_of(&prev))
     );
+}
+
+/// A parent Agent Harbor recorded is never imported, so the registration
+/// names it by its session id (`parent_session_id`, Fleet-Session-Archive.md
+/// §3, "Sub-agents and forks"):
+///
+/// * a session of the caller's tenant becomes the parent, also in place of an
+///   imported parent of the same native id;
+/// * another tenant's session or an id no session has registers the session
+///   unlinked, never refused;
+/// * a later registration that names a parent links a session registered
+///   without one;
+/// * `parent_session_id` without `parent_native_session_id` is `400`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_parent_is_linked_by_its_session_id_within_the_tenant() {
+    let mut log = TestLog::new("recorded-parent");
+    let h = spawn_server(DeploymentMode::MultiTenant).await;
+    let token = import_token("exec-recorded", ORG_A, Some("alice"));
+    for (id, org) in [("recorded-a", ORG_A), ("recorded-b", ORG_B)] {
+        ah_local_db::test_insert_minimal_session_row(h.db.pool(), id, org)
+            .await
+            .expect("recorded session");
+    }
+    let native = Native::lines(&[r#"{"type":"user"}"#]);
+    let child_of = |id: &str, parent_native: &str, parent: Option<&str>| {
+        let mut body = native.body(id, 1);
+        body["parent_native_session_id"] = json!(parent_native);
+        body["parent_relation"] = json!("sub_agent");
+        if let Some(parent) = parent {
+            body["parent_session_id"] = json!(parent);
+        }
+        body
+    };
+    let parents = |session_id: String| {
+        let h = &h;
+        async move {
+            ah_local_db::SpawnParentage::decode(
+                session_row(h, ORG_A, &session_id).await.parent_session_ids.as_deref(),
+            )
+            .ids()
+            .to_vec()
+        }
+    };
+    let registered = |status: StatusCode, body: &Value| {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        str_of(body, "session_id").to_string()
+    };
+
+    let (status, linked) = register(
+        &h,
+        &token,
+        &child_of("agent-r1", "recorded-native", Some("recorded-a")),
+    )
+    .await;
+    log.record(format!("linked: {status} {linked}"));
+    let linked = registered(status, &linked);
+    assert_eq!(parents(linked).await, ["recorded-a"]);
+
+    for (native_id, parent) in [("agent-r2", "recorded-b"), ("agent-r3", "absent")] {
+        let (status, body) = register(
+            &h,
+            &token,
+            &child_of(native_id, "recorded-native", Some(parent)),
+        )
+        .await;
+        log.record(format!("{parent}: {status} {body}"));
+        let unlinked = registered(status, &body);
+        assert!(
+            parents(unlinked).await.is_empty(),
+            "{parent} is not a session of the caller's tenant"
+        );
+    }
+
+    // A session registered unlinked is linked by a registration that names
+    // the parent (an `unchanged` one too).
+    let (status, body) = register(&h, &token, &child_of("agent-r4", "recorded-native", None)).await;
+    let later = registered(status, &body);
+    assert!(parents(later.clone()).await.is_empty());
+    let mut again = child_of("agent-r4", "recorded-native", Some("recorded-a"));
+    again["native_prefix"] =
+        native.body_with_prefix("agent-r4", 1, native.bytes.len() as u64)["native_prefix"].clone();
+    let (status, body) = register(&h, &token, &again).await;
+    log.record(format!("re-registered: {status} {body}"));
+    assert_eq!(body["action"], "unchanged", "{body}");
+    assert_eq!(registered(status, &body), later);
+    assert_eq!(parents(later).await, ["recorded-a"]);
+
+    // The named parent wins over an imported one of the same native id.
+    let (status, body) = register(&h, &token, &native.body("imported-native", 1)).await;
+    registered(status, &body);
+    let (status, body) = register(
+        &h,
+        &token,
+        &child_of("agent-r5", "imported-native", Some("recorded-a")),
+    )
+    .await;
+    let named = registered(status, &body);
+    assert_eq!(parents(named).await, ["recorded-a"]);
+
+    let mut orphan = native.body("agent-r6", 1);
+    orphan["parent_session_id"] = json!("recorded-a");
+    let (status, body) = register(&h, &token, &orphan).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 /// The bytes of a session's `events.ahr`, empty when it does not exist.

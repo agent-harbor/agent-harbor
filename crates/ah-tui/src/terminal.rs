@@ -36,6 +36,10 @@ static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KB_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The DEC private mouse modes the live recorder enabled on the terminal to
+/// mirror its agent's tracking ([`write_mouse_mirror`]); `cleanup_terminal`
+/// disables each one still listed.
+static MIRRORED_MOUSE_MODES: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 
 /// Terminal setup configuration
 #[derive(Debug, Clone)]
@@ -303,6 +307,8 @@ pub fn cleanup_terminal() {
         MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
     }
 
+    release_mirrored_mouse_modes();
+
     // Disable raw mode next
     if RAW_MODE_ENABLED.load(Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -400,6 +406,55 @@ pub fn bracketed_paste_enabled() -> bool {
     BRACKETED_PASTE_ENABLED.load(Ordering::SeqCst)
 }
 
+/// Write the mode changes of a [`crate::live_mouse::MouseMirror`] to the
+/// terminal and record `now_enabled` (its `enabled_modes()` after the change),
+/// so [`cleanup_terminal`] and [`release_mirrored_mouse_modes`] disable
+/// whatever is still on, on every exit path
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+pub fn write_mouse_mirror(bytes: &[u8], now_enabled: &[u16]) -> io::Result<()> {
+    use std::io::Write as _;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    // Until the write is known to have landed, both the old and the new modes
+    // may be on: cleanup must disable all of them.
+    set_mirrored_mouse_modes(|modes| {
+        for mode in now_enabled {
+            if !modes.contains(mode) {
+                modes.push(*mode);
+            }
+        }
+    });
+    let mut stdout = io::stdout();
+    stdout.write_all(bytes)?;
+    stdout.flush()?;
+    set_mirrored_mouse_modes(|modes| *modes = now_enabled.to_vec());
+    Ok(())
+}
+
+/// Update the mirrored-mode bookkeeping, recovering it if a panic poisoned it
+/// (cleanup must still run then).
+fn set_mirrored_mouse_modes(update: impl FnOnce(&mut Vec<u16>)) {
+    let mut modes = MIRRORED_MOUSE_MODES.lock().unwrap_or_else(|p| p.into_inner());
+    update(&mut modes);
+}
+
+/// Disable every mouse mode [`write_mouse_mirror`] left enabled. Idempotent;
+/// errors are ignored (stdout may already be gone when a pane is killed).
+pub fn release_mirrored_mouse_modes() {
+    use std::io::Write as _;
+    let mut modes = Vec::new();
+    set_mirrored_mouse_modes(|recorded| modes = std::mem::take(recorded));
+    if modes.is_empty() {
+        return;
+    }
+    let mut stdout = io::stdout();
+    for mode in modes {
+        let _ = write!(stdout, "\x1b[?{mode}l");
+    }
+    let _ = stdout.flush();
+}
+
 pub fn key_event_to_bytes(key: &crossterm::event::KeyEvent) -> Option<Vec<u8>> {
     key_event_to_bytes_with_features(key, false)
 }
@@ -452,6 +507,18 @@ pub fn key_event_to_bytes_with_features(
             '^' => Some(30),  // RS
             '_' => Some(31),  // US
             '?' => Some(127), // DEL
+            // The VT220/xterm digit aliases of the C0 controls above
+            // (`Ctrl+2` = NUL ... `Ctrl+8` = DEL). crossterm decodes
+            // 0x1C..=0x1F as `Ctrl+4`..`Ctrl+7`, so a key read as `Ctrl+6`
+            // (0x1E, the live recorder's default leader, `specs/ah-agent-record.md`
+            // §6.0.5 LRK-AREQ3) is written back as the same byte.
+            '2' => Some(0),
+            '3' => Some(27),
+            '4' => Some(28),
+            '5' => Some(29),
+            '6' => Some(30),
+            '7' => Some(31),
+            '8' => Some(127),
             _ => None,
         }
     }
@@ -670,6 +737,49 @@ mod tests {
             key_event_to_bytes_with_features(&ctrl_right, false),
             Some(b"\x1b[1;5C".to_vec()),
             "Ctrl+Right must be ESC [ 1 ; 5 C"
+        );
+    }
+
+    /// `Ctrl+<digit>` keys are the VT220/xterm aliases of C0 controls, the form
+    /// crossterm reads them back as (0x1C..=0x1F are `Ctrl+4`..`Ctrl+7`). The
+    /// live recorder writes its leader (`Ctrl+^`, read as `Ctrl+6`) to the
+    /// agent this way when it is pressed twice (`specs/ah-agent-record.md`
+    /// §6.0.5 LRK-AREQ3); before, `Ctrl+6` was written as a plain `6`.
+    #[test]
+    fn ctrl_digits_emit_their_c0_control_bytes() {
+        let _log = create_test_log("ctrl_digit_bytes");
+        let cases = [
+            ('2', 0x00_u8),
+            ('3', 0x1b),
+            ('4', 0x1c),
+            ('5', 0x1d),
+            ('6', 0x1e),
+            ('7', 0x1f),
+            ('8', 0x7f),
+        ];
+        for (digit, byte) in cases {
+            let key = KeyEvent::new(KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                key_event_to_bytes_with_features(&key, false),
+                Some(vec![byte]),
+                "Ctrl+{digit} must be 0x{byte:02x}"
+            );
+        }
+        // Ctrl+^ itself, and digits without a C0 alias, are unchanged.
+        let caret = KeyEvent::new(KeyCode::Char('^'), KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&caret, false),
+            Some(vec![0x1e])
+        );
+        let one = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&one, false),
+            Some(b"1".to_vec())
+        );
+        let six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&six, false),
+            Some(b"6".to_vec())
         );
     }
 

@@ -14,6 +14,10 @@
 //! import which native session it came from: the recorder lowers the native
 //! session header to no `SessionEvent`. So the recorder writes it down here,
 //! once per native session file it pins, and the import skips what is listed.
+//! The import still uploads a listed session's sub-agents and forks (their
+//! transcripts are files of their own, which the recorder does not follow),
+//! naming the Agent Harbor session of the parent's line as their parent
+//! ([`RecordedNativeSessions::recording_session`]).
 //!
 //! Each line is one JSON object ([`RecordedNativeSessionEntry`]): `agent` (the
 //! import's agent name, [`ledger_agent_name`]), `native_session_id`, the
@@ -35,7 +39,7 @@
 //! a duplicate upload, never a loss, so failures here are logged and never
 //! stop a recording.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -230,7 +234,9 @@ fn ends_without_newline(path: &Path) -> io::Result<bool> {
 /// What a ledger lists, for the import's lookups.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordedNativeSessions {
-    sessions: HashSet<(String, String)>,
+    /// `(agent, native_session_id)` to the Agent Harbor session that recorded
+    /// it (the last line wins when several list it).
+    sessions: HashMap<(String, String), String>,
     paths: HashSet<PathBuf>,
     /// Lines that were not a ledger entry (a torn write, say); they list
     /// nothing.
@@ -265,14 +271,25 @@ impl RecordedNativeSessions {
 
     /// List `entry`.
     pub fn insert(&mut self, entry: RecordedNativeSessionEntry) {
-        self.sessions.insert((entry.agent, entry.native_session_id));
+        self.sessions.insert((entry.agent, entry.native_session_id), entry.session_id);
         self.paths.insert(entry.native_path);
     }
 
     /// Whether the native session `native_session_id` of `agent` (an import
     /// agent name) is listed.
     pub fn lists_session(&self, agent: &str, native_session_id: &str) -> bool {
-        self.sessions.contains(&(agent.to_string(), native_session_id.to_string()))
+        self.sessions.contains_key(&(agent.to_string(), native_session_id.to_string()))
+    }
+
+    /// The Agent Harbor session that recorded the native session
+    /// `native_session_id` of `agent` (an import agent name), when it is
+    /// listed: the parent that the import links a listed session's
+    /// sub-agents and forks to (`specs/Fleet-Session-Archive.md` §3,
+    /// "Exclusions"). Of several lines naming it, the last one read.
+    pub fn recording_session(&self, agent: &str, native_session_id: &str) -> Option<&str> {
+        self.sessions
+            .get(&(agent.to_string(), native_session_id.to_string()))
+            .map(String::as_str)
     }
 
     /// Whether the session file at `path` is listed. `path` is canonicalized
@@ -308,6 +325,11 @@ mod tests {
 
         let listed = RecordedNativeSessions::load(&ledger_path).unwrap();
         assert!(listed.lists_session("claude-code", "native-1"));
+        assert_eq!(
+            listed.recording_session("claude-code", "native-1"),
+            Some("ah-session-1")
+        );
+        assert_eq!(listed.recording_session("codex", "native-1"), None);
         assert!(!listed.lists_session("codex", "native-1"));
         assert!(listed.lists_path(&transcript));
         assert!(!listed.lists_path(&dir.path().join("other.jsonl")));

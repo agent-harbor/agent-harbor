@@ -38,6 +38,9 @@
 //!   lists a transcript the launcher installed from an archive and does not
 //!   list one followed for an in-place resume (FSA7b), and the import
 //!   excludes the first and uploads the second.
+//! * A sub-agent of a session the ledger lists (recorded by a direct session
+//!   the server holds) is imported linked to that session
+//!   (`parentSessionIds`), and `ah session list` folds it under it.
 //! * On Unix, the `session_import` token path end to end: a real hub
 //!   (`ah server start`) and a real enrolled executor
 //!   (`ah server enrollment-agent`), the import asking the enrollment daemon
@@ -216,6 +219,21 @@ impl TestServer {
             .send()
             .await
             .expect("GET");
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    /// `PUT path` with the owner key, `headers` and the JSON `body`.
+    async fn put(&self, path: &str, headers: &[(&str, &str)], body: &Value) -> (StatusCode, Value) {
+        let mut request = self
+            .client
+            .put(format!("{}{path}", self.base_url))
+            .header("Authorization", format!("ApiKey {OWNER_KEY}"))
+            .json(body);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await.expect("PUT");
         let status = response.status();
         (status, response.json().await.unwrap_or(Value::Null))
     }
@@ -1258,6 +1276,118 @@ async fn the_recorder_lists_installed_resumes_but_not_in_place_ones_and_the_impo
     let excluded = result_for(&report, &installed);
     assert_eq!(excluded["action"], "excluded", "{report:#}");
     assert_eq!(excluded["detail"], "recorded-by-agent-harbor");
+}
+
+/// A Claude Code sub-agent transcript (`<parent>/subagents/agent-<id>.jsonl`)
+/// of the session `parent` in the host's project directory, written and made
+/// quiet: `turns` sidechain question-and-answer pairs, carrying the parent's
+/// `sessionId` as Claude Code writes them.
+fn sub_agent_transcript(host: &Host, parent: &str, agent_id: &str, turns: usize) -> PathBuf {
+    let path = host
+        .claude_dir()
+        .join(parent)
+        .join("subagents")
+        .join(format!("agent-{agent_id}.jsonl"));
+    let lines: Vec<String> = claude_lines(parent, "/home/dev/fsa6", 0, turns, "")
+        .into_iter()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(&line).expect("record");
+            record["isSidechain"] = json!(true);
+            record["agentId"] = json!(agent_id);
+            record.to_string()
+        })
+        .collect();
+    write_lines(&path, &lines);
+    quiet(&path);
+    path
+}
+
+/// The sub-agents of a session Agent Harbor recorded
+/// (`specs/Fleet-Session-Archive.md` §3, "Sub-agents and forks" and
+/// "Exclusions"): the recorder's ledger maps the parent's native id to the
+/// Agent Harbor session that recorded it, a direct session the host's daemon
+/// registered on the server. The import leaves the parent's transcript out
+/// and uploads its sub-agent's transcript linked to that session
+/// (`parentSessionIds`), not as an orphan.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_agent_of_a_recorded_session_is_linked_to_the_recording() {
+    let mut log = FailureLog::new(SUITE, "recorded_parent_sub_agent");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+
+    // The recorded session, as the daemon registers it.
+    let recorded = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+    let (status, registered) = server
+        .put(
+            &format!("/api/v1/sessions/{recorded}/direct"),
+            &[("x-ah-device-id", "fsa6-recording-host")],
+            &json!({"agent": "claude-code", "status": "completed"}),
+        )
+        .await;
+    log.note(&format!("direct registration: {status} {registered}"));
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+
+    let parent_id = "78787878-7878-4787-8787-787878787878";
+    let parent = host.claude(parent_id, "/home/dev/fsa6", 2);
+    RecordedNativeSessionsLedger::new(host.ah_home.join(LEDGER_FILE_NAME), recorded)
+        .record(&AgentType::ClaudeCode, parent_id, &parent)
+        .expect("ledger line");
+    let sub_agent = sub_agent_transcript(&host, parent_id, "a7a7a7a7", 1);
+
+    let report = host.upload(&mut log, &[]).await;
+    let excluded = result_for(&report, &parent);
+    assert_eq!(excluded["action"], "excluded", "{report:#}");
+    assert_eq!(excluded["detail"], "recorded-by-agent-harbor");
+    let imported = result_for(&report, &sub_agent);
+    assert_eq!(imported["action"], "created", "{report:#}");
+    let child = imported["session_id"].as_str().expect("session id").to_string();
+
+    let (status, session) = server.get(&format!("/api/v1/sessions/{child}")).await;
+    log.note(&format!("sub-agent session: {status} {session}"));
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(
+        session["parentSessionIds"],
+        json!([recorded]),
+        "the sub-agent of a recorded session is linked to the recording: {session:#}"
+    );
+
+    // `ah session list` folds it under the recorded session.
+    let output = host
+        .run(
+            &mut log,
+            host.command(&["session", "list", "--server", "test"]),
+            "ah session list --server test",
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "ah session list failed; log {}",
+        log.path().display()
+    );
+    let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let lines: Vec<&str> = listed.lines().collect();
+    let row_of = |id: &str| {
+        lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .split('\t')
+                    .next()
+                    .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+            })
+            .unwrap_or_else(|| panic!("{id} is not listed: {listed}"))
+    };
+    let (parent_row, child_row) = (row_of(recorded), row_of(&child));
+    assert_eq!(
+        child_row,
+        parent_row + 1,
+        "the sub-agent follows its parent: {listed}"
+    );
+    assert!(
+        lines[child_row].starts_with("  ") && !lines[parent_row].starts_with(' '),
+        "the sub-agent is indented under its parent: {listed}"
+    );
 }
 
 /// The `session_import` token end to end: a real hub, a real enrolled

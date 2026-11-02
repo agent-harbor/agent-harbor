@@ -683,6 +683,11 @@ impl AgentSessionViewModel {
         &self.title
     }
 
+    /// Replace the header title (e.g. once the session's agent is known).
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+    }
+
     pub fn activity(&self) -> &[AgentActivityRow] {
         &self.activity
     }

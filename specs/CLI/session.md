@@ -155,6 +155,37 @@ SESSION IDENTIFIERS:
   agent's reported outcome, whether it awaits input, `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
+- **Sub-sessions fold under their parent.** A session whose parent
+  (`parentSessionIds`, the session DAG of
+  [`ah session children`](#ah-session-children--ah-session-tree), which also
+  links an imported sub-agent or fork to its parent session,
+  [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow)) is
+  among the listed sessions is printed right after that parent, indented by two
+  spaces per level, instead of as a row of its own at its place in the order:
+
+  ```text
+  6c1e2a4f completed host: build-03
+    a7342e21 completed host: build-03
+    b91f0c33 completed host: build-03
+  0f5c77d1 running
+  ```
+
+  - The row itself is unchanged: the indentation is leading spaces before the
+    id column, so a reader that splits on whitespace (`awk '{print $1}'`, a
+    shell `read`) reads the same fields, and one that splits on tabs trims the
+    first field.
+  - The parents and the children keep the list's order (most recent first)
+    among themselves. A session naming several listed parents (a merge node)
+    is printed once, under the first of them in `parentSessionIds`.
+  - A session whose parent is not among the listed sessions (another page, a
+    filtered-out status, a parent the server does not hold) is printed at top
+    level at its own place, so nothing a page holds is hidden, and paging is
+    unchanged: a page is the same sessions, folded. A parentage cycle, which
+    the ledger should never hold, is broken at the first of its sessions in
+    the order, which is printed at top level.
+  - `--json` is the flat page the server returned, in its order; each session
+    carries its `parentSessionIds`, from which a consumer folds it.
+
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
@@ -1450,6 +1481,23 @@ is no `--follow` flag) and keys typed while the native view is active are
 encoded and forwarded to the remote agent's PTY. History navigation uses the
 viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
 Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
+
+The native view of a followed session is a **live** terminal, as in the
+recorder's own viewer: it has no task-entry composer, its grid starts empty
+(the follower's backlog replays the session's terminal from its start), and it
+stays scrolled to the newest output until the user scrolls away. The Agent
+Activity view is fed from the same REST server: `ah session view` opens the
+session's event stream (`GET /api/v1/sessions/{id}/events`, which replays the
+recorded history from the start and then follows live) when the viewer opens,
+so the timeline is caught up whichever view is shown and keeps following while
+hidden (`ah-agent-record.md` §6.0.2). It reads the session record
+(`GET /api/v1/sessions/{id}`) to name the session's agent in the Activity
+view's title (`<agent> session`) and its switch affordance (e.g.
+`F4 Switch to Claude TUI`). Both are best effort: a server that does not know
+the session leaves the Activity view empty and the generic `Switch to Native
+TUI`, and never stops the terminal view. Having a structured event stream does
+not take the native view away: the switch is offered because the session has a
+terminal to follow.
 
 Transport selection:
 

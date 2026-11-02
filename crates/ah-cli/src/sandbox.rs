@@ -81,6 +81,36 @@ impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
     }
 }
 
+/// `AH_TEST_WORKSPACE_CLEANUP_DELAY_MS`: a debug-build-only seam that makes
+/// the sandbox's workspace removal take at least that long, standing in for
+/// `git worktree remove --force` of a large checkout in the test of a stop
+/// signal reaching the delegated-scope supervisor
+/// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). How long the
+/// real removal takes depends on the checkout and on the host — where the
+/// supervisor's former 250 ms grace was measured, a 10 000-file checkout was
+/// removed in time and a 30 000-file one was not — so a test sized to a real
+/// checkout would be flaky where this is not. A release build never reads it.
+#[cfg(debug_assertions)]
+const WORKSPACE_CLEANUP_DELAY_ENV: &str = "AH_TEST_WORKSPACE_CLEANUP_DELAY_MS";
+
+/// Delay the workspace cleanup when a test asks for it
+/// ([`WORKSPACE_CLEANUP_DELAY_ENV`]); nothing otherwise.
+async fn delay_workspace_cleanup_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let delay = std::env::var(WORKSPACE_CLEANUP_DELAY_ENV)
+            .ok()
+            .and_then(|millis| millis.parse::<u64>().ok());
+        if let Some(delay_ms) = delay {
+            tracing::warn!(
+                delay_ms,
+                "delaying the workspace cleanup, for a test ({WORKSPACE_CLEANUP_DELAY_ENV})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+}
+
 struct SandboxPreparedWorkspace {
     workspace: PreparedWorkspace,
     cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
@@ -138,6 +168,7 @@ impl SandboxPreparedWorkspace {
         if self.workspace.provider == SnapshotProviderKind::Disable {
             return Ok(());
         }
+        delay_workspace_cleanup_for_tests().await;
 
         if self.workspace.provider == SnapshotProviderKind::Zfs {
             let cleanup = crate::agent::workspace::WorkspaceCleanupArgs {
@@ -444,11 +475,14 @@ fn relaunch_in_delegated_scope(
     // outer `ah` (which cannot forward anything) must not leave the inner one
     // running the sandbox in its scope with nobody waiting for it. The inner
     // launcher's own death then takes the sandbox down (its setup helper and
-    // namespace init carry the same death signal), and its workspace's
+    // namespace init carry the same death signal), and a ZFS workspace's
     // owner-liveness worker, which runs outside the scope, tears the
-    // workspace down. `PR_SET_PDEATHSIG` survives the exec of a non-set-ID
-    // binary and fires when the forking *thread* exits; this thread waits in
-    // the loop below for as long as the child runs.
+    // workspace down (a Git worktree has no such worker: it is left to be
+    // reclaimed, which is why a *forwarded* signal waits for the inner
+    // launcher's teardown, `terminate_delegated_scope`). `PR_SET_PDEATHSIG`
+    // survives the exec of a non-set-ID binary and fires when the forking
+    // *thread* exits; this thread waits in the loop below for as long as the
+    // child runs.
     arm_death_signal(&mut command);
     let mut child = command
         .arg(format!("--unit={unit_name}"))
@@ -475,7 +509,11 @@ fn relaunch_in_delegated_scope(
             }
         }
         if signal != 0 {
-            terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
+            // The child is the inner launcher; its exit is the end of the
+            // teardown the signal set off, which the scope must outlive.
+            terminate_delegated_scope(&systemctl, &scope_leaf, signal, || {
+                Ok(child.try_wait().context("failed to wait for systemd-run")?.is_some())
+            })?;
 
             // systemd-run normally observes the collected scope immediately;
             // retain a small bound so a broken client cannot strand the outer
@@ -496,10 +534,13 @@ fn relaunch_in_delegated_scope(
 
         if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
             if delegated_scope_is_active(&systemctl, &scope_leaf)? {
+                // The inner launcher is gone already: only its scope's
+                // leftovers are stopped, with the short grace.
                 terminate_delegated_scope(
                     &systemctl,
                     &scope_leaf,
                     status.signal().unwrap_or(SIGTERM),
+                    || Ok(true),
                 )?;
             } else {
                 wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
@@ -591,8 +632,78 @@ fn resolve_systemctl(systemd_run: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// How long the supervisor waits for the inner launcher's own exit after it
+/// forwarded a stop signal to the scope, before it kills the scope. The inner
+/// launcher's teardown runs in this time: it stops its sandbox and removes
+/// the workspace it prepared, and a Git worktree of a large checkout takes
+/// seconds to remove (`git worktree remove --force`, `git worktree prune`)
+/// and, unlike a ZFS clone, has no reaper that would remove it later
+/// (`specs/Task-Resource-Management.md` § "Processes", "Git worktrees").
 #[cfg(target_os = "linux")]
-fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int) -> Result<()> {
+const INNER_LAUNCHER_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the scope may stay active after the inner launcher exited. A
+/// process that is PID 1 in AH's PID namespace ignores a terminating signal
+/// with its default disposition, and once the launcher is gone nothing of
+/// its teardown is left to wait for; `SIGKILL` then, before `systemctl stop`,
+/// which otherwise waits for the user manager's much longer stop timeout.
+#[cfg(target_os = "linux")]
+const SCOPE_AFTER_INNER_EXIT_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the supervisor stopping its delegated scope does next.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeStopStep {
+    /// The scope is no longer active: nothing left to kill.
+    Inactive,
+    /// Keep waiting: the inner launcher is still tearing down within its
+    /// bound, or has just exited and its scope has a moment to follow.
+    Wait,
+    /// Kill the scope: the inner launcher has not exited within its bound,
+    /// or exited and left the scope active beyond the grace after it.
+    Kill,
+}
+
+/// The decision of [`terminate_delegated_scope`]'s wait, from what the
+/// supervisor sees at `now`: whether the scope is still active, when it
+/// forwarded the signal (`signalled_at`), and when the inner launcher — the
+/// `systemd-run` child, which `--scope` exec'd into it — exited, if it has
+/// (`inner_exited_at`). The inner launcher's own exit, not the scope's state,
+/// is what marks the end of the teardown that must not be cut short
+/// ([`INNER_LAUNCHER_EXIT_BOUND`]); only after it does the short grace for a
+/// scope its PID-namespace init keeps alive apply
+/// ([`SCOPE_AFTER_INNER_EXIT_BOUND`]).
+#[cfg(target_os = "linux")]
+fn scope_stop_step(
+    now: std::time::Instant,
+    signalled_at: std::time::Instant,
+    inner_exited_at: Option<std::time::Instant>,
+    scope_active: bool,
+) -> ScopeStopStep {
+    if !scope_active {
+        return ScopeStopStep::Inactive;
+    }
+    let kill_at = match inner_exited_at {
+        Some(exited_at) => exited_at + SCOPE_AFTER_INNER_EXIT_BOUND,
+        None => signalled_at + INNER_LAUNCHER_EXIT_BOUND,
+    };
+    if now >= kill_at {
+        ScopeStopStep::Kill
+    } else {
+        ScopeStopStep::Wait
+    }
+}
+
+/// Stop the delegated scope with `signal`, giving the inner launcher's
+/// teardown time to finish: `inner_launcher_exited` reports whether the inner
+/// launcher has exited, which [`scope_stop_step`] decides from.
+#[cfg(target_os = "linux")]
+fn terminate_delegated_scope(
+    systemctl: &Path,
+    scope: &str,
+    signal: libc::c_int,
+    mut inner_launcher_exited: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     use std::time::{Duration, Instant};
 
     // First deliver the user's exact signal to every process in the delegated
@@ -604,24 +715,32 @@ fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int)
         .arg(scope)
         .status()
         .with_context(|| format!("failed to signal delegated scope {scope}"))?;
+    let signalled_at = Instant::now();
 
-    // A process that is PID 1 in AH's PID namespace ignores terminating
-    // signals with their default disposition. Give handlers a short chance to
-    // perform normal shutdown, then use SIGKILL before `systemctl stop`; the
-    // latter otherwise waits for the user manager's much longer stop timeout.
-    let graceful_deadline = Instant::now() + Duration::from_millis(250);
-    while delegated_scope_is_active(systemctl, scope)? && Instant::now() < graceful_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let kill_status = if delegated_scope_is_active(systemctl, scope)? {
-        Some(
-            std::process::Command::new(systemctl)
-                .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
-                .status()
-                .with_context(|| format!("failed to kill delegated scope {scope}"))?,
-        )
-    } else {
-        None
+    let mut inner_exited_at = None;
+    let kill_status = loop {
+        if inner_exited_at.is_none() && inner_launcher_exited()? {
+            inner_exited_at = Some(Instant::now());
+        }
+        let scope_active = delegated_scope_is_active(systemctl, scope)?;
+        match scope_stop_step(Instant::now(), signalled_at, inner_exited_at, scope_active) {
+            ScopeStopStep::Inactive => break None,
+            ScopeStopStep::Wait => std::thread::sleep(Duration::from_millis(10)),
+            ScopeStopStep::Kill => {
+                tracing::warn!(
+                    scope,
+                    signal,
+                    inner_launcher_exited = inner_exited_at.is_some(),
+                    "killing the delegated scope still active after the stop signal"
+                );
+                break Some(
+                    std::process::Command::new(systemctl)
+                        .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
+                        .status()
+                        .with_context(|| format!("failed to kill delegated scope {scope}"))?,
+                );
+            }
+        }
     };
     let stop_status = if delegated_scope_is_active(systemctl, scope)? {
         Some(
@@ -8356,6 +8475,98 @@ mod tests {
     use clap::Parser;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    /// What the delegated-scope supervisor does after forwarding a stop
+    /// signal, step by step: it waits for the inner launcher's own exit for
+    /// up to [`INNER_LAUNCHER_EXIT_BOUND`] (the teardown that removes the
+    /// workspace runs in that time), kills the scope only when that bound
+    /// passes without the exit, or when the scope outlives the exit by more
+    /// than [`SCOPE_AFTER_INNER_EXIT_BOUND`] (a PID-namespace init ignoring
+    /// the signal), and does nothing once the scope is inactive — whichever
+    /// of the two the supervisor saw.
+    ///
+    /// @tag sandbox
+    /// @tag unit
+    /// @spec specs/Task-Resource-Management.md
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_supervisor_waits_for_the_inner_launcher_before_it_kills_the_scope() {
+        use std::time::{Duration, Instant};
+
+        let signalled_at = Instant::now();
+        let at = |after: Duration| signalled_at + after;
+
+        // An inactive scope ends the wait, whatever the clocks say.
+        for inner_exited_at in [None, Some(at(Duration::from_secs(1)))] {
+            assert_eq!(
+                scope_stop_step(
+                    at(Duration::from_secs(60)),
+                    signalled_at,
+                    inner_exited_at,
+                    false
+                ),
+                ScopeStopStep::Inactive
+            );
+        }
+
+        // The inner launcher still runs: its teardown (a `git worktree remove`
+        // of a large checkout, say) is waited for up to its bound, which used
+        // to be 250 ms.
+        for after in [
+            Duration::ZERO,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            INNER_LAUNCHER_EXIT_BOUND - Duration::from_millis(1),
+        ] {
+            assert_eq!(
+                scope_stop_step(at(after), signalled_at, None, true),
+                ScopeStopStep::Wait,
+                "{after:?} after the signal, with the inner launcher still running"
+            );
+        }
+        assert_eq!(
+            scope_stop_step(at(INNER_LAUNCHER_EXIT_BOUND), signalled_at, None, true),
+            ScopeStopStep::Kill,
+            "the inner launcher's bound passed"
+        );
+
+        // The inner launcher exited: a scope still active gets the short
+        // grace after that exit, counted from the exit, not from the signal.
+        let exited_at = at(Duration::from_secs(3));
+        assert_eq!(
+            scope_stop_step(exited_at, signalled_at, Some(exited_at), true),
+            ScopeStopStep::Wait
+        );
+        assert_eq!(
+            scope_stop_step(
+                exited_at + SCOPE_AFTER_INNER_EXIT_BOUND - Duration::from_millis(1),
+                signalled_at,
+                Some(exited_at),
+                true
+            ),
+            ScopeStopStep::Wait
+        );
+        assert_eq!(
+            scope_stop_step(
+                exited_at + SCOPE_AFTER_INNER_EXIT_BOUND,
+                signalled_at,
+                Some(exited_at),
+                true
+            ),
+            ScopeStopStep::Kill
+        );
+        // An exit right at the end of its bound still gets the grace.
+        let late_exit = at(INNER_LAUNCHER_EXIT_BOUND - Duration::from_millis(1));
+        assert_eq!(
+            scope_stop_step(
+                at(INNER_LAUNCHER_EXIT_BOUND),
+                signalled_at,
+                Some(late_exit),
+                true
+            ),
+            ScopeStopStep::Wait
+        );
+    }
 
     /// How the Linux `--sandbox` relaunch ended reads, for the session row
     /// its launch registered, by the rule every re-run site shares
