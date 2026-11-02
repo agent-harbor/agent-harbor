@@ -1,0 +1,77 @@
+#+TITLE: =ah login --server= against an OSS hub with no session signing key prints only =oauth error session_signing_unavailable=, dropping the server's explanation, and neither side names =--server-token-key= as the remedy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003 against the macbook-2012 fleet hub (0.6.16)
+  :area: crates/ah-cli/src/login/api_key.rs, crates/ah-cli/src/login/mod.rs (oauth_error_summary), crates/ah-rest-server/src/handlers/api_key_session.rs (signing_secret)
+  :END:
+
+* Observed
+
+  The fleet hub runs =ah server start= with an API key, no =AH_JWT_SECRET=
+  and no =--server-token-key=. Logging a device in to it:
+
+  #+begin_example
+  $ ah login --server macbook-2012 --json
+  Error: API-key session exchange against http://macbook-2012.home.arpa:39030 failed: HTTP 503 Service Unavailable: oauth error session_signing_unavailable
+  #+end_example
+
+  The server's response carries an explanation in =message=:
+
+  #+begin_example
+  {"error":"session_signing_unavailable","message":"this server has no session signing key configured (set a JWT secret); the API-key session exchange is unavailable"}
+  #+end_example
+
+  =api_key.rs= formats every non-401 failure through =oauth_error_summary=,
+  which keeps only the =error= code (it redacts response bodies, which is
+  right for the OAuth endpoints). The device's user is left with an error
+  code and no hint that the fix is on the hub, or what it is.
+
+  The server's own message names only "a JWT secret". On an API-key server
+  the spec'd remedy that also keeps sessions valid across restarts is
+  =--server-token-key=, which derives the session key (CLI/server.md
+  =--server-token-key=; Self-Hosted-Fleet.md §3.3).
+
+* Expected
+
+  CLI/login.md § "OSS single-user servers": "the server offers the exchange
+  only when it runs single-user with a session signing key (JWT secret)
+  configured". Self-Hosted-Fleet.md §3.3: on an API-key server without
+  =AH_JWT_SECRET=, sessions of the §3.1 exchange are signed with a key
+  derived from =--server-token-key=. The spec does not word the error. Not
+  specified. Proposed: the CLI names the cause and the remedy, which is on
+  the hub, e.g. "the server at <url> cannot issue sessions: it has no
+  session signing key. Start it with =--server-token-key <path>= (or set
+  =AH_JWT_SECRET=)". The server's =message= names =--server-token-key= as
+  well.
+
+* Evidence
+
+  Reproduced in isolation with the released 0.6.16 binary: one
+  =ah server start --rest-port 39931 --server-identity dev …= with
+  =AH_API_KEY= set and no signing key, and =ah login --server
+  http://127.0.0.1:39931 --api-key-file <key>= from a separate
+  HOME/XDG/AH_HOME. That prints the same error. Adding =--server-ca-cert=,
+  =--server-ca-key= and =--server-token-key= to the hub makes the same login
+  succeed and the device self-enroll (=ah executor list= shows it =usable=).
+
+* Suggested direction
+
+  Map the exchange's known, server-authored error codes
+  (=session_signing_unavailable=, and any others =api_key_session.rs=
+  returns) to fixed CLI messages in =api_key.rs=. That keeps the general
+  redaction of response bodies and avoids echoing arbitrary server text.
+  Update the server's =message= to name =--server-token-key=. A test drives
+  =ah login= against a hub started without a signing key and asserts that
+  the remedy is named.
+
+* Related
+
+  The fleet hub's configuration (metacraft-labs/infra
+  =machines/server/macbook-2012/configuration.nix=) is being fixed
+  separately to pass the identity flags. That gap is a deployment omission,
+  not this defect. The dotfiles plan
+  =milestones/2026-11-02-Hub-Launched-Fleet-Sessions.milestones.org= (HL1)
+  found it.
