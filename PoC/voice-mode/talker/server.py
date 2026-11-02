@@ -12,6 +12,11 @@ The conductor does turn detection; this server only reacts to
 Each connection is its own conversation. The model runs one thing at a time
 (requests from different connections queue), and switching between
 connections swaps their saved model state (KV caches) in and out.
+
+Extensions (see README.md): `session.x_prefill` ("incremental": prefill the
+user's audio in chunks while it arrives, the default; "commit": all of it at
+input_audio_buffer.commit), and `x.talker.timing` server events with the
+duration of each prefill/generation stage.
 """
 
 from __future__ import annotations
@@ -36,6 +41,9 @@ from websockets.exceptions import ConnectionClosed
 
 log = logging.getLogger("talker")
 SAMPLE_RATE = 24000
+# Incremental prefill waits for this much audio past a chunk's end (the
+# resampler's filter must see real samples, not padding, around it).
+STREAM_MARGIN = 240
 
 
 def new_id(prefix: str) -> str:
@@ -68,12 +76,43 @@ class Item:
 
 
 @dataclass
+class Utterance:
+    """The user audio being appended (input_audio_buffer) until its commit or
+    clear. The event loop appends frames; with incremental prefill the model
+    thread prefills its complete chunks meanwhile (reading `frames`)."""
+
+    id: str = field(default_factory=lambda: new_id("item"))  # the item id it gets at commit
+    frames: list[np.ndarray] = field(default_factory=list)  # PCM16 24 kHz
+    samples: int = 0
+    fed_at: int = 0  # samples available when the last chunk job was queued
+    job_queued: bool = False
+    jobs: int = 0  # chunk jobs queued so far
+    cleared: bool = False  # input_audio_buffer.clear dropped it
+    snapshot: object = None  # backend rollback point before its first chunk (model thread)
+
+    def pcm(self) -> np.ndarray:
+        frames = list(self.frames)  # the event loop may append meanwhile
+        return np.concatenate(frames).astype(np.float32) / 32768.0 if frames else np.zeros(0, np.float32)
+
+
+PREFILL_MODES = ("incremental", "commit")
+
+
+@dataclass
 class Session:
     id: str = field(default_factory=lambda: new_id("sess"))
     instructions: str = ""
     voice: str = "default"
+    prefill: str = "incremental"
+    # Items in the order the model saw them; only the model thread changes it.
     items: list[Item] = field(default_factory=list)
-    audio_buffer: list[np.ndarray] = field(default_factory=list)
+    utt: Utterance | None = None  # input_audio_buffer (event loop)
+    # Model thread: the utterance whose first chunks are in the model's
+    # state, and text items held back until it is committed or cleared.
+    model_utt: Utterance | None = None
+    deferred: list[Item] = field(default_factory=list)
+    # Model thread -> event loop: x.talker.timing events waiting to be sent.
+    outbox: list[dict] = field(default_factory=list)
     dirty: bool = True  # backend must be reset + replayed before next use
     closed: bool = False
 
@@ -89,14 +128,24 @@ class Session:
             "output_audio_format": "pcm16",
             "turn_detection": None,
             "input_audio_transcription": None,
+            "x_prefill": self.prefill,
         }
 
 
 MODEL_NAME = "talker"
 
 
+def timing(stage: str, secs: float, **extra) -> dict:
+    """An x.talker.timing event: a duration measured on the server (clocks of
+    different hosts can't be compared, so only durations go on the wire)."""
+    ev = {"type": "x.talker.timing", "stage": stage, "secs": round(secs, 4)}
+    ev.update({k: (round(v, 4) if isinstance(v, float) else v) for k, v in extra.items() if v is not None})
+    return ev
+
+
 class Talker:
-    """Owns the model; every model call runs on one worker thread."""
+    """Owns the model; every model call runs on one worker thread, so jobs
+    run one at a time in the order they were queued."""
 
     def __init__(self, args):
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model")
@@ -105,12 +154,14 @@ class Talker:
         MODEL_NAME = self.backend.name
         self.owner: Session | None = None
         self.last_used = time.monotonic()
-        self.parked: dict[str, object] = {}
+        self.parked: dict[str, tuple[Session, object]] = {}
 
     def forget(self, session: Session) -> None:
         """(worker thread) A client left: drop its parked state."""
         session.closed = True
         self.parked.pop(session.id, None)
+        if self.owner is session:
+            self.owner = None
 
     async def run(self, fn, *a):
         self.last_used = time.monotonic()
@@ -118,6 +169,17 @@ class Talker:
             return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *a)
         finally:
             self.last_used = time.monotonic()
+
+    async def job(self, session: Session, name: str, fn, *a, item_id=None):
+        """Run fn on the model thread; reports how long it waited for it."""
+        t_queued = time.monotonic()
+
+        def timed():
+            wait = time.monotonic() - t_queued
+            session.outbox.append(timing("queue_wait", wait, job=name, item_id=item_id))
+            return fn(*a)
+
+        return await self.run(timed)
 
     async def keep_warm(self, every: float) -> None:
         """While idle, exercise the model so its memory stays resident."""
@@ -132,63 +194,205 @@ class Talker:
                 if dt > 1.0:
                     log.info("keep-warm took %.2fs (memory was paged out)", dt)
 
+    # ---- everything below runs on the worker thread ---------------------------
+
     def _sync(self, session: Session) -> None:
-        """(worker thread) Make the backend hold exactly `session`'s conversation.
+        """Make the backend hold exactly `session`'s conversation.
 
         Several clients may be connected; the backend holds one conversation
-        at a time and parks the others' state (KV caches) in memory, or
-        rebuilds a conversation by replaying its items when it has none.
+        at a time and parks the others' state (KV caches, and a partly
+        prefilled user turn with it) in memory, or rebuilds a conversation by
+        replaying its items when it has none.
         """
         if self.owner is session and not session.dirty:
             return
         if self.owner is not None and self.owner is not session and not self.owner.closed:
-            self.parked[self.owner.id] = self.backend.save_state()
-        state = self.parked.pop(session.id, None)
+            self.parked[self.owner.id] = (self.owner, self.backend.save_state())
+        # Until the swap below succeeds the backend holds nobody's state (a
+        # failed reset must not leave the previous owner using it).
+        self.owner = None
+        state = self.parked.pop(session.id, (None, None))[1]
         if state is not None and not session.dirty:
             self.backend.load_state(state)
             self.owner = session
             return
+        session.dirty = True
         t0 = time.monotonic()
-        self.backend.reset(session.instructions)
+        tokens = self.backend.reset(session.instructions)
+        session.outbox.append(timing("context_prefill", time.monotonic() - t0, tokens=tokens))
         for it in session.items:
             if it.kind == "audio":
                 self.backend.add_user_audio(it.pcm)
             else:
                 self.backend.add_text(it.role, it.text)
+        # A partly prefilled user turn is gone with the old state: its next
+        # chunk job (or its commit) starts it again from its first chunk.
+        session.model_utt = None
         session.dirty = False
         self.owner = session
-        log.info("conversation rebuilt (%d items) in %.2fs", len(session.items), time.monotonic() - t0)
+        dt = time.monotonic() - t0
+        if session.items:
+            session.outbox.append(timing("replay", dt, items=len(session.items)))
+        log.info("conversation rebuilt (%d items) in %.2fs", len(session.items), dt)
 
-    def add_item(self, session: Session, item: Item) -> None:
-        """(worker thread)"""
-        if self.owner is not session or session.dirty:
-            self._sync(session)  # replays the item too
+    def _recover_oom(self, session: Session, e: BaseException) -> bool:
+        """Out of GPU memory: drop every parked conversation's model state
+        (KV caches) and the current one; each is rebuilt from its items the
+        next time it is used. Returns False for other errors."""
+        if type(e).__name__ != "OutOfMemoryError":
+            return False
+        dropped = [s for s, _ in self.parked.values()]
+        self.parked.clear()
+        if self.owner is not None:
+            dropped.append(self.owner)
+        self.owner = None
+        for s in dropped + [session]:
+            s.dirty = True
+            if s.model_utt is not None:
+                s.model_utt.snapshot = None
+                s.model_utt = None
+        if hasattr(self.backend, "free_memory"):
+            self.backend.free_memory()
+        log.warning("out of GPU memory: dropped the model state of %d conversations (they replay on next use)",
+                    len(set(map(id, dropped + [session]))))
+        session.outbox.append(timing("oom_recovery", 0.0, dropped=len(dropped)))
+        return True
+
+    def _prefill_text(self, session: Session, item: Item) -> None:
+        t0 = time.monotonic()
+        tokens = self.backend.add_text(item.role, item.text)
+        session.items.append(item)
+        session.outbox.append(timing("text_item_prefill", time.monotonic() - t0, tokens=tokens, item_id=item.id))
+
+    def _flush_deferred(self, session: Session) -> None:
+        while session.deferred:
+            self._prefill_text(session, session.deferred[0])
+            session.deferred.pop(0)
+
+    def _drop_partial(self, session: Session) -> None:
+        """Undo a partly prefilled user turn (its audio is cleared, or a
+        response must be generated before it is committed)."""
+        utt = session.model_utt
+        if utt is None:
             return
-        if item.kind == "audio":
-            self.backend.add_user_audio(item.pcm)
-        else:
-            self.backend.add_text(item.role, item.text)
+        session.model_utt = None
+        t0 = time.monotonic()
+        if not self.backend.restore(utt.snapshot):
+            log.warning("could not roll back a partial user turn; rebuilding the conversation")
+            session.dirty = True
+            self._sync(session)
+        utt.snapshot = None
+        session.outbox.append(timing("rollback", time.monotonic() - t0, item_id=utt.id))
+
+    def add_text_item(self, session: Session, item: Item) -> None:
+        """A text item (brain note, instructions). While the user's audio is
+        partly prefilled it waits, and lands right after that audio item."""
+        for attempt in (0, 1):
+            try:
+                self._sync(session)
+                if session.model_utt is not None:
+                    session.deferred.append(item)
+                    return
+                self._prefill_text(session, item)
+                return
+            except Exception as e:
+                session.dirty = True
+                if attempt or not self._recover_oom(session, e):
+                    session.items.append(item)  # the next rebuild includes it
+                    raise
+
+    def prefill_partial(self, session: Session, utt: Utterance) -> None:
+        """Incremental mode: prefill the complete chunks of the user's
+        audio so far (is_last_chunk=False)."""
+        utt.job_queued = False
+        if session.closed or utt.cleared:
+            return
+        try:
+            self._sync(session)
+            if session.model_utt is not utt:
+                self._drop_partial(session)  # (defensive: an older one left open)
+                utt.snapshot = self.backend.snapshot()
+                self.backend.begin_user_audio()
+                session.model_utt = utt
+            pcm = utt.pcm()
+            for secs, audio_secs in self.backend.feed_user_audio(pcm, last=False):
+                session.outbox.append(timing("prefill_chunk", secs, audio_secs=audio_secs, item_id=utt.id))
+        except Exception as e:
+            # The commit prefills whatever is missing (after a rebuild).
+            session.model_utt = None
+            utt.snapshot = None
+            session.dirty = True
+            if not self._recover_oom(session, e):
+                raise
+
+    def commit_audio(self, session: Session, utt: Utterance, item: Item) -> dict:
+        """The user's audio item is complete: prefill what is left of it."""
+        for attempt in (0, 1):
+            try:
+                self._sync(session)
+                if session.model_utt is not utt:
+                    self._drop_partial(session)
+                    self.backend.begin_user_audio()
+                times = self.backend.feed_user_audio(item.pcm, last=True)
+                break
+            except Exception as e:
+                session.model_utt = None
+                utt.snapshot = None
+                session.dirty = True
+                if attempt or not self._recover_oom(session, e):
+                    session.items.append(item)  # the next rebuild includes it
+                    raise
+        session.model_utt = None
+        utt.snapshot = None
+        session.items.append(item)
+        self._flush_deferred(session)
+        return {"chunks": len(times), "audio_secs": sum(a for _, a in times), "model_secs": sum(t for t, _ in times)}
+
+    def clear_audio(self, session: Session, utt: Utterance) -> None:
+        """input_audio_buffer.clear: undo the cleared audio's chunks."""
+        if session.model_utt is not utt:
+            return
+        self._sync(session)
+        self._drop_partial(session)
+        self._flush_deferred(session)
 
     def generate(self, session: Session, cancel: threading.Event, emit) -> tuple[str, bool]:
-        """(worker thread) Run one reply, calling emit(kind, value) per chunk."""
-        self._sync(session)
+        """Run one reply, calling emit(kind, value) per chunk."""
         text = ""
-        for kind, value in self.backend.generate(cancel.is_set):
-            if cancel.is_set():
+        emitted = False
+        for attempt in (0, 1):
+            try:
+                self._sync(session)
+                if session.model_utt is not None:
+                    # A response before the user's (partly prefilled) audio
+                    # is committed: answer without it, as in commit mode. Its
+                    # chunks are prefilled again, after this reply, by its
+                    # next chunk job.
+                    self._drop_partial(session)
+                self._flush_deferred(session)
+                emit("outbox", None)
+                for kind, value in self.backend.generate(cancel.is_set):
+                    if cancel.is_set():
+                        break
+                    if kind == "text":
+                        text += value
+                    emit(kind, value)
+                    emitted = True
                 break
-            if kind == "text":
-                text += value
-            emit(kind, value)
+            except Exception as e:
+                session.dirty = True
+                if attempt or emitted or not self._recover_oom(session, e):
+                    raise
         cancelled = cancel.is_set()
         session.items.append(Item(new_id("item"), "assistant", "text", text=text))
         return text, cancelled
 
 
 class Connection:
-    def __init__(self, talker: Talker, ws: ServerConnection):
+    def __init__(self, talker: Talker, ws: ServerConnection, prefill: str):
         self.talker = talker
         self.ws = ws
-        self.session = Session()
+        self.session = Session(prefill=prefill)
         self.response_task: asyncio.Task | None = None
         self.cancel = threading.Event()
         self.last_item_id: str | None = None
@@ -202,6 +406,15 @@ class Connection:
             await self.ws.send(json.dumps(event))
         except ConnectionClosed:
             pass
+
+    async def flush_timings(self, **extra) -> None:
+        """Send the x.talker.timing events the model thread recorded."""
+        out = self.session.outbox
+        while out:
+            ev = out.pop(0)
+            for k, v in extra.items():
+                ev.setdefault(k, v)
+            await self.send(ev)
 
     async def error(self, message: str, code: str = "invalid_request_error", event_id=None) -> None:
         await self.send(
@@ -237,6 +450,11 @@ class Connection:
 
     async def on_session_update(self, ev):
         s = ev.get("session", {})
+        if "x_prefill" in s:
+            if s["x_prefill"] not in PREFILL_MODES:
+                await self.error(f"x_prefill must be one of {PREFILL_MODES}", event_id=ev.get("event_id"))
+                return
+            self.session.prefill = s["x_prefill"]
         if "instructions" in s and s["instructions"] != self.session.instructions:
             self.session.instructions = s["instructions"] or ""
             self.session.dirty = True
@@ -252,15 +470,51 @@ class Connection:
         except Exception:
             await self.error("audio must be base64 PCM16", event_id=ev.get("event_id"))
             return
-        self.session.audio_buffer.append(pcm)
+        s = self.session
+        if s.utt is None:
+            s.utt = Utterance()
+        utt = s.utt
+        utt.frames.append(pcm)
+        utt.samples += len(pcm)
+        chunk = getattr(self.talker.backend, "stream_chunk", 0)
+        # Queue a chunk job once another chunk (plus resampling margin) is
+        # there; one job at a time per utterance, each prefills all that is
+        # complete when it runs (so jobs stuck behind a reply don't pile up).
+        if (s.prefill == "incremental" and chunk and not utt.job_queued
+                and utt.samples >= utt.fed_at + chunk + STREAM_MARGIN):
+            utt.job_queued = True
+            utt.fed_at = utt.samples - STREAM_MARGIN
+            utt.jobs += 1
+            asyncio.ensure_future(self._chunk_job(utt))
+
+    async def _chunk_job(self, utt: Utterance) -> None:
+        try:
+            await self.talker.job(self.session, "prefill_chunk", self.talker.prefill_partial, self.session, utt,
+                                  item_id=utt.id)
+        except Exception:  # noqa: BLE001
+            log.exception("chunk prefill failed")
+            self.session.dirty = True
+        await self.flush_timings()
 
     async def on_input_audio_buffer_clear(self, ev):
-        self.session.audio_buffer.clear()
+        utt, self.session.utt = self.session.utt, None
+        if utt is not None:
+            utt.cleared = True
+        if utt is not None and utt.jobs:
+            fut = asyncio.ensure_future(self._clear_job(utt))
+            self.pending.append(fut)
         await self.send({"type": "input_audio_buffer.cleared"})
 
+    async def _clear_job(self, utt: Utterance) -> None:
+        try:
+            await self.talker.job(self.session, "clear", self.talker.clear_audio, self.session, utt, item_id=utt.id)
+        finally:
+            await self.flush_timings()
+
     async def on_input_audio_buffer_commit(self, ev):
-        buf = self.session.audio_buffer
-        n = sum(len(b) for b in buf)
+        t_commit = time.monotonic()
+        utt = self.session.utt
+        n = utt.samples if utt else 0
         if n < SAMPLE_RATE // 10:
             await self.error(
                 f"buffer too small: {n / SAMPLE_RATE * 1000:.0f} ms (need >= 100 ms)",
@@ -268,13 +522,39 @@ class Connection:
                 ev.get("event_id"),
             )
             return
-        pcm = np.concatenate(buf).astype(np.float32) / 32768.0
-        buf.clear()
-        item = Item(new_id("item"), "user", "audio", pcm=pcm)
+        self.session.utt = None
+        item = Item(utt.id, "user", "audio", pcm=utt.pcm())
         await self.send(
             {"type": "input_audio_buffer.committed", "previous_item_id": self.last_item_id, "item_id": item.id}
         )
-        await self._add_item(item, [{"type": "input_audio", "transcript": None}])
+        prev, self.last_item_id = self.last_item_id, item.id
+
+        async def commit_job():
+            try:
+                r = await self.talker.job(self.session, "commit", self.talker.commit_audio, self.session, utt, item,
+                                          item_id=item.id)
+            except Exception:
+                log.exception("audio prefill failed")
+                await self.flush_timings()
+                raise
+            dt = time.monotonic() - t_commit
+            log.info("item %s (user audio %.2fs, %s) prefilled %.2fs after its commit (%d chunks then, %d jobs before)",
+                     item.id, len(item.pcm) / SAMPLE_RATE, self.session.prefill, dt, r["chunks"], utt.jobs)
+            self.session.outbox.append(timing("commit_prefill", dt, audio_secs=r["audio_secs"], chunks=r["chunks"],
+                                              model_secs=r["model_secs"], item_id=item.id,
+                                              utterance_secs=len(item.pcm) / SAMPLE_RATE,
+                                              prefill=self.session.prefill))
+            await self.flush_timings()
+
+        self.pending.append(asyncio.ensure_future(commit_job()))
+        await self.send(
+            {
+                "type": "conversation.item.created",
+                "previous_item_id": prev,
+                "item": {"id": item.id, "object": "realtime.item", "type": "message", "role": "user",
+                         "status": "completed", "content": [{"type": "input_audio", "transcript": None}]},
+            }
+        )
 
     async def on_conversation_item_create(self, ev):
         it = ev.get("item", {})
@@ -287,17 +567,19 @@ class Connection:
             await self.error("message needs input_text content", event_id=ev.get("event_id"))
             return
         item = Item(it.get("id") or new_id("item"), role, "text", text="\n".join(texts))
-        await self._add_item(item, it.get("content", []))
+        await self._add_text_item(item, it.get("content", []))
 
-    async def _add_item(self, item: Item, content: list) -> None:
-        self.session.items.append(item)
+    async def _add_text_item(self, item: Item, content: list) -> None:
         prev, self.last_item_id = self.last_item_id, item.id
-        t0 = time.monotonic()
-        fut = asyncio.ensure_future(self.talker.run(self.talker.add_item, self.session, item))
-        fut.add_done_callback(
-            lambda f: log.info("item %s (%s %s) prefilled in %.2fs", item.id, item.role, item.kind, time.monotonic() - t0)
-        )
-        self.pending.append(fut)
+
+        async def text_job():
+            try:
+                await self.talker.job(self.session, "text_item", self.talker.add_text_item, self.session, item,
+                                      item_id=item.id)
+            finally:
+                await self.flush_timings()
+
+        self.pending.append(asyncio.ensure_future(text_job()))
         await self.send(
             {
                 "type": "conversation.item.created",
@@ -308,6 +590,7 @@ class Connection:
         )
 
     async def on_response_create(self, ev):
+        t_create = time.monotonic()
         if self.response_task and not self.response_task.done():
             await self.error("conversation already has an active response",
                              "conversation_already_has_active_response", ev.get("event_id"))
@@ -315,10 +598,10 @@ class Connection:
         extra = (ev.get("response") or {}).get("instructions")
         if extra:
             # Per-response instructions become a system note in the conversation.
-            await self._add_item(Item(new_id("item"), "system", "text", text=extra),
-                                 [{"type": "input_text", "text": extra}])
+            await self._add_text_item(Item(new_id("item"), "system", "text", text=extra),
+                                      [{"type": "input_text", "text": extra}])
         self.cancel = threading.Event()
-        self.response_task = asyncio.create_task(self._respond(self.cancel))
+        self.response_task = asyncio.create_task(self._respond(self.cancel, t_create))
 
     async def on_response_cancel(self, ev):
         if not self.response_task or self.response_task.done():
@@ -329,7 +612,7 @@ class Connection:
 
     # ---- the reply ------------------------------------------------------------
 
-    async def _respond(self, cancel: threading.Event) -> None:
+    async def _respond(self, cancel: threading.Event, t0: float) -> None:
         loop = asyncio.get_running_loop()
         rid, iid = new_id("resp"), new_id("item")
         base = {"response_id": rid, "item_id": iid, "output_index": 0, "content_index": 0}
@@ -343,7 +626,6 @@ class Connection:
         await self.send({"type": "response.content_part.added", **base,
                          "part": {"type": "audio", "transcript": ""}})
         queue: asyncio.Queue = asyncio.Queue()
-        t0 = time.monotonic()
         stats = {"first_text": None, "first_audio": None, "audio_s": 0.0}
 
         def emit(kind, value):
@@ -354,14 +636,21 @@ class Connection:
                 kind, value = await queue.get()
                 if kind is None:
                     return
+                if kind == "outbox":
+                    await self.flush_timings(response_id=rid)
+                    continue
                 if cancel.is_set():
                     continue  # drop what is still queued after a cancel
                 if kind == "text":
-                    stats["first_text"] = stats["first_text"] or time.monotonic() - t0
+                    if stats["first_text"] is None:
+                        stats["first_text"] = time.monotonic() - t0
+                        await self.send(timing("first_text", stats["first_text"], response_id=rid))
                     await self.send({"type": "response.audio_transcript.delta", **base, "delta": value})
                 else:
-                    stats["first_audio"] = stats["first_audio"] or time.monotonic() - t0
                     pcm16 = (np.clip(value, -1.0, 1.0) * 32767).astype("<i2")
+                    if stats["first_audio"] is None:
+                        stats["first_audio"] = time.monotonic() - t0
+                        await self.send(timing("first_audio", stats["first_audio"], response_id=rid))
                     stats["audio_s"] += len(pcm16) / SAMPLE_RATE
                     await self.send({"type": "response.audio.delta", **base,
                                      "delta": base64.b64encode(pcm16.tobytes()).decode()})
@@ -369,10 +658,16 @@ class Connection:
         pumper = asyncio.create_task(pump())
         status, details, text = "completed", None, ""
         try:
-            if self.pending:
-                await asyncio.gather(*self.pending)
-                self.pending.clear()
-            text, cancelled = await self.talker.run(self.talker.generate, self.session, cancel, emit)
+            pending, self.pending = self.pending, []
+            if pending:
+                tw = time.monotonic()
+                for r in await asyncio.gather(*pending, return_exceptions=True):
+                    if isinstance(r, BaseException):
+                        raise r
+                await self.send(timing("response_wait_pending", time.monotonic() - tw, response_id=rid,
+                                       jobs=len(pending)))
+            text, cancelled = await self.talker.job(self.session, "generate", self.talker.generate, self.session,
+                                                    cancel, emit)
             if cancelled:
                 status, details = "cancelled", {"type": "cancelled", "reason": "client_cancelled"}
         except Exception as e:  # noqa: BLE001
@@ -381,6 +676,7 @@ class Connection:
         finally:
             queue.put_nowait((None, None))
             await pumper
+            await self.flush_timings(response_id=rid)
         total = time.monotonic() - t0
         log.info(
             "response %s %s: first text %s, first audio %s, done %.2fs, audio %.2fs, rss %.0f MB :: %r",
@@ -412,7 +708,7 @@ async def main_async(args) -> None:
     warm_task = asyncio.create_task(talker.keep_warm(args.keep_warm))  # noqa: F841
 
     async def handler(ws: ServerConnection):
-        await Connection(talker, ws).serve()
+        await Connection(talker, ws, args.prefill).serve()
 
     async with serve(handler, args.host, args.port, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=60):
         log.info("listening on ws://%s:%d (any path, e.g. /v1/realtime)", args.host, args.port)
@@ -428,6 +724,9 @@ def main() -> None:
                     help="minicpm: reference WAV for the voice (default: the model's English assistant voice)")
     ap.add_argument("--keep-warm", type=float, default=float(os.environ.get("TALKER_KEEP_WARM", "2")),
                     help="seconds of idleness between keep-warm passes (lfm-mlx; 0 disables)")
+    ap.add_argument("--prefill", default=os.environ.get("TALKER_PREFILL", "incremental"), choices=PREFILL_MODES,
+                    help="default for session.x_prefill: prefill user audio while it arrives (incremental) "
+                         "or all at input_audio_buffer.commit (commit)")
     ap.add_argument("--host", default=os.environ.get("TALKER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("TALKER_PORT", "8770")))
     args = ap.parse_args()

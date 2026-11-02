@@ -1,5 +1,7 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
+<!-- cspell:ignore resampler logits -->
+
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
 speaks the brain's findings when they are inserted as text, reports the text
@@ -11,9 +13,9 @@ stops a reply at once (barge-in).
 Both deployments are true speech-to-speech models (audio in, interleaved
 text + audio out, no separate STT/TTS), running the same `server.py`:
 
-| Target | Model | Why |
-| --- | --- | --- |
-| local (M1 Pro) | **LFM2.5-Audio-1.5B**, 8-bit MLX (`mlx-community/LFM2.5-Audio-1.5B-8bit`, mlx-audio 0.6.0) | 1.5 GB of weights, about 1.2 GB RSS; text system prompt, text turns and an interleaved text+audio reply (6 text tokens, then 12 × 80 ms audio frames), so the side channel comes free. English only, and limited at following instructions (see below). |
+| Target                            | Model                                                                                                  | Why                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| local (M1 Pro)                    | **LFM2.5-Audio-1.5B**, 8-bit MLX (`mlx-community/LFM2.5-Audio-1.5B-8bit`, mlx-audio 0.6.0)             | 1.5 GB of weights, about 1.2 GB RSS; text system prompt, text turns and an interleaved text+audio reply (6 text tokens, then 12 × 80 ms audio frames), so the side channel comes free. English only, and limited at following instructions (see below).                                                                                                                                                              |
 | gpu (gpu-server-002, RTX 3090 #0) | **MiniCPM-o 4.5** (Qwen3-8B thinker + streaming CosyVoice2-style speech decoder), bf16, HF remote code | Best English conversational quality that fits one 24 GB card and streams: system prompt + voice reference, text turns, and a session KV cache that prefills each 1 s of user audio. It follows the "let me check" rule and speaks findings naturally. Qwen3-Omni-30B-A3B needs about 20 GB even at int4 and still has to run its talker and code2wav, too tight. Qwen2.5-Omni's transformers talker does not stream. |
 
 Other candidates checked (October 2026): Moshi and PersonaPlex can't take
@@ -48,7 +50,9 @@ Settings (environment): `TALKER_FLOW_STEPS` (MiniCPM token2wav flow steps,
 default 5), `TALKER_TTS_FP16` (default 0: fp16 breaks MiniCPM's prompt-cache
 setup), `TALKER_PROFILE=1` (per-reply time split), `TALKER_NICE` (default -20
 in the container), `TALKER_TURN_HINT` (LFM, see below; empty disables it),
-`TALKER_KEEP_WARM` (seconds, LFM, 0 disables it).
+`TALKER_KEEP_WARM` (seconds, LFM, 0 disables it), `TALKER_PREFILL`
+(`incremental` or `commit`: the default of `session.x_prefill`, also
+`--prefill`).
 
 ## Protocol notes
 
@@ -63,6 +67,102 @@ in the container), `TALKER_TURN_HINT` (LFM, see below; empty disables it),
 - After a cancel, the reply's text so far stays in the conversation as the
   assistant's turn, and the next user turn closes it.
 
+### Extension: incremental prefill (`session.x_prefill`)
+
+`session.update` takes `"x_prefill": "incremental"` (default) or `"commit"`,
+echoed in `session.created/updated`. In `commit` mode the user's audio is
+prefilled into the model only at `input_audio_buffer.commit`. In
+`incremental` mode every complete 1 s chunk is prefilled on the model thread
+while the user is still speaking (`is_last_chunk=False`), and the commit
+only prefills the tail (`is_last_chunk=True`). The item keeps its full PCM
+for conversation replay.
+
+- MiniCPM-o: `streaming_prefill` keeps all its streaming state between
+  calls (mel processor buffer, Whisper KV cache, LLM KV cache, chunk index),
+  so spreading the calls over time makes the same calls as the old
+  back-to-back loop. Checked on the GPU: the LLM KV cache after a 10.9 s
+  utterance fed in 20 ms appends is identical (max abs diff 0.0) to the
+  back-to-back prefill. Rollback and a mid-utterance swap to another
+  connection are identical too. Chunks become final 10 ms (160 samples at
+  16 kHz) after their end, so that the 24→16 kHz resampler sees real
+  samples. Parking a connection now also saves the mel processor's state,
+  which the old code missed.
+- LFM2.5-Audio (MLX): its FastConformer audio encoder isn't streamable. Mel
+  features are normalized per utterance, attention is bidirectional over the
+  whole clip, and the convolutions aren't causal, so early pieces would get
+  different embeddings. Nothing is prefilled before the commit. Prefilling
+  the 4-token `<|im_start|>user` header early would save a few ms, but
+  undoing it after a clear would need a deep copy of the LFM caches or a
+  full replay. `incremental` behaves like `commit` there.
+- `input_audio_buffer.clear` after chunks were prefilled restores the
+  model's speculative snapshot taken before the first chunk (KV truncation,
+  plus clones of the small state). If the text sliding window dropped rounds
+  in between, the conversation is replayed instead.
+- `response.create` while the user's audio is partly prefilled (not
+  committed) rolls those chunks back. The reply is generated without that
+  audio, as in commit mode, and the chunks are prefilled again afterwards.
+- Jobs run one at a time on the model thread. Chunk jobs that arrive during
+  a reply (barge-in) wait behind it, one job per utterance at a time, and
+  each one catches up on all complete chunks. `session.items` is appended
+  on the model thread, so its order is always the order the model saw. A
+  replay after a change of instructions reproduces it.
+- **Text items during the user's speech:** a `conversation.item.create` that
+  arrives while the user's audio is partly prefilled waits. It goes into the
+  conversation right after that audio item at the commit, or after the
+  clear, or before a reply that a `response.create` asks for. MiniCPM has no
+  mid-turn system role: a note spliced between audio chunks would land
+  inside the user's sentence. The model now reads the whole utterance, then
+  the note. In `commit` mode the note comes before the audio item, as
+  before.
+
+### Extension: `x.talker.timing` events
+
+Durations only (seconds, server clock): the conductor runs on another host.
+
+```json
+{
+  "type": "x.talker.timing",
+  "stage": "commit_prefill",
+  "secs": 0.071,
+  "audio_secs": 0.94,
+  "chunks": 1,
+  "model_secs": 0.04,
+  "item_id": "item_…",
+  "utterance_secs": 10.94,
+  "prefill": "incremental"
+}
+```
+
+| stage                       | secs is                                                      | extra fields                                                                                              |
+| --------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `prefill_chunk`             | one chunk prefilled while the user speaks                    | `audio_secs`, `item_id`                                                                                   |
+| `commit_prefill`            | commit received → item fully prefilled (includes queue wait) | `audio_secs` (prefilled after the commit), `chunks`, `model_secs`, `utterance_secs`, `prefill`, `item_id` |
+| `queue_wait`                | a job waited for the model thread                            | `job` (`prefill_chunk`, `commit`, `text_item`, `clear`, `generate`), `item_id`                            |
+| `response_wait_pending`     | the response waited for queued item prefills                 | `jobs`, `response_id`                                                                                     |
+| `first_text`, `first_audio` | `response.create` → first transcript / audio delta           | `response_id`                                                                                             |
+| `context_prefill`           | system prompt prefill at a (re)build                         | `tokens`                                                                                                  |
+| `text_item_prefill`         | a text item prefilled                                        | `tokens`, `item_id`                                                                                       |
+| `replay`                    | rebuilding a conversation's items after a reset              | `items`                                                                                                   |
+| `rollback`                  | undoing a partly prefilled user turn                         | `item_id`                                                                                                 |
+| `oom_recovery`              | GPU out of memory: parked model states dropped (`secs` 0)    | `dropped`                                                                                                 |
+
+### Several connections on the shared GPU
+
+Each connection parks its KV cache in VRAM while another one uses the model.
+GPU 0 has about 1 GB to spare, and other clients (the conductor's tests)
+connect several times a minute with long prompts. Three fixes:
+
+- MiniCPM's `streaming_prefill` computed logits for every position: 2.6 GB
+  for a long system prompt, and they were never used. Prefill now keeps the
+  last position only (`logits_to_keep=1`).
+- On CUDA OOM the server drops every parked model state and the current
+  one, then retries the job once. Each conversation is rebuilt from its
+  items (audio PCM kept) the next time it is used.
+- A failed reset/replay in `_sync` used to leave `owner` pointing at the
+  previous connection. That connection then generated from a half-reset
+  model (one reply came out as "嗨嗨嗨…"). The owner is now cleared until
+  the swap succeeds.
+
 ## Measured (2026-10-20)
 
 `test_client.py`: small talk → work request → inserted `[brain] The CI
@@ -71,12 +171,12 @@ its audio → follow-up. Times are from `input_audio_buffer.commit` (or
 `response.create` for the inserted note). "Stalls" are gaps a player
 started at the first delta would hit.
 
-| | first text | first audio | stalls | cancel → `response.done` | memory |
-| --- | --- | --- | --- | --- | --- |
-| gpu, before the fixes | 3–8 s | 3–8 s | up to 8 per reply (4.7 s) | 1–10 s | 23.7 GB VRAM |
-| gpu, after (host load 20) | 0.7–2.1 s | 0.7–2.1 s | 0–1 (≤ 0.2 s) | 0.01–0.06 s | 22.9 GB VRAM, 2.3 GB RAM |
-| local, memory-starved Mac, warm | 0.13–0.46 s (2.4 s once) | 0.35–0.75 s | 0 | 0.07 s | 1.2 GB RSS |
-| local, same, while the system paged it out | 2–21 s | 2–21 s | up to 16 (1.9 s) | 0.1–1.1 s | 1.2 GB RSS |
+|                                            | first text               | first audio | stalls                    | cancel → `response.done` | memory                   |
+| ------------------------------------------ | ------------------------ | ----------- | ------------------------- | ------------------------ | ------------------------ |
+| gpu, before the fixes                      | 3–8 s                    | 3–8 s       | up to 8 per reply (4.7 s) | 1–10 s                   | 23.7 GB VRAM             |
+| gpu, after (host load 20)                  | 0.7–2.1 s                | 0.7–2.1 s   | 0–1 (≤ 0.2 s)             | 0.01–0.06 s              | 22.9 GB VRAM, 2.3 GB RAM |
+| local, memory-starved Mac, warm            | 0.13–0.46 s (2.4 s once) | 0.35–0.75 s | 0                         | 0.07 s                   | 1.2 GB RSS               |
+| local, same, while the system paged it out | 2–21 s                   | 2–21 s      | up to 16 (1.9 s)          | 0.1–1.1 s                | 1.2 GB RSS               |
 
 Whisper transcripts of the reply WAVs match the side channel on gpu. On
 local they are close, with a few mangled words ("doing little", "Monthly
@@ -96,12 +196,51 @@ raises as soon as cancel is set. Before, the generator only yielded once per
 second of audio. The leaked "…you? How's your day going?" came from the old
 replace-the-previous-connection logic and is gone.
 
+## Measured: incremental vs commit prefill (2026-11-02)
+
+`test_client.py --bench 7` against gpu-server-002 (MiniCPM-o 4.5, host load
+5). Each utterance is macOS `say` speech, streamed in real time in 20 ms
+appends. One connection per mode is used alternately, and each reply is
+cancelled at its first audio. The table shows medians. "Prefill after
+commit" is the server's `commit_prefill`, and "model" is the model's part
+of it.
+
+| utterance     | mode        | commit → first audio (client) | prefill after commit | model   |
+| ------------- | ----------- | ----------------------------- | -------------------- | ------- |
+| short, 1.3 s  | commit      | 0.84 s                        | 0.107 s              | 0.099 s |
+|               | incremental | **0.71 s**                    | 0.052 s              | 0.047 s |
+| medium, 3.7 s | commit      | 0.83 s                        | 0.194 s              | 0.175 s |
+|               | incremental | **0.61 s**                    | 0.053 s              | 0.044 s |
+| long, 10.9 s  | commit      | 1.04 s                        | 0.494 s              | 0.489 s |
+|               | incremental | **0.63 s**                    | 0.068 s              | 0.044 s |
+
+- A 1 s chunk costs about 40–45 ms on the 3090 (Whisper encoder plus LLM
+  prefill). In commit mode all of it waited for the commit. In incremental
+  mode only the tail chunk does, so the post-commit prefill stays flat at
+  about 45 ms whatever the utterance length. The 10.9 s utterance gains
+  0.42 s.
+- What remains is MiniCPM producing its first 1 s of speech: about 0.55 s
+  from `response.create` to the first audio. The remaining wait is
+  generation, not prefill.
+- The same pattern holds in a second run under heavier contention (model
+  time 0.09 / 0.18 / 0.49 s vs 0.045 s flat). Its outliers, 0.9–7 s in both
+  modes, are `queue_wait`: another client's replies, and two OOM recoveries
+  that replayed the bench's 42-item conversations in about 5.7 s.
+- `incremental` is the default (`TALKER_PREFILL=commit` restores the old
+  behavior). The end-to-end scenario (`./run.sh test … --whisper`) gives the
+  same quality of replies in both modes, and Whisper agrees with the side
+  channel.
+- Local LFM (Mac): not measured. The Mac sat at load average 17–190 the
+  whole time, and one prefill took 90 s. Functionally both modes work, and
+  for LFM they are the same by design (see above).
+
 ## Known limits
 
 - **gpu speed depends on the host's CPU load.** At load average 50+ the reply
   falls back to about 1.5× real time and playback stalls. Fix: reserve cores,
   or a CUDA-graph or vLLM-Omni serving path.
-- **gpu VRAM**: about 23 GB of GPU 0's 24 GB.
+- **gpu VRAM**: about 23 GB of GPU 0's 24 GB. Parked conversations live in
+  VRAM; under memory pressure they are dropped and replayed (see above).
 - **LFM2.5-Audio follows rules poorly.** With only the system prompt it
   explains how to check CI instead of saying "let me check". A short hint
   appended to every user audio turn (`DEFAULT_TURN_HINT` in `lfm_mlx.py`)
@@ -114,4 +253,4 @@ replace-the-previous-connection logic and is gone.
   into the user turn as "(System note: …)". Its voice is the bundled English
   reference (`--voice-ref` changes it).
 - MiniCPM's first chunk is about 1 s of audio, so time to first audio can't
-  drop much below about 0.7 s.
+  drop much below about 0.55–0.6 s after the commit (measured above).

@@ -13,7 +13,7 @@
 #
 # Environment: TALKER_HOST (ssh host, default gpu-server-002), TALKER_PORT
 # (default 8770), TALKER_GPU (default 0), and the model settings
-# TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_NICE.
+# TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_NICE, TALKER_PREFILL.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 host="${TALKER_HOST:-gpu-server-002}"
@@ -24,7 +24,7 @@ image=voice-talker:latest
 remote_dir='~/voice-poc/talker-src'
 # Model settings passed through to the container when set (see minicpm.py).
 envs=""
-for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TORCH_THREADS; do
+for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TORCH_THREADS TALKER_PREFILL; do
   [[ -n "${!v:-}" ]] && envs+=" -e $v=${!v}"
 done
 

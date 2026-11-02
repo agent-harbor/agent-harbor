@@ -87,8 +87,8 @@ class LfmTalker:
 
     # ---- conversation state -------------------------------------------------
 
-    def reset(self, instructions: str) -> None:
-        """Start a fresh conversation with this system prompt."""
+    def reset(self, instructions: str) -> int:
+        """Start a fresh conversation with this system prompt; returns its token count."""
         self.cache = self.model.make_cache()
         self.last_hidden = None
         self.tokens_in_cache = 0
@@ -98,9 +98,28 @@ class LfmTalker:
         bos = self.tok.bos_token_id if self.tok.bos_token_id is not None else 1
         self._prefill_emb(self.model._embed_text(mx.array([[bos]])))
         self._prefill_text(f"<|im_start|>system\n{prompt}<|im_end|>\n", special=True)
+        return self.tokens_in_cache
 
-    def add_user_audio(self, pcm: np.ndarray) -> None:
-        """A user turn made of 24 kHz float32 audio."""
+    # Incremental prefill: LFM's audio encoder (FastConformer) is not
+    # streamable. Its mel features are normalized per utterance (mean/std per
+    # mel bin over the whole clip), its self-attention is bidirectional over
+    # the whole clip (att_context_size [-1, -1]) and its depthwise convolutions
+    # are not causal, so the embedding of the first second changes once later
+    # audio arrives. Encoding pieces separately would feed the LM embeddings
+    # it was not trained on. The only thing that could go early is the
+    # "<|im_start|>user\n" header (4 tokens, a few ms), and undoing it after an
+    # input_audio_buffer.clear would need a deep copy of the LFM conv/KV caches
+    # or a full replay, so nothing is prefilled before the commit.
+    stream_chunk = 0  # never feed before the commit
+
+    def begin_user_audio(self) -> None:
+        pass
+
+    def feed_user_audio(self, pcm: np.ndarray, last: bool) -> list[tuple[float, float]]:
+        """`pcm`: the turn's 24 kHz float32 audio so far; only `last` does work."""
+        if not last:
+            return []
+        t0 = time.monotonic()
         self._prefill_text("<|im_start|>user\n", special=True)
         # Resample here: mlx-audio's own 24->16 kHz path takes 2-11 s after
         # the process sat idle on a memory-starved Mac; resample_poly is ~1 ms.
@@ -111,16 +130,30 @@ class LfmTalker:
         if self.turn_hint:
             self._prefill_text("\n" + self.turn_hint, special=True)
         self._prefill_text("<|im_end|>\n", special=True)
+        return [(time.monotonic() - t0, len(pcm) / SAMPLE_RATE)]
 
-    def add_text(self, role: str, text: str) -> None:
-        """An inserted text turn (role user/system/assistant)."""
+    def add_user_audio(self, pcm: np.ndarray) -> list[tuple[float, float]]:
+        """A user turn made of 24 kHz float32 audio."""
+        self.begin_user_audio()
+        return self.feed_user_audio(pcm, last=True)
+
+    def add_text(self, role: str, text: str) -> int:
+        """An inserted text turn (role user/system/assistant); returns its token count."""
+        n0 = self.tokens_in_cache
         self._prefill_text(f"<|im_start|>{role}\n{text}<|im_end|>\n", special=True)
+        return self.tokens_in_cache - n0
 
     def save_state(self):
         return (self.cache, self.last_hidden, self.tokens_in_cache)
 
     def load_state(self, state) -> None:
         self.cache, self.last_hidden, self.tokens_in_cache = state
+
+    def snapshot(self):
+        return None  # nothing of a user audio turn is in the cache before its commit
+
+    def restore(self, snap) -> bool:
+        return True
 
     # ---- generation ---------------------------------------------------------
 

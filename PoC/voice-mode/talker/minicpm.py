@@ -75,6 +75,19 @@ class MiniCpmTalker:
                 raise _Cancelled()
 
         model.llm.register_forward_pre_hook(check)
+        # streaming_prefill only keeps the KV cache, but the LLM computes
+        # logits for every position: 2.6 GB of them for a 4k-token system
+        # prompt, enough to run the shared 24 GB card out of memory. Prefill
+        # keeps the last position's only.
+        self._prefilling = False
+        llm_forward = model.llm.forward
+
+        def forward(*a, **k):
+            if self._prefilling:
+                k.setdefault("logits_to_keep", 1)
+            return llm_forward(*a, **k)
+
+        model.llm.forward = forward
         model.tts.model.register_forward_pre_hook(check)
         self.profile = _Profile(model) if os.environ.get("TALKER_PROFILE") == "1" else None
         self.max_new_tokens = max_new_tokens
@@ -84,55 +97,99 @@ class MiniCpmTalker:
         model.init_token2wav_cache(prompt_speech_16k=self.ref_audio)
         self.session_id = None
         self.user_turn_open = False
+        self._audio_pos = 0  # 16 kHz samples of the current user audio turn already prefilled
         log.info("loaded %s in %.1fs, VRAM %.1f GB", model_id, time.monotonic() - t0,
                  torch.cuda.memory_allocated() / 1e9)
         self.warmup()
 
     # ---- conversation state -------------------------------------------------
 
-    def reset(self, instructions: str) -> None:
+    def _prefill(self, msg: dict, is_last_chunk: bool) -> None:
+        self._prefilling = True
+        try:
+            with torch.inference_mode():
+                self.model.streaming_prefill(session_id=self.session_id, msgs=[msg], omni_mode=False,
+                                             is_last_chunk=is_last_chunk)
+        finally:
+            self._prefilling = False
+
+    def _tokens(self) -> int:
+        return int(self.model._get_kv_cache_length() or 0)
+
+    def reset(self, instructions: str) -> int:
+        """Start a conversation with this system prompt; returns its token count."""
         self.model.reset_session(reset_token2wav_cache=False)
         self.session_id = uuid.uuid4().hex
         sys_msg = {"role": "system", "content": [VOICE_PREFIX, self.ref_audio, STYLE + instructions.strip()]}
-        with torch.inference_mode():
-            self.model.streaming_prefill(session_id=self.session_id, msgs=[sys_msg], omni_mode=False,
-                                         is_last_chunk=True)
+        self._prefill(sys_msg, is_last_chunk=True)
         self.user_turn_open = False
+        self._audio_pos = 0
+        return self._tokens()
 
-    def add_user_audio(self, pcm: np.ndarray) -> None:
-        """24 kHz float32 audio; the model takes 16 kHz in 1 s chunks."""
+    # A user audio turn is prefilled in 1 s chunks (16 kHz) through
+    # streaming_prefill, the last one with is_last_chunk=True. The calls only
+    # depend on the chunks and their order (the mel processor, the Whisper
+    # encoder's KV cache and the LLM's KV cache are all advanced per call), so
+    # prefilling the complete chunks while the user is still talking and the
+    # tail at commit makes exactly the same calls as doing them back to back.
+    stream_chunk = 24000  # 1 s at 24 kHz: server.py feeds again once this much more audio arrived
+    _CHUNK = 16000
+    # resample_poly(2, 3) output near the end of a growing signal changes as
+    # more input arrives (the FIR filter sees zero padding). Only chunks that
+    # end this many 16 kHz samples before the end are final.
+    _MARGIN = 160
+
+    def begin_user_audio(self) -> None:
+        """A new user audio turn starts (nothing is prefilled yet)."""
+        self._audio_pos = 0
+
+    def feed_user_audio(self, pcm: np.ndarray, last: bool) -> list[tuple[float, float]]:
+        """`pcm`: the turn's 24 kHz float32 audio so far. Prefills every chunk
+        not prefilled yet that is complete (all of them, the final one with
+        is_last_chunk=True, when `last`). Returns (secs, audio secs) per chunk."""
         audio = resample_poly(pcm, 2, 3).astype(np.float32)
-        chunk = 16000
-        n = max(1, (len(audio) + chunk - 1) // chunk)
+        chunk = self._CHUNK
+        if last:
+            n = max(1, (len(audio) + chunk - 1) // chunk)
+        else:
+            n = max(0, (len(audio) - self._MARGIN) // chunk)
+        first = self._audio_pos // chunk
         times = []
-        with torch.inference_mode():
-            for i in range(n):
-                t0 = time.monotonic()
-                part = audio[i * chunk:(i + 1) * chunk]
-                last = i == n - 1
-                if last and len(part) < chunk:
-                    part = np.concatenate([part, np.zeros(chunk - len(part), np.float32)])
-                self.model.streaming_prefill(session_id=self.session_id,
-                                             msgs=[{"role": "user", "content": [part]}],
-                                             omni_mode=False, is_last_chunk=last)
-                times.append(time.monotonic() - t0)
-        log.info("audio prefill: %d chunks, %s", n, " ".join(f"{t:.2f}" for t in times))
-        self.user_turn_open = True
+        for i in range(first, n):
+            t0 = time.monotonic()
+            part = audio[i * chunk:(i + 1) * chunk]
+            is_last = last and i == n - 1
+            covered = len(part) / 16000
+            if is_last and len(part) < chunk:
+                part = np.concatenate([part, np.zeros(chunk - len(part), np.float32)])
+            self._prefill({"role": "user", "content": [part]}, is_last_chunk=is_last)
+            times.append((time.monotonic() - t0, covered))
+        self._audio_pos = max(self._audio_pos, n * chunk)
+        if times:
+            self.user_turn_open = True
+        return times
 
-    def add_text(self, role: str, text: str) -> None:
+    def add_user_audio(self, pcm: np.ndarray) -> list[tuple[float, float]]:
+        """A whole user turn of 24 kHz float32 audio (commit mode, replay)."""
+        self.begin_user_audio()
+        times = self.feed_user_audio(pcm, last=True)
+        log.info("audio prefill: %d chunks, %s", len(times), " ".join(f"{t:.2f}" for t, _ in times))
+        return times
+
+    def add_text(self, role: str, text: str) -> int:
         """Inserted text joins the (current or a new) user turn; MiniCPM's
         streaming API has no mid-conversation system turn, so a system note
-        is marked as such inside the user turn."""
+        is marked as such inside the user turn. Returns its token count."""
         if role == "assistant":
             text = f"(You said earlier: {text})"
         elif role == "system":
             text = f"(System note: {text})"
         if self.user_turn_open:
             text = "\n" + text
-        with torch.inference_mode():
-            self.model.streaming_prefill(session_id=self.session_id, msgs=[{"role": "user", "content": [text]}],
-                                         omni_mode=False, is_last_chunk=True)
+        n0 = self._tokens()
+        self._prefill({"role": "user", "content": [text]}, is_last_chunk=True)
         self.user_turn_open = True
+        return self._tokens() - n0
 
     # Everything streaming_prefill/streaming_generate keep between calls.
     _STATE = ("llm_past_key_values", "audio_past_key_values", "tts_last_turn_tokens", "llm_generated",
@@ -141,13 +198,47 @@ class MiniCpmTalker:
               "_round_history", "audio_chunk_idx")
 
     def save_state(self):
+        """Park this conversation (another connection takes the model)."""
         m = self.model
-        return ({k: getattr(m, k, None) for k in self._STATE}, self.session_id, self.user_turn_open)
+        # The streaming mel processor keeps a sample buffer and frame counters
+        # across calls: it belongs to the conversation, too.
+        mel = m.processor.get_streaming_snapshot() if getattr(m, "processor", None) is not None else None
+        return ({k: getattr(m, k, None) for k in self._STATE}, self.session_id, self.user_turn_open,
+                self._audio_pos, mel)
 
     def load_state(self, state) -> None:
-        attrs, self.session_id, self.user_turn_open = state
+        attrs, self.session_id, self.user_turn_open, self._audio_pos, mel = state
         for k, v in attrs.items():
             setattr(self.model, k, v)
+        if mel:
+            self.model.processor.restore_streaming_snapshot(mel)
+
+    def snapshot(self):
+        """A rollback point inside the current conversation (before a user
+        audio turn's first chunk). The model's own speculative snapshot
+        records the LLM KV length and clones the small state (Whisper KV
+        cache, mel processor buffer, flags)."""
+        return (self.model.save_speculative_snapshot(), list(self.model._omni_chunk_history),
+                self.user_turn_open, self._audio_pos)
+
+    def restore(self, snap) -> bool:
+        """Undo everything prefilled since `snapshot()`; False if that is not
+        possible (the text sliding window dropped rounds in between)."""
+        spec, history, user_turn_open, audio_pos = snap
+        now = self.model._omni_chunk_history
+        if len(now) < len(history) or any(a is not b for a, b in zip(history, now)):
+            return False  # the sliding window dropped rounds: truncating the KV cache would be wrong
+        if not self.model.restore_speculative_snapshot(spec):
+            return False
+        self.user_turn_open, self._audio_pos = user_turn_open, audio_pos
+        return self._tokens() == spec.llm_cache_length
+
+    def free_memory(self) -> None:
+        """After dropping parked conversations (out of GPU memory)."""
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # ---- generation ---------------------------------------------------------
 

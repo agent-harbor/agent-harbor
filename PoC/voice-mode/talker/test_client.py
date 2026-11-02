@@ -16,6 +16,12 @@ Scenario (one conversation):
   5. a follow-up (audio) after the cancel -> a normal answer again
 For each reply: commit (or response.create) -> first transcript delta, ->
 first audio delta, -> response.done, plus the transcript.
+
+--prefill incremental|commit sets session.x_prefill. --bench N instead
+measures the prefill modes: short (~1.5 s), medium (~4 s) and long (~10 s)
+utterances streamed in real time in 20 ms frames, N times each per mode,
+reporting commit -> first audio (client clock) and the server's
+x.talker.timing durations; each reply is cancelled at its first audio.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import shutil
@@ -91,8 +98,8 @@ class Client:
             if ev["type"] == type_:
                 return ev
 
-    async def stream_audio(self, pcm: bytes, realtime: bool) -> None:
-        chunk = SR // 10 * 2  # 100 ms of PCM16
+    async def stream_audio(self, pcm: bytes, realtime: bool, frame_ms: int = 100) -> None:
+        chunk = SR * frame_ms // 1000 * 2  # PCM16 bytes
         t0 = time.monotonic()
         for i in range(0, len(pcm), chunk):
             await self.send(type="input_audio_buffer.append", audio=base64.b64encode(pcm[i:i + chunk]).decode())
@@ -172,9 +179,9 @@ async def run(args) -> list[dict]:
     async with websockets.connect(args.url, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
         c = Client(ws)
         await c.expect("session.created")
-        await c.send(type="session.update", session={"instructions": args.instructions, "turn_detection": None,
-                                                     "modalities": ["audio", "text"], "voice": "default"})
-        await c.expect("session.updated")
+        await c.send(type="session.update", session=session_config(args))
+        ev = await c.expect("session.updated")
+        print("prefill:", ev["session"].get("x_prefill"))
 
         async def audio_turn(key: str, cancel_after: float | None = None):
             await c.stream_audio(load_pcm16(wavs[key]), realtime=not args.fast)
@@ -204,6 +211,116 @@ async def run(args) -> list[dict]:
         await audio_turn("followup")
         c.reader.cancel()
     return results
+
+
+def session_config(args, prefill=None) -> dict:
+    s = {"instructions": args.instructions, "turn_detection": None, "modalities": ["audio", "text"],
+         "voice": "default"}
+    if prefill or args.prefill:
+        s["x_prefill"] = prefill or args.prefill
+    return s
+
+
+BENCH = {
+    "short": "Harbor, what time is it?",
+    "medium": "Can you check whether the CI passed on my latest pull request in agent harbor?",
+    "long": ("I was looking at the build logs this morning and I noticed that the lint step took much longer "
+             "than usual, almost twice as long as yesterday, so can you tell me why that might be happening "
+             "and what we should do about it?"),
+}
+
+
+async def bench(args) -> list[dict]:
+    """commit vs incremental prefill on short, medium and long utterances."""
+    work = Path(args.out_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    pcms = {}
+    for k, q in BENCH.items():
+        f = work / f"bench-{k}.wav"
+        make_wav(f, q)
+        pcms[k] = load_pcm16(f)
+        print(f"{k}: {len(pcms[k]) / 2 / SR:.2f}s  {q!r}")
+    modes = ["commit", "incremental"]
+    rows = []
+    async with contextlib.AsyncExitStack() as stack:
+        clients = {}
+        for m in modes:
+            ws = await stack.enter_async_context(websockets.connect(args.url, max_size=32 * 1024 * 1024,
+                                                                    open_timeout=30))
+            c = Client(ws)
+            await c.expect("session.created")
+            await c.send(type="session.update", session=session_config(args, m))
+            ev = await c.expect("session.updated")
+            assert ev["session"].get("x_prefill") == m, ev["session"]
+            clients[m] = c
+
+        async def trial(m, key, measure=True):
+            c = clients[m]
+            while not c.events.empty():
+                c.events.get_nowait()
+            await c.send(type="input_audio_buffer.clear")
+            await c.stream_audio(pcms[key], realtime=True, frame_ms=20)
+            t_commit = time.monotonic()
+            await c.send(type="input_audio_buffer.commit")
+            await c.send(type="response.create")
+            r = {"mode": m, "utt": key, "timing": {}}
+            text = ""
+            while True:
+                ev = await asyncio.wait_for(c.events.get(), 120)
+                t = ev["_t"] - t_commit
+                if ev["type"] == "x.talker.timing":
+                    st = ev["stage"]
+                    if st == "prefill_chunk":
+                        r["timing"].setdefault("chunks_during_speech", []).append(ev["secs"])
+                    elif st == "queue_wait":
+                        r["timing"].setdefault("queue_wait_" + ev.get("job", ""), ev["secs"])
+                    elif st == "commit_prefill":
+                        r["timing"]["commit_prefill"] = ev["secs"]
+                        r["timing"]["commit_model_secs"] = ev.get("model_secs")
+                    else:
+                        r["timing"].setdefault(st, ev["secs"])
+                elif ev["type"] == "response.audio_transcript.delta":
+                    text += ev["delta"]
+                elif ev["type"] == "response.audio.delta" and "first_audio" not in r:
+                    r["first_audio"] = t
+                    await c.send(type="response.cancel")
+                elif ev["type"] == "response.done":
+                    r["done"] = t
+                    break
+            r["text"] = text
+            if measure:
+                tm = r["timing"]
+                ch = tm.get("chunks_during_speech", [])
+                print(f"{key:6s} {m:11s} commit->first audio {r.get('first_audio', float('nan')):5.2f}s | "
+                      f"commit_prefill {tm.get('commit_prefill', float('nan')):5.3f}s "
+                      f"(model {tm.get('commit_model_secs') or 0:5.3f}s, queued {tm.get('queue_wait_commit', 0):5.3f}s) | "
+                      f"server first_audio {tm.get('first_audio', float('nan')):5.2f}s | "
+                      f"wait_pending {tm.get('response_wait_pending', float('nan')):5.3f}s | "
+                      f"{len(ch)} chunks during speech ({sum(ch):.2f}s) :: {text[:50]!r}", flush=True)
+                rows.append(r)
+            # Drain what the cancelled reply still sends.
+            await asyncio.sleep(0.3)
+
+        for m in modes:  # warm-up: the system prompt prefill is not measured
+            await trial(m, "short", measure=False)
+        for _ in range(args.bench):
+            for key in BENCH:
+                for m in modes:
+                    await trial(m, key)
+    def med(xs):
+        xs = sorted(x for x in xs if x is not None)
+        return f"{xs[len(xs) // 2]:6.3f} ({xs[0]:.3f}-{xs[-1]:.3f})" if xs else "   -  "
+
+    print("\nmedian (min-max), s: commit->first audio | commit_prefill | its model time | "
+          "server response.create->first audio")
+    for key in BENCH:
+        for m in modes:
+            rs = [r for r in rows if r["mode"] == m and r["utt"] == key]
+            print(f"  {key:6s} {m:11s} {med(r.get('first_audio') for r in rs)} | "
+                  f"{med(r['timing'].get('commit_prefill') for r in rs)} | "
+                  f"{med(r['timing'].get('commit_model_secs') for r in rs)} | "
+                  f"{med(r['timing'].get('first_audio') for r in rs)}")
+    return rows
 
 
 def whisper(results: list[dict]) -> None:
@@ -242,10 +359,17 @@ def main() -> None:
     ap.add_argument("--cancel-after", type=float, default=1.0, help="seconds after the first audio delta")
     ap.add_argument("--fast", action="store_true", help="send input audio as fast as possible, not in real time")
     ap.add_argument("--whisper", action="store_true", help="transcribe reply WAVs with mlx-whisper")
+    ap.add_argument("--prefill", choices=["incremental", "commit"], help="session.x_prefill (default: the server's)")
+    ap.add_argument("--bench", type=int, metavar="N", help="measure commit vs incremental prefill, N runs each")
     ap.add_argument("--json", help="write results here")
     args = ap.parse_args()
     if not shutil.which("say"):
         sys.exit("needs macOS `say` to generate the questions")
+    if args.bench:
+        results = asyncio.run(bench(args))
+        if args.json:
+            Path(args.json).write_text(json.dumps(results, indent=2))
+        return
     results = asyncio.run(run(args))
     if args.whisper:
         whisper(results)
