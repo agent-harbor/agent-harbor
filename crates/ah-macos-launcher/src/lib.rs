@@ -195,7 +195,83 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
         }
     }
 
-    // Build and apply SBPL
+    apply_builder(seatbelt_profile(&config)).context("applying seatbelt profile failed")?;
+
+    let path = resolve_program(&config)?;
+    let prog_c: CString = CString::new(path.to_string_lossy().into_owned())?;
+
+    let c_args: Vec<CString> =
+        config.command.iter().map(|s| CString::new(s.as_str()).unwrap()).collect();
+    // Build argv pointer array
+    let mut ptrs: Vec<*const i8> = c_args.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let rc = unsafe { execv(prog_c.as_ptr(), ptrs.as_ptr()) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        bail!("execv returned unexpectedly with rc={} ({})", rc, err);
+    }
+    bail!("execv returned unexpectedly")
+}
+
+/// Apple's `sandbox-exec(1)`: applies an SBPL profile to itself and `exec`s
+/// its command. Deprecated by Apple and still shipped; it takes the same
+/// profile `sandbox_init(3)` does.
+#[cfg(target_os = "macos")]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// A command that runs `config.command` under the Seatbelt profile
+/// [`launch_in_sandbox`] would apply, as a child of the caller instead of in
+/// its place.
+///
+/// For a launcher that must outlive the command: `ah sandbox` owning the Git
+/// worktree it prepared removes it after the command ends, which a process
+/// replaced by `exec` cannot do. The profile is applied by [`SANDBOX_EXEC`]
+/// in the child, after its own `exec`: the waiting launcher stays outside the
+/// sandbox (it still runs `git`), and no profile is compiled in the forked
+/// child of a multithreaded process (`sandbox_init` is not safe to call
+/// between `fork` and `exec`). The command starts in `config.workdir`. A
+/// `root` cannot be entered this way — `chroot` is the privileged launcher's
+/// own step — so such a configuration is refused; its caller keeps
+/// [`launch_in_sandbox`].
+#[cfg(target_os = "macos")]
+pub fn stand_in_command(config: LauncherConfig) -> Result<std::process::Command> {
+    if let Some(root) = config.root.as_deref() {
+        bail!(
+            "a sandbox rooted at {root} cannot run as a child of the launcher: the root needs \
+             the launcher's chroot"
+        );
+    }
+    let program = resolve_program(&config)?;
+    let profile = seatbelt_profile(&config).build();
+    let mut command = std::process::Command::new(SANDBOX_EXEC);
+    command.arg("-p").arg(profile).arg(program).args(&config.command[1..]);
+    if let Some(workdir) = config.workdir.as_deref() {
+        command.current_dir(workdir);
+    }
+    Ok(command)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn stand_in_command(_config: LauncherConfig) -> Result<std::process::Command> {
+    bail!("ah-macos-launcher is only supported on macOS")
+}
+
+/// The program `config` runs: an explicit path, or the first match on `PATH`.
+#[cfg(target_os = "macos")]
+fn resolve_program(config: &LauncherConfig) -> Result<PathBuf> {
+    let prog_str = &config.command[0];
+    let resolved = if prog_str.contains('/') {
+        Some(PathBuf::from(prog_str))
+    } else {
+        resolve_in_path(prog_str)
+    };
+    resolved.ok_or_else(|| anyhow::anyhow!(format!("program not found in PATH: {}", prog_str)))
+}
+
+/// The Seatbelt profile `config` describes, as [`launch_in_sandbox`] applies
+/// it and [`stand_in_command`] hands to `sandbox-exec`.
+#[cfg(target_os = "macos")]
+fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
     let mut builder = SbplBuilder::new();
     for p in &config.allow_read {
         builder = builder.allow_read_subpath(p.clone());
@@ -241,31 +317,7 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
         // Note: allow_signal_same_group() generates invalid SBPL, skipping for now
         // builder = builder.allow_signal_same_group();
     }
-    builder = builder.allow_process_fork();
-    apply_builder(builder).context("applying seatbelt profile failed")?;
-
-    // Exec: resolve using PATH if needed, otherwise use provided path
-    let prog_str = &config.command[0];
-    let resolved = if prog_str.contains('/') {
-        Some(PathBuf::from(prog_str))
-    } else {
-        resolve_in_path(prog_str)
-    };
-    let path = resolved
-        .ok_or_else(|| anyhow::anyhow!(format!("program not found in PATH: {}", prog_str)))?;
-    let prog_c: CString = CString::new(path.to_string_lossy().into_owned())?;
-
-    let c_args: Vec<CString> =
-        config.command.iter().map(|s| CString::new(s.as_str()).unwrap()).collect();
-    // Build argv pointer array
-    let mut ptrs: Vec<*const i8> = c_args.iter().map(|c| c.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-    let rc = unsafe { execv(prog_c.as_ptr(), ptrs.as_ptr()) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        bail!("execv returned unexpectedly with rc={} ({})", rc, err);
-    }
-    bail!("execv returned unexpectedly")
+    builder.allow_process_fork()
 }
 
 #[cfg(not(target_os = "macos"))]

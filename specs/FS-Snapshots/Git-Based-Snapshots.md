@@ -170,6 +170,18 @@ launch waits for the relaunched `ah`'s exit before it kills the scope, so that
 this removal can finish
 ([Task-Resource-Management.md § Processes](../Task-Resource-Management.md)).
 
+Both launchers arm the same guard as soon as the worktree is prepared: it
+removes the worktree when the launch returns before the path that runs the
+command removed it, and registers it for the stop path. `ah sandbox` on Linux
+holds a stop signal that arrives **while the worktree is prepared** (there is
+no sandbox to pass it on to yet): once the worktree is prepared it is removed
+and the launch ends by that signal, without running the command. On macOS a
+launch that owns a Git worktree does not `exec` the sandboxed command over
+itself: it runs the command as its stand-in under the same Seatbelt profile,
+waits for it, removes the worktree, and reports a failed command in its own
+exit status, as the Linux launch does
+([Local-Sandboxing-on-macOS.md § 13](../Sandboxing/Local-Sandboxing-on-macOS.md)).
+
 ## Edge Cases and Safeguards
 
 - Reentrancy: A session ID is unique; provider uses it to scope all refs and directories.

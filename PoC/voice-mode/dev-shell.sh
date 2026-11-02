@@ -6,12 +6,17 @@
 #
 #   voice_poc_dev_shell <flake dir> "$0" "$@"
 #
-# before anything else. The call returns when the shell of <flake dir> is
-# already active. Otherwise it re-executes the script inside that shell and
-# does not return. "Active" means VOICE_POC_SHELL names <flake dir>: each
-# prototype flake's shellHook exports its own name (voice-mode for
-# PoC/voice-mode/flake.nix, the directory name for the nested ones), and the
-# innermost `use flake .` of a direnv chain sets it last.
+# before anything else. The second argument is the script to re-execute; a
+# relative path to it (`bash run.sh` gives $0 = run.sh) is made absolute
+# first, because `direnv exec` and `nix develop -c` look a slash-less name up
+# on PATH and a relative one would break if the shell changed directory. Any
+# other command (check_fleet.py passes `bash -c ...`) is run as given. The
+# call returns when the shell of <flake dir> is already active. Otherwise it
+# re-executes the script inside that shell and does not return. "Active"
+# means VOICE_POC_SHELL names <flake dir>: each prototype flake's shellHook
+# exports its own name (voice-mode for PoC/voice-mode/flake.nix, the
+# directory name for the nested ones), and the innermost `use flake .` of a
+# direnv chain sets it last.
 #
 # Two ways in, both of which keep the shell's store paths alive across the
 # host's automatic Nix garbage collection. That matters because the uv venvs
@@ -63,6 +68,10 @@ voice_poc_dev_shell() {
   local dir name
   dir=$(cd "$1" && pwd)
   shift
+  # An existing file is the calling script: name it by its absolute path.
+  if [[ -f "$1" && "$1" != /* ]]; then
+    set -- "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "${@:2}"
+  fi
   name=$(voice_poc_shell_name "$dir")
   if [[ "${VOICE_POC_SHELL:-}" == "$name" ]]; then
     unset VOICE_POC_SHELL_ENTERING

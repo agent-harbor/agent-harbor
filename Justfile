@@ -4577,6 +4577,10 @@ test-collect-windows-artifacts:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Build the actual custody crate for musl and run its real ancillary-message tests.
+test-key-custody-musl:
+    nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"

@@ -1,0 +1,86 @@
+#+TITLE: ah enroll install --unless-enrolled treats an expired SVID as a live identity, and an install over one stages a token the connector never redeems
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ aafdf52a3 (agents), code reading only; not reproduced
+  :area: crates/ah-cli/src/enroll/mod.rs (install, --unless-enrolled guard, write_bootstrap_source), crates/ah-cli/src/server/enrollment_pool.rs (SPIFFE bootstrap path)
+  :END:
+
+* Observed
+
+  *Code reading, not a reproduction.* This is the operator-row counterpart
+  of a defect that was observed and fixed for =auto= rows (aafdf52a3).
+
+  =ah enroll install= decides that a host is already enrolled from file
+  presence only:
+
+  #+begin_example
+  if args.unless_enrolled
+      && registry.get(&name).is_some()
+      && crate::fleet::has_identity_material(paths, &name)   // cert.pem + key.pem exist
+  { println_line("enrollment '…' already holds an identity; left unchanged"); return Ok(()); }
+  #+end_example
+
+  =has_identity_material= is documented in =fleet/mod.rs= as "Presence
+  only". Its sibling =identity_material_is_usable=, which also reads
+  =notAfter=, exists because a presence check "left an enrollment that could
+  never recover on its own".
+
+  Two consequences follow from the code:
+
+  1. A declaratively enrolled host whose SVID expired is skipped. SVIDs live
+     one hour, so this happens when the host was powered off, or its daemon
+     stopped, longer than the renewal window allows. The NixOS
+     =enrollment-daemon= unit runs
+     =ah enroll install --bootstrap-token-file … --unless-enrolled= before
+     every start. With a fresh token supplied, every boot still prints
+     "already holds an identity; left unchanged" and keeps the expired
+     certificate. The connector then fails TLS with it on every attempt.
+  2. Without =--unless-enrolled=, an install stages the new token
+     (=write_bootstrap_source=) beside the existing identity directory and
+     leaves the expired certificate there. The connector's SPIFFE path
+     redeems only =if !cert_path.exists()=, so it skips the redeem. It then
+     fails the consumed-token scrub ("cannot remove bootstrap token before
+     authoritative tenant is persisted") on every attempt. That is the
+     sequence observed on nixos-ci-bare-003 for an =auto= row before
+     aafdf52a3.
+
+* Expected
+
+  CLI/server.md § =ah enroll install=: "=--unless-enrolled= leaves an
+  enrollment of this name that already holds an SVID untouched … later runs
+  keep the *live* identity instead of replacing it with a spent token."
+  Executor-Enrollment.md §2.3.2 (declarative enrollment): "later starts leave
+  the enrolled identity alone". An expired SVID is not a live identity, so
+  the guard should let a supplied token through. An install that stages a
+  token for a row whose SVID is unusable should retire that SVID, as the
+  daemon's mint paths now do (=fleet::retire_superseded_identity=), so that
+  the connector redeems the token.
+
+* Evidence
+
+  Code at aafdf52a3: =crates/ah-cli/src/enroll/mod.rs= (the guard in the
+  install path, =write_bootstrap_source=),
+  =crates/ah-cli/src/fleet/mod.rs= (=has_identity_material= versus
+  =identity_material_is_usable=, =retire_superseded_identity=),
+  =crates/ah-cli/src/server/enrollment_pool.rs= (the
+  =if !cert_path.exists()= redeem condition). Found by the adversarial
+  review of aafdf52a3. No host has been observed in this state.
+
+* Suggested direction
+
+  Ask =identity_material_is_usable= in the =--unless-enrolled= guard. When an
+  install stages a token for a row whose SVID is unusable, retire the SVID
+  first through the same helper. Alternatively, make the connector redeem a
+  staged token whenever the certificate on disk is unusable. That would cover
+  every caller in one place, but it has to keep the
+  redeemed-but-not-yet-scrubbed window, where the certificate is fresh,
+  intact.
+
+* Related
+
+  The fixed =auto=-row defect, closed in aafdf52a3
+  (issues/2026-11-02-an-auto-enrollment-whose-svid-expired-never-reconnects.org,
+  deleted by that commit)

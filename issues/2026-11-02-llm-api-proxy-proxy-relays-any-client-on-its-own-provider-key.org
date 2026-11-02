@@ -1,0 +1,107 @@
+#+TITLE: =llm-api-proxy proxy= authenticates no client, so any host that reaches a non-loopback listener uses the proxy's provider key and backends
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: llm-api-proxy-portable on macbook-2012 (=llm-api-proxy.service=, built from agent-harbor @ 23960db5e); code read at agent-harbor agents @ 31e67f192
+  :area: crates/llm-api-proxy/src/main.rs (=Commands::Proxy=, =run_proxy_server=, =handle_chat_completion=), crates/llm-api-proxy/src/proxy.rs (=LlmApiProxy::handle_live_request=)
+  :END:
+
+* Observed
+
+  The fleet proxy on macbook-2012 listens on =0.0.0.0:18081= (=ss -ltnp=)
+  and answers chat completions from any client. Measured from m4 on
+  2026-11-02 during VMP-M1: =local-default= completions return 200 with no
+  =Authorization= header and with a made-up bearer. The proxy never asks a
+  client for a credential.
+
+  The client's header does not matter for the upstream call either. With
+  =Authorization: Bearer sk-clientsuppliedtestkey= on a request that falls
+  through to the provider, OpenAI's refusal names the proxy's own key, not
+  the client's:
+
+  #+begin_example
+  $ curl -s http://macbook-2012.home.arpa:18081/v1/chat/completions \
+      -H 'authorization: Bearer sk-clientsuppliedtestkey' -H 'content-type: application/json' \
+      -d '{"model":"no-such-local-model","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+  {"error":{"message":"Proxy error: Provider error: openai returned 401: ... Incorrect API key provided: local-ba*******only. ..."type":"internal_error"}}
+  #+end_example
+
+  =LlmApiProxy::handle_live_request()= reads the client's key only to look
+  up a prepared-session configuration (=extract_api_key_from_request()=,
+  then =get_session_config()=). Without one it routes on the default router,
+  whose provider carries the =--api-key= set in =run_proxy_server()= ("Override API
+  key if provided via command line").
+
+  On macbook-2012 that key is the placeholder =local-backends-only=, so
+  today the exposure is the GPU backends, prompts forwarded to OpenAI and
+  refused there, and the request bodies the unit writes to
+  =/var/log/llm-api-proxy/requests.jsonl= (=--log-body=). The same command
+  line with a real =--api-key= or =OPENAI_API_KEY= is an open relay for that
+  key to every host that can reach the port. Nothing at startup warns about
+  it: a non-loopback =--host= with a provider key starts silently.
+
+* Expected
+
+  For =serve-remote= the spec decides this:
+  =specs/Remote-LLM-Proxy-Trust.md= § Device authentication: "The proxy
+  injects real credentials, so an unauthenticated proxy would be an open
+  relay for the user's accounts. Every request must carry a device proxy
+  token". The same spec family fails closed for the =proxy= subcommand's
+  admin surface: =specs/Remote-LLM-Proxy.md= § Authentication, separate from
+  session credentials. There, =none= is allowed "only when asked for by name"
+  and "a warning is logged on a non-loopback listener".
+
+  For the =proxy= subcommand's LLM routes, no spec decides it. The only
+  statement is in =crates/llm-api-proxy/README.md= § Live Proxy Usage: "Use
+  =--host 0.0.0.0= only when the service must be reachable from other
+  machines. If the proxy is exposed beyond localhost, restrict access with
+  firewall rules, a trusted network, or an authenticated reverse proxy."
+  The macbook-2012 deployment opens the port with no source restriction
+  (metacraft-labs/infra =services/llm-api-proxy/default.nix=:
+  =networking.firewall.allowedTCPPorts = [ cfg.port ]=).
+
+  Not specified. Proposed, in the spirit of the admin surface's rule:
+
+  - =proxy= takes a client authentication mode (bearer token file or token
+    hashes, as =--admin-auth= does). Clients present it as
+    =Authorization: Bearer= or =Proxy-Authorization=, and it is never
+    forwarded upstream.
+  - A non-loopback =--host= while a provider key is configured is a start
+    failure unless client authentication is enabled or =none= is asked for
+    by name. With =none=, the proxy logs a warning naming the listener and
+    the provider.
+
+* Evidence
+
+  - The curl above and the unauthenticated =local-default= completions
+    recorded in VMP-M1 (=milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
+    Implementation Details, "Hub and LLM proxy on macbook-2012").
+  - =systemctl cat llm-api-proxy.service= and =ss -ltnp= on macbook-2012
+    (ssh, no root).
+  - Code: =Commands::Proxy= has no client-credential flag. =run_proxy_server()= sets
+    the provider key from =--api-key=. =handle_chat_completion= hands every
+    request to =proxy_request()= with no credential check.
+
+* Suggested direction
+
+  This is not the same root as
+  =2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=.
+  That one is a routing decision, and it is a defect even for an
+  authenticated client. This one would remain with fall-through disabled,
+  because a reachable listener still serves the backends and any provider
+  route to anyone. Each fix narrows the other's impact. A local-only mode
+  with no key removes the relay of a key, but not of the backends. The infra
+  half (restrict the firewall source range for 18081 to the hosts that use
+  it) is an operator decision in metacraft-labs/infra and is not recorded
+  here.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy-Trust.md= (device tokens, =serve-remote=).
+  - =specs/Remote-LLM-Proxy.md= § Observability: the admin surface
+    (=--admin-auth=, fail-closed modes).
+  - =PoC/voice-mode/brain/responder.py= =PRESETS= =llm-proxy=: it sends
+    =LLM_PROXY_API_KEY= as a bearer only when set, in case the proxy starts
+    enforcing client auth.

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents. BPP-M2 on home-pc: review and land Windows CLI staging, then implement and verify Linux packaging.
+  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents. BPP-M2a on home-pc: finish independent review and land the verified musl prerequisite, then resume BPP-M2 packaging.
   :last_updated: 2026-11-02
   :current_milestone: BPP-M0
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, but the Nix-built macOS app that home-manager installs never included that bundle, so the installed app shows no tray and no shortcuts. Branch fix/background-in-macos-app (10f743f54, 834cb1666) adds it to nix/macos-app.nix, stages it for the DMG path and re-signs it with its own entitlements in release.yml. None of this has been built yet.
@@ -91,10 +91,80 @@
       description: Release workflow step fails when the DMG lacks the Background Process bundle or its entitlements
       status: pending
 
+** BPP-M2a: Restore Linux musl custody-message portability
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Normalize Linux libc ancillary-header lengths for both glibc and musl without changing credentials, pidfd or SCM_RIGHTS handling.
+    - [x] Execute real kernel regression tests proving per-message identity and closure of all passed descriptors, including truncated ancillary data.
+    - [x] Prove the old source fails the focused musl build, the corrected source builds and executes the kernel tests under musl, and all native ah-key-custody package tests pass.
+
+*** Verification
+    - test_name: just test-key-custody-musl
+      file: Justfile
+      description: Build the actual custody crate with the pinned static musl toolchain and run its ancillary_messages integration target against the real kernel.
+      status: passing (home-pc, 2026-11-02; 3 tests passed, 0 ignored)
+      negative_control: The original sys.rs failed this same musl build with five E0308/E0277 errors before the ABI fix (qcrq8cjgc7nk1j8s6wr5a4gq80gjqjgk derivation).
+      vacuity_guard: Real passed socket peers remain open while rights are queued, then all reach EOF after the production receiver closes the installed descriptors. A truncated request also reaches the real broker and is refused NoSenderIdentity.
+      allowed_mocks: None; production crate, pinned musl compiler, Unix sockets, recvmsg, pidfds and broker are real.
+    - test_name: just test-rust-package-focused ah-key-custody
+      file: Justfile
+      description: Run the complete native custody package suite, including its real broker, peer-identity, service and private-keyring tests.
+      status: passing (home-pc, 2026-11-02; 38 tests passed, 0 skipped)
+    - test_name: cargo clippy --locked -p ah-key-custody --tests --all-targets --all-features --no-deps -- -D warnings
+      description: The ABI-portable casts and real syscall tests pass the pinned native Clippy toolchain without lint suppressions.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Interim prerequisite discovered by the real =build-electron-linux-x64=
+      build on home-pc. Its =ah-portable= dependency failed compiling
+      =ah-key-custody/src/linux/sys.rs= for =x86_64-unknown-linux-musl=:
+      =msg_controllen= expects =u32= while =size_of_val= returns =usize=;
+      =cmsg_len= similarly differs from the =usize= buffer/pointer arithmetic.
+      Five E0308/E0277 errors stopped =ah-musl= derivation
+      =2fqwk902xc8dih7522ihzs26d7vcm3lx=. The same source remains on
+      =origin/agents= at =31e67f192=.
+    - Scope is the existing Linux syscall boundary, governed by
+      [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]],
+      Local custody / Linux broker proof of concept: kernel-attached
+      =SCM_CREDENTIALS= and =SCM_PIDFD= identify each message, and unsolicited
+      =SCM_RIGHTS= descriptors are closed. No security-policy or protocol change
+      is intended.
+    - The fixed 256-byte receive buffer is assigned using the destination
+      libc field's type; =cmsg_len= is normalized to =usize= before bounded
+      header subtraction and pointer indexing. The fixed buffer fits both
+      glibc's =size_t= and musl's =socklen_t=. No control-message types,
+      descriptor-close rules or identity checks changed.
+    - The focused Nix check builds the actual package against musl and executes
+      three integration tests: intact per-message identity plus all-rights
+      closure, truncated-control closure plus real broker refusal, and ordinary
+      data without enabled credentials. Truncation may omit =SCM_PIDFD=, so
+      that case requires the broker's existing rejection contract; the intact
+      case still requires credentials, a live correct pidfd and =FD_CLOEXEC=.
+    - Successful musl execution: derivation =7ylld9qmp1z4bzns10g4mc620n4gsj79=,
+      output =plr3h4hgr6dxaczwm2hym5mq9g9xzm29-ah-key-custody-musl-check-static-x86_64-unknown-linux-musl-0.6.16=.
+      The native =just test-rust-package-focused ah-key-custody= command runs
+      all package tests; its probe is Cargo's own =CARGO_BIN_EXE= artifact and
+      requires no unrelated workspace helper pre-build.
+    - The same check evaluates for =aarch64-linux= to a static
+      =aarch64-unknown-linux-musl= derivation. Runtime evidence above is from
+      x86_64 home-pc; no ARM64 execution is claimed.
+
+*** Key Source Files
+    - crates/ah-key-custody/src/linux/sys.rs - Production recvmsg ancillary-header parsing and descriptor cleanup.
+    - crates/ah-key-custody/tests/ancillary_messages.rs - Real socket/pidfd/descriptor-lifetime regression tests.
+    - nix/packages.nix - Focused musl build and kernel-execution check.
+    - Justfile - Reproducible focused musl test entry point.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: in_progress
-   :depends_on:
+   :depends_on: BPP-M2a
    :complexity: medium
    :requires: linux
    :END:
