@@ -81,3 +81,31 @@
   session's command-trace preload: a freshly built `ah` loads a second
   shim and the stand-in agent overflows its stack. That defect is recorded
   in `2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org`.
+
+* Scope boundaries (checked 2026-11-02)
+
+  None of the following is left open by this issue; each is either the
+  specified behaviour or a separate, already recorded defect that fails the
+  same way on the commit before this work (1993de682):
+
+  - Inbox next/prev act without the leader and show `‹ N ›` while an inbox
+    source is attached (LRK-AREQ7). The source is the server's inbox order,
+    `ah inbox` (FM-AREQ16/17, `specs/CLI/inbox.md`, Proposed); the viewer
+    side is implemented and tested against a stand-in source.
+  - At 120 columns the leader caption takes its short form only while the
+    scroll indicator is shown, the order LRK-AREQ5 and the PRD Footer
+    section specify; no indicator is dropped before it.
+  - `snapshot_indicator_gutter_line_correspondence` failed 6/10 before and
+    7/10 after this work: the test compared the live screen's marks with
+    the final replay, after later output had moved a mark. Fixed by
+    0aa6cce65 (the marks are checked against the replay at the captured
+    screen; regression test
+    `gutter_marks_are_checked_against_the_replay_at_the_screen`).
+  - The model and arena default tests in `ah-tui`:
+    `2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org`.
+  - The `snapshot_indicator_*_transparent_request_capture` and
+    `snapshot_indicator_goose` tests:
+    `2026-10-31-claude-code-first-run-fails-tls-to-platform-claude-com-under-request-capture.org`,
+    `2026-10-08-cursor-transparent-capture-produces-no-tool-events.md` and
+    `2026-10-10-transparent-capture-tests-resolve-the-real-provider-hosts-through-public-dns.md`.
+  - The second command-trace shim under a session (above).
