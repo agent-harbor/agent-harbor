@@ -511,6 +511,10 @@ class Conductor:
                               if sent else "talker committed the audio", now)
             elif ev.kind == "timing":
                 self._talker_timing(ev, now)
+            elif ev.kind == "other" and (ev.data or {}).get("type") == "x.talker.clients":
+                n = ev.data.get("clients")
+                self.tl.event(f"talker now has {n} client(s) connected (another client shares its model)", now)
+                self.mark("talker_clients", now, clients=n)
             elif ev.kind == "item_created":
                 for update in self.context_updates:
                     if "item_created" not in update and (ev.data or {}).get("item", {}).get("role") == "system":
@@ -921,7 +925,8 @@ class Conductor:
                                   for e in self.log if e["stage"] == "talker_timing" and e.get("turn") in turns],
             })
         return {
-            "meta": dict(meta, feed_lag_max=round(self.feed_lag, 4), load_end=os.getloadavg()),
+            "meta": dict(meta, feed_lag_max=round(self.feed_lag, 4), load_end=os.getloadavg(),
+                         talker_clients_max=getattr(self.talker, "clients_max", None)),
             "utterances": utterances,
             "brain_requests": self.brain_requests,
             "context_updates": self.context_updates,

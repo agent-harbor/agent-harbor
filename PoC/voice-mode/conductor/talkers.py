@@ -58,6 +58,10 @@ class Talker:
     name = "talker"
     input_rate = 24000
     prefill_echo = None  # RealtimeTalker: the x_prefill our talker echoed in session.updated
+    # RealtimeTalker against our talker: the most clients it reported connected
+    # at once while this connection was open (x_clients, x.talker.clients);
+    # None when the server does not report it.
+    clients_max = None
 
     def __init__(self):
         self.queue: asyncio.Queue[TalkerEvent] = asyncio.Queue()
@@ -157,6 +161,12 @@ class RealtimeTalker(Talker):
         self.name = name or url
         self.resample = _Resampler(self.input_rate)
         self.session = {}
+        self.clients_max = None
+
+    def _saw_clients(self, n):
+        """Our talker's client count (session.x_clients or an x.talker.clients event)."""
+        if isinstance(n, int):
+            self.clients_max = n if self.clients_max is None else max(self.clients_max, n)
 
     def session_update(self):
         if self.dialect == "ga":
@@ -211,11 +221,18 @@ class RealtimeTalker(Talker):
         _log(f"<- {kind}")
         if kind == "session.updated":
             self.session = m.get("session", {})
+            self._saw_clients(self.session.get("x_clients"))
             if not self._ready.done():
                 self._ready.set_result(True)
             self._emit("ready")
         elif kind == "session.created":
             self.session = m.get("session", {})
+            self._saw_clients(self.session.get("x_clients"))
+        elif kind == "x.talker.clients":
+            # Another client connected to (or left) our talker: it shares the
+            # model with this one, so a latency measurement is not clean.
+            self._saw_clients(m.get("clients"))
+            self._emit("other", data=m)
         elif kind == "response.created":
             self._emit("response_started", response_id=m.get("response", {}).get("id"), data=m)
         elif kind in AUDIO_DELTA:

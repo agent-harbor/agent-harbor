@@ -1,6 +1,6 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
-<!-- cspell:ignore resampler logits -->
+<!-- cspell:ignore resampler logits minicpm -->
 
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
@@ -51,7 +51,10 @@ URL: `ws://gpu-server-002.home.arpa:8770/v1/realtime` (NetBird:
 every reply has audio and a transcript, that the injected finding is spoken
 (it mentions the lint step), that the cancelled reply was still speaking when
 cancelled, ended `cancelled` within 1 s and sent at most 0.25 s of audio after
-the cancel, and that the follow-up answers the new question. It exits 1 when
+the server received the cancel (its `cancel_received` timing event, below;
+audio already in flight when the cancel arrived is reported but not
+counted, and the conductor drops it), and that the follow-up answers the new
+question. It exits 1 when
 a check fails. Against `../conductor/fake_talker.py --hear none` (canned
 replies) five of the checks fail, as they should.
 
@@ -154,6 +157,36 @@ Durations only (seconds, server clock): the conductor runs on another host.
 | `replay`                    | rebuilding a conversation's items after a reset              | `items`                                                                                                   |
 | `rollback`                  | undoing a partly prefilled user turn                         | `item_id`                                                                                                 |
 | `oom_recovery`              | GPU out of memory: parked model states dropped (`secs` 0)    | `dropped`                                                                                                 |
+| `cancel_received`           | `response.create` → the server handled `response.cancel`     | `response_id`                                                                                             |
+
+`cancel_received` is written in order with the reply's deltas: the server
+sends no delta of that reply after it, and every delta the client received
+between sending `response.cancel` and this event was already in flight
+(MiniCPM-o sends each 1 s chunk as one delta, so one in-flight chunk is 1 s
+of audio). Before it existed, a chunk sent a few milliseconds before the
+cancel arrived could not be told from audio sent after it, and
+`run.sh test` failed 1 run in 4 with "1.00 s of audio after the cancel"
+(2026-11-02).
+
+### Extension: the client count (`x_clients`, `x.talker.clients`, `GET /health`)
+
+The model serves every connection one job at a time, so a second client
+delays every stage of the first one's reply. A latency measurement needs to
+know whether it had the talker to itself:
+
+- `session.created` and `session.updated` carry `"x_clients": N`, the number
+  of open connections including this one.
+- Each open connection gets `{"type": "x.talker.clients", "clients": N}`
+  whenever another client connects or leaves.
+- `GET /health` on the same port (plain HTTP, answered before any WebSocket
+  handshake, so it opens no session and does not touch the model) returns
+  `{"status": "ok", "model": "minicpm-o-4.5", "clients": N}`.
+
+The conductor records the most clients it saw (`meta.talker_clients_max` in
+its report), and the latency bench rejects a run that was not alone
+(`../latency/README.md`, "Measurement validity"). Probing the port with a
+bare TCP connection instead logs a failed WebSocket handshake with a
+traceback; use `/health`.
 
 ### Several connections on the shared GPU
 

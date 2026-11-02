@@ -25,7 +25,12 @@ the script exits 1 if any check fails (see CHECKS below):
   - the finding is spoken (its transcript mentions the failed lint step);
   - the long reply is still speaking when the cancel is sent, ends cancelled
     within --max-cancel-s, and sends at most --max-audio-after-cancel seconds
-    of audio after the cancel (deltas already in flight);
+    of audio after it received the cancel. Our talker marks that point with
+    an x.talker.timing `cancel_received` event, in order with the deltas;
+    audio received after the cancel was sent but before that mark was
+    already in flight (sent before the server saw the cancel) and is
+    reported, not counted. Against a server without the mark, all audio
+    received after the cancel was sent counts;
   - the follow-up after the cancel answers the new question (Paris).
 
 --prefill incremental|commit sets session.x_prefill. --bench N instead
@@ -33,6 +38,9 @@ measures the prefill modes: short (~1.5 s), medium (~4 s) and long (~10 s)
 utterances streamed in real time in 20 ms frames, N times each per mode,
 reporting commit -> first audio (client clock) and the server's
 x.talker.timing durations; each reply is cancelled at its first audio.
+The bench needs the talker to itself: it refuses to start (exit 2) while
+GET /health reports another client, and exits 1 if another client connected
+while it ran (x.talker.clients; README.md "the client count").
 """
 
 from __future__ import annotations
@@ -91,12 +99,16 @@ class Client:
         self.ws = ws
         self.events: asyncio.Queue = asyncio.Queue()
         self.errors: list[dict] = []  # every error event the server sent
+        self.clients_max = 0  # the most clients the talker reported (x_clients, x.talker.clients)
         self.reader = asyncio.create_task(self._read())
 
     async def _read(self):
         async for raw in self.ws:
             ev = json.loads(raw)
             ev["_t"] = time.monotonic()
+            n = ev.get("clients") if ev["type"] == "x.talker.clients" else (ev.get("session") or {}).get("x_clients")
+            if isinstance(n, int):
+                self.clients_max = max(self.clients_max, n)
             if ev["type"] == "error":
                 self.errors.append(ev["error"])
                 print("  server error:", ev["error"].get("code"), ev["error"].get("message"), flush=True)
@@ -123,8 +135,8 @@ class Client:
         """Read one response until response.done; optionally cancel it
         `cancel_after` seconds after its first audio delta."""
         r = {"first_text": None, "first_audio": None, "done": None, "transcript": "", "audio_s": 0.0,
-             "status": None, "cancel_to_done": None, "audio_after_cancel_s": 0.0,
-             "stalls": 0, "stall_s": 0.0}
+             "status": None, "cancel_to_done": None, "audio_after_cancel_s": 0.0, "audio_in_flight_s": 0.0,
+             "cancel_acked": False, "stalls": 0, "stall_s": 0.0}
         play_end = None  # when a player started at the first delta would run dry
         audio = []
         t_cancel = None
@@ -132,7 +144,9 @@ class Client:
         while True:
             ev = await asyncio.wait_for(self.events.get(), 180)
             t = ev["_t"] - t_start
-            if ev["type"] == "response.audio_transcript.delta":
+            if ev["type"] == "x.talker.timing" and ev.get("stage") == "cancel_received" and t_cancel is not None:
+                r["cancel_acked"] = True
+            elif ev["type"] == "response.audio_transcript.delta":
                 r["first_text"] = r["first_text"] if r["first_text"] is not None else t
                 r["transcript"] += ev["delta"]
             elif ev["type"] == "response.audio.delta":
@@ -147,8 +161,11 @@ class Client:
                     play_end = t
                 play_end += len(pcm) / SR
                 r["audio_s"] += len(pcm) / SR
-                if t_cancel is not None:
-                    r["audio_after_cancel_s"] += len(pcm) / SR
+                # By when the delta arrived (the reader's stamp), not when
+                # this loop got to it: a delta already queued when the cancel
+                # timer fired arrived before the cancel was sent.
+                if t_cancel is not None and ev["_t"] >= t_cancel:
+                    r["audio_after_cancel_s" if r["cancel_acked"] else "audio_in_flight_s"] += len(pcm) / SR
                 if cancel_after is not None and cancel_task is None:
                     async def do_cancel():
                         nonlocal t_cancel
@@ -161,6 +178,12 @@ class Client:
                 r["status"] = ev["response"]["status"]
                 if t_cancel is not None:
                     r["cancel_to_done"] = ev["_t"] - t_cancel
+                    if not r["cancel_acked"]:
+                        # No cancel_received mark (another Realtime server):
+                        # in flight and late cannot be told apart, so all of
+                        # it counts as after the cancel.
+                        r["audio_after_cancel_s"] += r["audio_in_flight_s"]
+                        r["audio_in_flight_s"] = 0.0
                 elif cancel_task is not None:
                     # The reply ended before the cancel was due; a cancel
                     # sent later would hit the next reply instead.
@@ -179,7 +202,8 @@ def fmt(v):
 def report(name: str, r: dict, since: str) -> None:
     extra = f" | stalls {r['stalls']} ({r['stall_s']:.2f}s)"
     if r["cancel_to_done"] is not None:
-        extra += f" | cancel->done {r['cancel_to_done']:.2f}s, audio after cancel {r['audio_after_cancel_s']:.2f}s"
+        extra += (f" | cancel->done {r['cancel_to_done']:.2f}s, audio after cancel {r['audio_after_cancel_s']:.2f}s"
+                  f" (in flight {r['audio_in_flight_s']:.2f}s{'' if r['cancel_acked'] else ', no cancel mark'})")
     print(f"[{name}] {since} -> text {fmt(r['first_text'])}  audio {fmt(r['first_audio'])}  done {fmt(r['done'])}"
           f"  ({r['audio_s']:.1f}s audio, {r['status']}){extra}")
     print(f"    said: {r['transcript']!r}", flush=True)
@@ -264,19 +288,27 @@ def check(results: list[dict], errors: list[dict], args) -> list[str]:
         expect(any(w in said for w in words), f"[{name}] {what}: transcript mentions one of {words}")
     long = by_name.get("long")
     if long is not None:
-        # Without a cancel sent while the reply was still speaking, the
-        # cancel checks below would pass vacuously.
-        expect(long["cancel_to_done"] is not None, "[long] the cancel was sent while the reply was still speaking")
-        expect(long["status"] == "cancelled", f"[long] reply ended cancelled (status {long['status']})")
-        took = long["cancel_to_done"]
-        expect(took is not None and took <= args.max_cancel_s,
-               f"[long] response.done within {args.max_cancel_s} s of response.cancel "
-               f"({'-' if took is None else f'{took:.2f} s'})")
-        expect(long["audio_after_cancel_s"] <= args.max_audio_after_cancel,
-               f"[long] at most {args.max_audio_after_cancel} s of audio after the cancel "
-               f"({long['audio_after_cancel_s']:.2f} s)")
+        for ok, what in cancel_checks(long, args):
+            expect(ok, f"[long] {what}")
     print("PASS" if not failures else f"FAIL: {len(failures)} check(s) failed")
     return failures
+
+
+def cancel_checks(r: dict, args) -> list[tuple[bool, str]]:
+    """The checks on a reply cancelled by collect(cancel_after=...): (passed, what)."""
+    took = r["cancel_to_done"]
+    return [
+        # Without a cancel sent while the reply was still speaking, the
+        # checks below would pass vacuously.
+        (took is not None, "the cancel was sent while the reply was still speaking"),
+        (r["status"] == "cancelled", f"reply ended cancelled (status {r['status']})"),
+        (took is not None and took <= args.max_cancel_s,
+         f"response.done within {args.max_cancel_s} s of response.cancel ({'-' if took is None else f'{took:.2f} s'})"),
+        (r["audio_after_cancel_s"] <= args.max_audio_after_cancel,
+         f"at most {args.max_audio_after_cancel} s of audio sent after the server received the cancel "
+         f"({r['audio_after_cancel_s']:.2f} s; {r['audio_in_flight_s']:.2f} s already in flight"
+         f"{'' if r['cancel_acked'] else ', no cancel_received mark: all of it counted'})"),
+    ]
 
 
 def session_config(args, prefill=None) -> dict:
@@ -296,8 +328,25 @@ BENCH = {
 }
 
 
+def talker_clients(url: str) -> int | None:
+    """Clients connected to our talker (GET /health on its port), None if it does not say."""
+    import urllib.request
+    from urllib.parse import urlparse
+
+    u = urlparse(url)
+    try:
+        with urllib.request.urlopen(f"http://{u.hostname}:{u.port or 80}/health", timeout=5) as r:
+            return json.loads(r.read().decode()).get("clients")
+    except (OSError, ValueError):
+        return None
+
+
 async def bench(args) -> list[dict]:
     """commit vs incremental prefill on short, medium and long utterances."""
+    others = await asyncio.to_thread(talker_clients, args.url)
+    if others:
+        print(f"refusing to bench: the talker has {others} other client(s) connected", file=sys.stderr)
+        sys.exit(2)
     work = Path(args.out_dir)
     work.mkdir(parents=True, exist_ok=True)
     pcms = {}
@@ -373,6 +422,11 @@ async def bench(args) -> list[dict]:
             for key in BENCH:
                 for m in modes:
                     await trial(m, key)
+        overlap = max(c.clients_max for c in clients.values())
+        if overlap > len(modes):
+            print(f"another client shared the talker during the bench ({overlap} clients, {len(modes)} ours): "
+                  "the numbers are not valid", file=sys.stderr)
+            sys.exit(1)
     def med(xs):
         xs = sorted(x for x in xs if x is not None)
         return f"{xs[len(xs) // 2]:6.3f} ({xs[0]:.3f}-{xs[-1]:.3f})" if xs else "   -  "
@@ -432,7 +486,8 @@ def main() -> None:
     ap.add_argument("--max-cancel-s", type=float, default=1.0,
                     help="check: response.cancel -> response.done at most this long")
     ap.add_argument("--max-audio-after-cancel", type=float, default=0.25,
-                    help="check: seconds of reply audio that may still arrive after response.cancel (in flight)")
+                    help="check: seconds of reply audio the server may still send after it received "
+                         "response.cancel (audio already in flight when it arrived is reported, not counted)")
     args = ap.parse_args()
     if not shutil.which("say"):
         sys.exit("needs macOS `say` to generate the questions")
