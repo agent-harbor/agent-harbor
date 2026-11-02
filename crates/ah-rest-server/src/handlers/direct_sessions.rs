@@ -373,7 +373,16 @@ async fn update_registered(
     ah_local_db::SessionStore::for_database(&state.db, tenant)
         .update_status(session_id, &status, ended_at.as_deref())
         .await
-        .map_err(internal)
+        .map_err(internal)?;
+    // The session ended on its origin: release the writer its uploads were
+    // appended through (Auto-Daemonization.md § "Event writer lifetime"). A
+    // later upload reopens it.
+    if registration.status.is_terminal() {
+        if let Some(writers) = state.ahr_event_writers.as_ref() {
+            writers.finalize_session(session_id);
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/daemon-channel`: the reverse stream of the calling daemon.

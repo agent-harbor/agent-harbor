@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 /// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
-/// Used to flush buffered AHR events without sealing the recording.
+/// Used to close the session's AHR writer without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
     if let SessionEvent::Status(ref status_event) = event {
         status_event.status.is_terminal()
@@ -47,14 +47,14 @@ fn write_event_to_ahr(
             return false;
         }
 
-        // Flush (but don't finalize) the AHR writer when session reaches a
-        // terminal state. This ensures all buffered events are written to disk
-        // while still allowing late events (post-completion status transitions).
-        // The writer will be finalized when the server shuts down or the
-        // registry is dropped.
+        // Close the session's AHR writer when it reaches a terminal state, so
+        // a long-running server holds no descriptor per finished session
+        // (Auto-Daemonization.md § "Event writer lifetime"). Closing flushes
+        // every buffered event and seals nothing: a late event (a
+        // post-completion status transition) reopens the file in append mode.
         if is_terminal_status_event(event) {
-            debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
-            writers.flush_session(session_id);
+            debug!(session_id = %session_id, "Closing AHR writer on terminal status");
+            writers.finalize_session(session_id);
         }
 
         return true;
@@ -7894,6 +7894,69 @@ mod tests {
             "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
         );
 
+        Ok(())
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": a session that
+    /// reaches a terminal status releases its cached `events.ahr` writer, so a
+    /// long-lived server does not hold one descriptor per finished session
+    /// (the fleet hub held 39 after 21 hours). A late event still lands after
+    /// the terminal status. Real in-memory SQLite and real recording files;
+    /// nothing is substituted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn terminal_status_releases_the_sessions_events_writer() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Running, 1))
+            .await?;
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id);
+        let open_descriptors = || {
+            let target = events_path.canonicalize().expect("canonicalize events.ahr");
+            std::fs::read_dir("/proc/self/fd")
+                .expect("list /proc/self/fd")
+                .flatten()
+                .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+                .count()
+        };
+        assert_eq!(
+            open_descriptors(),
+            1,
+            "a running session's writer is cached"
+        );
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Completed, 2),
+            )
+            .await?;
+        assert_eq!(
+            open_descriptors(),
+            0,
+            "a completed session keeps no events.ahr descriptor open"
+        );
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "late event".into(), None, 3),
+            )
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        let recorded = statuses(&events);
+        assert!(
+            recorded.ends_with(&[SessionStatus::Running, SessionStatus::Completed]),
+            "the statuses before the late event are intact: {recorded:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(SessionEvent::Log(log)) if log.message == b"late event"),
+            "the late event is appended after the terminal status: {events:?}"
+        );
         Ok(())
     }
 
