@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-31
+  :resolved: 2026-11-02
   :observed_in: fleet build `ah 0.6.16-dev (channel release)` on nixos-ci-bare-002/003/004; reproduced on `agents` @ d64b90934f
   :area: crates/ah-cli/src/agent/start.rs (snapshot hook), crates/ah-cli/src/agent/fs.rs (`ah agent fs snapshot`), crates/ah-snapshot-service, crates/ah-fs-snapshots/src/zfs.rs (`plan_retained_snapshot`), crates/ah-cli/src/leak_sweeper.rs, specs/FS-Snapshots/FS-Snapshots-Overview.md, specs/Task-Resource-Management.md
   :END:
@@ -103,6 +104,74 @@
     snapshots daemon that made it, without root, and keeps every existing
     protection. A run with any error exits non-zero and says so.
 
+* Later evidence
+
+  On nixos-ci-bare-001 on 2026-11-02, =/home= filled again: 97 retained
+  snapshots held 2.89 TB, and new ones arrived every few seconds. Their
+  creators were test runs with their cwd in =/tmp/nix-shell.*/work=, talking
+  to a dev snapshot daemon built from a cargo target directory that allows
+  the home dataset. That is a second route to the same snapshots, closed by
+  the same fix: the dataset-ownership check refuses a working directory
+  that is only a subdirectory of a dataset. It runs client-side, before any
+  daemon is asked, so it holds whichever daemon would answer. A test
+  process that keeps the harness marker is refused any dataset outside the
+  test pool as well.
+
+* Resolution
+
+  Fixed in 2307a385f0 (=fix(fs-snapshots): an ah-lite launch snapshots
+  nothing; continuous snapshots are opt-in and bounded=), adversarially
+  reviewed in a separate context.
+
+  - Continuous snapshotting is opt-in (operator decision 2026-10-31): only
+    an explicit =--fs-snapshots <provider>= or a configured provider turns
+    it on. =auto= still chooses the provider that prepares isolated working
+    copies, but does not opt in.
+  - =--fs-snapshots disable= installs no snapshot hook, exports
+    =AH_CONTINUOUS_SNAPSHOTS=off=, and =ah agent fs snapshot= takes no
+    snapshot unless snapshots were opted into. A stale hook in an old
+    settings file is therefore a no-op.
+  - =ZfsProvider::plan_retained_snapshot= refuses any dataset the session
+    does not own: one whose mount point is not the working directory and
+    that is not this deployment's workspace clone.
+  - The leak GC's retained-snapshot pass also runs after each
+    retained-snapshot allocation, at most once per interval per user,
+    limited to snapshots the owner registry attributes to a dead owner.
+  - =ah gc zfs-snapshots --apply= destroys through the snapshots daemon,
+    falling back to direct =zfs= and =sudo -n= only when no daemon answers,
+    and a run with any error exits non-zero.
+  - A process under the test harness (=NEXTEST= or =AH_TEST_HARNESS=) is
+    refused any ZFS mutation outside the test pool, and any use of the
+    machine-wide socket.
+
+  Regression scenarios: =crates/ah-cli/tests/fs_snapshot_leak_zfs.rs= and
+  =crates/ah-fs-snapshots-daemon/tests/test_harness_refusal.rs=. Each fails
+  on d64b90934f for the reason above and passes on the fix.
+
+  Hosts keep leaking until they run a build that contains the fix. Old
+  =ah= binaries and dev daemons built from older worktrees still snapshot.
+
 * Cleanup (manager-run, operator-approved)
 
-  Recorded with the fix; see "Resolution".
+  - The hook snapshots back no workspace: they are time-travel captures
+    with no clones. Before destroying any of them, confirm that =zfs list
+    -H -t filesystem -o name,origin= names no =retained-snapshot= origin.
+    Treat the =ah_snapshot_branch-*= snapshots separately: =ah health=
+    lists their holders.
+  - The 24 h =ah:lease-expires= is a code default (=AH_ZFS_LEASE_TTL_SECS=),
+    not a spec rule. Nothing renews it, so it protects nothing.
+    The spec bounds retained snapshots by owner death: the leak GC destroys
+    an attributed dead owner's retained snapshots past 72 h, or beyond the
+    newest 32 per dataset once older than 1 h, without consulting the
+    lease.
+  - Releasing them without waiting for the lease: as the user who created
+    them, read =ah health= ("Leaked resources"), then run that user's =ah=
+    daemon (=ah daemon serve=). Its leak-GC pass reclaims the attributed
+    ones through the snapshots daemon. That requires a daemon which allows
+    the dataset and supports the exact owned delete.
+  - After the lease expires:
+    =ah gc zfs-snapshots --include-session-snapshots --dataset-prefix
+    zfs_root/root/home --min-age-hours 1 --apply=. Before this fix it
+    cannot destroy root-created snapshots as the user, and it exits 0
+    whatever fails, so run it as root (as was done on bare-003) or with a
+    build that has the fix.
