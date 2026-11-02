@@ -610,3 +610,51 @@
    Committing either alone failed: prek stashes unstaged changes before running
    hooks, so the hook saw the other one's dead code every time. They had to
    land together.
+
+* 2026-11-02: the darwin gate is down to two, and one of them is a question not a fix
+
+  Run 41362274436: `20016 tests run: 20014 passed, 2 failed`. The earlier
+  `opencode non_interactive_run_gets_a_closed_stdin` and `Run complete Extras
+  package tests` failures are gone, and the `devshell` tests now report
+  `SLOW [>120.000s]` rather than `>240s` -- one eval deadline instead of two,
+  which is `d3b9dcf8d1` doing what it was for.
+
+** =the_mcp_tools_are_the_four_history_operations=: a stale guard, fixed
+
+   `73eb183b63` (SDS17, grant-gated screen-activity delivery) added a fifth
+   MCP tool, `screen_activity_search`, and updated `mcp.rs`'s module
+   documentation to say so -- "five tools: ... and (SDS17)
+   `screen_activity_search`" -- without updating the guard that asserts the
+   list. So the test reported the real surface as the wrong one. Updated to
+   five and renamed; the list stays exhaustive and ordered, because catching a
+   SIXTH tool appearing without a decision is what it is for.
+
+** =a_binary_on_the_access_list_is_refused_outside_the_items_partition=: not mine to weaken
+
+   This one has failed on every darwin run on record -- 41006370744,
+   41032450004, 41362274436 -- always the same way:
+
+   #+begin_example
+   panicked at crates/ah-macos-keychain/src/imp.rs:698:9:
+   Ok(Some(Zeroizing([107])))
+   #+end_example
+
+   The test puts this binary on an item's access list, then asserts that
+   reading it without user interaction is refused, because the binary is
+   outside the item's PARTITION. The runner returned the secret instead. So on
+   that host the partition restriction is not in force.
+
+   The shape is the one `the_login_keychain_is_this_users` had, and that one I
+   fixed by recording a skip when the host has no login keychain. This is not
+   the same decision, and it should not be made the same way. That test is
+   about a credential-holding host refusing a reader it has not authorised; a
+   runner where the refusal does not happen may be a finding about the runner
+   rather than a test to skip. `ah-macos-keychain` also carries no
+   `ci-skip-tracker` dependency and no skip of its own, so there is no local
+   convention to follow either.
+
+   So it is recorded rather than silenced, with what is known: the mechanism
+   (the item has no effective partition restriction on that host), the
+   consistency (three runs, three identical failures), and the question for
+   whoever owns the keychain spec -- is an unenforced item partition on a
+   macOS CI runner acceptable and skippable, or is the test right to fail?
