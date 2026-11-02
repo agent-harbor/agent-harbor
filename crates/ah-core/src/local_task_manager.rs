@@ -1748,6 +1748,20 @@ impl GenericLocalTaskManager {
         self.db_manager.clone()
     }
 
+    /// Keep this task manager's workspace-removal obligations in memory only:
+    /// for a task manager that exits before the sessions it prepares end, such
+    /// as `ah task`'s in-process one. A durable record is finished by the next
+    /// daemon start, whose live-session view is its own recorder's; a record
+    /// left by a launcher on a private recorder socket would have the daemon
+    /// remove a worktree whose session it cannot see, possibly while the agent
+    /// still runs in it (Git-Based-Snapshots.md § Cleanup, "Task session
+    /// worktrees"). Call before the manager is shared: the recorder accept loop
+    /// takes its own handle to the lifecycle when it starts.
+    pub fn without_durable_workspace_obligations(mut self) -> Self {
+        self.workspace_lifecycle.disable_durable_records();
+        self
+    }
+
     /// Resolve the starting directory for a task launch.
     ///
     /// Uses the repository path from the starting point if non-empty, else
@@ -5031,6 +5045,92 @@ esac
             .await
             .expect("reconcile with nothing recorded");
         assert_eq!(removed_again, 0, "a discharged obligation is not retried");
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": only a task
+    /// manager that outlives its sessions records the removal obligation
+    /// durably. One that does not (`ah task`'s in-process manager, gone with
+    /// the CLI right after the launch) prepares a Git worktree session and is
+    /// dropped; a durable task manager on the same database — the daemon's,
+    /// at its next start — reconciles with no live session at all and must
+    /// not touch that worktree: it has no record of it, and the session may
+    /// still be running there.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap()
+     {
+        use std::collections::HashSet;
+
+        let mut log = TestLog::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let _ah_home = IsolatedAhHome::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let fixture = GitWorktreeSessionFixture::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let db_url = format!(
+            "sqlite:{}",
+            fixture.dir_path().join("task-manager.sqlite").display()
+        );
+        let config = || crate::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        };
+        let session_id = "git-worktree-session-launcher-exits";
+
+        // The launcher's task manager: it will not live to see the session end.
+        let launcher = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the launcher's task manager")
+            .without_durable_workspace_obligations();
+        let prepared = launcher
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree =
+            prepared.workspace_path.clone().expect("a Worktree launch prepares a workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+        drop(launcher);
+
+        // The daemon's task manager starts on the same database and sees no
+        // live session: the launcher's recorder socket was never its own.
+        let daemon = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the daemon's task manager");
+        let removed = daemon
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile with no live session");
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let _ = writeln!(
+            log.file,
+            "removed: {removed}\ncache entries: {cache_entries:?}\nregistered: {registered:?}\ncleanup invocations:\n{}",
+            fixture.cleanup_invocations()
+        );
+        assert_eq!(
+            removed,
+            0,
+            "a worktree the daemon has no record of is never removed; log={}",
+            log.path.display()
+        );
+        assert!(
+            worktree.exists(),
+            "the launcher's worktree must survive the daemon's reconciliation: {}",
+            worktree.display()
+        );
+        assert_eq!(
+            registered.len(),
+            2,
+            "the scratch repository still registers the session's worktree: {registered:?}"
+        );
     }
 
     struct EnvVarGuard {

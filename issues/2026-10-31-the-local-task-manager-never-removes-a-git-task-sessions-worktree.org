@@ -159,13 +159,22 @@
   =ah task= (=crates/ah-cli/src/task.rs=) launches through an in-process
   task manager (=create_task_manager_no_recording=) whose recorder socket is
   unique to that process, and the CLI exits right after the launch. That
-  task manager records the worktree obligation but never sees the session
-  end, so its record is discharged only by the daemon's startup
+  task manager never sees the session end, and the daemon's startup
   reconciliation — whose live-session view is the daemon recording
-  aggregator's, which never saw that session's recorder. Two consequences
-  to decide on: a worktree launched that way is removed at the next daemon
-  start (not at session end), and if that session is still running at that
-  moment its worktree is removed underneath it. Options: have =ah task=
+  aggregator's — never saw that session's recorder either. Had the launch
+  recorded its obligation durably on the shared =state.db=, the next daemon
+  start would have removed the worktree after the grace period, possibly
+  underneath a still-running agent.
+
+  What the fix guarantees now: only a task manager that outlives its
+  sessions (=TaskManagerConfig::outlives_sessions=, the daemon's) records
+  obligations durably; =create_task_manager_no_recording= (the =ah task=
+  path) keeps them in memory only, so no daemon start removes a worktree
+  whose session it cannot see (unit test
+  =a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap=).
+
+  Still open: a worktree launched through =ah task= is removed by nobody —
+  the pre-existing leak for that path remains. Options: have =ah task=
   launch through the daemon-hosted task manager (as the dashboard does), or
   give the Git worktree an owner-liveness wrapper like ZFS's
   =ah agent workspace run-owned= so the process that owns the worktree

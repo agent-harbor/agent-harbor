@@ -27,6 +27,14 @@
 //!   not live is discharged on startup, after the daemon has decided which
 //!   sessions still have a recorder.
 //!
+//! Only a task manager that outlives the sessions it prepares records the
+//! obligation durably ([`SessionWorkspaceLifecycle::disable_durable_records`]
+//! for the others): a durable record is finished by the next daemon start,
+//! whose live-session view is its own recorder's, so a record left by a
+//! short-lived launcher on a private recorder socket (`ah task`'s in-process
+//! task manager) would have the daemon remove a worktree whose session it
+//! cannot see — possibly while the agent still runs in it.
+//!
 //! The removal itself is `ah agent workspace cleanup`, run as a subprocess the
 //! way `ah branch create` was: the snapshot providers live in
 //! `ah-fs-snapshots`, which depends on this crate.
@@ -127,6 +135,8 @@ fn workspace_of_record(record: &SessionWorkspaceCleanup) -> WorkspacePrepareOutp
 #[derive(Clone)]
 pub(crate) struct SessionWorkspaceLifecycle {
     db: DatabaseManager,
+    /// Whether obligations are written to the database (see the module doc).
+    durable: bool,
     /// The workspaces this task-manager instance prepared, by session id. The
     /// in-memory copy of the durable record, plus the workspaces no durable
     /// record is kept for (another provider's: their lifetime is owned
@@ -136,11 +146,22 @@ pub(crate) struct SessionWorkspaceLifecycle {
 }
 
 impl SessionWorkspaceLifecycle {
+    /// A lifecycle that records every obligation durably: for a task manager
+    /// that outlives its sessions.
     pub(crate) fn new(db: DatabaseManager) -> Self {
         Self {
             db,
+            durable: true,
             prepared: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Keep obligations in memory only: for a task manager that exits before
+    /// its sessions end and whose sessions no daemon can see (module doc).
+    /// Such a manager removes nothing at session end it did not live to see,
+    /// and leaves nothing for a daemon start to remove either.
+    pub(crate) fn disable_durable_records(&mut self) {
+        self.durable = false;
     }
 
     fn store(&self) -> SessionWorkspaceCleanupStore<'_> {
@@ -172,8 +193,10 @@ impl SessionWorkspaceLifecycle {
         session_id: &str,
         workspace: &WorkspacePrepareOutput,
     ) -> Result<(), String> {
-        if let Some(cleanup_token) =
-            workspace.cleanup_token.as_deref().filter(|_| owes_removal(workspace))
+        if let Some(cleanup_token) = workspace
+            .cleanup_token
+            .as_deref()
+            .filter(|_| self.durable && owes_removal(workspace))
         {
             self.store()
                 .record(NewSessionWorkspaceCleanup {
@@ -274,6 +297,10 @@ impl SessionWorkspaceLifecycle {
     /// how many workspaces were removed; a removal that fails is logged and
     /// its record kept.
     pub(crate) async fn reconcile(&self, live_sessions: &HashSet<String>) -> Result<usize, String> {
+        if !self.durable {
+            tracing::debug!("No durable workspace obligations to reconcile for this task manager");
+            return Ok(0);
+        }
         let records =
             self.store().list().await.map_err(|error| {
                 format!("failed to list the workspace cleanup records: {error}")

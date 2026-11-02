@@ -2425,6 +2425,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            // The daemon lives as long as its sessions; it finishes their
+            // worktree removals itself and, at its next start, the ones a
+            // restart interrupted.
+            outlives_sessions: true,
         },
         ah_domain_types::MultiplexerType::Tmux,
     )

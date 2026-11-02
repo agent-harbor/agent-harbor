@@ -146,6 +146,15 @@ running, and its worktree is kept. ZFS session workspaces are not recorded
 here: they have an owner-liveness worker and the resource-intent ledger
 ([Task-Resource-Management.md](../Task-Resource-Management.md)).
 
+Only a task manager that outlives the sessions it prepares — the daemon's —
+records the obligation durably. A launcher that exits right after the launch
+(`ah task`'s in-process task manager, whose recorder socket is private to
+that process) keeps the obligation in memory only: it cannot discharge it at a
+session end it does not live to see, and a daemon start must never remove a
+worktree whose session it cannot see, so no record of it is left to reap. The
+removal of such a worktree is pending the product decision recorded in the
+issue.
+
 ## Edge Cases and Safeguards
 
 - Reentrancy: A session ID is unique; provider uses it to scope all refs and directories.
