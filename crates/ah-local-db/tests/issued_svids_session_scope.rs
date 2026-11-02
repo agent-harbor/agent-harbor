@@ -51,6 +51,7 @@ fn row(serial: &str, vm_id: &str, session: Option<&str>) -> IssuedSvidRow {
             lease_id: Some(format!("lease-{session_id}")),
             deadline: None,
         }),
+        managed: None,
     }
 }
 

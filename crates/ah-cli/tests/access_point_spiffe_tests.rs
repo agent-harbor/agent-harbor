@@ -1720,6 +1720,7 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
             feature_set_hint: vec![],
             expires_at: None,
             session: None,
+            managed: None,
         })
         .context("mint bootstrap token")?;
     log_line(&log, &format!("minted bootstrap JWT jti={}", minted.jti));

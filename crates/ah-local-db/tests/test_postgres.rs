@@ -699,6 +699,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         expires_at: now_unix + 3_600,
         revoked_at: None,
         session: None,
+        managed: None,
     };
     let svids = IssuedSvidStore::new(pool);
     svids.record_issued(&issued).await.expect("record issued SVID on Postgres");

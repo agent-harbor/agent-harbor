@@ -722,6 +722,7 @@ async fn rest_endpoint_launches_vm_session() {
         feature_set_hint: vec![],
         expires_at: None,
         session: None,
+        managed: None,
     };
     let probe = harness.issuer.mint(probe_scope).expect("probe mint");
     // The probe JTI is fresh (UUIDv4) — we use it to confirm `validate`
@@ -1773,6 +1774,7 @@ async fn stop_session_revokes_the_vm_sessions_identity() {
             lease_id: None,
             deadline: None,
         }),
+        managed: None,
     };
     let store = ah_local_db::IssuedSvidStore::new(service.db.pool());
     store
@@ -2290,6 +2292,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
                 lease_id: None,
                 deadline: None,
             }),
+            managed: None,
         })
         .await
         .expect("the late-enrolled VM's SVID");

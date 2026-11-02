@@ -76,6 +76,7 @@ fn session_scope(session_id: &str, deadline: i64) -> BootstrapTokenScope {
         }),
         feature_set_hint: Vec::new(),
         expires_at: None,
+        managed: None,
     }
 }
 
@@ -160,6 +161,7 @@ async fn a_session_scoped_svid_never_outlives_its_sessions_deadline() {
                 lease_id: Some("lease-session-overdue".to_string()),
                 deadline: Some(now - 5),
             }),
+            managed: None,
         })
         .await
         .expect("record an SVID whose session is overdue");

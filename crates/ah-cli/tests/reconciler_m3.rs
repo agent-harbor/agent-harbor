@@ -1428,6 +1428,7 @@ async fn record_session_svid(pool: &AnyPool, serial: &str, lease_id: &str, sessi
                 lease_id: Some(lease_id.to_string()),
                 deadline: Some(now + 3_000),
             }),
+            managed: None,
         })
         .await
         .expect("record the session SVID");

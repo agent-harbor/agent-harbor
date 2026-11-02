@@ -863,6 +863,7 @@ impl Cell {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the second executor's SVID");
@@ -974,6 +975,7 @@ impl Cell {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");

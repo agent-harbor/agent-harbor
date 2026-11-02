@@ -33,6 +33,7 @@ fn row(serial: &str, vm_id: &str) -> IssuedSvidRow {
         expires_at: 4_000_000_000,
         revoked_at: None,
         session: None,
+        managed: None,
     }
 }
 

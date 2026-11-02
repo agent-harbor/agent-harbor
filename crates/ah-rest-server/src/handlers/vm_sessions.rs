@@ -1553,6 +1553,7 @@ pub fn vm_session_bootstrap_scope(
         }),
         feature_set_hint: vec![],
         expires_at: None,
+        managed: None,
     }
 }
 

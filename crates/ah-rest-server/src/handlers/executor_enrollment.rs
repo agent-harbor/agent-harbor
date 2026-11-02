@@ -369,6 +369,7 @@ pub async fn mint_bootstrap_token(
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
         session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -998,6 +999,7 @@ pub async fn self_enroll(
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
         session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -1560,6 +1562,20 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         }
     };
 
+    // Executor-Enrollment §3.1.1, K2, decision D4: a managed host's class is
+    // the platform-minted token's, never the request's or the host's `Hello`.
+    let managed = match claims.managed_class() {
+        Ok(managed) => managed,
+        Err(error) => {
+            warn!(error = %error, "bootstrap enrollment token rejected");
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "bootstrap token is invalid",
+            );
+        }
+    };
+
     // OT5: the bootstrap token carries the team scope (NULL ⇒ org-enrolled). The
     // token was minted only after membership verification, so the claim is trusted.
     issue_scoped_svid(
@@ -1570,6 +1586,7 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         claims.owner_user_id.as_deref(),
         claims.project_id.as_deref(),
         session,
+        managed,
     )
     .await
 }
@@ -2160,6 +2177,7 @@ async fn issue_svid_for(
         owner_user_id,
         project_id,
         None,
+        None,
     )
     .await
 }
@@ -2182,8 +2200,8 @@ fn svid_lifetime_secs(
 
 /// Why a new issuance was not recorded.
 enum IssuanceRefusal {
-    /// The executor id already has a live issuance of the other scope in its
-    /// organization (Executor-Enrollment §3.1.1).
+    /// The executor id already has a live issuance of another kind (scope or
+    /// class) in its organization (Executor-Enrollment §3.1.1).
     ExecutorIdInUse,
     Store(ah_local_db::Error),
 }
@@ -2210,11 +2228,12 @@ async fn record_issued_unless_scope_conflict(
     IssuedSvidStore::lock_identity_on(&mut tx, &row.tenant, &row.vm_id)
         .await
         .map_err(IssuanceRefusal::Store)?;
-    let conflict = IssuedSvidStore::has_live_issuance_of_other_scope_on(
+    let conflict = IssuedSvidStore::has_live_issuance_of_other_kind_on(
         &mut tx,
         &row.tenant,
         &row.vm_id,
         row.session.is_some(),
+        row.managed.is_some(),
         row.issued_at,
     )
     .await
@@ -2238,6 +2257,7 @@ async fn issue_scoped_svid(
     owner_user_id: Option<&str>,
     project_id: Option<&str>,
     session: Option<ah_local_db::SvidSessionScope>,
+    managed: Option<ah_local_db::ManagedExecutorClass>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
     // Executor-Enrollment §3.1.1, K2, decision D5: a session-scoped SVID never
@@ -2289,6 +2309,8 @@ async fn issue_scoped_svid(
         expires_at: issued.not_after_unix,
         revoked_at: None,
         session,
+        // D4: the platform-minted token's class, recorded with the identity.
+        managed,
     };
     match record_issued_unless_scope_conflict(&service, &row).await {
         Ok(()) => {}
@@ -2298,7 +2320,7 @@ async fn issue_scoped_svid(
                 event = "executor_enrollment_refused",
                 org_id = %org_id,
                 executor_id = %vm_id,
-                reason = "the executor id holds a live identity of the other scope",
+                reason = "the executor id holds a live identity of another kind",
                 "refused an enrollment whose executor id is already another kind of identity"
             );
             return err(
@@ -2615,6 +2637,10 @@ async fn rotate_svid_for_identity(
         // Executor-Enrollment §3.1.1: and so does the session scope; losing it
         // would turn a per-session VM into a pool executor.
         session: record.session,
+        // K2, decision D4: and so does the class, unchanged. A renewal never
+        // makes a standard identity managed (nor a managed one standard): the
+        // class is the stored issuance's, and the renewal request carries none.
+        managed: record.managed,
     };
     IssuedSvidStore::record_issued_on(&mut tx, &row)
         .await
@@ -2847,6 +2873,7 @@ mod byo_tests {
                     expires_at: i64::MAX,
                     revoked_at: None,
                     session: None,
+                    managed: None,
                 })
                 .await
                 .expect("seed SVID");

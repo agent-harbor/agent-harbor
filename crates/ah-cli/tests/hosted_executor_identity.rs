@@ -798,6 +798,7 @@ impl Hosted {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");
@@ -1954,6 +1955,7 @@ async fn hosted_a_renewal_racing_a_revocation_never_outlives_it() {
             expires_at: now + 3_600,
             revoked_at: None,
             session: None,
+            managed: None,
         },
     )
     .await

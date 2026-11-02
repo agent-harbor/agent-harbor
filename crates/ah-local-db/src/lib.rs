@@ -162,9 +162,10 @@ pub use delegated_agents::{
 /// and second-stage pickup staging. M14 adds [`IssuedSvidStore`] for the
 /// rotation eligibility / revocation table.
 pub use enrollment::{
-    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
-    SvidSessionScope, session_is_live_on,
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EXECUTOR_CLASS_MANAGED,
+    EXECUTOR_CLASS_STANDARD, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
+    ManagedExecutorClass, ManagedHostOs, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR,
+    SVID_SCOPE_SESSION, SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
