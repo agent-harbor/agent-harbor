@@ -115,6 +115,42 @@
           { "provider": "anthropic", "accounts": ["claude:p", "claude:q", "claude:o"] }
         ]
       }
+    },
+    {
+      "name": "an unknown provider, equal 5h resets, a 5h reset already passed and a weekly window depleted by status alone",
+      "accounts": [
+        { "account_id": "mystery:b", "limit_provider": "unknown", "windows": [] },
+        { "account_id": "mystery:a", "limit_provider": "unknown", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:f1", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 10, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:f0", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 60, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:past", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792583400000, "window_seconds": 18000, "observed_at_ms": 1792576800000, "freshness": "fresh" },
+          { "window_kind": "weekly", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] },
+        { "account_id": "claude:st", "limit_provider": "anthropic", "windows": [
+          { "window_kind": "weekly", "scope": "", "used_percent": null, "status": "limited", "reset_at_ms": 1792756800000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+        ] }
+      ],
+      "expected": {
+        "underutilization": [
+          "claude:past",
+          "mystery:a", "mystery:b",
+          "claude:st",
+          "claude:f0", "claude:f1"
+        ],
+        "provider": [
+          { "provider": "anthropic", "accounts": ["claude:st", "claude:f0", "claude:f1", "claude:past"] },
+          { "provider": "unknown", "accounts": ["mystery:a", "mystery:b"] }
+        ]
+      }
     }
   ]
 }
