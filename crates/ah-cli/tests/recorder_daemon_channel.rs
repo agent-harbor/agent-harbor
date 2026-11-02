@@ -44,6 +44,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
+
 /// A launch stands up a recorder and (the first time) a daemon. Generous, for
 /// a loaded host; the waits below poll and return as soon as the fact holds.
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -152,30 +155,80 @@ impl Fixture {
     }
 
     fn apply_env(&self, command: &mut Command) {
-        command
-            .env("HOME", self.root.path())
-            .env("AH_HOME", &self.ah_home)
-            .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
-            .env("AH_LOG_FILE", &self.log)
-            .env("RUST_LOG", "ah_cli=debug,ah_tui=debug,ah_server=debug")
-            .env("XDG_RUNTIME_DIR", &self.runtime)
+        for (key, value) in self.environment() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
+
+    /// What every `ah` of this fixture runs with: `Some` is set, `None` is
+    /// removed. One list, so a command run from a shell script in a tmux
+    /// pane gets exactly what a spawned [`Command`] does.
+    fn environment(&self) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+        let set = |path: &Path| Some(path.as_os_str().to_os_string());
+        vec![
+            ("HOME", set(self.root.path())),
+            ("AH_HOME", set(&self.ah_home)),
+            ("AH_CLAUDE_BINARY", set(&self.bin.join("claude"))),
+            ("AH_LOG_FILE", set(&self.log)),
+            (
+                "RUST_LOG",
+                Some("ah_cli=debug,ah_tui=debug,ah_server=debug".into()),
+            ),
+            ("XDG_RUNTIME_DIR", set(&self.runtime)),
+            // Workspaces the daemon prepares for this fixture's sessions (a
+            // delivered prompt's resume workspace among them) stay in it.
+            ("XDG_CACHE_HOME", set(&self.root.path().join("cache"))),
+            (
+                "AH_CACHE_HOME",
+                set(&self.root.path().join("cache").join("ah")),
+            ),
             // Repointed rather than removed, for the reasons
             // `session_forks_itself.rs` measured: the suite exports a shared
             // daemon identity, and inheriting it adopts a daemon this fixture
             // does not own.
-            .env("AH_SOCKET_DIR", &self.sockets)
-            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
-            .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
-            .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
-            .env_remove("AH_SESSION_ID")
-            .env_remove("AH_DETACH_AGENTS")
-            .env_remove("AH_TASK_MANAGER_SOCKET")
-            .env_remove("AH_RECORDINGS_DIR")
-            .env_remove("AH_RECORD_OUT_FILE")
-            .env_remove("AH_REMOTE_SERVER")
-            .env_remove("AH_REST_BASE_URL")
-            .env_remove("AH_API_BASE_URL")
-            .env_remove("IN_AGENT_SHELL");
+            ("AH_SOCKET_DIR", set(&self.sockets)),
+            (
+                "AH_DAEMON_DB_PATH",
+                set(&self.ah_home.join("daemon.sqlite")),
+            ),
+            ("AH_DAEMON_PID_FILE", set(&self.ah_home.join("server.pid"))),
+            (
+                "AH_DAEMON_CONTROL_SOCK",
+                set(&self.ah_home.join("daemon.sock")),
+            ),
+            ("AH_SESSION_ID", None),
+            ("AH_DETACH_AGENTS", None),
+            ("AH_TASK_MANAGER_SOCKET", None),
+            ("AH_RECORDINGS_DIR", None),
+            ("AH_RECORD_OUT_FILE", None),
+            ("AH_REMOTE_SERVER", None),
+            ("AH_REST_BASE_URL", None),
+            ("AH_API_BASE_URL", None),
+            ("IN_AGENT_SHELL", None),
+            // A viewer in a tmux pane must not take this suite's private
+            // server for the user's multiplexer.
+            ("TMUX", None),
+            ("TMUX_PANE", None),
+        ]
+    }
+
+    /// [`Self::environment`] as POSIX shell statements, for a script run in a
+    /// tmux pane (whose shell otherwise inherits the tmux server's
+    /// environment).
+    fn environment_script(&self) -> String {
+        self.environment()
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some(value) => format!(
+                    "export {key}={}\n",
+                    private_tmux::shell_quote(&value.to_string_lossy())
+                ),
+                None => format!("unset {key}\n"),
+            })
+            .collect()
     }
 
     /// The launch flags every cell shares: unsandboxed, in place, no viewer.
@@ -507,6 +560,213 @@ fn follow_through_daemon(session_id: &str, origin: &str, needle: &str) -> String
     String::from_utf8_lossy(&seen).into_owned()
 }
 
+/// The key the viewer's footer offers for the Native ⇄ Agent Activity switch
+/// (`<key> Switch to <destination>`), as a tmux key name. Read off the screen
+/// rather than hard-coded, so the test follows the resolved
+/// `keys:toggle-agent-activity-ui` binding (`specs/ah-agent-record.md`
+/// §6.0.2: the affordance "is prefixed with the resolved key hint").
+fn switch_key(screen: &str, destination: &str) -> Option<String> {
+    let label = format!("Switch to {destination}");
+    let line = screen.lines().find(|line| line.contains(&label))?;
+    let before = &line[..line.find(&label)?];
+    let key = before.split_whitespace().last()?;
+    // `Ctrl+X` is `C-x` to tmux; function keys and plain keys are spelled the
+    // same by both.
+    Some(match key.strip_prefix("Ctrl+") {
+        Some(rest) => format!("C-{}", rest.to_lowercase()),
+        None => key.to_string(),
+    })
+}
+
+/// `ah session view <id> --server <daemon>` of a running `ah claude` session
+/// (the fleet's `ai --ah-lite` launch: unsandboxed, in place, no snapshots,
+/// the host home), in a 140x40 terminal of a private tmux server.
+///
+/// `specs/CLI/session.md` § "ah session view": the native viewer's byte
+/// source is the follower, "so live output is inherent". `specs/ah-agent-record.md`
+/// §6.0.2: the Agent Activity view "catches up by reconstructing the timeline
+/// from the recorded session events ..., then follows live", and its footer
+/// names the recorded agent (`<key> Switch to Claude TUI`).
+///
+/// `issues/2026-10-12-session-view-never-paints-follower-output.org`: the
+/// native view drew an empty terminal box under a `New Task` composer and
+/// never painted the session's output, and the Activity view was an empty
+/// `mock-agent session` offering `Switch to Native TUI` (drawn as
+/// `Switch to Na ive TUI`).
+#[test]
+fn session_view_paints_the_terminal_and_catches_up_the_activity_view() {
+    assert!(
+        private_tmux::tmux_available(),
+        "this test drives the viewer in a private tmux server; tmux is required"
+    );
+    let fixture = Fixture::new("view-paints");
+    let mut launch = fixture
+        .launch(&["--fs-snapshots", "disable", "--home-isolation", "host"])
+        .spawn()
+        .expect("spawn ah claude");
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let streaming = read_pty(&origin, &session_id, READY_MARKER, Duration::from_secs(60));
+    let prompt = |text: &str| {
+        fixture
+            .ah(&fixture.elsewhere)
+            .args(["session", "prompt", &session_id, text])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+
+    // Recorded before the viewer opens: the Activity view must catch up to it
+    // from the session's history.
+    const HISTORY: &str = "history-prompt-7d21";
+    let history_delivered = prompt(HISTORY);
+    fixture.wait_for_received(HISTORY, Duration::from_secs(20));
+
+    // The pane's primary screen holds the shell's output when the viewer
+    // takes over the alternate screen; here every cell of it is
+    // `SHELL_GLYPH`, so any cell the Activity view (on the primary screen)
+    // leaves undrawn after the switch shows up as one.
+    const SHELL_GLYPH: char = '¤';
+    let shell_line = SHELL_GLYPH.to_string().repeat(139);
+    let script = format!(
+        "{env}cd {cwd}\nfor _ in $(seq 40); do echo '{shell_line}'; done\n\
+         exec {ah} session view {id} --server {origin}\n",
+        env = fixture.environment_script(),
+        cwd = private_tmux::shell_quote(&fixture.elsewhere.display().to_string()),
+        ah = private_tmux::shell_quote(&ah_bin().display().to_string()),
+        id = private_tmux::shell_quote(&session_id),
+        origin = private_tmux::shell_quote(&origin),
+    );
+    let tmux = private_tmux::PrivateTmux::start(
+        &fixture.root.path().join("tmux"),
+        "view",
+        &script,
+        140,
+        40,
+    );
+    let wait = |done: &dyn Fn(&str) -> bool| tmux.wait_until(Duration::from_secs(60), |_| {}, done);
+
+    // (a) The native view paints the session's terminal and follows it: a
+    // line typed into it reaches the agent, whose answer is painted. Typed
+    // keys record no session event, so the Activity view sees only the two
+    // prompts. (Two on purpose: measured with a plain `curl` of `/events`, a
+    // session's third and later prompts are recorded in its history but not
+    // broadcast live.)
+    let last_marker = format!("{READY_MARKER} 39");
+    let native_painted = wait(&|screen: &str| screen.contains(&last_marker));
+    const TYPED: &str = "typed-in-view-3b8e";
+    tmux.type_text(TYPED);
+    tmux.keys(&["Enter"]);
+    let native_followed = wait(&|screen: &str| screen.contains(&format!("agent-got:{TYPED}")));
+
+    // (b) The switch shows the Agent Activity view, caught up from history.
+    let to_activity = switch_key(
+        native_followed.as_ref().unwrap_or_else(|screen| screen),
+        "AH TUI",
+    );
+    if let Some(key) = &to_activity {
+        tmux.keys(&[key]);
+    }
+    let activity_caught_up =
+        wait(&|screen: &str| screen.contains("Agent Activity") && screen.contains(HISTORY));
+    // ... and follows events recorded while it is shown.
+    const LIVE_EVENT: &str = "activity-live-c4a9";
+    let event_delivered = prompt(LIVE_EVENT);
+    let activity_followed = wait(&|screen: &str| screen.contains(LIVE_EVENT));
+    let activity_screen = activity_followed.clone().unwrap_or_else(|screen| screen);
+
+    // (d) Switching back shows the terminal, which kept following while
+    // hidden.
+    let to_native = switch_key(&activity_screen, "Claude TUI");
+    if let Some(key) = &to_native {
+        tmux.keys(&[key]);
+    }
+    let native_again = wait(&|screen: &str| {
+        screen.contains(&format!("agent-got:{LIVE_EVENT}")) && screen.contains("Switch to AH TUI")
+    });
+
+    drop(tmux);
+    let _ = prompt("QUIT");
+    kill(&mut launch);
+    fixture.stop_daemon();
+
+    assert!(
+        streaming.contains(READY_MARKER),
+        "precondition: the daemon must stream the session's terminal; got {streaming:?}; \
+         log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        history_delivered && event_delivered,
+        "precondition: `ah session prompt` must deliver (history {history_delivered}, \
+         activity {event_delivered}); log: {}",
+        fixture.log_ref()
+    );
+    let native_painted = native_painted.unwrap_or_else(|screen| {
+        panic!(
+            "(a) the native view must paint the session's terminal output ({last_marker:?}); \
+             screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    assert!(
+        !native_painted.contains("New Task"),
+        "(a) the native view of a live session shows its terminal, not a task composer; \
+         screen:\n{native_painted}"
+    );
+    native_followed.unwrap_or_else(|screen| {
+        panic!(
+            "(a) the native view must follow output the session prints after it opened; \
+             screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    let to_activity = to_activity.expect("(b) the native footer must offer `Switch to AH TUI`");
+    let activity = activity_caught_up.unwrap_or_else(|screen| {
+        panic!(
+            "(b) after {to_activity} the Agent Activity view must show the session's recorded \
+             events ({HISTORY:?}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    activity_followed.unwrap_or_else(|screen| {
+        panic!(
+            "(b) the Agent Activity view must follow events recorded after it opened \
+             ({LIVE_EVENT:?}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    // (c) The Activity view names the session's agent, in its title and in
+    // the footer's switch affordance (every glyph of it drawn).
+    let title = activity
+        .lines()
+        .find(|line| line.contains("Agent Activity"))
+        .unwrap_or_default();
+    assert!(
+        title.contains("Claude") && !activity.contains("mock-agent session"),
+        "(c) the Agent Activity title must name the session's agent; title line: {title:?}"
+    );
+    assert!(
+        activity_screen.contains("Switch to Claude TUI")
+            && !activity_screen.contains("Switch to Native TUI"),
+        "(c) the Agent Activity footer must offer `Switch to Claude TUI`; screen:\n\
+         {activity_screen}"
+    );
+    assert!(
+        !activity_screen.contains(SHELL_GLYPH),
+        "(c) the switch must draw the whole Agent Activity frame: cells showing the primary \
+         screen's old content ({SHELL_GLYPH:?}) were left undrawn; screen:\n{activity_screen}"
+    );
+    to_native.expect("(d) the Activity footer must offer the switch back");
+    native_again.unwrap_or_else(|screen| {
+        panic!(
+            "(d) switching back must show the terminal, followed while hidden \
+             (agent-got:{LIVE_EVENT}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+}
+
 /// A session launched in the foreground of a terminal (`ah claude`, no
 /// `--detach`): its terminal reaches the daemon's `/pty`, a read-only
 /// `ah session attach` on the same machine finds and follows it, a
@@ -618,20 +878,19 @@ fn a_foreground_launch_is_streamed_attached_typed_into_and_viewed() {
         "`ah session view` in a terminal that reports 0x0 must not panic; transcript: \
          {unsized_view:?}"
     );
-    // What the viewer then PAINTS is not asserted here: measured over a plain
-    // recorder session socket too — no daemon, no WebSocket — it draws its
-    // first frame and never repaints with follower output, which is a viewer
-    // defect independent of this channel
-    // (`issues/2026-10-12-session-view-never-paints-follower-output.org`).
+    // The viewer is open when its footer offers the switch (a live terminal
+    // has no `Terminal (WxH)` frame). What it then PAINTS, and its Agent
+    // Activity view, are
+    // `session_view_paints_the_terminal_and_catches_up_the_activity_view`.
     assert!(
-        view.contains("Terminal (") && !view.contains("cannot view session"),
+        view.contains("Switch to AH TUI") && !view.contains("cannot view session"),
         "`ah session view` must open its viewer over the session; transcript: {view:?}; \
          log: {}",
         fixture.log_ref()
     );
     assert!(
         unreachable_view.contains("cannot view session")
-            && !unreachable_view.contains("Terminal ("),
+            && !unreachable_view.contains("Switch to AH TUI"),
         "`ah session view` of a session it cannot reach must fail with a reason instead of \
          opening an empty viewer; transcript: {unreachable_view:?}"
     );

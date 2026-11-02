@@ -814,16 +814,32 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
         "only the word: {finished}"
     );
     // The list prints the short form of the id, a prefix the verbs accept.
+    // The child is folded under its listed parent, indented one level
+    // (`specs/CLI/session.md` § "ah session list"), so the id column is the
+    // first tab-separated field with the indentation trimmed.
     let list = harness.run(&["session", "list"]);
-    let row = list
-        .lines()
-        .find(|line| {
-            line.split('\t')
-                .next()
-                .is_some_and(|short| !short.is_empty() && id.starts_with(short))
-        })
-        .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
+    let lines: Vec<&str> = list.lines().collect();
+    let row_of = |id: &str| {
+        lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .split('\t')
+                    .next()
+                    .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+            })
+            .unwrap_or_else(|| panic!("{id} is not listed: {list}"))
+    };
+    let (parent_row, child_row) = (row_of("parent-session-1"), row_of(&id));
+    let row = lines[child_row];
     assert!(row.contains("outcome: blocked"), "{row}");
+    assert!(
+        child_row == parent_row + 1
+            && row.starts_with("  ")
+            && !row.starts_with("   ")
+            && !lines[parent_row].starts_with(' '),
+        "the child is folded one level under its parent: {list}"
+    );
 }
 
 /// The settlement layer: `DetachedChildSettlement` driven in-process, with the

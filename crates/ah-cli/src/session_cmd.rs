@@ -1099,11 +1099,8 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                // The ids of the whole page, so each row's short id is
-                // unambiguous among the rows the user sees.
-                let listed: Vec<&str> = response.items.iter().map(|s| s.id.as_str()).collect();
-                for session in &response.items {
-                    write_stdout_line(format_session_list_row(session, &listed))?;
+                for line in session_list_lines(&response.items) {
+                    write_stdout_line(line)?;
                 }
                 Ok(())
             }
@@ -3149,7 +3146,20 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         }
     }
 
-    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
+    // The Agent Activity view's sources (`specs/ah-agent-record.md` §6.0.2):
+    // the session's agent, from its record, and its structured events, caught
+    // up from history and then followed live. Both come from the REST server
+    // the follower already talks to, and both are best effort — the terminal
+    // view does not depend on them.
+    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let event_feed = tokio::spawn(feed_session_view_events(
+        client.as_ref().clone(),
+        args.session_id.clone(),
+        event_tx,
+    ));
+
+    let mut deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
         args.session_id.clone(),
         pty_rx,
@@ -3158,11 +3168,66 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         recording_seek_rpc,
         backlog_floor_rx,
     );
+    deps.agent_display_name = agent_display_name;
+    deps.live_session_event_rx = Some(event_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The event stream follows a live session indefinitely; the viewer is gone.
+    event_feed.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
     result
+}
+
+/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
+/// session record — the form the recorder's own viewer names it in
+/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
+async fn session_agent_display_name(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Option<String> {
+    match client.get_session(session_id).await {
+        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Err(error) => {
+            tracing::debug!(%error, "session view: the session record names no agent");
+            None
+        }
+    }
+}
+
+/// Feed `ah session view`'s Agent Activity view: the session's event stream
+/// (`GET /api/v1/sessions/{id}/events` from cursor 0), which replays the
+/// recorded history and then follows live — the catch-up path the WebUI and
+/// `ah session join` take — converted to the viewer's `ah_core` events. Ends
+/// when the stream does or the viewer is gone; a server that cannot stream the
+/// session leaves the Activity view empty, never the terminal view.
+pub async fn feed_session_view_events(
+    client: ah_rest_client::RestClient,
+    session_id: String,
+    events: crossbeam_channel::Sender<ah_core::SessionEvent>,
+) {
+    use futures_util::StreamExt;
+
+    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(%error, "session view: cannot stream the session's events");
+            return;
+        }
+    };
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                if events.send(ah_core::session_event_from_contract(event)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "session view: the session's event stream ended");
+                return;
+            }
+        }
+    }
 }
 
 /// Resolve the transport stream to the recorder session socket and drive the
@@ -5016,6 +5081,70 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
     url
 }
 
+/// The text lines of an `ah session list` page: each session's
+/// [`format_session_list_row`] in [`fold_session_list`]'s order, behind two
+/// spaces per level of its depth. The row itself is unchanged, so a reader
+/// that splits on whitespace reads the same fields at any depth.
+fn session_list_lines(sessions: &[Session]) -> Vec<String> {
+    // The ids of the whole page, so each row's short id is unambiguous among
+    // the rows the user sees.
+    let listed: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    fold_session_list(sessions)
+        .into_iter()
+        .map(|(depth, session)| {
+            format!(
+                "{}{}",
+                "  ".repeat(depth),
+                format_session_list_row(session, &listed)
+            )
+        })
+        .collect()
+}
+
+/// The sessions of an `ah session list` page in print order, each with its
+/// depth under the listed session it is folded under (`specs/CLI/session.md`
+/// § "ah session list", "Sub-sessions fold under their parent").
+///
+/// A session whose `parent_session_ids` names a listed session other than
+/// itself follows the first such parent, one level deeper; any other session is
+/// at depth 0 at its own place. Siblings keep the page's order. Every session
+/// is returned exactly once: a parentage cycle, which no root reaches, is
+/// entered at its first session in the page's order, printed at depth 0.
+fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
+    let position: std::collections::HashMap<&str, usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| (session.id.as_str(), index))
+        .collect();
+    let mut children = vec![Vec::new(); sessions.len()];
+    let mut roots = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let parent = session
+            .parent_session_ids
+            .iter()
+            .filter_map(|parent| position.get(parent.as_str()).copied())
+            .find(|&parent| parent != index);
+        match parent {
+            Some(parent) => children[parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    let mut printed = vec![false; sessions.len()];
+    let mut rows = Vec::with_capacity(sessions.len());
+    let starts = roots.into_iter().chain(0..sessions.len());
+    for start in starts {
+        let mut stack = vec![(start, 0)];
+        while let Some((index, depth)) = stack.pop() {
+            if std::mem::replace(&mut printed[index], true) {
+                continue;
+            }
+            rows.push((depth, &sessions[index]));
+            stack.extend(children[index].iter().rev().map(|&child| (child, depth + 1)));
+        }
+    }
+    rows
+}
+
 /// One `ah session list` row: id, status, the agent's reported `outcome:`
 /// once its report states one, and whether it awaits input.
 ///
@@ -5278,7 +5407,10 @@ fn format_session_detail(session: &Session) -> String {
     // mounted over the canonical path) is not read as one editing the host
     // checkout. See specs/CLI/session.md and
     // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
-    out.push_str(&format!("Workspace: {}\n", format_session_workspace(session)));
+    out.push_str(&format!(
+        "Workspace: {}\n",
+        format_session_workspace(session)
+    ));
     if let Some(clone) = &session.workspace.bound_clone {
         out.push_str(&format!(
             "Isolated:  {} clone {} at {}, bound over the workspace path\n",
@@ -6883,6 +7015,73 @@ mod tests {
             parent_session_ids: parents.iter().map(|parent| parent.to_string()).collect(),
             ..sample_session()
         }
+    }
+
+    /// `ah session list` folds a sub-session under its listed parent
+    /// (`specs/CLI/session.md` § "ah session list"): children follow their
+    /// parent in the page's order, a grandchild one level deeper, a merge node
+    /// under its first listed parent, and a session whose parent is not on the
+    /// page at its own place at top level. A cycle is entered once, and no
+    /// session is dropped or printed twice. The printed row is the unchanged
+    /// row behind two spaces per level.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_folds_sub_sessions_under_their_listed_parent() {
+        use SessionStatus::Completed;
+        let page = [
+            child_of("late-child", &["root"], Completed),
+            child_of("root", &[], Completed),
+            child_of("orphan", &["not-on-this-page"], Completed),
+            child_of("grandchild", &["early-child"], Completed),
+            child_of("early-child", &["root"], Completed),
+            child_of(
+                "merge",
+                &["not-on-this-page", "other-root", "root"],
+                Completed,
+            ),
+            child_of("other-root", &[], Completed),
+            child_of("self", &["self"], Completed),
+            child_of("cycle-a", &["cycle-b"], Completed),
+            child_of("cycle-b", &["cycle-a"], Completed),
+        ];
+        let folded: Vec<(usize, &str)> = fold_session_list(&page)
+            .into_iter()
+            .map(|(depth, session)| (depth, session.id.as_str()))
+            .collect();
+        assert_eq!(
+            folded,
+            [
+                (0, "root"),
+                (1, "late-child"),
+                (1, "early-child"),
+                (2, "grandchild"),
+                (0, "orphan"),
+                (0, "other-root"),
+                (1, "merge"),
+                (0, "self"),
+                (0, "cycle-a"),
+                (1, "cycle-b"),
+            ]
+        );
+        assert!(fold_session_list(&[]).is_empty());
+
+        // The printed lines: the unchanged row behind two spaces per level, so
+        // whitespace splitting reads the same fields at any depth.
+        let listed: Vec<&str> = page.iter().map(|session| session.id.as_str()).collect();
+        let lines = session_list_lines(&page);
+        assert_eq!(lines.len(), page.len(), "{lines:#?}");
+        let row = format_session_list_row(&page[3], &listed);
+        assert_eq!(
+            lines[3],
+            format!("    {row}"),
+            "the grandchild, two levels deep"
+        );
+        assert_eq!(lines[0], format_session_list_row(&page[1], &listed));
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            row.split_whitespace().collect::<Vec<_>>()
+        );
+        assert_eq!(lines[3].trim_start().split('\t').next(), Some("grandchild"));
     }
 
     /// A session that is a *branch* of `parent` — the other DAG — and no child
