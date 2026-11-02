@@ -48,16 +48,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The delays between attempts: 250 ms, 500 ms, 1 s and 2 s, 3.75 s in all.
-/// Short enough that a launch whose server or proxy is really down still
-/// fails within a few seconds, long enough to ride out a busy resolver or a
-/// listener being restarted.
-pub const DEFAULT_SCHEDULE: [Duration; 4] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-];
+use llm_api_proxy::remote::transient::{is_transient_io, retry_note};
+
+/// The delays between attempts: 250 ms, 500 ms, 1 s and 2 s, 3.75 s in all,
+/// shared with the device relay's dial of the proxy (decision Q112).
+pub use llm_api_proxy::remote::transient::TRANSIENT_RETRY_SCHEDULE as DEFAULT_SCHEDULE;
 
 /// A retry budget for transient connection failures. Clones share the
 /// budget: give every call of one launch a clone of the same value.
@@ -87,14 +82,7 @@ impl<E> Exhausted<E> {
     /// A clause for the caller's error message: empty when the call was not
     /// retried, else how often and over how long it was.
     pub fn note(&self) -> String {
-        match self.retries {
-            0 => String::new(),
-            retries => format!(
-                " (retried {retries} time{} over {:.2} s as a transient connection failure)",
-                if retries == 1 { "" } else { "s" },
-                self.waited.as_secs_f64()
-            ),
-        }
+        retry_note(self.retries, self.waited)
     }
 }
 
@@ -247,25 +235,6 @@ fn is_tls_failure(chain: &[&(dyn StdError + 'static)]) -> bool {
                 .downcast_ref::<io::Error>()
                 .is_some_and(|io| io.kind() == io::ErrorKind::InvalidData)
     })
-}
-
-/// Whether an I/O failure is one a peer that is briefly unavailable causes.
-fn is_transient_io(error: &io::Error) -> bool {
-    use io::ErrorKind as K;
-    matches!(
-        error.kind(),
-        K::ConnectionRefused
-            | K::ConnectionReset
-            | K::ConnectionAborted
-            | K::NotConnected
-            | K::TimedOut
-            | K::HostUnreachable
-            | K::NetworkUnreachable
-            | K::AddrNotAvailable
-            | K::ResourceBusy
-            | K::WouldBlock
-            | K::Interrupted
-    )
 }
 
 /// Whether a cause is hyper's resolver failure (`hyper_util`'s connector

@@ -119,6 +119,32 @@ async fn run_relay(
     probe_args: &[String],
     log: &mut TestLog,
 ) -> RelayRun {
+    run_relay_on_port(
+        work,
+        proxy,
+        proxy.addr().port(),
+        ca_path,
+        capture_session_id,
+        token,
+        probe_args,
+        log,
+    )
+    .await
+}
+
+/// [`run_relay`] with the relay's proxy URL naming `port` instead of the
+/// proxy's own (a forwarder in front of it).
+#[allow(clippy::too_many_arguments)]
+async fn run_relay_on_port(
+    work: &Path,
+    proxy: &ProxyProcess,
+    port: u16,
+    ca_path: &Path,
+    capture_session_id: &str,
+    token: &str,
+    probe_args: &[String],
+    log: &mut TestLog,
+) -> RelayRun {
     let home = work.join("agent-home");
     let cwd = work.join("agent-cwd");
     let out_dir = work.join("relay-out");
@@ -134,7 +160,7 @@ async fn run_relay(
         .arg("--out-dir")
         .arg(&out_dir)
         .arg("--remote-proxy")
-        .arg(format!("https://{PUBLIC_NAME}:{}", proxy.addr().port()))
+        .arg(format!("https://{PUBLIC_NAME}:{port}"))
         .arg("--remote-proxy-ca")
         .arg(ca_path)
         .args(["--remote-proxy-ca-sha256", &proxy.ca_sha256])
@@ -602,6 +628,132 @@ async fn device_relay_logs_every_refused_tunnel_with_its_host_and_reason() {
     log.check(
         proxy.output().contains("refused a request naming an unusable capture session"),
         "the proxy logs the refusal it answered",
+    );
+}
+
+/// A TCP forwarder to the proxy on a port that refuses connections until
+/// `delay` after the relay has written `launcher.json` (it is listening, and
+/// its agent is starting), the way a proxy host's port refuses while its
+/// listener restarts or the device's network reconnects.
+struct LateForwarder {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LateForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LateForwarder {
+    async fn start(proxy: SocketAddr, launcher_json: PathBuf, delay: Duration) -> Self {
+        let port = closed_loopback_target().await.port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let task = tokio::spawn(async move {
+            while !launcher_json.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(delay).await;
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .await
+                .expect("bind the forwarder's port");
+            while let Ok((mut device, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(proxy).await {
+                        let _ = tokio::io::copy_bidirectional(&mut device, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            accepted,
+            task,
+        }
+    }
+}
+
+/// Decision Q112: a proxy whose port refuses connections for a moment while
+/// the agent runs does not cost the agent its request. The relay's tunnel is
+/// repeated within its own budget (250 ms, 500 ms, 1 s, 2 s) and opens once
+/// the port answers, about a second after the relay started. Before Q112
+/// the relay answered the agent's `CONNECT` `502`
+/// (`remote_relay_proxy_unreachable`) on the first refused connection,
+/// which Claude Code reports as `ERR_PROXY_TUNNEL`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment() {
+    let mut log =
+        TestLog::new("device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let (setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+    let forwarder = LateForwarder::start(
+        proxy.addr(),
+        work.path().join("relay-out").join("launcher.json"),
+        Duration::from_secs(1),
+    )
+    .await;
+
+    let run = run_relay_on_port(
+        work.path(),
+        &proxy,
+        forwarder.port,
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &[],
+        &mut log,
+    )
+    .await;
+
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!(
+            "the probe's provider request was served once the port answered: {}",
+            run.report["request"]
+        ),
+    );
+    log.check(
+        run.status.success(),
+        "the relay exits with the probe's success",
+    );
+    // ---- vacuity guards: the request crossed the forwarder, after refusals ----
+    log.check(
+        forwarder.accepted.load(Ordering::SeqCst) >= 1,
+        "the relay reached the proxy through the late forwarder",
+    );
+    log.check(
+        run.output.contains("transient connection failure; retrying"),
+        "the relay's first dials were refused and repeated",
+    );
+    let seen = provider.next_request(&mut log).await;
+    log.check(
+        seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
+        "the provider request carried the proxy host's key",
+    );
+    log.check(
+        served_requests(&setup, &session) == 1,
+        "the proxy served the request under the capture session",
+    );
+    let lines = tunnel_log(&work.path().join("relay-out"));
+    log.line(format!("tunnel log: {lines:?}"));
+    log.check(
+        lines.iter().any(|line| {
+            line["target"] == "api.anthropic.com:443"
+                && line["route"] == "remote_proxy"
+                && line["outcome"] == "tunnelled"
+                && line["status"] == 200
+        }),
+        "the tunnel log records the provider tunnel as opened",
+    );
+    log.check(
+        !lines.iter().any(|line| line["outcome"] == "refused"),
+        "the tunnel log records no refusal",
     );
 }
 

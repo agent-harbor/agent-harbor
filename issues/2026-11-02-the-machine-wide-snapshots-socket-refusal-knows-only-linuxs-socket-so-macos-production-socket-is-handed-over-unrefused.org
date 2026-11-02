@@ -1,0 +1,74 @@
+#+TITLE: The machine-wide snapshots-socket refusal knows only Linux's socket, so macOS hands over its production socket unrefused
+#+SUBTITLE: Found while fixing the macOS build break the same predicate caused (db7a9cada). The refusal is now platform-independent; its ADDRESS LIST is not.
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor =agents= at db7a9cada (macOS 25.5.0, arm64), found during Halt-Discovery H5's macOS pass
+  :area: crates/ah-domain-types/src/test_harness.rs (=is_machine_wide_snapshots_socket=, =isolated_snapshots_socket=, =check_zfs_mutation_under_test=)
+  :not_owned_by: Halt-Discovery. This is fs-snapshots territory, introduced by 2307a385f; recorded here only because this was the only macOS checkout that could see it.
+  :END:
+
+* Observed
+
+  =is_machine_wide_snapshots_socket= exists so a test harness never receives
+  the socket of the *machine-wide* snapshots daemon, whose allowlist holds the
+  host's real datasets — its own doc comment names =/home=. Since db7a9cada the
+  predicate answers the same on every platform, which closed the fail-open that
+  commit's build break would otherwise have hidden. But the predicate knows
+  exactly one address:
+
+  #+begin_src rust
+  pub fn is_machine_wide_snapshots_socket(socket: &Path) -> bool {
+      socket.starts_with(crate::workspace::LINUX_SYSTEM_SOCKET_DIR) // "/run/agentharborfsd"
+  }
+  #+end_src
+
+  macOS has a machine-wide socket too. =DaemonPaths::for_current_platform=
+  resolves =/var/run/agent-harbor= outside dev mode, and
+  [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md::412]] calls
+  =/var/run/agent-harbor/ah-fs-snapshots-daemon= the socket of the system-wide
+  macOS LaunchDaemon. That path is NOT recognised, so on macOS a harnessed
+  process that resolves the production socket is handed it with no refusal,
+  where the Linux equivalent is refused.
+
+* Why it has not bitten yet
+
+  Latency, not design:
+
+  - the dev shell exports =AH_DEV_MODE=1=, so =DaemonPaths= resolves
+    =~/Library/Caches/agent-harbor/run/...= rather than =/var/run/agent-harbor=;
+  - the dataset-name layer of =check_zfs_mutation_under_test= still refuses a
+    non-test dataset, so the socket layer being a no-op is not the last line of
+    defence.
+
+  Both are circumstances, not guarantees. A test run with =AH_DEV_MODE= unset,
+  or an inherited =AH_FS_SNAPSHOTS_DAEMON_SOCKET= pointing at the LaunchDaemon,
+  reaches a real machine-wide daemon with the socket layer silent.
+
+* Suggested direction
+
+  Extend the predicate's address list rather than its logic, keeping it
+  fail-closed and platform-independent in the same way db7a9cada made the
+  Linux arm: recognise the macOS machine-wide directory as well, and cover
+  =/private/var/run= too, because on macOS =/var= is a symlink to =/private/var=
+  and =starts_with= is component-wise, so only one of the two spellings matches
+  today.
+
+  Per this repository's rule that a confirmed issue becomes a minimized test
+  before it becomes a fix, the test comes first: assert the macOS machine-wide
+  socket is refused, in the same style as
+  =the_machine_wide_socket_refusal_is_platform_independent=, and watch it fail.
+  Nothing in such a test needs to touch a daemon, a dataset or the filesystem —
+  the socket paths are only names, which is what makes this cheap to pin down.
+
+  NOT done as part of db7a9cada deliberately: extending the predicate changes
+  what =isolated_snapshots_socket= returns for its 11 call sites across 7 files
+  (the =ah-cli= ZFS sandbox tests — =sandbox_jobs_rest=,
+  =sandbox_zfs_busy_teardown=, =sandbox_external_git_dir=,
+  =fs_snapshot_leak_zfs=, =gc_zfs_orphaned_origin=,
+  =sandbox_repository_boundary=, =common/host_zfs_isolation=), and verifying
+  that needs a broader run than the Halt-Discovery H5 test scope allowed. Most
+  of those are ZFS tests that do not run on macOS at all, which is part of why
+  the macOS arm went unnoticed.

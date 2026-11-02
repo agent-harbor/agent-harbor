@@ -912,6 +912,12 @@ which is why the fusion layer must handle both orderings.
 
 ### Monitoring Modes and Capabilities
 
+> ☐ **Remote mode.** A remote-mode launch (a remote LLM proxy) records no
+> request capture on the device today: its device relay forwards the agent's
+> TLS unopened. [Unified-Capture-Path.md](Unified-Capture-Path.md) (UCP-AREQ2)
+> requires the same request-capture notifications, and so `event_fusion:
+"full"`, in remote mode as in local mode.
+
 Agent Harbor treats monitoring as a first-class launch capability. Direct
 agent launchers (`ah claude`, `ah codex`, `ah agent start`, etc.) should run
 with monitoring enabled by default. Users can disable it explicitly with

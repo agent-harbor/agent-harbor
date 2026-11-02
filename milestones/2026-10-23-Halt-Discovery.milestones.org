@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: H1-H4 done. H5 (macOS) in progress on =m4=, and ONE GAP HOLDS IT OPEN. 12 of the 14 Verification entries are =passing=; the two =ah-command-trace-e2e-tests= entries are =failing=. Every ASSERTION of H1-H4 holds on macOS and both proxy paths are covered at both levels — H1's =codex_overload_absorption= 25/25 on all four transports, H2's =llm_traffic_capture_ahr= 13/13 on all four capture paths, H1/H2's =codex_overload_prevented_halt= 3/3 — but the last two only when their test binaries are invoked DIRECTLY. The harness command those entries name fails on macOS DETERMINISTICALLY: three attempts, three failures, always the recorder-supervised =_rewriting= cells, always at the tests' own 120s record budget, against zero failures in eight direct invocations. Host load and free disk are ELIMINATED by measurement (it fails at 22 GiB and passes at 19 GiB; a failure was taken deliberately at =nice 0=, load 12, GC finished), as are the dev shell, the ephemeral PostgreSQL, the wrapper's export set, =TMPDIR=, stdio/session shape and nextest's whole invocation shape. What remains unexcluded is =cargo nextest='s test-process launch IN COMBINATION WITH =scripts/run-test-suite.sh=; neither alone reproduces it. The two measurements that would name it — =sample(1)= on the hung root Codex and its =setsid()= leaf, then the wrapper driving the test binary with no nextest — both need the wrapper's 20 GiB pre-flight and the host is at 17.8 GiB, so neither was taken; the floor was not lowered and the resource guard was not faked. Filed as an issue and recorded in =specs/Halt-Discovery.md='s coverage notes. EVERYTHING ELSE IN H5 IS CLOSED: GAP #1 (=ah-background-proc= =control.rs=) and GAP #2 (=ah-server= =control_plane_steering_gate.rs=) fixed through the new =ah_ipc::peer::seatbelt_peer= and the =sandboxed_peer= alias, and the MITM question settled — the interposition shim DOES load into Codex here (32 launches, ctor in the Nix wrapper then in the real =.codex-wrapped=, nothing leaking into system =arm64e= tools) and changes the mechanism only, since all 77 interposed =connect(2)= calls were =no-match= against a dummy redirect origin the agent never addresses. Both halves falsified rather than assumed, so it is a coverage note and not a gap.
+  :next_steps: H1-H5 done. H5 (macOS) is COMPLETED on =m4=: all 14 Verification entries are =passing=, every count equal to its Linux count. The last gap — the two =ah-command-trace-e2e-tests= entries failing at the harness command they name — is closed, and the literal =just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt= now passes 16/16 in 64.9s. CAUSE: =codex exec= did not exit after =task_complete= while its =plugins-curated-repo-sync= thread ran =git ls-remote= against a hard-coded =https://github.com/openai/plugins.git=, spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work unrelated to the proxy path under test. FIX: =tests/support/codex_proxy_record.rs= writes =[features] plugins = false= into each run's isolated =CODEX_HOME= — Codex's only gate on that thread — and asserts per cell that the sync left no trace. =RECORD_TIMEOUT= was NOT raised, no assertion was relaxed and no skip was added; the recorded upstream traffic was measured identical with the feature on and off. Everything else in H5 was already closed: GAP #1 (=ah-background-proc=) and GAP #2 (=ah-server=) fixed through =ah_ipc::peer::seatbelt_peer= and the =sandboxed_peer= alias, and the MITM interposition-shim question settled as a coverage note rather than a gap. TWO THINGS STAY OPEN AND ARE NOT H5's: the issue file's robustness items (bound the =Command::output()= pipe drain behind the child's exit, and make the timeout report the tree it waited on) keep =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-...org= at =:status: open=; and H3/H4's =ah-tui= / =ah-cli= entries were measured with =--lib= added to the named command, so the full-package macOS number is still unmeasured and that caveat is recorded in place.
   :last_updated: 2026-11-02
   :current_milestone: H5
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
@@ -24,7 +24,7 @@
   | Milestone | Host | Window | Workspace | State |
   |-----------+------+--------+-----------+-------|
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
-  | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | in_progress |
+  | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
 
 * Milestones
 
@@ -383,7 +383,7 @@
 
 ** H5: macOS
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: H1, H2, H3, H4
    :complexity: medium
    :requires: macos
@@ -393,40 +393,57 @@
     H1-H4 hold on macOS.
 
 *** Deliverables
-    - [ ] The H1-H4 tests run on macOS, both proxy paths included, and pass.
+    - [x] The H1-H4 tests run on macOS, both proxy paths included, and pass.
       Any platform-specific gap is fixed, or recorded in the spec's coverage
-      notes. STATE: 12 of the 14 Verification entries are =passing= on =m4=;
-      the two =ah-command-trace-e2e-tests= entries are =failing=, and that is
-      what holds this open. Every ASSERTION of H1-H4 holds on macOS — the two
-      e2e binaries pass 13/13 and 3/3 when run directly — and both proxy paths
-      are covered at both levels: H1's =codex_overload_absorption= ran all
-      four transports (25/25), the capture tests all four paths, the
-      prevented-halt tests all three. Every gap the platform inventory found
-      is closed: the two sandboxed-peer gates by a fix, and the interposition
-      shim on the MITM paths by measurement and a coverage note.
+      notes. STATE: all 14 Verification entries are =passing= on =m4=. Every
+      ASSERTION of H1-H4 holds on macOS, and both proxy paths are covered at
+      both levels: H1's =codex_overload_absorption= ran all four transports
+      (25/25), the capture tests all four paths, the prevented-halt tests all
+      three. Every gap the platform inventory found is closed: the two
+      sandboxed-peer gates by a fix, the interposition shim on the MITM paths
+      by measurement and a coverage note, and — the last of them — the
+      harness-path timeout of the two =ah-command-trace-e2e-tests= entries, by
+      making those cells hermetic.
 
-      THE REMAINDER is one gap, and its cause is not yet named: the harness
-      command those two entries name — =just test-rust-package-focused
-      ah-command-trace-e2e-tests --test …= — fails on macOS DETERMINISTICALLY
-      (three attempts, three failures, always the recorder-supervised
-      =_rewriting= cells, always at the tests' 120s record budget), while the
-      same cells pass on every one of eight direct invocations. Load, disk,
-      the dev shell, the ephemeral PostgreSQL, the wrapper's export set,
-      =TMPDIR=, stdio/session shape and nextest's whole invocation shape are
-      each eliminated by measurement. What remains unexcluded is
-      =cargo nextest='s test-process launch IN COMBINATION WITH
-      =scripts/run-test-suite.sh=. The experiment that would separate them —
-      that wrapper driving the test binary with no nextest — needs 20 GiB for
-      the wrapper's pre-flight and the host is at 17.8 GiB, so it was not run,
-      and the floor was not lowered. Recorded in the spec's coverage notes and
-      filed as an issue; see the =llm_traffic_capture_ahr= entry.
+      THE LAST GAP IS CLOSED (2026-11-02). Its cause was named and then fixed.
+      =codex exec= did not exit after =task_complete= while its
+      =plugins-curated-repo-sync= thread ran =git ls-remote= against a
+      hard-coded =https://github.com/openai/plugins.git=
+      (=codex-rs/core-plugins/src/startup_sync.rs=, =OPENAI_PLUGINS_GIT_URL=, a
+      =const=), spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work
+      that has nothing to do with the proxy path under test.
+      =crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs=
+      now writes =[features] plugins = false= into each run's already-isolated
+      =CODEX_HOME= and asserts afterwards, per cell, that the sync left no
+      trace in =<CODEX_HOME>/.tmp=. The named harness command then passes,
+      including the LITERAL one these two entries name — =just
+      test-rust-package ah-command-trace-e2e-tests --test
+      llm_traffic_capture_ahr --test codex_overload_prevented_halt=, 16/16 on
+      =m4=. Nothing was weakened to get there: no assertion relaxed, no skip
+      added, no proxy disabled, =RECORD_TIMEOUT= still 120s, the
+      =Command::output()= wait untouched — and the recorded upstream traffic
+      was measured to be identical with the feature on and off (same three
+      request-log entries, same nine-tool list, same headers, same
+      100/50/150 token accounting; 1914 of 1915 normalised lines byte-equal,
+      the last differing only in the mock's own epoch and message ids).
+
+      ONE CAVEAT REMAINS RECORDED AND OPEN. It is a scope caveat rather than a
+      gap in this deliverable: H3's and H4's =ah-tui= / =ah-cli= entries were
+      measured with =--lib= added to the named command, because those packages
+      carry 88 integration-test targets the host had no disk for. The cells
+      those entries claim are measured and equal to their Linux counts; the
+      full-package macOS number — and with it how many of H3's 12 pre-existing
+      Linux failures have macOS company — is still unmeasured. The =ah-tui
+      --lib silence= entry says so in place and is left open deliberately.
     - [x] The platform inventory below: every test H1-H4's Verification
       entries name, with its gate (or absence of one) cited by line, and —
       where it cannot run here — the fix-or-record decision. Taken by reading
       the sources on =m4=, because the host has no disk to build the whole of
-      with. All fourteen entries have since been measured and say so: twelve
-      are =passing= and the two =ah-command-trace-e2e-tests= entries are
-      =failing=. None is left =pending=.
+      with. All fourteen entries have since been measured and say so: all
+      fourteen are =passing=. None is left =pending= and none =failing= — the
+      two =ah-command-trace-e2e-tests= entries, which were =failing= at the
+      harness command they name, were fixed rather than re-scoped; see
+      deliverable 1.
 
       Two gates were found, and they are the same gate: a test whose subject
       is a *sandboxed peer* named the Linux sandbox shape directly instead of
@@ -455,12 +472,16 @@
       disk alone: all nine are now measured on =m4=, every count equal to its
       Linux count, no failure and no unexpected skip. H1's Codex proxy-path
       run is among them.
-    - [ ] The two =ah-command-trace-e2e-tests= runs AT THE COMMANDS THE
-      ENTRIES NAME. Their assertions are measured and hold (H2's
-      =llm_traffic_capture_ahr= 13/13, H1/H2's =codex_overload_prevented_halt=
-      3/3, with the MITM shim measurement reproduced end to end through the
-      recorder), but only by invoking the test binaries directly; the named
-      harness commands fail. Unticked for that reason alone.
+    - [x] The two =ah-command-trace-e2e-tests= runs AT THE COMMANDS THE
+      ENTRIES NAME. Done on =m4= at 2026-11-02, at the literal command: =just
+      test-rust-package ah-command-trace-e2e-tests --test
+      llm_traffic_capture_ahr --test codex_overload_prevented_halt= → =16
+      tests run: 16 passed, 0 skipped=. Their assertions had already been
+      measured and held (H2's =llm_traffic_capture_ahr= 13/13, H1/H2's
+      =codex_overload_prevented_halt= 3/3, with the MITM shim measurement
+      reproduced end to end through the recorder); what failed was only the
+      harness path, and the hermeticity fix named in deliverable 1 fixes it
+      rather than working around it.
 
 *** Verification
     - test_name: just test-rust-package-focused llm-api-proxy --test codex_overload_absorption
@@ -471,13 +492,13 @@
       allowed_mocks: as H1: the LLM is the scenario mock, since provider overloads cannot be produced on demand from a live provider
     - test_name: just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr
       file: crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs
-      description: H2's capture tests over all four paths, including the request-rewriting WebSocket (`per_path!` at :771-790). PLATFORM STATUS: no platform gate. `#![cfg(unix)]` (:31) is satisfied; the Codex gate is the same `skip_if_binary_unavailable!` (:760) and Codex is present. What it additionally needs over the entry above is the recorder: `ah agent record --headless` and `llm-api-proxy`, both resolved from the workspace build (`workspace_binary_path`, `tests/support/capture_ahr.rs:190-195` and :212-230). Two macOS hazards were checked and are already handled in the shared runner `tests/support/codex_proxy_record.rs`. The recorder runs with `AH_CMDTRACE_LOG=0` and no shim (:370-372), so the macOS `DYLD_INSERT_LIBRARIES` preload path of `crates/ah-tui/src/record.rs:7860` is never exercised and System Integrity Protection is not in play. The notification socket is deliberately created under a short prefix in `/tmp` ("A Unix socket path is limited to ~104 bytes: keep it short", :262-264), which is the macOS `sun_path` limit — the long `$TMPDIR` under `/var/folders/...` that `tempfile` would otherwise pick is already avoided. DECISION, after the run: both readings held and nothing in the code needed fixing — but the run found what reading could not, and it is not a code-level platform gate either: the named harness command fails deterministically on macOS on the recorder-supervised paths while every cell passes when the binary is run directly. See `status:`
-      status: failing — and the split matters, so read both halves. THE NAMED COMMAND FAILS ON macOS, DETERMINISTICALLY. `just test-rust-package-focused ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` has failed on every attempt — three for three across this agent's run and the reviewer's two — always on the `_rewriting`/`_rewriting_websocket` cells, always at the tests' own 120s `RECORD_TIMEOUT` (120.18s), never on a MITM cell (`16 tests run: 10 passed, 6 failed` and `16 run: 11 passed, 5 failed`). It is NOT load-dependent and NOT disk-dependent; an earlier revision of this entry said it was and that was wrong. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/llm_traffic_capture_ahr-<hash> --test-threads=1`, which runs the libtest binary directly and never enters nextest: `13 passed; 0 failed; 0 ignored; 0 filtered out` in 48.41s, all four paths — `bodies_round_trip`, `planted_credentials_are_absent` and `the_size_cap_records_its_notice` each over `rewriting`, `rewriting_websocket`, `mitm_http` and `mitm_websocket`, plus `a_third_party_grant_session_is_refused_the_traffic_capture`. Zero of eight direct attempts have failed. So every assertion in this file holds on macOS while the command this entry names does not run green, and that gap is the milestone's remainder rather than something this status hides. Both macOS hazards the entry predicted held: the short `/tmp` socket prefix kept the path inside the `sun_path` limit, and the recorder ran without the shim. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. That is a PLAUSIBLE BUT UNPROVEN cause: nobody has yet `sample(1)`-ed the hung root to see what it is blocked on, and that remains the right next step. Filed as `issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org`, and deliberately NOT addressed by raising `RECORD_TIMEOUT`, which is the only thing that made the hang visible at all
+      description: H2's capture tests over all four paths, including the request-rewriting WebSocket (`per_path!` at :771-790). PLATFORM STATUS: no platform gate. `#![cfg(unix)]` (:31) is satisfied; the Codex gate is the same `skip_if_binary_unavailable!` (:760) and Codex is present. What it additionally needs over the entry above is the recorder: `ah agent record --headless` and `llm-api-proxy`, both resolved from the workspace build (`workspace_binary_path`, `tests/support/capture_ahr.rs:190-195` and :212-230). Two macOS hazards were checked and are already handled in the shared runner `tests/support/codex_proxy_record.rs`. The recorder runs with `AH_CMDTRACE_LOG=0` and no shim (:370-372), so the macOS `DYLD_INSERT_LIBRARIES` preload path of `crates/ah-tui/src/record.rs:7860` is never exercised and System Integrity Protection is not in play. The notification socket is deliberately created under a short prefix in `/tmp` ("A Unix socket path is limited to ~104 bytes: keep it short", :262-264), which is the macOS `sun_path` limit — the long `$TMPDIR` under `/var/folders/...` that `tempfile` would otherwise pick is already avoided. DECISION, after the run: both readings held and nothing in the code needed fixing — but the run found what reading could not, and it is not a code-level platform gate either: the named harness command fails on every attempt on macOS on the recorder-supervised paths — though NOT on every such cell; per-cell incidence varies, see `status:` — while every cell passes when the binary is run directly. See `status:`
+      status: passing on macOS AT THE COMMAND THIS ENTRY NAMES, since 2026-11-02. Measured on `m4` (macOS 25.5.0, arm64, Codex 0.154.0) at the literal command, both test targets together: `just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` → `16 tests run: 16 passed, 0 skipped`. That is this entry's 13 cells plus the three of the `codex_overload_prevented_halt` entry below. WHAT FIXED IT: the cells are now hermetic. `tests/support/codex_proxy_record.rs` writes `[features] plugins = false` into each run's isolated `CODEX_HOME`, which gates off the `plugins-curated-repo-sync` thread that was spending the 120s `RECORD_TIMEOUT` on a `git ls-remote` of a hard-coded `github.com/openai/plugins.git`, and `assert_curated_plugins_sync_never_ran` fails the cell if that sync ever runs again. No assertion was relaxed, no skip added, no proxy disabled and `RECORD_TIMEOUT` was NOT raised; the recorded upstream traffic is identical with the feature on and off, so the fix removes a network call and nothing else. The fail-closed behaviour was demonstrated twice independently, by flipping the one word to `plugins = true` and watching the new assertion catch a `_rewriting` cell. EVERYTHING BELOW IS THE HISTORY THAT NAMED THE CAUSE, AND IS KEPT FOR THAT REASON. THE NAMED COMMAND USED TO FAIL ON macOS ON EVERY ATTEMPT — BUT NOT ON EVERY CELL, AND "DETERMINISTICALLY" WAS TOO STRONG. `just test-rust-package-focused ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` has failed on every attempt — three for three across this agent's run and the reviewer's two — always on the `_rewriting`/`_rewriting_websocket` cells, always at the tests' own 120s `RECORD_TIMEOUT` (120.18s), never on a MITM cell (`16 tests run: 10 passed, 6 failed` and `16 run: 11 passed, 5 failed`). WHICH `rewriting*` cells fail VARIES: counted from the one preserved directory per failed cell under `/Users/Shared/.aht-37dd95b7/`, 5 of the 7 `rewriting*` cells failed in one 16-cell run and 6 of 7 in the other, with `bodies_round_trip_through_the_ahr_rewriting_websocket` passing in both. The subsequent `sample(1)` measurement also NAMED THE CAUSE and it is not the `setsid()` descendant: `codex exec` does not exit after `task_complete` while its `plugins-curated-repo-sync` thread waits on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git`, and all twelve preserved failing cells stopped inside that `ls-remote`. See the issue file for the measurement and for the revised direction. It is NOT load-dependent and NOT disk-dependent; an earlier revision of this entry said it was and that was wrong. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/llm_traffic_capture_ahr-<hash> --test-threads=1`, which runs the libtest binary directly and never enters nextest: `13 passed; 0 failed; 0 ignored; 0 filtered out` in 48.41s, all four paths — `bodies_round_trip`, `planted_credentials_are_absent` and `the_size_cap_records_its_notice` each over `rewriting`, `rewriting_websocket`, `mitm_http` and `mitm_websocket`, plus `a_third_party_grant_session_is_refused_the_traffic_capture`. Zero of eight direct attempts have failed. So every assertion in this file holds on macOS while the command this entry names does not run green, and that gap is the milestone's remainder rather than something this status hides. Both macOS hazards the entry predicted held: the short `/tmp` socket prefix kept the path inside the `sun_path` limit, and the recorder ran without the shim. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. THAT SHAPE HAS SINCE BEEN FALSIFIED: the hung tree was `sample(1)`-ed, the `setsid()` descendant is not what the recorder waits on (a probe with one still alive holding the tree's stdio let the recorder exit in under 2s, twice), and the real blocker is Codex's own `plugins-curated-repo-sync` thread waiting on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git` — which all twelve preserved failing cells stopped inside. The next step is making the cells hermetic, not more process-containment work. Filed as `issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org`, and deliberately NOT addressed by raising `RECORD_TIMEOUT`, which is the only thing that made the hang visible at all. END OF HISTORY — the fix and its verification are in the first paragraph of this `status:`
       allowed_mocks: as H2: the LLM is the scenario mock, and its request log is the independent record of what was forwarded
     - test_name: just test-rust-package ah-command-trace-e2e-tests --test codex_overload_prevented_halt
       file: crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs
       description: H1/H2's end-to-end prevented-halt count on three paths (`per_path!` at :167-171), on the same `support/codex_proxy_record.rs` runner as the entry above. PLATFORM STATUS: no platform gate; `#![cfg(unix)]` (:24) is satisfied and the Codex gate is `skip_if_binary_unavailable!` (:156-159). Needs the same two workspace binaries and the same scenario mock. DECISION, after the run: nothing to fix, and the only thing to record is the shared caveat of the entry above
-      status: failing, for exactly the reason the entry above gives and in the same split. THE NAMED HARNESS COMMAND FAILS ON macOS, DETERMINISTICALLY: `absorbed_overload_is_a_prevented_halt_in_the_ahr_rewriting` timed out at 120.18s in every harness run it was part of — three for three — including one the reviewer took deliberately at 22 GiB free, `nice 0`, load 12, with the nix GC already finished (`3 run: 2 passed, 1 failed`). The two MITM cells passed in all of them. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/codex_overload_prevented_halt-<hash> --test-threads=1`, which bypasses nextest: `3 passed; 0 failed; 0 ignored; 0 filtered out` in 20.76s, all three paths (`rewriting`, `mitm_http`, `mitm_websocket`). The failing cell alone passes in 8.13s–9.15s, measured repeatedly, once immediately after the harness had just failed it on the same host. The MITM measurement of H1's entry reproduces here end to end through the recorder: the shim's constructor ran in both MITM launches (2 `defer` in the Nix wrapper, 2 `hide` in the real `.codex-wrapped`) and every interposed `connect(2)` was `no-match` or `no-rules`, none redirected. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. That is a PLAUSIBLE BUT UNPROVEN cause: nobody has yet `sample(1)`-ed the hung root to see what it is blocked on, and that remains the right next step. Same issue file as the entry above
+      status: passing on macOS AT THE COMMAND THIS ENTRY NAMES, since 2026-11-02, for exactly the reason the entry above gives: the cells are hermetic now. The literal `just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` run that proves it covers both entries at once — `16 tests run: 16 passed, 0 skipped` on `m4` — and this entry's three cells are among them. See the entry above for the fix, for why it weakens nothing, and for the fail-closed demonstration. EVERYTHING BELOW IS THE HISTORY THAT NAMED THE CAUSE. THE NAMED HARNESS COMMAND USED TO FAIL ON macOS, DETERMINISTICALLY: `absorbed_overload_is_a_prevented_halt_in_the_ahr_rewriting` timed out at 120.18s in every harness run it was part of — three for three — including one the reviewer took deliberately at 22 GiB free, `nice 0`, load 12, with the nix GC already finished (`3 run: 2 passed, 1 failed`). The two MITM cells passed in all of them. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/codex_overload_prevented_halt-<hash> --test-threads=1`, which bypasses nextest: `3 passed; 0 failed; 0 ignored; 0 filtered out` in 20.76s, all three paths (`rewriting`, `mitm_http`, `mitm_websocket`). The failing cell alone passes in 8.13s–9.15s, measured repeatedly, once immediately after the harness had just failed it on the same host. The MITM measurement of H1's entry reproduces here end to end through the recorder: the shim's constructor ran in both MITM launches (2 `defer` in the Nix wrapper, 2 `hide` in the real `.codex-wrapped`) and every interposed `connect(2)` was `no-match` or `no-rules`, none redirected. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. THAT SHAPE HAS SINCE BEEN FALSIFIED: the hung tree was `sample(1)`-ed, the `setsid()` descendant is not what the recorder waits on (a probe with one still alive holding the tree's stdio let the recorder exit in under 2s, twice), and the real blocker is Codex's own `plugins-curated-repo-sync` thread waiting on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git` — which all twelve preserved failing cells stopped inside. The next step is making the cells hermetic, not more process-containment work. Same issue file as the entry above. END OF HISTORY — that step has since been taken; see the first paragraph of this `status:`
       allowed_mocks: as H1: the LLM is the scenario mock
     - test_name: just test-rust-package-focused ah-server -E 'binary(control_plane_steering_gate)'
       file: crates/ah-server/tests/control_plane_steering_gate.rs
@@ -562,12 +583,13 @@
         (no-dot, non-build-script files) is a safe ~2 GB lever between
         crates; cargo rebuilds them on demand. Do not touch the =.rlib=/
         =.rmeta= artifacts, whose liveness is a graph and not a timestamp.
-    - [X] Take the remaining measurements. All taken. 12 of the 14
-      Verification entries are =passing=, every count equal to its Linux
-      count; the two =ah-command-trace-e2e-tests= entries are =failing=,
-      because the harness command they name times out deterministically on
-      macOS even though their assertions hold when the test binaries are
-      invoked directly. Naming that cause is H5's remainder, below.
+    - [X] Take the remaining measurements. All taken. All 14 Verification
+      entries are =passing=, every count equal to its Linux count. The two
+      =ah-command-trace-e2e-tests= entries were the last two =failing=, because
+      the harness command they name timed out on every attempt on macOS (not on
+      every cell: see the entry's `status:`) even though their assertions held
+      when the test binaries were invoked directly. That cause was named and
+      then removed; see H5's remainder, below.
     - [X] Measure what the interposition shim does to Codex on macOS on H1's
       two MITM paths, and classify it. Done, and it is a coverage note rather
       than a gap: the shim loads here and cannot on Linux, and it redirects
@@ -577,23 +599,46 @@
       shown to be live by a rule that does match. See the
       =codex_overload_absorption= entry and specs/Halt-Discovery.md
       § Provider overload absorption.
-    - [ ] H5's remainder: name the cause of the deterministic harness-path
-      timeout on the recorder-supervised e2e cells, filed as
+    - [X] H5's remainder: name the cause of the harness-path timeout on the
+      recorder-supervised e2e cells (every run, not every cell), filed as
       =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org=.
-      Two measurements, in this order, and both are cheap once there is disk:
-      1. =sample(1)= the hung root Codex and its =setsid()= leaf while a
-         =_rewriting= cell is hung under the harness, and =lsof= the root's
-         descriptors. That says whether the root is blocked on the leaf, on
-         its SQLite thread-writer locks, on draining the recorder's PTY, or on
-         a pipe whose write end the escaped leaf still holds — the last of
-         which would make =Command::output()= in =codex_proxy_record.rs= the
-         proximate cause, since it reads to EOF rather than waiting for exit.
-         Nobody has taken this yet; it is the highest-value next step.
-      2. Then =scripts/run-test-suite.sh= driving the test binary directly,
-         with no nextest, to separate the wrapper from nextest's launch.
-      Both need ≥20 GiB free, for the wrapper's own pre-flight. ~4.85 GiB is
-      recoverable from the cargo target root with
-      =scripts/sweep-cargo-deps.sh --maxsize=20GB --apply= (dry-run measured),
-      but spending it evicts build units a re-verifying reviewer would have to
-      recompile with ~2 GiB above the operator's floor, so it is the
-      operator's call and not an agent's.
+      The cause is named AND removed; the issue file stays =open= for two
+      robustness items that are not this milestone's, listed under 2 below.
+      1. DONE (2026-11-02). =sample(1)= of the live tree named the blocker and
+         it is none of the four candidates this step listed: Codex itself does
+         not exit after =task_complete= while its =plugins-curated-repo-sync=
+         thread waits on a =git ls-remote= / =git fetch --depth 1= of
+         =github.com/openai/plugins.git=; the supervisor is idle in =pselect=
+         and the recorder idle in =_pthread_join=. All twelve preserved failing
+         cells stopped inside that =ls-remote=. The =setsid()= escapee is
+         falsified as the cause.
+      2. MOOT, not done, and deliberately not run: =scripts/run-test-suite.sh=
+         driving the test binary directly with no nextest, to separate the
+         wrapper from nextest's launch. It was the separating experiment for a
+         failure that no longer exists — the harness command passes — so there
+         is nothing left for it to separate. The wrapper-vs-nextest question it
+         would have answered is therefore unanswered and recorded as such, not
+         closed by measurement. The issue file's own remaining items (its
+         suggested direction 2 and 3: wait for the child's exit before draining
+         =Command::output()='s pipes with a bound, and make the timeout report
+         the process tree it was waiting on) are genuinely still open, and are
+         why that file keeps =:status: open=. Neither is needed for H5: they
+         harden the diagnostic for the NEXT escapee rather than fix this one.
+      3. DONE (2026-11-02), and it was indeed the first job: the cells are
+         hermetic. =[features] plugins = false= in each run's isolated
+         =CODEX_HOME=, which is the only gate there is
+         (=PluginManager::maybe_start_curated_repo_sync_for_config= runs only
+         =if config.plugins_enabled=, and =Config::plugins_config_input= sets
+         that from =features.enabled(Feature::Plugins)=), plus
+         =assert_curated_plugins_sync_never_ran= so a future Codex that
+         re-enables the sync fails the cell instead of silently restoring the
+         120s hang. Two alternatives were measured DEAD rather than assumed:
+         pre-seeding the curated snapshot cannot help, because
+         =sync_openai_plugins_repo_via_git= calls =git_ls_remote_head_sha=
+         BEFORE it compares the local sha; and
+         =CODEX_SANDBOX_NETWORK_DISABLED= / =CODEX_NETWORK_PROXY_ACTIVE= are
+         not read by the sync at all.
+      The disk note this step used to carry no longer applies — the fix needed
+      no sweep, and the literal =just test-rust-package= run that verifies it
+      was taken at 38-43 GiB free with =CARGO_INCREMENTAL=0=, without lowering
+      =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD=.

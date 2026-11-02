@@ -1,0 +1,84 @@
+#+TITLE: Remote mode hands its proxy environment to every descendant of the agent, so tools, tests and nested agents are routed through the session's capture session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: ah 0.6.16 on xps-nixos and nixos-ci-bare-003 (fleet remote proxy on macbook-2012); code read at agent-harbor agents @ 1872a0755
+  :area: crates/llm-api-proxy/src/remote/relay.rs (agent_proxy_env, run_launch), crates/ah-cli/src/agent/remote_llm_proxy.rs
+  :END:
+
+* Observed
+
+  A remote-mode launch (=ah claude=, =ai --ah-lite claude=) starts the agent
+  with =HTTPS_PROXY= / =https_proxy= pointing at the loopback device relay,
+  =NO_PROXY= / =no_proxy= replaced by =localhost,127.0.0.1,::1=, and the
+  per-agent trust variables (=NODE_EXTRA_CA_CERTS= and the others)
+  (=relay::agent_proxy_env=,
+  =specs/LLM-Request-Capture.md= § Remote-mode launch, step 4). Nothing
+  scopes them to the agent's own process. Every command the agent runs
+  inherits them: its shell tool, test suites, =cargo=, =curl=, and nested
+  agent CLIs. Checked in a Claude Code session on xps-nixos: a plain shell
+  command's environment carries =HTTPS_PROXY=, =https_proxy=, =NO_PROXY=,
+  =no_proxy= and =NODE_EXTRA_CA_CERTS=.
+
+  The relay then treats those processes' traffic as the session's:
+
+  - **A provider host that the session's account does not serve is refused
+    by the proxy, over and over.** The fleet remote proxy's journal
+    (=journalctl --user -u agent-harbor-llm-proxy= on macbook-2012, reported
+    by the fleet manager on 2026-11-02) holds 1121 =refused a request: no
+    upstream credential= lines since 2026-11-01 20:00, all with
+    =code=remote_proxy_host_not_served_by_account=: =api.openai.com= 563,
+    =api.x.ai= 265, =api2.cursor.sh= 141, =generativelanguage.googleapis.com=
+    92, =chatgpt.com= 56, =opencode.ai= 4. 277 come from one xps-nixos device,
+    whose sessions are all Claude Code. These are the descendants' requests,
+    routed through a capture session bound to a Claude account.
+  - **Tests that run their own MITM fail.** On nixos-ci-bare-003
+    (=fleet-creds-proxy=), 33 MITM tests failed until the session unset
+    =HTTPS_PROXY= and =NO_PROXY=: the tests' own loopback proxies and
+    =NO_PROXY= exemptions were overridden by the inherited values.
+  - **A descendant that reaches a host the account does serve is served on
+    the proxy host's account.** The proxy replaces every credential header
+    on the session's tunnels
+    (=specs/Credentials-Management.md= § Remote proxy accounts), so a
+    nested =claude -p=, or an SDK call to =api.anthropic.com= with its own
+    key, made from the agent's shell, runs on the proxy host's account and is
+    counted against the session. Not observed directly; follows from the
+    code and the rule.
+
+  The 502 the proxy answers for the first case, and the clients' tight retry
+  loops on it, are recorded in
+  =2026-10-31-the-remote-proxy-answers-a-host-refusal-with-502-refuses-opencode-zen-inference-and-names-no-provider-for-an-api-key-account.org=.
+  That issue is about the answer. This one is about why those requests reach
+  the proxy at all.
+
+* Cause
+
+  The variables are set in the agent's environment because that is how the
+  agent is pointed at the relay, and environment variables are inherited by
+  default. Local mode has the same reach through the interpose shim, which
+  descendants also load, but there each request goes to its own provider
+  with its own credential, and nothing is substituted.
+
+* Direction (not decided here)
+
+  - The planned unified capture path
+    (=specs/Unified-Capture-Path.md=, UCP-AREQ1, and its open question
+    UCP-Q2 on whose traffic belongs to the session) removes the proxy variables
+    from remote mode for every agent but Codex. The question of which
+    processes' traffic belongs to the session then moves to the shim's
+    redirection, and has to be answered there too: which descendants are
+    captured, and which are passed through untouched.
+  - Until then, the relay could tell the agent's own requests apart from its
+    descendants' (for example by the connecting process, as the command-trace
+    shim already identifies processes), or the launch could stop the
+    variables from reaching the agent's tool commands where the agent offers
+    a hook for that. Either needs a measured design per agent.
+
+* Verification
+
+  A remote-mode launch whose probe agent runs a child process that requests
+  a provider host outside the session's account, and one inside it: the
+  child's requests do not reach the proxy under the session's capture
+  session, and the session's own request still does.
