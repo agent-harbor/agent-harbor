@@ -1,0 +1,39 @@
+#+TITLE: A one-shot launch ends the caller's answer with terminal-reset escapes when stdout is a pipe or a file
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress branch ux-hunt (UX hunt, 2026-10-31)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee
+  :area: crates/ah-tui/src/record.rs (headless cleanup after recording)
+  :END:
+
+* Observed
+
+  : out=$(ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
+  :         --home-isolation host -- -p 'Reply with exactly: hi' </dev/null)
+
+  =out= is =hi= followed by
+  =ESC[?1049l ESC[?1006l ESC[?1003l ESC[?1002l ESC[?1000l ESC[r=.
+
+* Expected
+
+  #+begin_quote
+  A one-shot launch takes exactly the turn its prompt starts. Nothing Agent
+  Harbor adds may start another turn or add text to the answer, which is the
+  caller's result
+  #+end_quote
+  — specs/CLI/direct-launchers.md § One-shot launches end after the answer
+
+  Terminal-state resets are for a terminal; on a pipe or file they are bytes
+  appended to the answer.
+
+* Evidence
+
+  The headless branch of the recorder's cleanup writes =ESC[?1049l=, the mouse
+  disables and =ESC[r= to stdout unconditionally, then may re-dump captured
+  frames, without checking that stdout is a terminal.
+
+* Related
+
+  - issues/2026-10-31-the-command-trace-shim-logs-into-an-agents-output-unless-told-not-to.org
