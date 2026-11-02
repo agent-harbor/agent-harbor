@@ -469,11 +469,14 @@ pub struct CommonAgentFlags {
     /// Defaults to `auto`, which per
     /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
-    /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
-    /// requested but only Git qualifies, the orchestrator falls back to a
-    /// worktree and emits a diagnostic. `disable` takes no workspace
-    /// snapshots; with `--working-copy in-place` no workspace is prepared at
-    /// all.
+    /// AgentHarborFS → Git and picks the highest-scoring one to prepare an
+    /// isolated working copy. When a CoW overlay is requested but only Git
+    /// qualifies, the orchestrator falls back to a worktree and emits a
+    /// diagnostic. Continuous snapshots (one after every file-changing tool
+    /// call) are off unless this names a provider (or the `fs-snapshots`
+    /// configuration key does); `auto` does not turn them on. `disable` takes
+    /// no snapshots at all; with `--working-copy in-place` no workspace is
+    /// prepared either.
     /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
@@ -973,6 +976,7 @@ impl CommonAgentFlags {
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
             working_copy,
             fs_snapshots: self.fs_snapshots,
+            continuous_snapshots: None,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,

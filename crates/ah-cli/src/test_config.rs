@@ -214,6 +214,121 @@ fn checked_zfs_property(
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+/// A child dataset of the ZFS test dataset that one test owns, created through
+/// the snapshots daemon with this deployment's AH identity.
+///
+/// A retained ZFS snapshot is taken only of a dataset the session owns
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a retained ZFS
+/// snapshot may capture"), so a test that snapshots a working directory needs
+/// one of its own rather than a subdirectory of the shared test dataset — the
+/// shape of the leak. Drop destroys the snapshots below it and then the
+/// dataset, through the daemon's exact operations.
+#[cfg(unix)]
+pub struct OwnedZfsTestDataset {
+    /// The child dataset's name.
+    pub dataset: String,
+    /// Where it is mounted.
+    pub mountpoint: PathBuf,
+    socket: PathBuf,
+    owner: String,
+    branch: String,
+    lease_id: String,
+}
+
+#[cfg(unix)]
+impl OwnedZfsTestDataset {
+    /// Create `<test dataset>/ah_test_<tag>_<unique>` through the daemon at
+    /// `socket`, owned by `AH_DEPLOYMENT_ID` (default `ah-local`).
+    pub fn create(socket: &std::path::Path, tag: &str) -> Result<Self, anyhow::Error> {
+        use ah_fs_snapshots_daemon::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity,
+        };
+        let unique = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dataset = format!("{}/ah_test_{tag}_{unique}", zfs::dataset_path());
+        let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let branch = format!("test-dataset-{tag}-{unique}");
+        let lease_id = format!("zfs-test-dataset-{tag}-{unique}");
+        let identity = ZfsResourceIdentity {
+            owner: owner.clone().into_bytes(),
+            branch: branch.clone().into_bytes(),
+            lease_id: lease_id.clone().into_bytes(),
+            lease_expires_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + 24 * 3600,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let mountpoint = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(socket)
+            .create_zfs_owned(&dataset, identity)
+            .map_err(|error| anyhow::anyhow!("create owned test dataset {dataset}: {error}"))?;
+        Ok(Self {
+            dataset,
+            mountpoint: PathBuf::from(mountpoint),
+            socket: socket.to_path_buf(),
+            owner,
+            branch,
+            lease_id,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedZfsTestDataset {
+    fn drop(&mut self) {
+        use ah_fs_snapshots_daemon::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy,
+        };
+        let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&self.socket);
+        // The snapshots first: a dataset with snapshots cannot be destroyed.
+        if let Ok(out) = Command::new("zfs")
+            .args([
+                "list",
+                "-H",
+                "-p",
+                "-r",
+                "-t",
+                "snapshot",
+                "-o",
+                "name,ah:owner,ah:branch,ah:lease-id,ah:lifecycle",
+                &self.dataset,
+            ])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let fields: Vec<&str> = line.split('\t').collect();
+                if fields.len() != 5 || fields[1] == "-" {
+                    continue;
+                }
+                let _ = client.delete_zfs_exact(
+                    fields[0],
+                    ZfsExactResourcePolicy {
+                        owner: fields[1].as_bytes().to_vec(),
+                        branch: fields[2].as_bytes().to_vec(),
+                        lease_id: fields[3].as_bytes().to_vec(),
+                        lifecycle: fields[4].as_bytes().to_vec(),
+                    },
+                );
+            }
+        }
+        let policy = || ZfsExactResourcePolicy {
+            owner: self.owner.clone().into_bytes(),
+            branch: self.branch.clone().into_bytes(),
+            lease_id: self.lease_id.clone().into_bytes(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let _ = client.unmount_zfs_exact(&self.dataset, policy());
+        let _ = client.delete_zfs_exact(&self.dataset, policy());
+    }
+}
+
 /// Require the current user to have the complete delegation needed by ZFS
 /// snapshot integration tests.
 ///

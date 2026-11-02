@@ -120,11 +120,89 @@ Mapping:
 
 Rationale: Users may prefer a Git worktree–based flow even when a more efficient CoW setup is available, or enforce `worktree` mounting to avoid per‑process mounts.
 
+### Continuous snapshots are opt-in
+
+`fs-snapshots` answers two questions, and only the first one has a default:
+
+1. **Which provider prepares an isolated working copy** (a CoW overlay, a
+   worktree). `auto`, the default, selects one as described below; isolated
+   working copies keep working with no flag at all.
+2. **Whether the session takes continuous snapshots** — a snapshot after every
+   file-changing tool call, taken by the agent's snapshot hook
+   (`ah agent fs snapshot`), and the REST server's automatic per-event
+   snapshots of a session's workspace. These are **off by default on every
+   launch path**: `ah agent start` and the direct launchers (`ah claude`, …),
+   `ah task`, sessions the TUI and the REST server create, and sandboxed
+   launches.
+
+Continuous snapshots are on only when the user opts in, by **naming a
+provider**: `--fs-snapshots zfs|btrfs|git|agentharborfs…` on the launch, or —
+when the flag is absent or `auto` — the `fs-snapshots` configuration key (or
+`AH_FS_SNAPSHOTS`) naming one. `auto` selects a provider for workspace
+preparation but does not opt in, so an orchestrator that forwards the default
+`auto` (the TUI, `ah review`, the task executor) never turns snapshots on
+behind the user's back. `disable` always means no snapshot of any kind. A
+REST session opts in by naming a provider in its workspace's
+`snapshot_provider`; a working-copy mode or no value there means off, and the
+REST executor tells an agent it launches `--continuous-snapshots off` when it
+names a provider only to prepare an overlay (`--continuous-snapshots on|off`
+is a hidden orchestrator override on `ah agent start`).
+
+What an opted-out launch does, and does not do:
+
+- It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
+  (`ah agent fs snapshot --activity awaiting-input|resumed`) only notify the
+  session recorder and stay installed.
+- It exports `AH_CONTINUOUS_SNAPSHOTS=off` to the agent (`on` when opted in).
+- An opted-in launch's hook names its provider
+  (`ah agent fs snapshot --fs-snapshots <provider>`), so it needs no other
+  signal.
+
+`ah agent fs snapshot` itself takes a snapshot only when asked to, decided
+before any provider is consulted: `--fs-snapshots` on its own command line
+(`disable` skips, any other value takes); otherwise
+`AH_CONTINUOUS_SNAPSHOTS` from the launch (`off` skips even when the
+configuration names a provider, so a snapshot hook an older build left in a
+settings file takes nothing under a launch with `--fs-snapshots disable`);
+otherwise an explicit provider context — a sandbox context, a branch's
+`AH_SNAPSHOT_PROVIDER`, or a configured provider. With none of these it takes
+nothing, says why on stderr, and exits 0 (a hook must not fail the agent's
+tool call).
+
+Rationale: per-tool-call snapshots multiply with the agent's activity, and on
+a CoW filesystem each one pins the data it captures. Taken by default, they
+filled a fleet host: an `ah claude --fs-snapshots disable` launch still
+installed the hook, which auto-detected ZFS and took a retained snapshot of
+the user's whole home dataset after every Bash or Edit call — 6,685 snapshots,
+2.9 TB
+([issue](../../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+
+### What a retained ZFS snapshot may capture
+
+A ZFS snapshot always captures a whole dataset, and a retained one pins every
+block of it for as long as it exists. A retained snapshot is therefore taken
+only of a dataset the session **owns**:
+
+- the working directory **is** the dataset's mount point, or
+- the dataset is an Agent Harbor workspace of this deployment — its
+  `ah:owner` is this deployment and it carries an `ah:lifecycle`, both set
+  locally (inherited values never count): a session clone or a branch.
+
+A working directory that is only a subdirectory of a larger dataset — a
+repository in the user's home — is refused before anything is asked of the
+snapshots daemon, with an error that names the dataset and its mount point and
+offers the ways out: an isolated working copy (`--working-copy auto`), a
+dataset of the workspace's own, or `--fs-snapshots git`. The check is part of
+the ZFS provider's retained-snapshot planning, so every caller (snapshot hooks,
+`ah agent fs snapshot`, the REST server's automatic snapshots) is bound by it.
+Workspace preparation is unaffected: a CoW clone of the enclosing dataset is a
+new dataset the session owns.
+
 ## Provider Selection (Auto)
 
 Auto detection evaluates all available providers and picks the highest‑scoring capability for the host repo and requested working‑copy mode:
 
-0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled
+0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled. No snapshot hook is installed and `ah agent fs snapshot` takes nothing under such a launch (§"Continuous snapshots are opt-in")
 1. ZFS (dataset or ancestor dataset writable): cow‑overlay supported on Linux via clone + bind
 2. Btrfs subvolume: cow‑overlay supported on Linux via subvolume snapshot + bind
 3. AgentHarborFS (macOS/Windows best‑effort; Linux optional): cow‑overlay supported via FSKit/WinFsp/FUSE
@@ -142,7 +220,7 @@ Diagnostics surface detection notes and the final decision in `ah doctor` and ve
    - ZFS/Btrfs: create snapshot + clone/subvolume snapshot
    - AgentHarborFS: create branch from base snapshot and bind process
    - Git: create a dedicated worktree/branch at a snapshot commit
-   - In‑Place: no workspace preparation; run on the original working copy; provider may still capture snapshots in place (Git, ZFS/Btrfs)
+   - In‑Place: no workspace preparation; run on the original working copy; when continuous snapshots are opted into, the provider may still capture snapshots in place (Git; ZFS/Btrfs only of a dataset or subvolume the session owns, §"What a retained ZFS snapshot may capture")
 
 2. Working copy mode:
    - Cow‑overlay: mount/bind so the agent sees the workspace at the original repo path with CoW isolation
@@ -336,6 +414,33 @@ During development, different git worktrees may contain incompatible modificatio
 
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
+
+#### Tests never reach a real dataset
+
+A test that launches an agent through `ah`, or drives a session whose hooks
+take snapshots, mutates ZFS from a child process it does not inspect, and a
+child that resolves the machine-wide socket reaches a daemon whose allowlist
+holds the host's real datasets. So a process **under the test harness** — one
+whose environment carries cargo-nextest's `NEXTEST` (inherited by every child
+of a test) or the explicit marker `AH_TEST_HARNESS`, which
+`scripts/run-test-suite.sh` exports for every test run — may mutate ZFS
+(snapshot, clone, create, destroy, unmount, renew) only:
+
+- on a dataset of the ZFS test pool: a dataset path with an `AH_test_zfs`
+  component, or the dataset `AH_ZFS_TEST_DATASET` names and its descendants
+  and `-ah_…` siblings ([Test-Filesystem.md](../Test-Filesystem.md)); and
+- never through the machine-wide socket (`/run/agentharborfsd/…`), whatever
+  the dataset.
+
+Anything else fails loudly with a message naming the dataset or socket and the
+rule, decided **before** a request is sent or a `zfs` command runs: in the
+snapshots daemon client, which every ZFS mutation crosses, and in the direct
+`zfs destroy` fallback of `ah gc zfs-snapshots`. Tests that drive real ZFS pin
+this checkout's socket into every child (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`,
+validated by `ah_domain_types::test_harness::isolated_snapshots_socket`), and
+tests that only need snapshots to exist name `--fs-snapshots git`. A test that
+clears its child's environment clears the markers too, and must pin the socket
+and dataset itself.
 
 #### Mount Visibility
 

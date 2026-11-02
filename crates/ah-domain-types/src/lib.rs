@@ -57,6 +57,7 @@ pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
+pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
 

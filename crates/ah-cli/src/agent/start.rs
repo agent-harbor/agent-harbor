@@ -3049,9 +3049,27 @@ pub struct AgentStartArgs {
     #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: WorkingCopyMode,
 
-    /// Filesystem snapshot provider to use
+    /// Filesystem snapshot provider.
+    ///
+    /// Selects the provider that prepares an isolated working copy (`auto`,
+    /// the default, picks the best one). Naming a provider (`zfs`, `btrfs`,
+    /// `git`, `agentharborfs`, …) also turns on continuous snapshots — one after
+    /// every file-changing tool call — which are otherwise off; `auto` does
+    /// not, and `disable` turns all snapshotting off. The `fs-snapshots`
+    /// configuration key opts in the same way when this flag is `auto`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
+
+    /// Orchestrator override of the continuous-snapshot decision (`on`/`off`),
+    /// for callers that pass `--fs-snapshots` only to choose how a workspace is
+    /// prepared (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+    /// snapshots are opt-in").
+    #[arg(
+        long = "continuous-snapshots",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide = true
+    )]
+    pub continuous_snapshots: Option<bool>,
 
     /// Controls whether third-party agents run with an Agent Harbor managed HOME.
     ///
@@ -4442,6 +4460,17 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// The provider this launch snapshots continuously with (one snapshot after
+    /// every file-changing tool call), or `None` — the default — when it does
+    /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
+    pub(crate) fn continuous_snapshot_provider(&self) -> Option<FsSnapshotsType> {
+        crate::continuous_snapshots::launch_continuous_provider(
+            self.fs_snapshots,
+            crate::continuous_snapshots::configured_fs_snapshots(),
+            self.continuous_snapshots,
+        )
+    }
+
     fn custom_llm_api_capture_backend(&self, agent_software: AgentSoftware) -> Option<&str> {
         matches!(agent_software, AgentSoftware::AntiGravity)
             .then_some(self.llm_api.as_deref())
@@ -12903,12 +12932,28 @@ impl AgentStartArgs {
             config = config.model(model);
         }
 
-        // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentHarborFS daemon,
-        // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
-        // fires but no snapshot provider is configured.
+        // Continuous snapshots are opt-in (`specs/FS-Snapshots/
+        // FS-Snapshots-Overview.md` § "Continuous snapshots are opt-in"). The
+        // turn-boundary hooks (`--activity …`) only notify the recorder and
+        // are always installed; the per-tool-call snapshot hook only when this
+        // launch opted in, and it names its provider so it needs no other
+        // signal. The agent is told the decision either way, so a snapshot
+        // hook an older build left in a settings file takes nothing under a
+        // launch that did not opt in. stderr is suppressed so a provider that
+        // is unavailable does not pollute the agent's terminal.
+        let continuous = self.continuous_snapshot_provider();
+        config = config.env(
+            crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV,
+            crate::continuous_snapshots::env_value(continuous),
+        );
         if let Ok(ah_path) = ah_full_path() {
-            config = config.snapshot_cmd(format!("{} agent fs snapshot 2>/dev/null", ah_path));
+            config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            if let Some(provider) = continuous {
+                config = config.snapshot_cmd(format!(
+                    "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",
+                    provider.as_config_str()
+                ));
+            }
         }
 
         // Configure MCP servers

@@ -1010,10 +1010,19 @@ impl AgentExecutor for ClaudeAgent {
         // document with the snapshot hook.
         let mut session_only_settings: Option<String> = None;
         let mut hook_settings: Option<serde_json::Value> = None;
-        if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            // Build the snapshot command with recorder socket parameter if available
-            let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
-            hook_settings = Some(snapshot_hook_settings(&full_snapshot_cmd));
+        // The turn-boundary hooks only notify the recorder; the PostToolUse
+        // snapshot hook exists only when continuous snapshots were opted into
+        // (`config.snapshot_cmd`), so a launch with `--fs-snapshots disable`
+        // or none never snapshots from a hook.
+        let activity_cmd =
+            config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let snapshot_cmd =
+            config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        if activity_cmd.is_some() || snapshot_cmd.is_some() {
+            hook_settings = Some(snapshot_hook_settings(
+                activity_cmd.as_deref(),
+                snapshot_cmd.as_deref(),
+            ));
         }
         if let Some(compaction) = &config.compaction {
             let observer =
@@ -2060,18 +2069,34 @@ fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
     }
 }
 
-/// The Claude Code settings that run `snapshot_cmd` after every file-changing
-/// tool call. `|| true` keeps a failed snapshot from failing the tool call.
-fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
-    serde_json::json!({
-        "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity awaiting-input || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "UserPromptSubmit": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity resumed || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "PostToolUse": [
+/// The Claude Code hook settings of a launch: `activity_cmd` on turn
+/// boundaries (`Stop`, `UserPromptSubmit`; recorder notifications only), and
+/// `snapshot_cmd` after every file-changing tool call — present only when
+/// continuous snapshots are on. `|| true` keeps a failed hook from failing the
+/// turn or the tool call.
+fn snapshot_hook_settings(
+    activity_cmd: Option<&str>,
+    snapshot_cmd: Option<&str>,
+) -> serde_json::Value {
+    let mut hooks = serde_json::Map::new();
+    if let Some(activity_cmd) = activity_cmd {
+        hooks.insert(
+            "Stop".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity awaiting-input || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        hooks.insert(
+            "UserPromptSubmit".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity resumed || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+    }
+    if let Some(snapshot_cmd) = snapshot_cmd {
+        hooks.insert(
+            "PostToolUse".to_string(),
+            serde_json::json!([
                 {
                     "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
                     "hooks": [
@@ -2082,9 +2107,10 @@ fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
                         }
                     ]
                 }
-            ]
-        }
-    })
+            ]),
+        );
+    }
+    serde_json::json!({ "hooks": hooks })
 }
 
 #[cfg(test)]
@@ -2107,7 +2133,7 @@ mod tests {
             "Running claude_hooks_signal_stop_and_prompt_resume\n",
         )
         .unwrap();
-        let settings = snapshot_hook_settings("ah agent fs snapshot");
+        let settings = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
         assert_eq!(
             settings["hooks"]["Stop"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity awaiting-input || true"
@@ -2116,6 +2142,28 @@ mod tests {
             settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity resumed || true"
         );
+    }
+
+    /// Continuous snapshots are opt-in: without a snapshot command the launch
+    /// installs the turn-boundary hooks only, never a `PostToolUse` snapshot
+    /// hook; with one, the hook runs that command after file-changing tools.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_post_tool_use_snapshot_hook_exists_only_when_snapshots_are_on() {
+        let off = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
+        assert!(
+            off["hooks"].get("PostToolUse").is_none(),
+            "no snapshot hook without opt-in: {off}"
+        );
+        let on = snapshot_hook_settings(
+            Some("ah agent fs snapshot"),
+            Some("ah agent fs snapshot --fs-snapshots zfs"),
+        );
+        assert_eq!(
+            on["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --fs-snapshots zfs || true"
+        );
+        assert!(on["hooks"].get("Stop").is_some(), "{on}");
     }
 
     #[cfg(unix)]
@@ -2543,6 +2591,7 @@ mod tests {
                 ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), String::new()),
             ],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2612,6 +2661,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2871,6 +2921,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2921,6 +2972,7 @@ mod tests {
                 copy_credentials: false,
                 env_vars: vec![],
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -3150,6 +3202,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3218,6 +3271,7 @@ mod tests {
                     .map(|value| ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), value.into()))
                     .collect(),
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -3550,6 +3604,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3628,6 +3683,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3739,6 +3795,7 @@ mod tests {
             copy_credentials: true,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3787,6 +3844,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: Some("ah agent fs snapshot 2>/dev/null".to_string()),
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -4894,6 +4952,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4976,6 +5035,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5047,6 +5107,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5127,6 +5188,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5224,6 +5286,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5285,6 +5348,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![], // No MCP servers
             acp_binary: None,
             acp_stdio_command: None,
@@ -5468,6 +5532,7 @@ mod tests {
                 )],
                 output_config: AgentOutputConfig::default(),
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,

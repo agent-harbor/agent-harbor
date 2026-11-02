@@ -90,7 +90,7 @@ Configuration keys:
 
 Configuration keys:
 
-- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider
+- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider; a provider name also opts into continuous (per-tool-call) snapshots, which are off by default (`auto` does not opt in)
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)

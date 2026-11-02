@@ -46,6 +46,8 @@ pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod connect_retry;
+/// Whether a launch takes continuous (per-tool-call) filesystem snapshots.
+pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;

@@ -5776,6 +5776,13 @@ impl TaskExecutor {
 
             extra_cli_args.push("--fs-snapshots".to_string());
             extra_cli_args.push(fs_snapshots_arg.clone());
+            // The provider is named only to prepare the overlay. Naming one
+            // would otherwise opt the agent into continuous per-tool-call hook
+            // snapshots; a REST session's continuous snapshots are the
+            // server's own, taken only on the session's explicit opt-in
+            // (`auto_snapshot::session_snapshot_provider`).
+            extra_cli_args.push("--continuous-snapshots".to_string());
+            extra_cli_args.push("off".to_string());
             debug!(
                 session_id = %session_id,
                 fs_snapshots = fs_snapshots_arg,

@@ -37,6 +37,9 @@ use ah_fs_snapshots::{
 /// (DNS resolver chain via `/etc/resolv.conf`) stay reachable inside
 /// the sandbox.
 pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
+
+#[cfg(unix)]
+pub mod leak_gc_pass;
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -308,6 +311,13 @@ async fn take_durable_zfs_snapshot(
         .allocate_retained_snapshot_after_intent(&store, &plan)
         .await
         .context("allocate retained ZFS snapshot after durable intent")?;
+
+    // Collect what the bounds allow, here and not only in the `ah` daemon:
+    // the processes that take retained snapshots are often hooks of launches
+    // that never start one. Rate-limited per user, and it never fails this
+    // snapshot (`specs/Task-Resource-Management.md` § "Owner death and the
+    // leak GC").
+    leak_gc_pass::opportunistic_retention_pass(&db).await;
 
     let usage_provider = provider.clone();
     let usage_snapshot = snapshot.clone();

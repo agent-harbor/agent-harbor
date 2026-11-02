@@ -172,8 +172,9 @@ pub(crate) fn summarize_zfs(
         + leaks.unregistered.reclaimable_now;
     if reclaimable > 0 {
         leaks.remediation.push(format!(
-            "{reclaimable} object(s) are destroyed by the `ah` daemon's leak GC on its next pass \
-             (every {}); if no `ah` daemon runs on this host, start one",
+            "{reclaimable} object(s) are destroyed by the next leak GC pass: the `ah` daemon's \
+             (every {}); retained snapshots also by the one run after the next retained \
+             snapshot this user takes",
             human_duration(crate::leak_sweeper::interval())
         ));
     }
