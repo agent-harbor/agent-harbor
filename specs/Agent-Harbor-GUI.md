@@ -1,3 +1,5 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 # Agent Harbor GUI Specification
 
 ## Overview
@@ -484,6 +486,93 @@ settings they are read from the command line and the environment at startup:
 - **Unit tests** (`electron-app/src/main/__tests__/tray-activity.test.ts`): exercise the pure classifier (including idle decay boundaries), animation tables, alpha curve, formatters, fill-level computation, and SVG output (constellation dot count, monochrome override, badge construction).
 - **Visual gallery** (`electron-app/scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant — plus the macOS monochrome rows — into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) against a split light/dark background. The renderer has no Electron dependencies, so the gallery rasterizes via `sharp` without booting the full app. Used with the [visual review workflow](../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, fill discrimination, and badge centering.
 - **Storybook stories** (`webui/app/src/stories/electron/TrayIcon.stories.tsx`): mount the same pure renderer (via the `@agent-harbor/tray-activity` alias) for live, interactive design review. Provided stories include the full state gallery (static and animated), per-state focused views, an Idle Decay Timeline that fast-forwards the 10-minute decay in ~10 seconds, a streaming-rate demo, and dedicated **macOS — light appearance** / **macOS — dark appearance** stories that mirror the activity gallery in monochrome. The Playground story exposes every TrayActivity input plus an `appearance` selector (`state` / `mac-light` / `mac-dark`) so any input combination can be previewed in either rendering mode. The Storybook test runner verifies all stories render without errors.
+
+## Health Page `(proposed)`
+
+> **Status:** ☐ Proposed, pending the operator. Serves
+> [HLTH-AREQ3](CLI/repo.md#hlth-areq3-the-electron-app-shows-the-same-health-with-a-fix-button-per-issue).
+> The check registry, issue ids and fix actions are defined in
+> [CLI/repo.md § Check registry and issues](CLI/repo.md#check-registry-and-issues-proposed);
+> this section defines only the page. Nothing below is implemented.
+
+A window of the app, opened from the application menu ("Health…", beside "Account
+limits", `electron-app/src/main/menu.ts:80`) and by a tray entry, that mirrors
+`ah health`: it lists the detected issues and gives each a button that runs
+the fix. It lists what `ah health --checks all --json` reports: a missing
+Accessibility or Screen Recording grant (including the tmux-hosted case), proxy
+trust, a daemon of another build or not running, and whatever a later check adds.
+
+**It is not a WebUI route.** The WebUI is served by the daemon behind the door
+gate ([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page)),
+and the page must render when the daemon is stopped, unreachable or another
+build, which are the situations it exists to explain. It is a local renderer
+window like the onboarding wizard (`electron-app/src/main/onboarding-wizard/wizard-window.ts`,
+`vite.onboarding.config.ts`), with its own small preload. [WebUI-PRD.md](WebUI-PRD.md#health-page-electron-only-proposed)
+records the cross-reference.
+
+**Data source (decision).** The main process runs the CLI, `ah health --checks all --json`,
+and does not call a daemon endpoint. Reasons: the daemon may be the thing that
+is broken (an endpoint would make the page fail exactly when it matters, and a
+daemon-served route is gated and returns `401` before sign-in); the grants
+belong to local processes the daemon does not speak for; one implementation
+serves the CLI, the scripts and the page; and the app already runs `ah` this
+way (`electron-app/src/main/daemon-ui-token.ts:139` for `ah webui --gui-token`).
+The cost is a process spawn per refresh. A daemon endpoint for the hosted WebUI
+is a separate, later decision. The `--checks` mode omits the credential, agent
+and file-system sections, and the main process validates the reply against the
+`schemaVersion: 1` schema, drops unknown fields, caps string lengths and sends
+the renderer only `id`, `severity`, `summary`, `detail`, `fix.action`,
+`fix.interactive`. The renderer never receives paths of key files, tokens or
+account names, never sees the `ah` binary path, and cannot name a command: it
+sends an issue id; the main process looks up the `fix.argv` from its own last
+validated reply and refuses any action not in the allow-list
+(`fix-accessibility`, `fix-screen-recording`, `fix-proxy-trust`, and
+`fix-daemon` when it exists). If `ah` cannot be run or its output is not valid,
+the page shows one synthetic issue, "Agent Harbor's command-line tool could not
+be run" with the reason, and the app version; it is never blank.
+
+**Issue list.** Ordered error, warning, info, then by id. Each row shows a
+severity (an icon and the word, never colour alone), the summary, an expandable
+detail and, when the issue has a `fix`, a **Fix** button labelled with the
+action ("Request Accessibility access"). An issue without a `fix` shows its
+remedy text and a Copy command button. The page re-checks on open, on the
+**Re-check** button, and when the window regains focus (the user has just come
+back from System Settings). After a fix it re-runs only the check of that issue.
+
+**Fix states** (per issue, announced to assistive technology):
+
+| State               | Meaning                                                                                                                          | Shown                                                                     |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `idle`              | Not run.                                                                                                                         | Fix button enabled.                                                       |
+| `running`           | The command was started with `--json --yes` (the click is the confirmation).                                                     | Button disabled, "Working…", the other Fix buttons stay enabled.          |
+| `succeeded`         | Exit `0` and the issue is gone after the re-check.                                                                               | The row leaves the list, with a polite announcement.                      |
+| `needs-user-action` | JSON `outcome: needs-user-action`: the OS was asked, the user must act (press the dialog, switch the entry on, restart the app). | The `next_steps` text, an Open System Settings button, a Re-check button. |
+| `failed`            | Any other non-zero exit, a failed change, a timeout (120 s) or unparsable output.                                                | The failure reason, a Retry button; the raw output is not shown.          |
+
+At most one fix runs per issue, and `fix-*` commands that need the user at the
+screen (`interactive`) run one at a time. A timed-out child is killed. The
+fix runs in the daemon ([DMI-AREQ1](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)),
+so the OS attributes the grant to Agent Harbor whichever process started the
+spawned `ah`; the page says "Agent Harbor" and never names a terminal.
+
+**Accessibility.** A single `main` landmark with a heading; the list is a real
+list; every button's accessible name includes the issue summary; status changes
+go to one `aria-live="polite"` region; focus moves to the row's status text
+after a fix finishes and never jumps while one is running; everything is
+operable by keyboard; text and icons meet WCAG 2.2 AA contrast in light and
+dark themes; reduced motion is respected. Every element has a `data-testid`.
+
+**Tests (hermetic).** Renderer component tests with a fake bridge (justified: the
+real bridge needs a spawned `ah` and an Electron preload, which the main-process
+tests cover separately) over the five states and the empty state; a main-process
+test with an injected command runner (the `CommandRunner` seam of
+`daemon-ui-token.ts:127`) that checks the action allow-list, field filtering,
+timeout and kill, invalid JSON, a missing binary, and that no secret-shaped value
+in a hostile fixture reaches the renderer; an axe pass and a keyboard-only
+Playwright test of the page against a fake `ah` script that prints the fixtures
+(no daemon, no Mac); and a test that the page renders its issues with the
+daemon-mismatch fixture and with no daemon at all. NEEDS-LIVE: a real prompt from
+the packaged app on a Mac.
 
 ## CLI Tool Integration
 

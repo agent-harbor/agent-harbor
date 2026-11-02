@@ -1,3 +1,5 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 ## WebUI — Product Requirements and UI Specification
 
 <!-- cspell:words underutilization PLCS -->
@@ -1235,6 +1237,17 @@ What a user sees:
   `webui.access = "link"` setting) keeps today's one-time-link sign-in. It
   warns on every use, and every page shows a persistent banner while it is on.
   There is no setting that turns sign-in off.
+
+### Health Page (Electron only) `(proposed)`
+
+☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors
+`ah health` and offers a fix button per issue. It is deliberately **not** a
+WebUI route: it must render when the daemon that serves the WebUI is stopped or
+is another build, and a daemon-served page would be stopped at the door gate
+([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+when it is not signed in. The WebUI has no Health route and links to none.
+Design, data source and states:
+[Agent-Harbor-GUI.md § Health Page](Agent-Harbor-GUI.md#health-page-proposed).
 
 ### Account Menu
 
