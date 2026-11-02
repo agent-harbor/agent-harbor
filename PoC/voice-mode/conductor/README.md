@@ -189,7 +189,10 @@ latencies, peak RSS and CPU follow at the end.
 
 One JSON per run: `meta` (arguments, talker session echo, whether the talker
 echoed `x_prefill`, STT, load average at start and end, how far file-mode
-feeding fell behind real time), `utterances`, `brain_requests`,
+feeding fell behind real time, and `talker_clients_max`: the most clients our
+talker reported connected at once during the run, 1 when the conductor had it
+to itself, null for a talker that does not report it;
+`../talker/README.md`), `utterances`, `brain_requests`,
 `context_updates` and `events` (the raw log: every stage with its wall
 time and VAD turn).
 

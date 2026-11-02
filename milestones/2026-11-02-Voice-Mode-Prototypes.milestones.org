@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VMP-M2: the idle-host latency baseline from m4 against gpu-server-002, recording the load of m4 and of every server it uses (gpu-server-001's own load moved the responder's first token from 0.09 s to up to 0.55 s during VMP-M1).
+  :next_steps: VMP-M3 (trim the talker reply's 0.2-0.4 s of leading silence and its 0.6-1.0 s to first audio), VMP-M4 (turn-end detection: false cut-offs; Smart Turn costs only 0.04 s on an idle host), VMP-M5 (stream the user's words to the brain) on the VMP-M2 baseline, each rerun through latency/run.sh, which now rejects runs on loaded hosts, a shared talker or a talker still recovering from an earlier run's GPU out-of-memory. VMP-M6, M7 and M8 wait on operator steps (Accessibility permission on m4; browser logins; a Gemini API key).
   :last_updated: 2026-11-02
-  :current_milestone: VMP-M2
-  :executive_summary: Prototypes of every candidate voice stack exist under PoC/voice-mode (brain, pipecat, livekit, moshi, rust-call-core, wake-and-voice-id, speech, talker, conductor, latency, screen-context). The conductor drives a speech-to-speech talker (MiniCPM-o 4.5 on gpu-server-002, LFM2.5-Audio on MLX) with the brain (a warm Claude Code session over ACP) thinking in parallel. The talker prefills audio while it arrives. A real-time file-driven latency bench and the screen-context cost bench are built. Every measurement so far was taken on the overloaded m1-mini and must be repeated on an idle host.
+  :current_milestone: VMP-M3
+  :executive_summary: Prototypes of every candidate voice stack exist under PoC/voice-mode (brain, pipecat, livekit, moshi, rust-call-core, wake-and-voice-id, speech, talker, conductor, latency, screen-context). The conductor drives a speech-to-speech talker (MiniCPM-o 4.5 on gpu-server-002, LFM2.5-Audio on MLX) with the brain (a warm Claude Code session over ACP) thinking in parallel. The talker prefills audio while it arrives. A real-time file-driven latency bench and the screen-context cost bench are built. The idle-host baseline (VMP-M2, m4 conductor at load average 3-4 on 16 CPUs, gpu-server-002 talker as its only client): 1.2-1.5 s from the true end of speech to the first audible reply; the talker's first audible audio is 0.6-1.0 s of it and the reply's leading silence 0.2-0.4 s, while the VAD stop window and Smart Turn take only 0.2-0.3 s together. Incremental prefill saves up to 0.3 s (0.8 s with 2000 tokens of context); 8000 tokens of context runs the talker out of GPU memory (20 of 20 runs had a reply fail with CUDA OOM, 1 still answered).
   :status: active
   :END:
 
@@ -357,20 +357,218 @@
 
 ** VMP-M2: Idle-host latency baseline
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VMP-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Run =latency/run.sh --preset all --repeat 5= with the conductor on m4 (idle) against gpu-server-002. Compare incremental and commit prefill, STT partials 0/0.5/1.0, context 0/500/2000/8000 tokens, and VAD stop 0.2/0.4 with and without Smart Turn.
-    - [ ] Results file =latency/results/<date>-m4-gpu-server-002.md=, with the host load recorded. =latency/README.md= gets the per-stage breakdown from the true end of speech.
-    - [ ] Find what opened 26–30 talker connections per 10 minutes during the 2026-11-02 runs, and make sure benches don't overlap.
+    - [x] Run =latency/run.sh --preset all --repeat 5= with the conductor on m4 (idle) against gpu-server-002. Compare incremental and commit prefill, STT partials 0/0.5/1.0, context 0/500/2000/8000 tokens, and VAD stop 0.2/0.4 with and without Smart Turn.
+    - [x] Results file =latency/results/<date>-m4-gpu-server-002.md=, with the host load recorded. =latency/README.md= gets the per-stage breakdown from the true end of speech.
+    - [x] Find what opened 26–30 talker connections per 10 minutes during the 2026-11-02 runs, and make sure benches don't overlap.
 
 *** Verification
-    - test_name: latency_bench_idle_baseline_m4
-      description: latency/results/<date>-m4-gpu-server-002.md exists with all presets, host load recorded, per-stage breakdown from true end of speech
-      status: pending
+    - test_name: python3 PoC/voice-mode/latency/check_results.py PoC/voice-mode/latency/results/2026-11-02-m4-gpu-server-002.json
+      file: PoC/voice-mode/latency/check_results.py
+      description: latency_bench_idle_baseline_m4. The results export has every gpu preset × variant × utterance (40 cases) × 5 repeats, each accepted; every run's recorded load (m4 load average and memory pressure, gpu-server-002 load and GPU utilisation, before and after) and talker client count re-checked against guard.IdleThreshold, which the file cannot loosen; the per-stage breakdown from the true end of speech present for every case and equal to a recomputation from the runs; the .md has the validity section, a breakdown row per case and a section per preset; latency/README.md links it and carries the breakdown
+      status: passing 2026-11-02 on m4; 200 accepted runs, 61 rejected attempts recorded (15 of them for a talker still recovering from an 8000-token run's OOM, rerun), breakdown for 40 cases
+      vacuity_guard: the case matrix is derived from bench.PRESETS (40 gpu cases), not from the file, so an export missing a case or a repeat fails; the three 8000-token cases with no audible reply pass only because each of their runs records the talker's CUDA OOM failure, counted in its talker_recovery; every run must carry talker_recovery, and its counts may not be fewer than the run's own talker timings and failures show
+      negative_control: the same command failed (exit 1) before latency/README.md linked the results ("does not link 2026-11-02-m4-gpu-server-002.md"); on a copy of the export as it stood before the contaminated runs were rerun it fails 200 problems, "talker recovery not recorded" for every run, and with each run's talker_recovery filled in from its cached report exactly 15 fail with "talker recovered from an earlier run's GPU out-of-memory during the run" (the 15 rerun)
+      falsifying_mutation: on a copy, dropping one run, raising one run's m4 load before to 6.2 and deleting another's server_after gave 7 failures (the missing repeat, "conductor host load before 6.20 > 4.00", the incomplete talker-host load, and the vad0.4-smart/question breakdown no longer matching its runs); a truncated JSON fails to parse; test_check_results.py covers nine more mutations (loosened threshold, overlapped run, edited breakdown, forced verdict, missing markdown row or section, README without the link)
+      allowed_mocks: none; the measured export and the real README
+    - test_name: bash PoC/voice-mode/latency/run.sh pytest
+      file: PoC/voice-mode/latency/tests/test_overlap_guard.py
+      description: The overlap guard and idle threshold: a second bench.py on the host exits 2 naming the holder; a run that found the talker recovering from an earlier run's OOM (oom_recovery/replay, no OOM failure of its own) is rejected, the run whose own reply ran out of memory is kept, and a resume re-checks accepted runs and numbers new attempts after the rejected ones; the talker cancel race (test_talker_cancel.py): a 1 s chunk the real server writes while the client's response.cancel is on its way is reported in flight, not as audio after the cancel, the server writes no delta after its cancel_received mark, and without the mark the client stays strict; each of the server's three cancel checks has its own deterministic test (hold-points, no sleeps): the generate loop's (the model's words after the cancel stay out of the transcript), the pump's queue-drop (a chunk queued before the cancel is dropped, with no first_audio timing after the mark) and its pre-write check (a chunk ready while the pump awaits the first_audio timing send is not written after the mark); the flock is exclusive across processes and released when its holder is SIGKILLed; the real talker server (stub model) reports its clients through session.x_clients, x.talker.clients and GET /health, the conductor's RealtimeTalker records the maximum, and a run that saw two clients is rejected; GET /health opens no session; test_client.py --bench refuses a shared talker; every threshold condition rejects; plus the export/checker tests (test_check_results.py)
+      status: passing 2026-11-02 on m4; 43 passed in 1.4 s
+      falsifying_mutation: the pre-fix talker/server.py (no cancel_received mark) failed test_a_chunk_in_flight_at_the_cancel_is_not_audio_after_it ("the talker sent no cancel_received mark"), and the same construction against the pre-fix server and client measured 1.00 s of audio after the cancel, FAIL, as on 2026-11-02; removing each of the server's three cancel checks alone failed exactly its own test, 5 of 5 repeats each: the generate loop's check failed test_a_chunk_in_flight_at_the_cancel_is_not_audio_after_it (transcript 'Once upon a time there was', words never sent), the pump's queue-drop check failed test_a_chunk_queued_before_the_cancel_is_dropped_by_the_pump (a first_audio time reported for audio never sent), its pre-write check failed test_a_chunk_ready_while_the_first_audio_timing_is_sent_is_not_written (an audio delta after the mark), and each other test passed; removing all three failed all four cancel tests (before these tests, removing either pump check or both left the cancel tests green); server.py restored each time, sha256 3626721…6f23 unchanged; removing the x.talker.clients broadcast in talker/server.py failed the client-count test; LOCK_SH instead of LOCK_EX in BenchLock failed both lock tests; ignoring talker_clients_max in IdleThreshold failed the overlap test and the overlapped-export test; each restored (the deployed server.py matches the repository's, sha256)
+      allowed_mocks: StubBackend / ChunkedStub (test_talker_cancel.py: yields 1 s chunks when the test releases them) in place of the MiniCPM-o model; OneChunkStub (one audio chunk, then nothing after the cancel); a wrapper on the server's Connection.send that observes what is written and, in the pre-write test, holds the first_audio timing send until cancel_received is written; a wrapper on Connection.flush_timings that holds the pump at the reply's first queue entry until cancel_received is written (queue-drop test); no server seam (the model needs a 24 GB CUDA GPU; connection bookkeeping never calls it, and the stub raises if it is called); synthetic run reports for the export tests (a real export is 200 real-time runs); both justified in the test files' headers
+    - test_name: bash PoC/voice-mode/conductor/run.sh pytest
+      description: All conductor unit tests on m4, after the talker client-count changes in talkers.py and conductor.py
+      status: passing 2026-11-02 on m4; 22 passed, 2 skipped (live cloud tests, no API keys)
+    - test_name: python3 PoC/voice-mode/check_fleet.py
+      file: PoC/voice-mode/check_fleet.py
+      description: The VMP-M1 fleet and dev-shell checks still hold after the VMP-M2 changes
+      status: passing 2026-11-02 on m4 (load average 3-4); all four sections ok
+    - test_name: bash PoC/voice-mode/talker/run.sh test ws://gpu-server-002.home.arpa:8770/v1/realtime
+      file: PoC/voice-mode/talker/test_client.py
+      description: The silent talker scenario against the redeployed talker (client count, /health, the cancel_received mark); the cancel check counts the audio the talker sent after it received the cancel
+      status: passing 2026-11-02 on m4; 10 of 10 runs all checks ok (cancel → response.done 0.01-0.02 s, 0.00 s of audio after the cancel, 0.00 s in flight), against the talker redeployed at 19:24 UTC
+
+*** Implementation Details
+    - Run. =latency/run.sh --preset all --repeat 5 --brain none --stamp 20261102-m4 --idle-wait 600 --export latency/results/2026-11-02-m4-gpu-server-002=,
+      18:27-21:02 on 2026-11-02, in three bench sessions, each holding
+      m4's heavy-job lock (released between sessions). =--brain none=: the
+      milestone's comparisons are all on the talker path, the brain is
+      VMP-M5's, and a Claude Code brain on m4 would itself load the
+      conductor host; =baseline= and =brain-early= therefore ran talker-only.
+      =local= skipped (no talker on m4). The bench deletes each run's stereo
+      recording (about 1.5 MB) unless =--keep-wav=; the run reports in
+      =~/.cache/agent-harbor/voice-poc/latency/results/= are about 4 MB.
+      =df -h ~= showed 15 GB free throughout. 15 contaminated runs were
+      rejected and rerun 21:35-21:41 by resuming the same =--stamp= (below).
+    - Idle threshold (=guard.IdleThreshold=, latency/README.md
+      "Measurement validity"). m4: 1-minute load average at most 0.25 ×
+      logical CPUs (4.0) before and after the run, memory pressure normal
+      (=kern.memorystatus_vm_pressure_level= 1) before and after, conductor
+      feed lag at most 0.1 s. gpu-server-002: load at most 1.0 × its 24 CPUs
+      before and after, every GPU at most 10 % busy before the run. The
+      talker: no client before the run, exactly one during it. The bench
+      waits for the threshold before each run (=--idle-wait=, then exit 3),
+      rejects a finished run outside it (moved to =runs/rejected/= with
+      its reasons) and runs it again, up to =--attempts= (4; then exit 4).
+      Resuming with the same =--stamp= skips accepted runs.
+    - Measured load of the 200 accepted runs: m4 load average 2.96-3.98
+      before and after (median 3.67), memory pressure normal, 78-81 %
+      free, feed lag at most 0.031 s; gpu-server-002 load 0.4-22.2 (median
+      4.6; its CI runners), GPUs 0 % before every run, one talker client in
+      every run. 61 attempts were rejected and rerun: 46 for m4's load
+      after the run (one also for gpu-server-002's), 15 for a talker still
+      recovering from an 8000-token run's OOM; one session stopped
+      (exit 3) when gpu-server-002 reached load 34-38. Nothing was lowered.
+    - Headline (median s, true end of speech → first audible reply):
+      question 1.30, small talk 1.48, long request 1.52, barge-in reply
+      1.42 (commit prefill); with incremental prefill 1.36, 1.22 and 1.38.
+      Per stage: VAD stop window 0.18-0.30, Smart Turn 0.03-0.04,
+      commit/acknowledgements 0.01, talker response.created → first audible
+      audio 0.63-0.98, leading silence in playback 0.17-0.42. On the loaded
+      m1-mini Smart Turn took 0.4-0.9 s. Comparisons (latency/README.md):
+      incremental prefill −0.02 to −0.28 s (−0.82 s with 2000 tokens of
+      context); partials at 0.5 s give the final
+      words 0.04-0.18 s after the end of speech; context ~0.4 s per 1000
+      tokens, 8000 tokens CUDA OOM; VAD stop 0.4 s costs ~0.25 s over 0.2 s,
+      Smart Turn ~0.
+    - The 26-30 talker connections per 10 minutes (journald keeps the
+      talker container's output: =journalctl CONTAINER_NAME=voice-talker=,
+      readable by the systemd-journal group). From 10:27 to 11:38 UTC every
+      connection came from m1-mini (10.100.0.1): one WebSocket per bench
+      run (each run is a fresh conductor process, by design) at a run every
+      13-30 s, each preceded by a bare TCP probe (=listening()=) that the
+      talker logged as a failed handshake with a traceback (153 times). And
+      =talker/test_client.py --bench= (two connections, commit and
+      incremental, 1.3/3.7/10.9 s utterances, cancelled at first audio) ran
+      three times during the bench (10:48-10:52, 11:00-11:05, 11:11-11:16
+      UTC), queueing its prefills with the bench's (one reply's first text
+      at 4.95 s). The talker was also redeployed five times mid-bench. No
+      health checks or other hosts.
+    - Overlap guard. Same host: =guard.BenchLock=, an exclusive non-blocking
+      =flock= on =~/.cache/agent-harbor/voice-poc/latency/bench.lock=,
+      recording the holder; bench.py exits 2 when it is held. Any host: the
+      talker counts its open connections (=Talker.connections=) and reports
+      them as =x_clients= in =session.created= / =session.updated=, as
+      =x.talker.clients= events to the other connections on every connect
+      and disconnect, and on =GET /health= (websockets' =process_request=,
+      plain HTTP before the handshake: no session, no model work). The
+      conductor records =meta.talker_clients_max=; the bench waits for 0
+      clients before a run, rejects a run that saw more than 1, and probes
+      with =/health= instead of a bare TCP connection.
+      =test_client.py --bench= refuses a talker with another client
+      (exit 2) and fails if one joins.
+    - Talker redeployed on gpu-server-002 for =/health= and the client count:
+      =talker/gpu/deploy.sh= (docker build and restart of =voice-talker=, no
+      root), at 16:22 UTC, with no client connected (journal). The
+      deployed =server.py= matches the repository's (sha256).
+    - Results export (=bench.py --export STEM=): =STEM.json= (schema
+      =voice-poc.latency.results.v1=; one line per run: identity, verdict
+      and reasons, both hosts' load before and after, talker health and
+      clients, feed lag, the stages from the true end of speech, talker
+      timings; every rejected attempt too; the per-case breakdown) and
+      =STEM.md= (validity section, load table per preset, the breakdown
+      table, then the summary tables). =check_results.py= validates both.
+    - Talker cancel race (=talker/run.sh test= failed 1 of 4 runs with 1.00 s
+      of audio after the cancel). Root cause: MiniCPM-o yields 1 s chunks and
+      the server sends each as one delta the moment it is ready; in the
+      failing run (by the journal, the 4th, 21:07:55 local, the only one
+      whose server sent 2.00 s rather than 3.00 s) the second chunk came out just as the
+      client's cancel, sent 1.0 s after the first chunk, was on its way, so
+      the server sent it before it read the cancel (it logged 2.00 s sent,
+      the client counted 1.00 s after its cancel). The server never sent
+      audio after handling the cancel, but nothing in the stream told the
+      client which deltas had been in flight, and the client also counted a
+      delta by when its loop got to it rather than when it arrived. Fix:
+      =on_response_cancel= now sends an =x.talker.timing= =cancel_received=
+      event in order with the deltas, and the pump re-checks the cancel
+      right before each delta's (synchronous) write, so no delta follows the
+      mark (it could after the first_audio/first_text timing's await);
+      =test_client.py= counts as "after the cancel" only audio arriving
+      after the mark, reports in-flight audio separately, stamps deltas by
+      arrival, and without the mark (another Realtime server) stays strict.
+      The 0.25 s bound is unchanged. Regression test:
+      =latency/tests/test_talker_cancel.py= holds the client's cancel until
+      the real server has written chunk 2: failed against the pre-fix server,
+      and the pre-fix server + client measured 1.00 s, FAIL. Two more tests
+      there reach the pump's two checks, which that test did not (its late
+      chunk is stopped by the generate loop first): one holds the pump at
+      its first queue entry while the model thread queues a chunk and the
+      cancel is handled (queue-drop), one holds the first_audio timing send
+      until the mark is written (pre-write); the in-flight test also checks
+      the transcript, which only the generate loop's check keeps clean.
+      Removing a check alone fails exactly its own test. The queue-drop
+      check is, for deltas, covered by the pre-write check (no await
+      separates them after the first chunk of each kind); what it alone
+      keeps out is the first_text/first_audio timing of a dropped chunk. The conductor
+      already drops a cancelled reply's deltas. Talker redeployed at 19:24
+      UTC (=gpu/deploy.sh=, 0 clients on =/health= first); deployed
+      =server.py= sha256 3626721…6f23 matches the repository's. Live: 10 of
+      10 =run.sh test= runs passed. Of the 200 accepted bench runs, 185 ran
+      on the 16:22 UTC deploy and the 15 reruns on the 19:24 UTC redeploy;
+      the redeploy changed only how a cancelled reply ends (the
+      =cancel_received= mark and the pump's re-check), so an uncancelled
+      reply's events and timings are the same on both.
+    - Out-of-memory contamination. After an 8000-token run exhausted GPU
+      memory, later runs hit CUDA OOM too, recovered and replayed
+      (=oom_recovery=, =replay= 0.2-1.0 s) before answering: 15 accepted
+      runs (baseline small talk r2/r3/r5, incremental commit small talk
+      r1/r2/r3/r5, upd500 r2-r5, upd2000 r1, incremental-ctx2000 r1-r3).
+      =guard.talker_recovery()= counts both stages over the run's whole
+      event log and OOM-failed replies; =IdleThreshold.recovery_reasons()=
+      rejects a run that recovered or replayed without an OOM failure of its
+      own ("talker recovered from an earlier run's GPU out-of-memory during
+      the run"); the OOM runs themselves stay. =bench.py= records it per run
+      and in the export, and a =--stamp= resume re-checks accepted runs
+      against the current threshold (=still_accepted()=), rejecting them to
+      =runs/rejected/= with attempt numbers after the existing ones (the
+      resume used to restart at a1 and overwrite earlier rejections).
+      =check_results.py= re-checks it and fails a run whose counts are
+      fewer than its own record shows. The resume rejected exactly those 15
+      and reran them (one needed a third attempt for m4's load). Medians,
+      before → after: baseline small talk 1.80 → 1.48, incremental commit
+      small talk 1.74 → 1.50, upd500 1.98 → 1.50, upd2000 1.66 → 1.50,
+      incremental-ctx2000 2.38 → 1.42. The reruns met gpu-server-002 at load
+      1.0-1.8, against a median of 5.4 for the original runs; both inside
+      the threshold. The 8000-token OOM is the finding: all 20 runs of the
+      four 8000-token cases had a reply fail with CUDA OOM and 1 of 20
+      answered (incremental-ctx8000 r3, 2.48 s). Not fixed: the talker keeps
+      a failed conversation's GPU memory after its client leaves, which is
+      what the next run trips over; freeing it on disconnect would change
+      every run's starting state, so it belongs with VMP-M6's context limit
+      (its deliverable and =talker_frees_gpu_state_after_oom=).
+    - Spec and plan amendments. The milestone named its verification
+      =latency_bench_idle_baseline_m4=; it is now a command pointer with that
+      name leading its description, as VMP-M1's is. Plan amendment (VMP-M6):
+      its 8000-token re-test deliverable now first requires the talker to
+      free a conversation's GPU state after a CUDA OOM (on disconnect or
+      after the failed reply, normal runs' starting state unchanged), with a
+      pending verification =talker_frees_gpu_state_after_oom=; VMP-M2 found
+      the leak and deferred it there.
+
+*** Key Source Files
+    - PoC/voice-mode/latency/guard.py - =BenchLock= (one bench per host), =talker_health()=, =host_load()=, =server_load()= (ssh, read-only), =IdleThreshold= (the definition of idle and every rejection reason); =talker_recovery()= and =IdleThreshold.recovery_reasons()= (a clean talker)
+    - PoC/voice-mode/latency/bench.py - waits for idle hosts and a free talker before each run, records both hosts' load, rejects and reruns runs outside the threshold, exit 2/3/4, =export()= and =dump_results()= for latency/results/; =talker_recovery= per run, =still_accepted()= (a resume re-checks accepted runs), =last_attempt()=
+    - PoC/voice-mode/latency/check_results.py - the VMP-M2 verification: the results export's completeness, load fields, threshold re-check and breakdown; the talker recovery re-check (=recovery_understated()=)
+    - PoC/voice-mode/latency/run.sh - =pytest= entry for the bench's tests
+    - PoC/voice-mode/latency/tests/pytest.ini - pytest settings for the bench's tests (asyncio mode)
+    - PoC/voice-mode/latency/tests/test_overlap_guard.py - the bench lock across processes, the talker's client count against the real server with a stub model, test_client.py's refusal, the threshold's rejection reasons
+    - PoC/voice-mode/latency/tests/test_check_results.py - export + checker on a synthetic complete export, and its mutations; the recovery count in the export and the resume re-check
+    - PoC/voice-mode/latency/tests/test_talker_cancel.py - the cancel race against the real talker server (stub model) and test_client.py's accounting
+    - PoC/voice-mode/latency/results/2026-11-02-m4-gpu-server-002.md - the idle-host baseline: validity, load, per-stage breakdown, per-preset tables
+    - PoC/voice-mode/latency/results/2026-11-02-m4-gpu-server-002.json - every accepted run and rejected attempt with the load of both hosts (generated by bench.py --export)
+    - PoC/voice-mode/latency/README.md - "Measurement validity", the 2026-11-02 connection findings, the m4 results and per-stage breakdown
+    - PoC/voice-mode/talker/server.py - =Talker.connections=, =health()=, =client_count_changed()=, =Connection.describe()= (=x_clients=), =talker_server()= with =GET /health=; =on_response_cancel()= (=cancel_received=) and the pump's re-check
+    - PoC/voice-mode/talker/test_client.py - =--bench= refuses a shared talker (=talker_clients()=, =Client.clients_max=); =Client.collect()= attributes post-cancel audio by the =cancel_received= mark, =cancel_checks()=
+    - PoC/voice-mode/talker/README.md - the client-count extension
+    - PoC/voice-mode/conductor/talkers.py - =RealtimeTalker.clients_max= from =x_clients= and =x.talker.clients=
+    - PoC/voice-mode/conductor/conductor.py - =meta.talker_clients_max=, a timeline event when the talker's client count changes
+    - PoC/voice-mode/conductor/README.md - =talker_clients_max= in the latency report
 
 ** VMP-M3: Remove waiting from the talker reply
    :PROPERTIES:
@@ -438,7 +636,7 @@
     - [ ] Measure the accessibility-tree text on m4 after the operator grants Accessibility (=screen-context/run.sh --only ax=). Re-measure the full capture + OCR run on a Chrome window.
     - [ ] The conductor builds the compact screen summary (app, window, file:line, selection, up to 40 identifiers). It refreshes on focus change and at speech start, then goes to the talker as a mid-session system item (≤2000 tokens) and to the brain in full.
     - [ ] On-screen identifiers are passed as the STT =prompt=. Measure the change in word error rate on identifier-heavy utterances.
-    - [ ] Re-test 8000-token context now that the talker recovers from OOM; record the limit.
+    - [ ] After a CUDA OOM failure the talker keeps that conversation's GPU memory once its client leaves, and later sessions trip over it (VMP-M2: 15 bench runs recovered and replayed after an 8000-token run's OOM). Fix it in the talker: free the conversation's GPU state on disconnect, or after a failed reply, without changing the starting state of normal runs. Then re-test the 8000-token context and record the limit.
 
 *** Verification
     - test_name: screen_context_ax_tree_measured
@@ -446,6 +644,9 @@
       status: pending
     - test_name: latency_bench_screen_context_stt_prompt
       description: Bench reports word error rate on identifier-heavy utterances with and without the STT prompt
+      status: pending
+    - test_name: talker_frees_gpu_state_after_oom
+      description: After a reply fails with CUDA OOM and its client disconnects, the talker's GPU memory returns to its level before that session, and the next session's first reply has no oom_recovery or replay stage; a normal (non-OOM) session starts from the same state as before the fix; the 8000-token context is re-tested and its limit recorded
       status: pending
 
 ** VMP-M7: Subscription voice through the browser

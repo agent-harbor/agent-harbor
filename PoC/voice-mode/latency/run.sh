@@ -7,6 +7,7 @@
 #   ./run.sh --preset baseline --repeat 5
 #   ./run.sh --preset all --repeat 3 --brain none
 #   ./run.sh --summarize            rewrite summary.md from the saved runs
+#   ./run.sh pytest [-k ...]        the bench's own tests (tests/: overlap guard, results check)
 # Uses the conductor's environment: ../flake.nix (../dev-shell.sh), and the
 # conductor's venv (~/.cache/agent-harbor/voice-poc/conductor/venv).
 # Results: ~/.cache/agent-harbor/voice-poc/latency/results/ (--out DIR).
@@ -17,4 +18,9 @@ voice_poc_dev_shell "$HERE/.." "$0" "$@"
 CACHE="${CONDUCTOR_CACHE:-$HOME/.cache/agent-harbor/voice-poc/conductor}"
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv" CONDUCTOR_CACHE="$CACHE" PYTHONUNBUFFERED=1
 (cd "$HERE/../conductor" && { uv sync --frozen --quiet 2>/dev/null || uv sync --quiet; })
+if [[ "${1:-}" == pytest ]]; then
+  shift
+  cd "$HERE"
+  exec "$CACHE/venv/bin/python" -m pytest -c "$HERE/tests/pytest.ini" "$HERE/tests" "$@"
+fi
 exec "$CACHE/venv/bin/python" "$HERE/bench.py" "$@"
