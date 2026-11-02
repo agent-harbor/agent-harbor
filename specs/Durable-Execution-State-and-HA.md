@@ -293,7 +293,8 @@ CREATE TABLE instance_leases (
   cost_estimate_usd_per_hr REAL,
   last_seen_at        TEXT,                      -- last time the reconciler confirmed it alive via `list`/heartbeat
   resource_generation INTEGER NOT NULL DEFAULT 0,-- §4 fencing generation for the safety-descriptor / degraded-stop path
-  attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, etc.
+  attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, VM name (`vm_name`), etc.
+  expires_at          TEXT,                      -- session_instance: hard deadline (§2, K2b D5); NULL ⇒ created_at + max session lifetime
   created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   FOREIGN KEY (cell_id, shard_id) REFERENCES shards(cell_id, shard_id)
@@ -395,10 +396,22 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   while its lease is still `creating` with goal `running`. A reservation that is never
   launched is the crash-after-intent case: `creating` with nothing on the
   substrate, resolved by the reconciler's tagged `list`.
-  **Pending (K2b, owner decision D5 of 2026-10-28):** a `session_instance`
-  lease gets a hard deadline, its start plus the maximum session lifetime
-  (24 hours by default, operator-overridable), and the session-scoped SVID's
-  `not_after` becomes the earlier of its one-hour lifetime and that deadline.
+  **A session instance ends** (Batch K2b, owner decision D5 of 2026-10-28).
+  A `session_instance` lease has a hard deadline, `expires_at`: its start plus
+  the maximum session lifetime, the server's `max_session_lifetime_secs`
+  (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS fleet-hub module's
+  `maxSessionLifetime`), 24 hours by default. `/vm-sessions/launch` fixes the
+  deadline once; the cloud launcher records it on the lease, the VM's
+  bootstrap token carries it, and the session-scoped SVID's `not_after` is the
+  earlier of its one-hour lifetime and that deadline; no renewal reaches past
+  it. A `session_instance` lease recorded without one (a producer that names
+  none, such as a sandbox job or a switch-OS target, or a lease from before
+  the column) is held to its `created_at` plus the maximum lifetime. Past the
+  deadline the reaper ends the lease and revokes its SVIDs (§3). The lease's
+  `session_id` is the session the instance runs (the id the token names);
+  the resource's own name is `attributes.vm_name`, which the operations
+  worker creates the resource under (a lease recorded before K2b, whose
+  `session_id` held the VM name, still creates under that name).
 
 `desired=stopped` and the `stopping`/`stopped` states apply **only** to
 `managed_executor_host` leases; the reconciler rejects them for
@@ -506,6 +519,12 @@ Then, per lease:
   tag; only `failed` operations release the lease for retry.
 - **lease `running`, session gone/abandoned** (no live executor within the
   salvage window, §6) → `desired=terminated`; reap.
+- **`session_instance` lease past its hard deadline** (§2, K2b) →
+  `desired=terminated` and every SVID issued for the lease
+  (`issued_svids.lease_id`) revoked, whether or not its executor is live, and
+  before the inventory, so an unavailable provider `list` defers the delete
+  but never the end of the session's identity; the resource is then reaped by
+  the `desired=terminated` rule.
 
 **Unknown resources are quarantined, never deleted on first sight.** A
 tagged resource with no matching lease can be the legitimate result of a
@@ -1631,15 +1650,17 @@ minted for that guest alone, copies the session's credentials in and reads
 results from stdout, and the guest has no route back to the host daemon
 (D2); the session's workspace lives in its guest and every session-scoped
 executor call is forwarded there (D3); only a platform-minted managed-class
-issuance makes a host eligible for hosted placement (D4); a `session_instance`
-lease ends at a hard deadline, 24 hours after its start by default (D5); and
-a Windows managed host takes hosted work only while bound to a single
+issuance makes a host a managed one, whose `Hello` placement trusts and to
+which the managed placement rule applies (D4); a `session_instance` lease
+ends at a hard deadline, 24 hours after its start by default (D5); and a
+Windows managed host takes hosted work only while bound to a single
 principal, otherwise `409` (D6). Batch K2a delivered the prerequisites
 (session-scoped tokens on every per-session VM path, the lease reserved
-before its token, the label); K2b (the managed-class claim, the placement
-and Windows rules, the lease deadline), K2c (the guest-session runtime and
-forwarding) and K2d (the platform `ProvisioningBackend` and guest images) are
-pending. Revocation reaches every kind's live
+before its token, the label), and Batch K2b the managed-class claim, the
+placement and Windows rules and the lease deadline
+([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+"Managed executors"); K2c (the guest-session runtime and forwarding) and K2d
+(the platform `ProvisioningBackend` and guest images) are pending. Revocation reaches every kind's live
 connection at once. Control-plane RLS
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)) protects the
 _database_; it does not protect tenant A from tenant B's code on

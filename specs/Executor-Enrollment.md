@@ -717,13 +717,20 @@ launch whose lease intent fails boots nothing. Such an identity:
   session, and every session-import token;
 - lives no longer than its session: a renewal is refused once the session is
   terminal, and tearing the VM down revokes the session's SVIDs;
+- lives no longer than its session's hard deadline (D5 below, Batch K2b): the
+  token carries the deadline (`session_deadline`, the launch plus the maximum
+  session lifetime), the issuance records it
+  (`issued_svids.session_deadline`), the SVID's `not_after` is the earlier of
+  the one-hour lifetime and the deadline, a renewal is capped the same way,
+  and nothing is issued or renewed once it has passed
+  (`401 session_deadline_passed` at redemption);
 - cannot share an executor id with a pool executor of its organization: an
   enrollment whose id has a live issuance of the other scope is refused
   (`409 executor_id_in_use`).
 
 A stolen per-session identity is therefore worth exactly the session it was
-issued for, which the thief already ran. Its SVID still has the ordinary
-one-hour lifetime; capping it at the lease's end is K2b (decision D5 below).
+issued for, which the thief already ran, and for no longer than that
+session's deadline.
 
 <!-- cspell:words nopass -->
 
@@ -741,12 +748,68 @@ appended after the manifest merge, so it is persisted with the rest of the
 inventory and an executor that predates it, which advertises no such feature,
 reads as `unknown`. `GET /api/v1/executors` reports it as `sessionRoot`,
 `ah executor list` as a `session-root=` column, and `ah health` prints it for
-the host it runs on. It is a label only: no placement rule reads it and
-nothing is refused because of it. It is also the executor's own claim, and
-nothing checks it: an executor can report any value, so the label tells an
-operator about a host they trust, never the server about one it does not.
-Trusting what a host says about how it runs sessions is decision D4 below
-(K2b), and only for a platform-minted managed-class issuance.
+the host it runs on. For a personal, BYO or operator executor it is a label
+only: no placement rule reads it and nothing is refused because of it. It is
+also the executor's own claim, and nothing checks it: an executor can report
+any value, so the label tells an operator about a host they trust, never the
+server about one it does not. Placement reads it, with the host's session
+shape (`session.shape`, §6.8), only for an executor whose issuance is
+managed-class, a claim the platform mints and no executor can make (decision
+D4 below, "Managed executors").
+
+**Managed executors (Batch K2b).** "Managed" is the class of a
+platform-provisioned host, and only the platform makes an executor one:
+
+- **The claim.** The platform's managed-executor orchestrator mints the host's
+  enrollment token through the enrollment authority
+  (`ManagedHostEnrollment`, implemented by the server's
+  `enrollment::ManagedHostTokenMinter`), after the host's lease intent and
+  before its substrate create, so the token travels in the host's bootstrap
+  payload. The token carries `executor_class = "managed"`, the operating
+  system the platform provisioned (`managed_os`) and its binding
+  (`single_principal`, with the bound principal as `owner_user_id`). The
+  redemption records them on the issuance (`issued_svids.executor_class`,
+  `managed_os`, `single_principal`; the class is always executor-scoped). No
+  REST route mints the claim: the operator bootstrap token, self-enrollment
+  and `/vm-sessions/launch` mint standard tokens whatever the request says,
+  and a redemption takes the class from the token alone. A renewal copies the
+  stored issuance's class unchanged, so it never adds it (nor drops it), and
+  one executor id never holds live identities of both classes
+  (`409 executor_id_in_use`, as for the two scopes). A token whose class the
+  server cannot place (an unknown class or OS, a managed per-session token, a
+  single-principal binding naming no principal) is refused.
+- **The binding** (D6). The orchestrator binds a host to a single principal
+  when its provisioning request asks for it (`singlePrincipal`), and the
+  principal is the authenticated user who provisioned it, never one the
+  request names. A bound host takes that principal's work only (team widening
+  does not apply). An unbound host is multi-principal.
+- **The placement rule.** For a managed-class executor (and only for one),
+  every placement, hosted or local, applies
+  (`placement::managed_host_admission_on`):
+  - bound to a single principal: that principal's work, nobody else's;
+  - unbound on Windows: nobody's work, until the Windows guest runtime exists
+    (K4); placing work whose only candidates are such hosts answers
+    `409 managed_windows_host_not_single_principal`;
+  - unbound otherwise: work only when its `Hello` says each session runs in a
+    guest of its own (`session.shape = guest`) or its session account cannot
+    become root (`session.root_access = no`). A bare host whose account can
+    (`yes`) or may (`unknown`) become root takes nobody's work; when it was the
+    only candidate the placement answers
+    `409 managed_host_sessions_not_isolated`. The guest runtime is K2c, so
+    until then every unbound managed host that can become root is refused,
+    which leaves hosted placement onto BYO executors, the only kind production
+    runs today, unchanged.
+
+  A personal, BYO or operator executor is placed exactly as before, whatever
+  it reports. The gateway stores every executor's `Hello` as reported (the
+  feature-set hash a heartbeat compares is computed over the stored
+  inventory); what makes a `guest` shape mean something is the class of the
+  issuance placement checks, not the gateway.
+
+- **Production.** Managed executors are not offered in production yet: the
+  hosted cell provisions through the in-process backend, which creates no
+  host, and no orchestrator there has an enrollment authority attached. Both
+  arrive with the real `ProvisioningBackend` (K2d).
 
 **The phased plan** (tracked in
 `issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`):
@@ -796,9 +859,17 @@ Trusting what a host says about how it runs sessions is decision D4 below
      cloud launcher's lease id (`lease-<bootstrap jti>`) is recorded as intent
      before the token is minted and travels in the token into
      `issued_svids.lease_id`; the session-root label above.
-   - **K2b (pending)**: the managed-class claim (D4, a schema change on
-     `issued_svids`), hosted placement only onto managed-class executors, the
-     Windows rule (D6), and the lease deadline with the SVID cap (D5).
+   - **K2b (delivered)**: the managed-class claim and its placement rule (D4,
+     "Managed executors" above), the Windows rule (D6), and the session
+     deadline (D5): the maximum session lifetime is the server's
+     `max_session_lifetime_secs` (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS
+     fleet-hub module's `maxSessionLifetime`), 24 hours by default; the cloud
+     launcher records it on the `session_instance` lease (`expires_at`), the
+     token and the issuance carry it, and the reaper ends the lease and
+     revokes the session's SVIDs past it
+     ([Durable-Execution-State-and-HA.md §3](Durable-Execution-State-and-HA.md#3-the-reconciler--reaper)).
+     The lease's `session_id` now names the session the VM runs (it held the
+     VM's name, which the lease keeps as `attributes.vm_name`).
    - **K2c (pending)**: the guest-session runtime on a managed host (D2) and
      the forwarding of session-scoped calls into the guest (D3).
    - **K2d (pending)**: the real platform `ProvisioningBackend` (today only an
@@ -2020,11 +2091,20 @@ enrollment daemon advertises it (version `1.0.0`, `SystemWide`, `Available`)
 after its probes and the manifest merge, so a manifest cannot rewrite it. Its
 attributes are `access` (`yes`, `no` or `unknown`), and, when known,
 `account` (the session account), `via` (`sudo`, `doas`, `uid0`,
-`administrators`) and `detail` (the probe's reason). It is the informational
-session-root label of §3.1.1: the executor listing reads it, and no placement
-rule does. An executor that advertises no such feature predates the label and
-is listed as `unknown`; a value this server does not recognise also reads as
-`unknown`.
+`administrators`) and `detail` (the probe's reason). It is the session-root
+label of §3.1.1: the executor listing reads it, and placement reads it only
+for a managed-class executor ("Managed executors"). An executor that
+advertises no such feature predates the label and is listed as `unknown`; a
+value this server does not recognise also reads as `unknown`.
+
+**`session.shape` is a non-canonical convention in use today** (Batch K2b).
+Every enrollment daemon advertises it (version `1.0.0`, `SystemWide`,
+`Available`) after the manifest merge, with one attribute, `shape`: `guest`
+when each session runs in a guest VM of its own, `bare` when sessions run on
+the host. Daemons report `bare` until the guest-session runtime exists (K2c).
+An executor that advertises no such feature, or any other value, reads as
+`bare`. Placement trusts it only from a managed-class issuance (§3.1.1, D4);
+for every other executor it means nothing.
 
 **`vault.device` is a non-canonical convention in use today.** An executor
 whose host is a device of the user's credential vault
