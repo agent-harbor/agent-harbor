@@ -1,6 +1,20 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""The brain side of the protocol: prompts and note parsing (../brain/brain.py)."""
+"""The brain side of the protocol: prompts and note parsing (../brain/brain.py).
+
+Doubles, and why each is justified:
+- FakeAgent replaces the ACP agent session (Claude Code through
+  claude-code-acp). What is under test is Brain.think(): the prompt it builds
+  from conversation events (priming once, describing spoken, dropped and
+  interrupted notes) and how it parses the agent's reply into a note. A real
+  session needs the user's subscription login, takes seconds per turn and
+  replies in its own words, so it could not show which prompt was sent or
+  give a fixed reply to parse. FakeAgent records every prompt and returns a
+  scripted reply. The real session is exercised by running brain/run.sh with
+  the conductor (conductor/README.md).
+- make_brain() builds a Brain without __init__, which would start the agent
+  process; it sets only the fields think() reads.
+"""
 
 import sys
 from pathlib import Path

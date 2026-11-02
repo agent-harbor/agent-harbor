@@ -1,6 +1,18 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""The Realtime client (both dialects) against fake_talker.py, in-process."""
+"""The Realtime client (both dialects) against fake_talker.py, in-process.
+
+Doubles, and why each is justified:
+- fake_talker.py stands in for the GPU talker (MiniCPM-o on gpu-server-002)
+  and for OpenAI's Realtime API. What is under test is RealtimeTalker's side
+  of the protocol: the events it sends, how it maps the server's events, text
+  injection, cancel and the x_prefill session option. The fake speaks the same
+  protocol over a real WebSocket on 127.0.0.1, so the client's framing, JSON
+  and connection handling run for real; only the model behind it is canned.
+  The real servers need a GPU or an API key and answer nondeterministically.
+  They are covered by talker/test_client.py (run.sh test) against
+  gpu-server-002 and by test_live_cloud.py when keys are present.
+"""
 
 import argparse
 import asyncio

@@ -7,12 +7,11 @@
 #   ./run.sh test [URL] [flags]    silent end-to-end check (test_client.py; default URL: local server)
 #   ./run.sh setup                 create the venv and download the model (~1.5 GB)
 # Everything heavy lives under ~/.cache/agent-harbor/voice-poc/talker/ (venv/, hf/, test/).
-# uv and Python come from ../flake.nix (../.envrc); the script enters it via direnv.
+# uv and Python come from ../flake.nix; the script enters it through ../dev-shell.sh (direnv).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if ! command -v uv >/dev/null || [[ -z "${UV_PYTHON:-}" ]]; then
-  exec direnv exec "$HERE/.." "$0" "$@"
-fi
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE/.." "$0" "$@"
 CACHE="$HOME/.cache/agent-harbor/voice-poc/talker"
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv" UV_CACHE_DIR="$CACHE/uv-cache" HF_HOME="$CACHE/hf"
 export HF_HUB_DISABLE_TELEMETRY=1 PYTHONUNBUFFERED=1

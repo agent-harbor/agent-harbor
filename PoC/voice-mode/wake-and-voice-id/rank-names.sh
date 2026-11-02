@@ -18,10 +18,9 @@
 # --pronounce adds a CMUdict-style pronunciation for a name missing from the
 # zh-en spotter's lexicon (without it that spotter skips the name).
 set -euo pipefail
-if [[ -z "${VOICE_POC_IN_NIX:-}" ]]; then
-  export VOICE_POC_IN_NIX=1
-  exec nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#uv nixpkgs#portaudio -c "$0" "$@"
-fi
+# ./flake.nix (uv, Python 3.11, PortAudio), entered through ../dev-shell.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/../dev-shell.sh"
+voice_poc_dev_shell "$(dirname "${BASH_SOURCE[0]}")" "$0" "$@"
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 source "$HERE/prepare.sh"
 

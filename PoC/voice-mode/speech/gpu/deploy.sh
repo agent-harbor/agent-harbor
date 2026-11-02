@@ -111,4 +111,4 @@ curl -fsS -m 300 http://127.0.0.1:$TTS_PORT/v1/audio/speech -H 'Content-Type: ap
   -d '{"model":"kokoro","voice":"af_heart","input":"Ready.","response_format":"pcm"}' -o /dev/null && echo "warm: kokoro-fastapi"
 EOF
 remote "nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv"
-echo "STT: http://$HOST.local:$STT_PORT/v1   TTS: http://$HOST.local:$TTS_PORT/v1 (Speaches TTS also on :$STT_PORT)"
+echo "STT: http://$HOST.home.arpa:$STT_PORT/v1   TTS: http://$HOST.home.arpa:$TTS_PORT/v1 (Speaches TTS also on :$STT_PORT)"
