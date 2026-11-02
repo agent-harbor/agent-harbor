@@ -57,7 +57,10 @@
 //! 5. **Degraded→recover.** [`decide_health_action`] escalates a provider
 //!    reporting [`ProviderHealth::Degraded`] to its `recover()` (the M0 FSKit
 //!    reset) and **skips destruction** that pass, so a wedged control plane
-//!    never causes live branches to be deleted.
+//!    never causes live branches to be deleted. A provider whose control plane
+//!    is not installed at all ([`ProviderHealth::Unavailable`]) is skipped
+//!    quietly while the ledger holds no active intent for it, and otherwise
+//!    handled exactly as `Degraded`.
 //!
 //! **Confirm-before-terminal** threads through both reap and quarantine-destroy:
 //! after a `destroy`, a single confirming re-inventory
@@ -507,7 +510,12 @@ pub enum HealthAction {
 pub fn decide_health_action(health: &ProviderHealth) -> HealthAction {
     match health {
         ProviderHealth::Ok => HealthAction::Proceed,
-        ProviderHealth::Degraded(_) => HealthAction::RecoverThenSkipDestruction,
+        // An absent substrate reaches this decision only when the ledger holds
+        // active intents for it (`Reconciler::reconcile_provider` skips it
+        // otherwise); then the absence matters exactly as a wedge does.
+        ProviderHealth::Degraded(_) | ProviderHealth::Unavailable(_) => {
+            HealthAction::RecoverThenSkipDestruction
+        }
     }
 }
 
@@ -578,8 +586,14 @@ pub struct DestroyedResource {
 pub struct ProviderReport {
     /// Which provider this report is for.
     pub kind: ResourceProviderKind,
-    /// The degraded reason, if the provider was degraded this pass.
+    /// The degraded reason, if the provider was degraded this pass (or was
+    /// unavailable while holding active intents, which is handled the same
+    /// way).
     pub degraded: Option<String>,
+    /// Why the provider was skipped this pass: its control plane is not
+    /// installed on this host and the ledger holds no active intent for it.
+    /// Nothing else in the report is filled in when this is set.
+    pub unavailable: Option<String>,
     /// The recover outcome, if `recover()` was invoked.
     pub recovered: Option<RecoverOutcome>,
     /// Intent ids adopted/renewed (resource present + owner alive).
@@ -599,6 +613,7 @@ impl ProviderReport {
         Self {
             kind,
             degraded: None,
+            unavailable: None,
             recovered: None,
             adopted_intents: Vec::new(),
             reaped: Vec::new(),
@@ -689,10 +704,37 @@ impl Reconciler {
 
         // --- 1. Health gate (degraded -> recover, skip destruction). ---------
         let health = provider.health().await;
+        let store = ResourceIntentStore::new(pool);
+        let ledger = ledger_provider(kind);
+
+        // --- 1a. Absent substrate with nothing in the ledger: skip quietly. --
+        // A substrate that is not installed on this host (no `zfs` on an ext4
+        // machine) holds nothing of ours unless the ledger says so. Warning,
+        // escalating to `recover()` and failing the inventory every pass would
+        // only bury real warnings — and an inventory error fails the whole
+        // pass, starving every provider after this one (issue
+        // 2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled;
+        // `specs/Task-Resource-Management.md` §5). With active intents the
+        // absence is real trouble and falls through to the Degraded handling.
+        if let ProviderHealth::Unavailable(reason) = &health {
+            if store.list_active(ledger).await?.is_empty() {
+                tracing::debug!(
+                    provider = kind.as_tag(),
+                    reason = %reason,
+                    "provider's substrate is not installed and the ledger holds no intent for it; \
+                     skipping it this pass"
+                );
+                report.unavailable = Some(reason.clone());
+                return Ok(report);
+            }
+        }
+
         let allow_destruction = match decide_health_action(&health) {
             HealthAction::Proceed => true,
             HealthAction::RecoverThenSkipDestruction => {
-                if let ProviderHealth::Degraded(reason) = &health {
+                if let ProviderHealth::Degraded(reason) | ProviderHealth::Unavailable(reason) =
+                    &health
+                {
                     tracing::warn!(
                         provider = kind.as_tag(),
                         reason = %reason,
@@ -715,8 +757,10 @@ impl Reconciler {
             .map_err(|e| anyhow::anyhow!("provider {} inventory failed: {e}", kind.as_tag()))?;
 
         // --- 3. Load the provider's active intents from the ledger. -----------
-        let store = ResourceIntentStore::new(pool);
-        let ledger = ledger_provider(kind);
+        // Read AFTER the inventory (not reused from step 1a): an intent is
+        // committed before its resource is created, so reading the ledger
+        // second guarantees every resource the inventory saw that has an
+        // intent finds it here.
         let raw = store.list_active(ledger).await?;
         let mut intents = Vec::with_capacity(raw.len());
         let mut owner_heartbeat_versions = Vec::with_capacity(raw.len());
@@ -1311,6 +1355,10 @@ mod tests {
             decide_health_action(&ProviderHealth::Degraded("x".into())),
             HealthAction::RecoverThenSkipDestruction
         );
+        assert_eq!(
+            decide_health_action(&ProviderHealth::Unavailable("x".into())),
+            HealthAction::RecoverThenSkipDestruction
+        );
         let post = vec![res("still-here", None, None)];
         assert!(confirm_absent("gone", &post));
         assert!(!confirm_absent("still-here", &post));
@@ -1372,6 +1420,10 @@ mod tests {
         }
         fn degraded(mut self, reason: &str) -> Self {
             self.health = ProviderHealth::Degraded(reason.to_string());
+            self
+        }
+        fn unavailable(mut self, reason: &str) -> Self {
+            self.health = ProviderHealth::Unavailable(reason.to_string());
             self
         }
         fn with_durable_data_present(mut self) -> Self {
@@ -2733,5 +2785,286 @@ mod tests {
             ResourceIntentState::Terminated,
             "intent is terminated only after the resource is confirmed gone"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Absent substrate: the real ZFS provider on a host without `zfs`
+    // (issue 2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-...)
+    // ------------------------------------------------------------------
+
+    /// The `CommandRunner` of a host that has no `zfs` executable: every
+    /// command fails exactly as `SystemCommandRunner` reports a spawn failure
+    /// (`failed to spawn zfs: No such file or directory (os error 2)`), and
+    /// the runner says the program is not available.
+    ///
+    /// A fake rather than the real runner because the test must not depend on
+    /// whether the host running it has ZFS installed (CI hosts and developer
+    /// workstations differ); what is under test is the real
+    /// `ZfsResourceProvider` and the real reconciler above it. Every call is
+    /// recorded so a test can prove no `zfs destroy` was attempted.
+    struct ZfsNotInstalled {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ZfsNotInstalled {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::resource_provider::CommandRunner for ZfsNotInstalled {
+        fn run(&self, program: &str, args: &[&str]) -> crate::resource_provider::CommandResult {
+            self.calls.lock().unwrap().push(format!("{program} {}", args.join(" ")));
+            crate::resource_provider::CommandResult::failure(format!(
+                "failed to spawn {program}: No such file or directory (os error 2)"
+            ))
+        }
+        fn program_available(&self, _program: &str) -> bool {
+            false
+        }
+    }
+
+    /// A `tracing` writer that keeps everything written to it, so a test can
+    /// assert on the log lines a pass emitted.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+        type Writer = Self;
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn missing_zfs_providers(runner: Arc<ZfsNotInstalled>) -> [Box<dyn ResourceProvider>; 1] {
+        [Box::new(
+            crate::resource_provider::ZfsResourceProvider::recovery_with_runner(runner),
+        )]
+    }
+
+    /// On a host without ZFS and with no ZFS intent in the ledger, the
+    /// reconciler leaves the ZFS provider alone: no WARN, no `recover()`, no
+    /// inventory. Before the fix every pass warned "provider degraded" and then
+    /// failed the whole pass on the inventory's `zfs list`, which also starved
+    /// every provider registered after ZFS.
+    #[tokio::test]
+    async fn zfs_not_installed_and_no_intents_is_skipped_quietly() {
+        use tracing::instrument::WithSubscriber as _;
+        let log = write_zfs_recovery_test_log(
+            "zfs-not-installed-no-intents",
+            "the reconciler skips an absent ZFS substrate that holds no intents\n",
+        );
+        let _failure_log = FailureLog(log.clone());
+        let db = Database::open_in_memory().await.expect("open db");
+        let runner = ZfsNotInstalled::new();
+        let providers = missing_zfs_providers(runner.clone());
+        let captured = CapturedLog::default();
+
+        let result = Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, SystemTime::now())
+            .with_subscriber(captured.subscriber())
+            .await;
+        let text = captured.text();
+        std::fs::write(
+            &log,
+            format!(
+                "result: {result:?}\nzfs calls: {:?}\n--- log ---\n{text}",
+                runner.calls()
+            ),
+        )
+        .expect("write test log");
+
+        let report = result.expect("a pass over an absent, intent-less substrate succeeds");
+        assert!(
+            !text.contains("WARN"),
+            "no warning for an absent substrate with no intents; log={}",
+            log.display()
+        );
+        let zfs = &report.providers[0];
+        assert_eq!(zfs.kind, ResourceProviderKind::Zfs);
+        assert_eq!(
+            (zfs.degraded.as_deref(), zfs.recovered.as_ref()),
+            (None, None),
+            "an absent substrate is not degraded and is not recovered; log={}",
+            log.display()
+        );
+        assert!(
+            zfs.unavailable.is_some(),
+            "the report says why the provider was skipped; log={}",
+            log.display()
+        );
+        assert!(
+            runner.calls().is_empty(),
+            "nothing is run against a `zfs` that is not installed; log={}",
+            log.display()
+        );
+    }
+
+    /// The counterpart: with an active ZFS intent in the ledger, an absent
+    /// `zfs` is a real problem — the ledger says something lives there — so it
+    /// is handled exactly as `Degraded`: a WARN, the `recover()` escalation,
+    /// and no destruction.
+    #[tokio::test]
+    async fn zfs_not_installed_with_an_active_intent_is_handled_as_degraded() {
+        use tracing::instrument::WithSubscriber as _;
+        let log = write_zfs_recovery_test_log(
+            "zfs-not-installed-active-intent",
+            "an absent ZFS substrate that holds intents warns and never destroys\n",
+        );
+        let _failure_log = FailureLog(log.clone());
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let intent_id = seed_running_zfs_intent_kind(
+            &store,
+            "branch-on-missing-zfs",
+            "lease-on-missing-zfs",
+            "rpool/work-ah_branch_branch-on-missing-zfs",
+            "ephemeral-workspace",
+        )
+        .await;
+        let runner = ZfsNotInstalled::new();
+        let providers = missing_zfs_providers(runner.clone());
+        let captured = CapturedLog::default();
+
+        // Far past the salvage window: were destruction allowed, the intent
+        // would be reaped.
+        let result = Reconciler::new(cfg())
+            .reconcile_once(
+                db.pool(),
+                &providers,
+                SystemTime::now() + Duration::from_secs(48 * 3600),
+            )
+            .with_subscriber(captured.subscriber())
+            .await;
+        let text = captured.text();
+        std::fs::write(
+            &log,
+            format!(
+                "result: {result:?}\nzfs calls: {:?}\n--- log ---\n{text}",
+                runner.calls()
+            ),
+        )
+        .expect("write test log");
+
+        assert!(
+            text.contains("WARN")
+                && text.contains("provider degraded; escalating to recover()")
+                && text.contains("zfs"),
+            "an absent substrate that holds intents warns as degraded; log={}",
+            log.display()
+        );
+        // The real ZFS provider's inventory cannot run without `zfs`, so the
+        // pass ends in an error after the health gate — the pre-existing
+        // Degraded behaviour, unchanged.
+        let error = result.expect_err("the inventory of an absent `zfs` fails the pass");
+        assert!(
+            error.to_string().contains("inventory failed"),
+            "the pass fails at inventory: {error}; log={}",
+            log.display()
+        );
+        assert!(
+            !runner.calls().iter().any(|call| call.contains("destroy")),
+            "no destruction is attempted; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Running,
+            "the intent is untouched; log={}",
+            log.display()
+        );
+    }
+
+    /// The report side of an absent substrate that holds intents: the
+    /// provider is reported degraded, `recover()` runs once, and nothing is
+    /// destroyed even for an intent far past its salvage window. (The real
+    /// ZFS provider cannot get this far — its inventory needs `zfs` — so the
+    /// fake provider shows what the reconciler itself decides.)
+    #[tokio::test]
+    async fn unavailable_provider_with_active_intents_recovers_and_destroys_nothing() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        seed_running_intent(&store, "b-absent", "tok-absent", "disk-absent").await;
+        let handle = FakeHandle::new(vec![res("disk-absent", Some("b-absent"), None)]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(
+            FakeProvider::new(ResourceProviderKind::AgentHarborFsFskit, handle.clone())
+                .unavailable("substrate not installed"),
+        )];
+
+        let report = Reconciler::new(cfg())
+            .reconcile_once(
+                db.pool(),
+                &providers,
+                SystemTime::now() + Duration::from_secs(48 * 3600),
+            )
+            .await
+            .expect("pass");
+        let provider = &report.providers[0];
+        assert_eq!(
+            provider.degraded.as_deref(),
+            Some("substrate not installed")
+        );
+        assert_eq!(provider.unavailable, None);
+        assert_eq!(handle.recover_count(), 1);
+        assert!(
+            handle.destroyed().is_empty(),
+            "no destruction while unavailable"
+        );
+    }
+
+    /// Without intents, an unavailable fake provider is skipped before its
+    /// inventory or `recover()` is touched.
+    #[tokio::test]
+    async fn unavailable_provider_without_intents_is_not_touched() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let handle = FakeHandle::new(vec![res("disk-unowned", None, None)]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(
+            FakeProvider::new(ResourceProviderKind::AgentHarborFsFskit, handle.clone())
+                .unavailable("substrate not installed"),
+        )];
+
+        let report = Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, SystemTime::now())
+            .await
+            .expect("pass");
+        let provider = &report.providers[0];
+        assert_eq!(
+            provider.unavailable.as_deref(),
+            Some("substrate not installed")
+        );
+        assert_eq!(
+            (provider.degraded.as_deref(), provider.held.len()),
+            (None, 0)
+        );
+        assert_eq!(handle.recover_count(), 0);
+        assert!(handle.destroyed().is_empty());
     }
 }

@@ -17325,9 +17325,12 @@ impl AgentStartArgs {
                 Ok(Box::new(KubeVirtOrchestrator::new(cfg)))
             }
             "nomad-job" => {
+                use crate::agent::cloud_vm_session_launcher::{
+                    NOMAD_DEFAULT_ADDR, configured_nomad_addr,
+                };
                 use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
-                let addr = std::env::var("NOMAD_ADDR")
-                    .unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+                let addr =
+                    configured_nomad_addr().unwrap_or_else(|| NOMAD_DEFAULT_ADDR.to_string());
                 let mut cfg = NomadConfig::new(addr);
                 cfg.token = std::env::var("NOMAD_TOKEN").ok();
                 cfg.datacenter = std::env::var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());
