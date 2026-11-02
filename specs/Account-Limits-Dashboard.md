@@ -5163,6 +5163,25 @@ built with ah-cli's `account-limits-test-support` feature (AL25 review), so
 a harness daemon there never sees the real origins. A release or Nix build
 never enables it and calls the providers' origins.
 
+**No test daemon reaches a real provider; enforced at run time, not only
+at build time.** The compile-time gate is a property of the binary, and a
+test runs whatever `ah` is at its path when it spawns a daemon:
+`CARGO_BIN_EXE_ah` names the shared `target/debug/ah`, which a plain
+`cargo build -p ah-cli` in the same target directory replaces with a build
+that calls the real origins (an AL39 run did exactly that). So every build
+also honours `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+(`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`): each provider
+collector whose base URL is not loopback calls the discard port instead, and
+the daemon leaves out the agent-screen and browser collectors, which reach
+the provider through a program it cannot confine. The variable only takes
+calls away from a provider, never redirects a credential, so a shipped
+daemon may honour it. Every test daemon harness sets it
+(`crates/ah-cli/tests/common/private_daemon.rs`), the fleet harness
+(`account_limits_fleet.rs`) fails a device daemon that does not log that it
+honours it, and points every base-URL override at a loopback sink that
+records each request line, so a test can assert where a stale account's
+refresh went.
+
 The agent-screen collector (AL19) has two kinds of fixture. **Screen
 fixtures** are terminal snapshots (the emulator's text grid) of each known
 variant of each screen, and of an unknown one, with invented values; the

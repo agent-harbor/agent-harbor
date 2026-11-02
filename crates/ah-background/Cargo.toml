@@ -101,7 +101,8 @@ x11rb = { workspace = true, features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Feedback-request notifications through UNUserNotificationCenter, under the
-# Agent Harbor Launcher.app bundle Tier 1 ships in (src/notifications.rs).
+# Agent Harbor Background Process.app bundle Tier 1 ships in
+# (src/notifications.rs).
 block2 = "0.6"
 objc = "0.2"
 objc2 = "0.6"

@@ -221,7 +221,45 @@ pub const BASE_URL_OVERRIDE_ENVS: &[&str] = &[
     DEEPSEEK_BASE_URL_OVERRIDE_ENV,
     MOONSHOT_BASE_URL_OVERRIDE_ENV,
     ZAI_BASE_URL_OVERRIDE_ENV,
+    MINIMAX_BASE_URL_OVERRIDE_ENV,
+    crate::key_check::KIMI_CODE_BASE_URL_OVERRIDE_ENV,
 ];
+
+/// The environment variable that confines every provider collector a daemon
+/// builds (`for_daemon`) to loopback, in **every** build, `test-support` or
+/// not: set to `1`, a collector whose base URL is not a loopback URL calls
+/// [`TEST_SUPPORT_UNREACHABLE_BASE_URL`] instead, so it fails to connect
+/// before anything leaves the host ([`loopback_only`]).
+///
+/// The `test-support` gate is a property of how the `ah` binary was
+/// compiled, and a test runs whatever binary is at its path when it spawns a
+/// daemon: `CARGO_BIN_EXE_ah` names the shared `target/debug/ah`, which any
+/// plain `cargo build -p ah-cli` in the same target directory replaces with
+/// a build that calls the real origins. Every test daemon harness sets this
+/// variable (`crates/ah-cli/tests/common/private_daemon.rs`), so whichever
+/// binary runs, an invented credential never reaches a provider.
+///
+/// Honouring it in a shipped daemon is safe: it can only take calls away
+/// from the provider, never send a credential anywhere else. It follows the
+/// remote proxy's `AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY`
+/// (`ah_credentials::outbound_guard`, which this crate may not depend on):
+/// a switch that only refuses, honoured in every build, always set by the
+/// harnesses. It replaces the base URL rather than the resolver, so a
+/// system proxy (`HTTPS_PROXY`) cannot carry the call out either. The daemon also
+/// leaves out the collectors that reach a provider through another program
+/// (the agent screens and the browser pages), since those cannot be
+/// confined to loopback (`ah_cli::daemon::account_limits_scheduler`).
+pub const LOOPBACK_ONLY_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY";
+
+/// What a daemon logs when [`LOOPBACK_ONLY_ENV`] confines its collectors, so
+/// that a test harness can check that the `ah` it started honours it.
+pub const LOOPBACK_ONLY_LOG: &str = "account limits: provider collectors confined to loopback (AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY)";
+
+/// Whether [`LOOPBACK_ONLY_ENV`] is set to `1` in this process's
+/// environment.
+pub fn loopback_only() -> bool {
+    std::env::var(LOOPBACK_ONLY_ENV).is_ok_and(|value| value.trim() == "1")
+}
 
 /// The `github_copilot.copilot_internal_user` collector id.
 pub const GITHUB_COPILOT_COPILOT_INTERNAL_USER: CollectorId =
@@ -402,21 +440,29 @@ pub fn plan_tier_name(raw: &str) -> Option<String> {
 /// staleness trigger (milestone AL25) refreshes a stale account with no
 /// flag, a test daemon whose registry holds an invented credential would
 /// otherwise send it to the real provider, and no test may reach one.
+///
+/// In any build, with [`LOOPBACK_ONLY_ENV`] set, a base URL that is not a
+/// loopback URL is replaced by [`TEST_SUPPORT_UNREACHABLE_BASE_URL`]: the
+/// guard that does not depend on how the binary was compiled.
 pub(crate) fn daemon_base_url(env: &str, default: &str) -> String {
     #[cfg(feature = "test-support")]
-    {
+    let chosen = {
         let _ = default;
         std::env::var(env)
             .ok()
             .as_deref()
             .and_then(loopback_base_url_override)
             .unwrap_or_else(|| TEST_SUPPORT_UNREACHABLE_BASE_URL.to_string())
-    }
+    };
     #[cfg(not(feature = "test-support"))]
-    {
+    let chosen = {
         let _ = env;
         default.to_string()
+    };
+    if loopback_only() && loopback_base_url_override(&chosen).is_none() {
+        return TEST_SUPPORT_UNREACHABLE_BASE_URL.to_string();
     }
+    chosen
 }
 
 /// Where a `test-support` build's collectors call when no loopback override
@@ -1776,6 +1822,37 @@ mod tests {
                     "{env}={remote} is ignored: the discard port, never the provider"
                 );
             }
+        }
+    }
+
+    /// `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY` is on only at `1`: a daemon with
+    /// the variable unset or set to anything else calls its origins.
+    #[test]
+    fn loopback_only_needs_the_value_one() {
+        for value in ["", "0", "true", "yes"] {
+            std::env::set_var(LOOPBACK_ONLY_ENV, value);
+            assert!(!loopback_only(), "{value:?}");
+        }
+        std::env::remove_var(LOOPBACK_ONLY_ENV);
+        assert!(!loopback_only());
+        std::env::set_var(LOOPBACK_ONLY_ENV, " 1 ");
+        assert!(loopback_only());
+    }
+
+    /// With `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`, in any build, every daemon
+    /// collector calls a loopback URL and never its provider's origin, even
+    /// with every override set to a remote host.
+    #[test]
+    fn loopback_only_confines_every_build_to_loopback() {
+        std::env::set_var(LOOPBACK_ONLY_ENV, "1");
+        for (env, _, _) in daemon_collectors() {
+            std::env::set_var(env, "https://collector.example.com");
+        }
+        for (env, origin, base_url) in daemon_collectors() {
+            assert_eq!(
+                base_url, TEST_SUPPORT_UNREACHABLE_BASE_URL,
+                "{env}: the discard port, never {origin}"
+            );
         }
     }
 

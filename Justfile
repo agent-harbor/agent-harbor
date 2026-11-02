@@ -7975,7 +7975,7 @@ build-cli-darwin-current-arch:
     fi; \
     set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
-    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)

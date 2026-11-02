@@ -1320,7 +1320,11 @@ jobs:
           # FSKit ExtensionKit .appex needs its OWN entitlements, applied via a
           # scoped --entitlements-xml-file keyed on the bundle-relative path;
           # rcodesign signs nested bundles inside-out automatically (TN2206), so a
-          # single invocation signs the extension then the app.
+          # single invocation signs the extension then the app. The Background
+          # Process bundle (afterPack.cjs) is re-signed here too, and rcodesign
+          # does not carry entitlements into nested bundles, so it gets its own
+          # (audio input for hold-to-talk) the same way; without them the
+          # hardened runtime denies it the microphone.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1356,6 +1360,7 @@ jobs:
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
+              --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               "$APP"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
