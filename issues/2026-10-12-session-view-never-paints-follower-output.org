@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-02, c5e68fbc7a)
   :recorded: 2026-10-12
   :observed_in: agent-harbor fix/recorder-daemon-channel working tree on 65cd9e60a
   :area: crates/ah-tui/src/agent_session_loop.rs (run_session_viewer, follower deps), crates/ah-cli/src/session_cmd.rs (handle_session_view)
@@ -110,7 +110,7 @@
     share kept the primary screen's old content (the `t` of `Native` sat
     where the native footer had a `t`).
 
-* Fix
+* Fix (c5e68fbc7a)
 
   The follower's native view is a live terminal (`LiveRecording`: no
   composer, auto-follow) over an empty grid; "has a native view" is an
