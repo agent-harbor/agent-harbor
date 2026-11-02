@@ -30,9 +30,12 @@
 #     standalone `ah` package built from the same revision, the one other
 #     CLI its ad-hoc-signed daemon accepts on the control socket
 #     (`same-build-cli`, specs/Sensitive-Data-Sources.md § SDS5).
-#   - The FSKit extension and the Tier-1 background-process login item are not
-#     built here; see the spec for why, and `fskitExtension` below for
-#     supplying a separately built and signed extension.
+#   - `backgroundApp` is the Tier-1 Background Process (`ah-background`) in
+#     its own bundle at Contents/Library/LoginItems, made relocatable the
+#     same way and signed with its own entitlements.
+#   - The FSKit extension is not built here; see the spec for why, and
+#     `fskitExtension` below for supplying a separately built and signed
+#     extension.
 
 {
   pkgs,
