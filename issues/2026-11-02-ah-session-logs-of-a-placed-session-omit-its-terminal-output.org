@@ -1,0 +1,61 @@
+#+TITLE: =ah session logs --server= for a session placed on an executor never shows what its terminal showed: "no log output yet" while it runs, and only an internal upload line once it has ended
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 6d427dd31 (agents, debug build)
+  :area: GET /api/v1/sessions/{id}/logs, ah session logs, crates/ah-cli/src/server/in_vm_local_services.rs (AHR upload of placed sessions)
+  :END:
+
+* Observed
+
+  A session placed on an enrolled executor through a single-user hub. Its
+  agent (a scripted stand-in, run under the recorder's PTY: its stdout is
+  =/dev/pts/13=) prints several lines. Read through three channels at the
+  same moment:
+
+  #+begin_example
+  # (b) a tmux pane running `ah session attach --server lab <id>`
+  FAKE-AGENT argv: --print --permission-mode bypassPermissions
+  FAKE-AGENT stdin: …/agent-harbor-prompts/db0bb081-….prompt stdout: /dev/pts/13
+  FAKE-AGENT env: AH_SESSION_ID=3e06afae-…
+  > FAKE-AGENT stdin closed after 0 lines
+
+  # (a) ah session logs <id> --server lab   (session running)
+  Session fa3f803f-a1bf-4756-a912-709345bb07ce has no log output yet.
+
+  # (c) ah session show <id> --server lab --json
+  {"status":"running","awaiting_input":false,"liveness":"live","recent_events":2}
+  #+end_example
+
+  After a sibling session ended (=status: completed=, the executor logged
+  "completed final AHR upload sweep"), its logs are a single line, and none
+  of its terminal output:
+
+  #+begin_example
+  $ ah session logs b5dc85f8-… --server lab
+  2026-11-02T06:46:33.159+00:00 INFO  [SC8 in-VM recording] uploaded local final AHR sequence 2 to http://127.0.0.1:40061 session b5dc85f8-…; host acknowledged sequence 2
+  #+end_example
+
+* Expected
+
+  CLI/session.md § =ah session logs=: "The logs are the session's log
+  entries and, for a session run under a terminal, its terminal output as
+  text, one line per rendered terminal line, in time order … An interactive
+  agent writes no log entry of its own — it talks to its user through its
+  terminal — so its logs are what its screen showed." The placed session
+  runs under a terminal, so =logs= shows the =FAKE-AGENT …= lines while it
+  runs and after it ends, and agrees with what an attached viewer sees.
+
+* Evidence
+
+  The loopback lab of
+  issues/2026-11-02-a-placed-agent-inherits-the-executor-daemons-ah-session-id.org.
+  Sessions =fa3f803f-…= (running) and =b5dc85f8-…= (completed), commands
+  and output above. Whether the terminal stream is missing from the
+  uploaded AHR or only from the logs projection is not established.
+
+* Related
+
+  issues/2026-11-02-a-session-placed-on-an-executor-always-runs-the-agent-non-interactively.org

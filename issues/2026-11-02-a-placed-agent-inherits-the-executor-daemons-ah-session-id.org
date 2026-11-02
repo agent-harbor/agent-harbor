@@ -1,0 +1,66 @@
+#+TITLE: An agent placed on an enrolled executor does not get its own =AH_SESSION_ID=: it inherits whatever the executor's daemon was started with, e.g. the id of the session that ran =ah login=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 6d427dd31 (agents, debug build)
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (execute_agent environment)
+  :END:
+
+* Observed
+
+  An executor's per-user daemon was started from a shell inside an Agent
+  Harbor session (=AH_SESSION_ID=3e06afae-…=,
+  =AH_SESSION_FORK_SOCKET=/run/user/1013/ah/fork-…/fork.sock=). That is
+  exactly the environment in which an agent running under =ai --ah-lite=
+  runs =ah login= and so spawns the daemon. A session placed on that
+  executor through the hub (hub session id =fa3f803f-…=) runs its agent
+  with:
+
+  #+begin_example
+  $ tr '\0' '\n' < /proc/<agent pid>/environ | grep '^AH_SESSION'
+  AH_SESSION_ID=3e06afae-94c8-4a26-8aea-e66e198ec141
+  AH_SESSION_FORK_SOCKET=/run/user/1013/ah/fork-IH7NeibBMiGV/fork.sock
+  #+end_example
+
+  These are the daemon's own inherited values. The placed session's id
+  (=fa3f803f-…=) appears nowhere in the agent's environment. Nothing in
+  =in_vm_local_services.rs= sets or clears =AH_SESSION_ID= for the agent.
+  An =ah= command the agent runs (=ah agent monitor=, =ah agent issue=,
+  =ah session …= defaults) therefore acts on another session (the one that
+  ran =ah login=), or on none.
+
+* Expected
+
+  Agent-Notification-Channel.md: a session's own monitor is the one "whose
+  =AH_SESSION_ID= … " names it, and agent-side commands default to
+  =AH_SESSION_ID= ("defaults to =AH_SESSION_ID=", §§ on the =from= pointer
+  and the monitor bootstrap: =AH_SESSION_ID=<id> <ah> agent monitor
+  --session=<id> …=). CLI/session.md (=ah agent record= "exports
+  =AH_SESSION_ID=" for the session it records). A placed agent's
+  =AH_SESSION_ID= is its placed session's id. The executor scrubs the other
+  per-session variables it inherited (=AH_SESSION_FORK_SOCKET=, …), the way
+  =ah server start= already scrubs =AH_HOME= / =AH_DAEMON_DB_PATH= from
+  agents (CLI/server.md).
+
+* Evidence
+
+  Loopback lab (hub and executor in separate HOME/XDG/AH_HOME, both the
+  =agents= debug build, hub with =AH_DAEMON_DB_PATH= = its =--db-path= so
+  that placement works). A scripted stand-in =claude= on the executor's
+  PATH, as in =single_user_executor_placement_m4.rs=, for whose live
+  process the environment is shown above. The daemon's
+  =/proc/<pid>/environ= carries the same =AH_SESSION_ID=.
+
+* Suggested direction
+
+  In =execute_agent=, set =AH_SESSION_ID= to the placed session id and
+  remove the inherited per-session variables before spawning. The
+  regression test checks the stand-in agent's environment in the M4
+  harness, with the hub and executor started under a foreign
+  =AH_SESSION_ID=.
+
+* Related
+
+  issues/2026-11-02-a-session-placed-on-an-executor-always-runs-the-agent-non-interactively.org
