@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress branch ah-worktree-leaks (test, shared guard, Linux stop-signal hold and macOS stand-in in place; macOS path by inspection only; the orchestrator closes)
   :recorded: 2026-10-31
-  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
-  :area: crates/ah-cli/src/sandbox.rs (SandboxRunArgs::run, SandboxPreparedWorkspace), crates/ah-macos-launcher/src/lib.rs (launch_in_sandbox), crates/ah-cli/src/agent/data_source_grant.rs (directory_exposure)
+  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); reproduced on Linux @ c39d5f7cd4f (ah-worktree-leaks) by the forced-failure case of the new test (see Confirmed)
+  :area: crates/ah-cli/src/sandbox.rs (SandboxRunArgs::run, SandboxPreparedWorkspace), crates/ah-cli/src/agent/launch_worktree.rs (the shared guard), crates/ah-macos-launcher/src/lib.rs (launch_in_sandbox, stand_in_command)
   :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
   :END:
 
@@ -141,6 +141,88 @@
   worktree: spawn the launcher and wait as the stand-in, forwarding signals
   and keeping the exit code, then clean up. This is the same trade
   HL16 made for =run_prepared_command_and_exit=.
+
+* Confirmed
+
+  Reproduced on branch =ah-worktree-leaks= at c39d5f7cd4f (= origin/agents)
+  with this checkout's =ah= (a debug build), on Linux, by the new test
+  =sandbox_run_removes_its_git_worktree_on_every_exit=
+  (=crates/ah-cli/tests/sandbox_git_worktree_cleanup.rs=). The run below is
+  on the tree with only the test and its debug-only seam
+  (=AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION=, which fails the launch after
+  its workspace is prepared and before the platform's sandbox is built) and
+  no guard; =just test-rust-package-focused ah-cli sandbox_run_removes_its_git_worktree=:
+
+  #+begin_example
+  FAIL [   1.710s] (1/1) ah-cli::sandbox_git_worktree_cleanup sandbox_run_removes_its_git_worktree_on_every_exit
+  thread 'sandbox_run_removes_its_git_worktree_on_every_exit' panicked at crates/ah-cli/tests/sandbox_git_worktree_cleanup.rs:115:9:
+  the failed-after-preparation run must remove the Git worktree it prepared for itself: left=["<scratch>/cache/ah/git-worktrees/ah_3443952_1793627877944920447_0_main"] registered_worktrees=2
+  Summary [   2.072s] 1 test run: 0 passed, 1 failed, 5735 skipped
+  #+end_example
+
+  The launch's own log reads =Error: the launch failed after preparing its
+  workspace, for a test (AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION)=, exit
+  status 1: the failure is the one the issue describes (a return past the
+  cleanup), not a setup error. The =-- true= and =-- false= runs of the same
+  test removed their worktree on Linux before the fix, as expected; they pin
+  the macOS defect, which this host cannot run.
+
+  Findings while confirming:
+
+  - Neither Linux site listed under Observed can fail in practice today:
+    =directory_exposure= refuses only a /granted/ source, and =ah sandbox=
+    grants none; =create_sandbox= has no fallible step. On Linux the leak
+    needs the seam; the macOS (=SessionServer::start()?=) and Windows (the
+    launch outcome) sites are real, and the guard now covers all of them.
+  - The stop-signal window handed over from the stop-signal issue is
+    plausible in normal operation: =git worktree add= of a large checkout
+    takes seconds, and Ctrl-C there is ordinary. On Linux it is now covered:
+    =ah sandbox= installs the launcher's signal forwarding
+    (=ah_proc_contain::forward_signals::Forwarding=) before the preparation;
+    a stop signal that arrives before the sandbox's own forwarding exists is
+    held rather than acted on by its default action, and once the workspace
+    is prepared the launch removes it and ends by the signal without running
+    the command (=stop_before_sandbox=). Residual: a signal held between that
+    check and the sandbox's own installation (the sandbox's assembly,
+    milliseconds) is dropped by that installation and the command runs.
+  - The fix generalises HL16's guard into
+    =crates/ah-cli/src/agent/launch_worktree.rs= (=GitWorktreeRemovedOnReturn=,
+    =is_launch_owned_git_worktree=, =forget_removed_worktree=), used by
+    =ah agent start= and =ah sandbox= with the stop-signal issue's slot
+    registration unchanged.
+
+  With the fix in place, on the same host and binary:
+
+  #+begin_example
+  just test-rust-package-focused ah-cli -E 'test(sandbox_run_removes_its_git_worktree) | test(/launch_worktree::tests::/)'
+  Summary [   2.651s] 3 tests run: 3 passed, 5735 skipped
+  just test-rust-package-focused ah-cli -E '<sandbox::tests, agent::start::tests, agent::launch_wait::tests, agent::launch_worktree::tests, sandbox_owner_death_linux, agent_start_owner_death_linux, stop_signal_git_worktree_cleanup, sandbox_git_worktree_cleanup, agent_start_account_not_found_error>'
+  Summary [  35.509s] 358 tests run: 358 passed, 5380 skipped
+  cargo clippy -p ah-cli -p ah-macos-launcher --all-targets -- -D warnings: clean
+  cargo fmt --all --check: only pre-existing diffs in crates/llm-api-proxy (relay.rs, relay_dial.rs, tests/device_relay.rs), untouched here
+  #+end_example
+
+  Open decisions (macOS, implemented by inspection and =cargo check= of the
+  shared parts only; not executed on this Linux host):
+
+  - The stand-in runs the command under =/usr/bin/sandbox-exec -p <profile>=
+    with the same =SbplBuilder= profile, rather than =sandbox_init= in a
+    =pre_exec= hook: the profile is then compiled after the child's own
+    =exec=, not in the forked child of a multithreaded =ah= (libdispatch is
+    not fork-safe). =sandbox-exec= is deprecated by Apple and still shipped.
+  - The stand-in forwards =SIGHUP= and =SIGTERM= to the command and survives
+    =SIGINT= (Ctrl-C reaches the command through the foreground process
+    group); =forward_signals= is Linux-only, so the Linux rule for a signal
+    the command already received is not applied on macOS.
+  - A failed command is reported as the Linux launch reports it (a non-zero
+    exit with the status in the error), not with the command's own exit code.
+  - A launcher configuration with a =root= (the privileged chroot) keeps the
+    =exec=, and its worktree is still removed only when the launcher returns.
+  - The window before the launch (a stop during the preparation) is not
+    covered on macOS: the forwarding that holds it is Linux-only.
+  - A sandboxed =ah agent start= whose row the outer launch registered (the
+    second case handed over) is in =ah agent start='s files, which the
+    stop-signal issue owns; not changed here.
 
 * Related
 

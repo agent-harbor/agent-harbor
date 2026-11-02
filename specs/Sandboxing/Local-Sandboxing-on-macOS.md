@@ -312,6 +312,19 @@ Environment exposed to the workload:
 
 - `LISTENING_LOOPBACK_DEVICE` (when device‑based isolation is active).
 
+Lifecycle of the launching process: without the daemon, `ah sandbox` applies
+the Seatbelt profile and `exec`s the workload over its own process. When the
+workspace it prepared is a Git worktree the launch owns (`--fs-snapshots git`),
+that process is the worktree's only owner, so it does not `exec`: it runs the
+workload as a child under the same profile (`sandbox-exec -p`, the same SBPL
+the in-process launcher applies), forwards `SIGHUP`/`SIGTERM` to it, waits
+for it, removes the worktree, and reports a failed workload in its own exit
+status (non-zero, as the Linux launch reports it). `ah sandbox` removes a
+launch-owned Git worktree on every exit of the command, a failure after the
+preparation included
+([FS-Snapshots-Overview.md § Operational Notes](../FS-Snapshots/FS-Snapshots-Overview.md),
+[Git-Based-Snapshots.md § Launch-owned worktrees](../FS-Snapshots/Git-Based-Snapshots.md)).
+
 ---
 
 ## 14) Acceptance criteria (macOS)
