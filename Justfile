@@ -4671,6 +4671,10 @@ test-nix-flake-output-contract:
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
 
+# Real portable release selector, committed-source checks and Cargo closures.
+test-electron-linux-release-channels:
+    @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
+
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
 test-macos-server-plist-fileset-contract:
@@ -7901,11 +7905,7 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # portability gate. Overwrite them with the portable musl-static binaries (the same
     # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
-    mkdir -p target/x86_64-unknown-linux-gnu/release
-    cp -f "$(nix build .#ah-portable --no-link --print-out-paths)/bin/ah" target/x86_64-unknown-linux-gnu/release/ah
-    cp -f "$(nix build .#ah-fs-snapshots-daemon-portable --no-link --print-out-paths)/bin/ah-fs-snapshots-daemon" target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-    cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
-    chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+    just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
     # build:libs first: the main process bundles @agent-harbor/webui-shared
     # (and its @agent-harbor/rest-client import), which resolve through their
@@ -7913,6 +7913,11 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
+
+# Inspect or stage the exact portable outputs consumed by the x64 installer.
+[positional-arguments]
+stage-electron-linux-portable-cli-x64 *args:
+    @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
 # Environment variables tell electron-builder to use system-provided tools

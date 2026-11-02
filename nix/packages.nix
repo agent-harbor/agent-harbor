@@ -1441,6 +1441,11 @@
         cp ${ah-musl}/bin/ah $out/bin/ah
       '';
 
+      ah-portable-release = pkgs.runCommand "ah-portable-release" { } ''
+        mkdir -p $out/bin
+        cp ${withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl}/bin/ah $out/bin/ah
+      '';
+
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       ah-fs-snapshots-daemon-portable = pkgs.runCommand "ah-fs-snapshots-daemon-portable" { } ''
@@ -1448,6 +1453,13 @@
         # Use the musl static build - fully self-contained, no external dependencies
         cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
       '';
+
+      ah-fs-snapshots-daemon-portable-release =
+        pkgs.runCommand "ah-fs-snapshots-daemon-portable-release" { }
+          ''
+            mkdir -p $out/bin
+            cp ${withReleaseChannel (releaseOutputName "ah-fs-snapshots-daemon-portable-release") ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+          '';
 
       # Portable agentharborfs-daemon for native Linux packages and SC27 Ubuntu
       # base images. The daemon has no Nix-only runtime dependencies; strip
@@ -1475,6 +1487,11 @@
       llm-api-proxy-portable = pkgs.runCommand "llm-api-proxy-portable" { } ''
         mkdir -p $out/bin
         cp ${llm-api-proxy-musl}/bin/llm-api-proxy $out/bin/llm-api-proxy
+      '';
+
+      llm-api-proxy-portable-release = pkgs.runCommand "llm-api-proxy-portable-release" { } ''
+        mkdir -p $out/bin
+        cp ${withReleaseChannel (releaseOutputName "llm-api-proxy-portable-release") llm-api-proxy-musl}/bin/llm-api-proxy $out/bin/llm-api-proxy
       '';
 
       # ==========================================================================
@@ -2870,7 +2887,9 @@
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         ah-portable = ah-portable;
+        inherit ah-portable-release;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
+        inherit ah-fs-snapshots-daemon-portable-release;
         agent-harbor-fs = agent-harbor-fs;
         # M2: agent-harbor-cli removed from public outputs (merged into agent-harbor)
         agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
@@ -2910,6 +2929,7 @@
         ah-remote-session-daemon-musl = ah-remote-session-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;
+        inherit llm-api-proxy-portable-release;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;

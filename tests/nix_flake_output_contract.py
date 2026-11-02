@@ -46,7 +46,7 @@ LINT_LOG_GLOB = f"{LINT_LOG_DIR}/nix-flake-output-contract.*.log"
 # not merely a few ordered snippets. A future behavioral shim edit must update
 # this digest in a reviewed contract change. Full-line comments are excluded so
 # comment-only copies of required commands cannot authorize an executable path.
-EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "b4d88450e536b8b6fc90c0c3728f9aaa042886fa8ab650f03a4c9fd61af1bfac"
+EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "9bf1c1550ec36819e01d1168c8bc2773370ee1706e0b4cddf31a33d760af1373"
 
 # This wrapper is the required lint CI entrypoint. Its first oracle checks the
 # remaining executable commands here, so a commented, reordered, or masked
