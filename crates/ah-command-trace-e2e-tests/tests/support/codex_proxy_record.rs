@@ -322,7 +322,14 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
                 proxy.display().to_string(),
                 "raw-tls-mitm-launch".to_string(),
                 // Codex reaches the interceptor through HTTPS_PROXY; the
-                // redirect origin is required but unused.
+                // redirect origin is required by the flag but matches nothing
+                // Codex connects to. On macOS the `Redirector::Native` shim
+                // does load into Codex (it is dynamically linked there, unlike
+                // the static Linux binary) and its `connect(2)` hook sees every
+                // connection, but no rule matches this dummy origin, so the
+                // redirection is HTTPS_PROXY's on both platforms. Measured in
+                // H5; see specs/Halt-Discovery.md § Provider overload
+                // absorption.
                 "--origin".to_string(),
                 "127.0.0.1:9".to_string(),
                 "--out-dir".to_string(),
