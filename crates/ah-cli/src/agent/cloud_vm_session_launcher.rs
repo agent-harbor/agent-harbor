@@ -106,6 +106,11 @@ use crate::agent::session_isolation::{
     self, IsolationDecision, SessionIsolationConfig, TenantTrust,
 };
 
+/// The lease attribute naming a per-session VM's substrate resource (its
+/// launch's `vm_name`). The lease's own `session_id` names the session the VM
+/// runs (Durable-Execution-State-and-HA §2, Batch K2b).
+pub const VM_NAME_ATTRIBUTE: &str = "vm_name";
+
 /// The set of cloud orchestrator ids this launcher serves. These are the
 /// substrates with a tagged `list` + remote `delete` lifecycle, i.e.
 /// everything that is NOT a local hypervisor (`tart`/`lima`/`qemu`) and
@@ -581,11 +586,25 @@ impl CloudVmSessionLauncher {
         ))
     }
 
+    /// Record the VM's resource name on the lease attributes
+    /// ([`VM_NAME_ATTRIBUTE`]). The lease's `session_id` names the session the
+    /// VM runs (Durable-Execution-State-and-HA §2); the substrate resource is
+    /// named after the launch's `vm_name`, which the operations worker reads
+    /// back from here when it runs the create.
+    fn record_vm_name(attributes_json: &mut serde_json::Value, spec: &VmLaunchSpec) {
+        if let Some(obj) = attributes_json.as_object_mut() {
+            obj.insert(
+                VM_NAME_ATTRIBUTE.to_string(),
+                serde_json::Value::String(spec.vm_name.clone()),
+            );
+        }
+    }
+
     /// Record the launch's optional `base_image` on the lease `attributes`
     /// object so the operations worker (and the inline create) boots the right
     /// image. When the spec carries no `base_image` we record nothing — the
     /// worker then falls back to the `"default"` sentinel so the adapter
-    /// resolves its own base image, never the session id (`vm_name`).
+    /// resolves its own base image, never the VM name (`vm_name`).
     fn record_base_image(attributes_json: &mut serde_json::Value, spec: &VmLaunchSpec) {
         let Some(image) = spec.base_image.as_deref().filter(|s| !s.is_empty()) else {
             return;
@@ -821,6 +840,7 @@ impl CloudVmSessionLauncher {
             }
         }
         Self::record_base_image(&mut attributes_json, spec);
+        Self::record_vm_name(&mut attributes_json, spec);
         let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
             CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
                 "serialize isolation attributes: {e}"
@@ -835,7 +855,11 @@ impl CloudVmSessionLauncher {
             team_id: None,
             orchestrator: self.cloud_id().to_string(),
             lease_kind: LeaseKind::SessionInstance,
-            session_id: Some(spec.vm_name.clone()),
+            // The session the VM runs, as `/vm-sessions/launch` names it in
+            // the VM's token and the issuance records it; never the VM's
+            // resource name (that is `attributes.vm_name`). Crash recovery
+            // fences this session's epoch when it reaps the lease.
+            session_id: spec.session_id.clone(),
             session_group_id: None,
             shard_id,
             region: self.identity.region.clone(),

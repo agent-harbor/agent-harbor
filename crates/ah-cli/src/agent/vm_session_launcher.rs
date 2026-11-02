@@ -872,6 +872,7 @@ mod tests {
             org_id: "00000000-0000-0000-0000-000000000000".to_string(),
             project_id: Some("ah-local-default".to_string()),
             runtime_env: BTreeMap::new(),
+            session_id: None,
         }
     }
 

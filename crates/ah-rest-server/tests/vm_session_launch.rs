@@ -1877,6 +1877,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         org_id: ADMISSION_TEST_TENANT.to_string(),
         project_id: Some("ah-local-default".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
     }
 }
 

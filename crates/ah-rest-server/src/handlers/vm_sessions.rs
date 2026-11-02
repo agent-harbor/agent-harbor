@@ -436,6 +436,7 @@ pub async fn launch(
         org_id: org_id.clone(),
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
+        session_id: Some(session_id.clone()),
     };
     // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
     // that keeps a `session_instance` lease commits its intent here and names
@@ -4711,6 +4712,7 @@ mod tests {
             org_id: DEFAULT_TENANT_ID.to_string(),
             project_id: Some(DEFAULT_PROJECT_ID.to_string()),
             runtime_env: BTreeMap::new(),
+            session_id: None,
         }
     }
 

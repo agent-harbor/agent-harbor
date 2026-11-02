@@ -89,6 +89,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
         org_id: "ah-local".to_string(),
         project_id: Some("ah-local-default".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
     }
 }
 

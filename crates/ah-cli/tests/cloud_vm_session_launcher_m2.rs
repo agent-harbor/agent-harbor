@@ -302,6 +302,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
     }
 }
 
@@ -1060,4 +1061,42 @@ async fn a_create_op_never_runs_under_a_lease_torn_down_before_its_claim() {
         Some("failed".to_string()),
         "the refused create is failed, not left queued"
     );
+}
+
+/// K2b (Durable-Execution-State-and-HA §2): the session instance's lease
+/// names the session the VM runs, not the VM. The VM keeps its own name: the
+/// lease records it as `attributes.vm_name`, which the operations worker
+/// creates the resource under (`operations_worker::vm_name_for_lease`, unit
+/// tested in `agent::operations_worker::tests`).
+#[tokio::test]
+async fn the_session_instance_lease_names_its_session_and_the_vm_keeps_its_name() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-session-jti";
+    let lease_id = format!("lease-{jti}");
+    let session_id = format!("vm-session-session-vm-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut launch = spec("aws-ec2", jti);
+    launch.session_id = Some(session_id.clone());
+    let mut unminted = launch.clone();
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "the lease names the session the VM runs, never the VM's name"
+    );
+    let attributes: serde_json::Value =
+        serde_json::from_str(lease.attributes.as_deref().expect("attributes")).unwrap();
+    assert_eq!(attributes["vm_name"], "session-vm", "{attributes}");
+
+    // The launch reuses the reservation: the lease still names the session.
+    cloud.launch(&launch).await.expect("launch under the reserved lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
 }
