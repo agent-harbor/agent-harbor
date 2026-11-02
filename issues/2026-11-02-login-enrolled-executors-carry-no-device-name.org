@@ -1,0 +1,64 @@
+#+TITLE: A login-enrolled executor carries no device name: =ah login --device-name= is sent and audited but never stored, so =ah executor list/show= and =GET /api/v1/executors= identify a machine only as =byo-<hash>=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 0f027da0c (agents, debug build) and released ah 0.6.16
+  :area: crates/ah-rest-server/src/handlers/executor_enrollment.rs (self-enroll), GET /api/v1/executors, ah executor list, ah enroll list
+  :END:
+
+* Observed
+
+  A host runs =ah login --server lab --device-name labhost=. The hub's audit
+  log records the name:
+
+  #+begin_example
+  minted an OSS API-key session event="api_key_session_minted" … device_name="labhost" …
+  #+end_example
+
+  It is not stored on the executor, and no listing shows it:
+
+  #+begin_example
+  $ ah executor list --server lab
+  byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9	linux/unknown	…	usable	session-root=unknown
+  $ ah executor list --server lab --json | jq '.executors[0] | {deviceName, name, hostname}'
+  {"deviceName": null, "name": null, "hostname": null}
+  $ ah enroll list            # on the host
+  127.0.0.1   state=Active  source=auto  default=false  http://127.0.0.1:40011  (daemon offline)
+  #+end_example
+
+  The self-enroll handler validates =device_name= (length) and logs it, but
+  does not persist it (=executor_enrollment.rs=). With several machines
+  logged in, nothing tells a user or a manager agent which executor id is
+  which machine. A launch "on host X" (=ah agent start --executor=) cannot
+  be resolved from the hub. The only source left is the host's own
+  =enrollment-daemon/<name>/bootstrap.json= (=vm_id=), an internal file.
+
+* Expected
+
+  Executor-Enrollment.md §2.4.3: "The human-facing *device name* defaults to
+  the hostname and is what =ah enroll list=, the WebUI fleet view, and the
+  tray tooltip display; it is settable with =ah login --device-name= and is
+  never used as an identity." So the name is stored with the device's
+  executor, served wherever the fleet view reads executors
+  (=GET /api/v1/executors=), shown by =ah enroll list= on the host, and
+  shown by =ah executor list= / =show= (the CLI's fleet view;
+  CLI/executor.md does not list the field yet).
+
+* Evidence
+
+  The loopback lab described in
+  issues/2026-11-02-oss-hub-with-db-path-never-places-on-a-connected-executor.org,
+  with the =agents= debug build. Commands and output above.
+
+* Suggested direction
+
+  Persist =device_name= on the self-enrolled executor row (defaulting to
+  the hostname as §2.4.3 says). Serve it in the executor listing JSON and as
+  a column of the human listing. Name the =ah enroll list= row by it. Add
+  the field to CLI/executor.md.
+
+* Related
+
+  issues/2026-11-02-ah-executor-list-text-reports-unknown-arch-the-json-knows.org

@@ -1,0 +1,44 @@
+#+TITLE: =ah executor list= prints =linux/unknown= for an executor whose JSON entry says =arch: x86_64=: the architecture is served beside =capabilities= but not inside it, which is where the human listing and matchers read it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 0f027da0c (agents, debug build) and released ah 0.6.16
+  :area: GET /api/v1/executors (capabilities projection), ah executor list / show
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ ah executor list --server lab
+  byo-304700aefe91e7b7-ded79ccbb05fb54b92ee87ff0ee900b9	linux/unknown	snapshots=none advertised	sandbox=disabled,local	usable	session-root=unknown
+  $ ah executor list --server lab --json | jq -c '.executors[0] | {os, arch, capabilities}'
+  {"os":"linux","arch":"x86_64","capabilities":{"os":"linux","snapshotProviders":[],"sandboxProfiles":["disabled","local"],"entitled":true}}
+  #+end_example
+
+  The hub knows the architecture. The executor sends =labels={"arch":
+  "x86_64", …}= at Hello, according to the hub log, and the top-level =arch=
+  carries it. =capabilities.arch= is absent, and the human listing prints
+  =unknown=. Two readings of one response disagree about one machine.
+
+* Expected
+
+  CLI/executor.md § =ah executor list=: each executor carries a
+  =capabilities= object with =os= and =arch=, and "=os= and =arch= are
+  omitted when the server holds no durable evidence of the executor's
+  platform". Here the server holds evidence (it serves =arch= one level up),
+  so =capabilities.arch= is =x86_64= and the human listing prints
+  =linux/x86_64=. Self-Hosted-Fleet.md §3.4: "=ah executor list= projects
+  the OS and architecture from the =os.*= feature".
+
+* Evidence
+
+  The loopback lab of
+  issues/2026-11-02-oss-hub-with-db-path-never-places-on-a-connected-executor.org.
+  Commands above. Whether the projection reads a feature that lacks the
+  architecture, or the label is simply not copied, is not yet established.
+
+* Related
+
+  issues/2026-11-02-login-enrolled-executors-carry-no-device-name.org
