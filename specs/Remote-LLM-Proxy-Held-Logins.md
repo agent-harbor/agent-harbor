@@ -575,9 +575,9 @@ opencode.ai`), surfaced only by the one-shot silence watchdog after
      the working directory's `opencode.json(c)`, `OPENCODE_CONFIG`, the
      global configuration files), else the first `model.json` recent whose
      provider the session can use (the login's, or the keyless Zen).
-  3. Otherwise the launch passes `--model <provider>/<policy model>`
-     (`specs/Configuration.md`, Model defaults; `AH_MODEL_DEFAULT_<PROVIDER>`
-     overrides it) for `openai` and `xai` (and `anthropic` and `google`,
+  3. Otherwise the launch passes `--model <provider>/<built-in model>`
+     (the one exception to [Model-Selection.md](Model-Selection.md);
+     `AH_MODEL_DEFAULT_<PROVIDER>` overrides the built-in name) for `openai` and `xai` (and `anthropic` and `google`,
      should a login of theirs be served to OpenCode). The gateways and
      Copilot have no policy model, so OpenCode's own choice stands; on a
      fresh configuration with only a Zen key that is a Zen model.
@@ -588,7 +588,6 @@ opencode.ai`), surfaced only by the one-shot silence watchdog after
   `XDG_CONFIG_HOME` / `XDG_STATE_HOME` the launch has). Nothing is written to
   OpenCode's configuration. A session whose account is a provider API key
   stored for OpenCode carries no placeholder descriptor, so the device does
-  not learn its provider and the environment-keyed policy still applies;
-  naming that provider in the capture session is left open. The refusal
+  not learn its provider and OpenCode chooses its own model; naming that provider in the capture session is left open. The refusal
   itself is still a `502`, which OpenCode retries silently; answering it as a
   final `4xx` the agent reports at once is not decided here.

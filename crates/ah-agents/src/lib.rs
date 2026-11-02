@@ -1183,4 +1183,5 @@ mod tests {
     }
 }
 
+mod native_model_policy;
 pub use native_model_policy::opencode_model_for_provider;

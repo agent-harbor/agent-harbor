@@ -11844,7 +11844,7 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            // Resolve native configuration before the shared policy at launch.
+                            // "default": the agent chooses its own model (specs/Model-Selection.md).
                             model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),

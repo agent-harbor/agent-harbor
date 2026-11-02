@@ -15982,7 +15982,7 @@ const HL6_HOST_FILES: &[(&str, &str)] = &[
 ///   `auth.json` content (OpenCode 1.19 `Auth.all` reads it instead of the
 ///   file), from a native-shaped and from a provider-key account; the key
 ///   variable of the account's provider is blanked against an exported one;
-///   the policy model follows the account's provider, not the HOME's login.
+///   no model is named: OpenCode chooses from the account's provider itself.
 /// - amp: `AMP_API_KEY` is the account's token, over an exported one.
 /// - The same accounts in an isolated launch land where the agent reads them
 ///   in the managed home: OpenCode's `.local/share/opencode/auth.json` (its
@@ -16039,14 +16039,10 @@ async fn host_home_account_projection_covers_agy_opencode_amp() {
             None,
             "{context}: the exported {provider_var} is blanked beside the account"
         );
-        assert!(
-            config
-                .model
-                .as_deref()
-                .is_some_and(|model| model.starts_with(&format!("{provider}/"))),
-            "{context}: the policy model follows the account's provider, not the HOME's \
-             login: {:?}",
-            config.model
+        assert_eq!(
+            config.model, None,
+            "{context}: Agent Harbor names no model for an account launch; OpenCode \
+             chooses from the account's provider itself (specs/Model-Selection.md)"
         );
         let homes = fixture.projection_homes();
         assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");

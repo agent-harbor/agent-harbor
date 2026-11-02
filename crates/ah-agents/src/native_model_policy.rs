@@ -190,14 +190,6 @@ mod tests {
     use super::*;
     use crate::test_support::{EnvVarGuard, HomeGuard};
 
-    /// The launcher's native configuration that a credential-copying launch
-    /// inherits is read from the home the launcher resolves (`HOME`, or the
-    /// test override), on every platform: a Claude Code model chosen there
-    /// is left to Claude Code, and an empty home gets the shared default.
-    ///
-    /// Fails on Windows if the home is resolved with `dirs::home_dir()`, which
-    /// reads the real profile whatever `HOME` says: one of the two answers
-    /// then comes from the developer's own `~/.claude/settings.json`.
     /// The variables the OpenCode provider-model tests control.
     fn opencode_provider_env_guards() -> Vec<EnvVarGuard> {
         [

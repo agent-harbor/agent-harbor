@@ -6,8 +6,9 @@ last_updated: 2026-10-31
 
 # Model Selection
 
-> **Status:** ✓ Implemented for every launcher that starts a local agent CLI or
-> an ACP bridge, and for `ah ask`. Requested by the operator on 2026-10-31
+> **Status:** ✓ Implemented for the launchers that start a local agent CLI or
+> an ACP bridge, for `ah ask`, and for the agent catalog and TUI/REST fallback
+> agents, which list the agent's own `default`. Requested by the operator on 2026-10-31
 > ("Change Agent Harbor, so it doesn't override the default when the user hasn't
 > explicitly requested a model"); replaces the "Quality-first model defaults"
 > policy.

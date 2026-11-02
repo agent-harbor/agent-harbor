@@ -15373,7 +15373,26 @@ impl AgentStartArgs {
         // the process for durable follow-up delivery.
         session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
         // Only an explicit request selects a model; otherwise the bridge keeps
-        // the agent's own default (specs/Model-Selection.md).
+        // the agent's own default (specs/Model-Selection.md). The one model
+        // Agent Harbor pins itself (`remote_proxy_model`) is not a request, so a
+        // bridge without model selection may keep its own.
+        session.set_initial_model_is_pinned(
+            [
+                &self.model,
+                &self.claude_model,
+                &self.codex_model,
+                &self.gemini_model,
+                &self.grok_model,
+                &self.muse_model,
+                &self.copilot_model,
+            ]
+            .iter()
+            .all(|model| {
+                model
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty() || value == "default")
+            }),
+        );
         session.set_initial_model(
             config
                 .model

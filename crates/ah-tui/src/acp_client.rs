@@ -5669,14 +5669,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn claude_acp_selects_explicit_default_before_first_prompt() {
+    async fn claude_acp_selects_no_model_unless_requested() {
         let log_path = std::env::temp_dir().join(format!(
-            "claude_acp_selects_explicit_default_before_first_prompt-{}.log",
+            "claude_acp_selects_no_model_unless_requested-{}.log",
             uuid::Uuid::new_v4()
         ));
         std::fs::write(
             &log_path,
-            "Running claude_acp_selects_explicit_default_before_first_prompt\n",
+            "Running claude_acp_selects_no_model_unless_requested\n",
         )
         .unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -5698,14 +5698,8 @@ mod tests {
 
         assert_eq!(
             session.calls,
-            vec![
-                "start".to_string(),
-                format!(
-                    "set_model:{}",
-                    ah_domain_types::model_defaults::provider_model("claude")
-                ),
-                "prompt:hello".to_string()
-            ]
+            vec!["start".to_string(), "prompt:hello".to_string()],
+            "no model was requested, so none is selected: {log_path:?}"
         );
         std::fs::create_dir(home.path().join(".claude")).unwrap();
         std::fs::write(
