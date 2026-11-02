@@ -89,6 +89,8 @@ import type {
   DraftTask,
   DraftUpdate,
   ExecutorSummaryResponse,
+  FleetExecutorsResponse,
+  FleetServersResponse,
   ExecutorUsageData,
   ExtraInfo,
   ExtrasListResponse,
@@ -1770,8 +1772,11 @@ export class ApiClient {
   /**
    * Subscribes to the account limits stream with the browser's EventSource
    * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
-   * `window_updated` and `credentials_updated`. The WebUI authenticates with
-   * its session cookie, which EventSource sends.
+   * `window_updated` and `credentials_updated`, the refresh and sync events,
+   * and from a daemon that relays the hub (AL39, AL40; the WebUI applies them
+   * from AL41) `device_status_updated`, `view` (where the data now comes from;
+   * a fresh `snapshot` follows it) and `refresh_pushed`. The WebUI
+   * authenticates with its session cookie, which EventSource sends.
    *
    * @returns EventSource instance (call .close() to unsubscribe)
    */
@@ -1803,6 +1808,9 @@ export class ApiClient {
     listen('refresh_finished');
     listen('refresh_recorded');
     listen('sync_status');
+    listen('device_status_updated');
+    listen('view');
+    listen('refresh_pushed');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
@@ -3010,6 +3018,23 @@ export class ApiClient {
    */
   async getExecutorSummary(): Promise<ExecutorSummaryResponse> {
     return this.request('/executors/summary');
+  }
+
+  /**
+   * Lists the local daemon's connected servers (Self-Hosted-Fleet M14): the
+   * fleet targets a new task may name. Empty on a server connected to no
+   * other.
+   */
+  async listFleetServers(): Promise<FleetServersResponse> {
+    return this.request('/fleet/servers');
+  }
+
+  /**
+   * Lists the executors of the connected server `name`, read by the local
+   * daemon over its connection (Self-Hosted-Fleet M14).
+   */
+  async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
+    return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
   }
 
   /**

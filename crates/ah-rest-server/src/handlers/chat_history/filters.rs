@@ -65,6 +65,11 @@ pub struct ChatHistorySessionsParams {
     pub has: Option<String>,
     /// 1–500, default 100; larger values are clamped.
     pub limit: Option<String>,
+    /// What to return per row: `snippets` (the default — titles, previews and
+    /// snippets, charged to the content budget) or `metadata` (ids, timestamps
+    /// and counts only, no content, not charged). SDS27: the metadata view is
+    /// the over-budget skeleton the UI shows with the step-up prompt.
+    pub content: Option<String>,
 }
 
 /// A validated sessions request.

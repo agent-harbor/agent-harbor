@@ -343,8 +343,11 @@ child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
 exits with the agent's code. A session stop, a closed terminal or a killed
 launcher therefore ends the agent as it did before capture was on by default.
 For the same reason the command-trace shim that the wrapper loads into the agent
-does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
-`STACKABLE_HOOKS_LOG`) is set.
+does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
+set to `1`, `true`, `yes` or `on` turns on the shim's own diagnostics, and
+`STACKABLE_HOOKS_LOG=1` those of its interpose-hook layer. Unset, `0` or any
+other value is silence, and a recorder passes its caller's value (or `0`) to the
+agent explicitly rather than leaving it to inheritance.
 
 A default that cannot be met fails open, as described under
 [Current Implementation Status](#current-implementation-status): the agent
@@ -937,7 +940,9 @@ llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     [--ca-watch-interval SECONDS] [--advertised-url URL] \
     [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
-    [--capture-sessions-per-device COUNT]
+    [--capture-sessions-per-device COUNT] \
+    [--admin-auth disabled|none|token-file:FILE|token-hashes:FILE | --admin-token-file FILE] \
+    [--admin-listen ADDR]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 ```
 
@@ -984,6 +989,13 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
   `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
   Both are served without a token. The CA key is never served or logged.
+- `GET /.well-known/agent-harbor/health` (public) and the admin routes
+  `GET /.well-known/agent-harbor/status` and `.../metrics` (gated by
+  `--admin-auth`, disabled by default; never by a device token) are the
+  proxy's admin surface; `--admin-listen` serves them alone over plain HTTP
+  ([Remote-LLM-Proxy.md § Observability: the admin surface](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  `llm-api-proxy proxy` takes the same flags for `/health`, `/status` and
+  `/metrics` on its port.
 - Every other request must carry a device token in `Proxy-Authorization`, as
   `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
   user-name part names a capture session, see below). The token is checked
@@ -1072,21 +1084,34 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   [Credentials-Management.md](Credentials-Management.md) § Remote proxy
   accounts) before the `CONNECT` is answered `200` or a base-URL request is
   dialed, and the credential must belong to the requested host (an Anthropic
-  key is never presented to an OpenAI host). A failure is answered `502` with
-  a JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed:
+  key is never presented to an OpenAI host). A failure is answered with a
+  JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed. A
+  refusal the proxy decides from the proxy host's own registry and
+  configuration is final and answered `403` (decision Q111 of
+  [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions);
+  before 2026-11-02 these were `502`, which agents retried as a bad hop):
   `remote_proxy_no_account`, `remote_proxy_account_not_found`,
   `remote_proxy_account_inactive`, `remote_proxy_account_locked` (encrypted),
   `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_held_credential_missing`,
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
-  `remote_proxy_host_not_served_by_account`,
-  `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
-  admits no proxy-host account is refused `403`
-  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
-  that no storable account's credential belongs to. Today those are
-  `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
-  no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
-  stored in future it goes to `opencode.ai` only, never to `api.openai.com`.
+  `remote_proxy_host_not_served_by_account` and
+  `remote_proxy_no_injection_rule`, as is a session whose repository LLM
+  policy admits no proxy-host account (`disjoint-repository-llm-policy`).
+  `remote_proxy_credential_store_unavailable` (the proxy host's store cannot
+  be read now) stays `502`, and a provider's verdict on a held or served
+  login (`..._needs_login`, `..._reuse_detected`, the Cursor refusals) is
+  relayed as `502`, with the transient refresh and exchange failures `503`
+  and `Retry-After` ([Remote-LLM-Proxy-Held-Logins.md § Failure behaviour of held logins](Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins)).
+  The `no_injection_rule` code is for an intercepted host
+  that no storable account's credential belongs to; since OpenCode accounts
+  are storable (`specs/Remote-LLM-Proxy-Coverage.md` G5) `opencode.ai` has the
+  rule of OpenCode's own key, which goes to `opencode.ai` only, never to
+  `api.openai.com`, and a session of another agent's account is refused there
+  with `remote_proxy_host_not_served_by_account`. The hosts without a rule are
+  the token endpoints the proxy answers itself (`auth.openai.com`,
+  `auth.x.ai`, `authapi.ampcode.com`, `oauth2.googleapis.com`,
+  `platform.claude.com`).
   The proxy never forwards the agent's own credential to such a host. On every forwarded request
   (HTTP/1.1, HTTP/2 and WebSocket upgrades alike) the proxy drops every
   credential the agent sent (`authorization`, `x-api-key`,
@@ -1228,11 +1253,25 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       bounded because agy's Google login is not held (decision Q32) and its
       token serves Code Assist only; an allowlist of methods should replace
       the denylist once an agy 1.4 binary can be observed.
-  - `opencode.ai` (OpenCode's Zen and Go gateways):
-    - Allowed: `POST /zen/v1/responses`, `/chat/completions`, `/messages`,
-      and `/models/*:generateContent` and `:streamGenerateContent`;
-      `GET /zen/v1/models`. The same under `/zen/go/v1/`.
-    - Observed: `POST /zen/v1/responses`.
+  - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
+    paths, because the gateway serves both and the proxy must pass whichever
+    the installed OpenCode sends):
+    - Allowed, OpenCode 1.19.4's inference paths, one base per protocol:
+      `POST /inference/openai/v1/responses` and `/chat/completions`,
+      `GET /inference/openai/v1/models`; `POST /inference/anthropic/v1/messages`;
+      `POST /inference/google/v1beta/models/*:generateContent` and
+      `:streamGenerateContent`. The same under `/inference/go/...` (Go).
+      These are the `api` bases of the `opencode` and `opencode-go`
+      providers in the model catalogue bundled with OpenCode 1.19.4
+      (`@ai-sdk/openai-compatible` and `@ai-sdk/openai` on
+      `/inference/openai/v1`, `@ai-sdk/anthropic` on `/inference/anthropic/v1`,
+      `@ai-sdk/google` on `/inference/google/v1beta`).
+    - Allowed, OpenCode 1.19.0's paths: `POST /zen/v1/responses`,
+      `/chat/completions`, `/messages`, and `/models/*:generateContent` and
+      `:streamGenerateContent`; `GET /zen/v1/models`. The same under
+      `/zen/go/v1/`.
+    - Observed: `POST /inference/openai/v1/responses` (1.19.4);
+      `POST /zen/v1/responses` (1.19.0).
     - Refused: the console's device login and token endpoints
       (`/console/auth/device/...`) and its account API (`/console/api/...`).
   - `api.githubcopilot.com` (OpenCode's Copilot login; Copilot CLI 1.0.40,

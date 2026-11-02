@@ -1,0 +1,54 @@
+#+TITLE: `ah server` sends every log line to a file, so a service manager's journal sees none of its runtime warnings
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor agents @ c989e03b2 (code read); first reported with ah 0.6.16
+  :area: crates/ah-cli/src/main.rs (should_log_to_file, is_access_point), crates/ah-logging
+  :END:
+
+* Observed
+
+  Split out of
+  =2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org=,
+  whose third observation it was; that issue's fix covers only its two
+  reconciler loops.
+
+  When the hub is started as =ah server start= without =--log-file=
+  (the =agent-harbor-hub= systemd unit), nothing reaches stderr after
+  =[ah-rest-server] Server listening on port ...=, so
+  =journalctl -u agent-harbor-hub= shows no runtime warning or error. They
+  all go to =acp-access-point.log= under =XDG_DATA_HOME=, which an operator
+  has to know to look for.
+
+  In =crates/ah-cli/src/main.rs= (agents @ c989e03b2):
+  - =should_log_to_file= is =true= for every =Commands::Server(_)= and
+    =Commands::Daemon(_)=, with the comment "harnesses and service managers
+    pass AH_LOG_FILE so startup and health evidence lands in a file";
+  - =is_access_point= is =true= for every =Commands::Server(_)=, and with no
+    =--log-file= / =--log-dir= configured it sets
+    =get_standard_log_path_for_component("acp-access-point")= as the log
+    file — for the hub too, which is not an ACP access point.
+
+  =nix/nixos-modules/ah-fleet-hub.nix= sets no =AH_LOG_FILE= and no
+  =--log-file= in its =ExecStart=.
+
+* Expected
+
+  =specs/Logging-Guidelines.md= § "Non-TUI Binaries (Servers, CLI Tools,
+  Daemons)": "*Log to console by default* — Output goes to stderr in
+  plaintext format"; file output only when =--log-file= or =--log-dir= is
+  given. =ah server start= does the opposite, and the access-point file name
+  is applied to a process that is not the access point.
+
+  The spec does not say how this combines with the ACP access point's need
+  for a clean stdout (stderr is unaffected by that need) or with the
+  per-user daemon, which the TUI starts in the background and whose stderr
+  nobody reads. Which commands keep file-by-default is a decision for the
+  logging spec's owner before a fix.
+
+* Related
+
+  - =specs/Logging-Guidelines.md=
+  - =nix/nixos-modules/ah-fleet-hub.nix=

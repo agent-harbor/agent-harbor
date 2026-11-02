@@ -477,6 +477,7 @@ mod create_account_tests {
         }
     }
 
+    #[cfg(unix)]
     fn owner() -> CredentialOwner {
         CredentialOwner {
             tenant: "invented-org".to_string(),

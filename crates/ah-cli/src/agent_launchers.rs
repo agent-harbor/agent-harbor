@@ -1098,10 +1098,12 @@ pub(crate) fn proxy_silence_args_from(
         "--proxy-silence-threshold".to_string(),
         format!("{}ms", silence.threshold.as_millis()),
     ];
-    // Only an action this build performs is passed on. An unknown one, and
-    // `investigate` (which is H4's and does nothing yet), are reported by
-    // `settings_notices` and fall back to the default rather than failing
-    // the launch or travelling to a recorder that cannot act on them.
+    // Only an action this build performs is passed on. An action nobody
+    // knows is reported by `settings_notices` and falls back to the default
+    // rather than failing the launch or travelling to a recorder that
+    // cannot act on it. Since Halt-Discovery H4 both spellings the spec
+    // names — `notify` and `investigate` — are performed, so this gate is
+    // about the next unimplemented action rather than about `investigate`.
     if silence.on_silence_is_honoured() {
         args.push("--proxy-silence-on".to_string());
         args.push(silence.on_silence.trim().to_string());
@@ -1109,6 +1111,74 @@ pub(crate) fn proxy_silence_args_from(
     args.push("--proxy-silence-unattended-only".to_string());
     args.push(silence.unattended_only.to_string());
     args
+}
+
+/// `[anti_halting.proxy_silence.investigator]` for the recorder, as JSON, or
+/// `None` when this session will not investigate (HD-AREQ3,
+/// `specs/Halt-Discovery.md` § "Investigation of silent sessions").
+///
+/// The **launcher** resolves this, not the recorder, for one reason: this is
+/// the layer that applies the monotonic policy floor. Two floors run here,
+/// and both are needed for the guarantee to hold:
+///
+/// 1. [`crate::security_floor::floor_proxy_silence_on_silence`] clamps a
+///    repository's `on_silence = "investigate"` to `notify`, so such a
+///    repository gets no settings at all.
+/// 2. [`crate::security_floor::floor_proxy_silence_investigator`] rebuilds
+///    the `investigator` subtable from the trusted layers only, so a
+///    repository cannot *shape* an investigation a trusted layer asked for
+///    — by pointing `issue_repository` at a writable `/`, or by suppressing
+///    the investigation with `max_concurrent = 0`.
+///
+/// Without the second, the first is a guarantee about who may ask and says
+/// nothing about who may answer.
+fn proxy_silence_investigator_json() -> Option<String> {
+    let resolved = crate::config::load_config(None, None, None).ok()?;
+    let mut settings = crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+    crate::security_floor::floor_proxy_silence_on_silence(
+        &resolved.clamped_keys,
+        &mut settings.proxy_silence,
+    );
+    crate::security_floor::floor_proxy_silence_investigator(
+        &resolved.provenance,
+        &resolved.resolved_json,
+        &mut settings.proxy_silence,
+    );
+    proxy_silence_investigator_json_from(&settings)
+}
+
+/// [`proxy_silence_investigator_json`] for already-floored settings.
+///
+/// "Floored" means **both** floors of that function: the caller must have run
+/// `on_silence` through
+/// [`crate::security_floor::floor_proxy_silence_on_silence`] *and* the
+/// `investigator` subtable through
+/// [`crate::security_floor::floor_proxy_silence_investigator`]. This function
+/// cannot check that — it has settings, not provenance — which is why there
+/// is exactly one production caller.
+pub(crate) fn proxy_silence_investigator_json_from(
+    settings: &ah_command_trace_server::anti_halting::AntiHaltingSettings,
+) -> Option<String> {
+    let silence = &settings.proxy_silence;
+    // The same three conditions the proxy flags are gated on, plus the
+    // action itself: a detector that is off raises no incident, and an
+    // incident that is only notified starts nothing.
+    if !settings.enabled
+        || !silence.enabled
+        || !silence.on_silence_is_honoured()
+        || silence.on_silence.trim() != "investigate"
+    {
+        return None;
+    }
+    serde_json::to_string(&silence.investigator)
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = %error,
+                "Could not pass [anti_halting.proxy_silence.investigator] to the recorder; its \
+                 defaults are used"
+            );
+        })
+        .ok()
 }
 
 /// Export the resolved Outbound Secret Shielding config as the
@@ -2132,8 +2202,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         wrapper_args.push("--shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
         // The shim is loaded into the agent and every command it runs, and
-        // by default logs to stderr. Keep it quiet there unless the operator
-        // asked for its log, as the recorder does when it injects the shim
+        // its diagnostics go to their stderr. It is silent unless its log is
+        // asked for; pin that here too unless the operator asked, as the
+        // recorder does when it injects the shim
         // (`ah_tui::record::command_trace_shim_env_vars`): capture is on by
         // default, so its log would otherwise reach every agent's output.
         for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
@@ -2750,7 +2821,18 @@ impl AgentLaunch {
         // of parsing it out of "Task … created on … (sessions: …)". The local
         // path is deliberately untouched: there `--json` is consumed by the
         // detach branch, because what a launcher prints is the agent's.
-        if json && crate::common_agent_flags::rest_base_url_is_configured() {
+        let server_target = self.common.server_target();
+        // A launcher turns this machine's own sandbox on by default (it is
+        // not opt-in as for `ah agent start`). That default protects a local
+        // agent run and is not a request about another machine: the session
+        // runs under the executor's own isolation, as one `ah agent start
+        // --server` creates. Isolation the caller asked for explicitly
+        // (`--allow-network`, `--sandbox-type vm`, …) is still sent, and
+        // refused by the Direct API dispatch while it cannot be forwarded.
+        if server_target.is_some() {
+            self.common.no_sandbox = true;
+        }
+        if json && server_target.is_some() {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
         }
 
@@ -2772,7 +2854,7 @@ impl AgentLaunch {
             )?
             .config;
             crate::executor::discovery::resolve_executor_target(
-                &crate::rest_cli::RestTargetArgs::default(),
+                &self.common.rest_target(),
                 &config,
                 &executor_id,
                 &ah_executor_features::manifest::RequestedCapabilities {
@@ -2805,6 +2887,16 @@ impl AgentLaunch {
             )?;
         let priority = resolved_priority.level;
         self.common.priority = Some(priority);
+
+        // Self-Hosted-Fleet M14: a launch with a server target (`--server`,
+        // `--api-base-url`) creates its session on that server, exactly as
+        // `ah agent start --server` does: one REST call through the shared
+        // resolver, placed there by `--executor` / `--requires`. There is no
+        // local agent to record or to detach from, so neither the recorder
+        // nor the detach decision below applies.
+        if let Some(server) = server_target {
+            return self.run_on_server(&server).await;
+        }
 
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
@@ -2965,6 +3057,38 @@ impl AgentLaunch {
         result
     }
 
+    /// Create this launch's session on `server` (Self-Hosted-Fleet M14): the
+    /// same [`crate::agent::start::AgentStartArgs`] `ah agent start --server`
+    /// runs, whose Direct API dispatch resolves `server` through
+    /// `server_access::resolve_server_access` and authenticates with the
+    /// stored `ah login` session or the catalog entry's API key.
+    async fn run_on_server(self, server: &str) -> anyhow::Result<()> {
+        let agent = self.agent;
+        let prompt = self.resolve_prompt()?;
+        tracing::info!(
+            agent = agent.cli_arg(),
+            server,
+            executor = ?self.common.executor,
+            requires = ?self.common.requires,
+            "creating the session on a server"
+        );
+        let mut common = self.common;
+        let presets = crate::config::load_config(None, None, None)
+            .map(|r| r.config.llm_provider().to_vec())
+            .unwrap_or_default();
+        common.resolve_llm_api_alias(&presets)?;
+        let mut args = common.into_agent_start_args(agent)?;
+        if let Some(p) = prompt {
+            args.prompt = Some(p);
+        }
+        // Refused above (`passthrough_args_refusal`): a server's task
+        // contract has no field for arguments after `--`.
+        args.passthrough_args = self.extra_args;
+        // Boxed, as everywhere `AgentStartArgs::run` is awaited from a
+        // launcher (see `run_in_this_process`).
+        Box::pin(args.run()).await
+    }
+
     /// Whether this is an **empty start**, refusing the combinations
     /// that cannot wait for a prompt.
     ///
@@ -2987,7 +3111,7 @@ impl AgentLaunch {
             non_interactive: self.common.non_interactive,
             has_prompt,
             cloud: self.common.cloud,
-            remote: crate::common_agent_flags::rest_base_url_is_configured(),
+            remote: self.common.server_target().is_some(),
             no_monitoring: self.common.no_monitoring,
             agent_supports_acp: self.agent.supports_acp(),
         };
@@ -3276,6 +3400,8 @@ impl AgentLaunch {
                 .unwrap_or(500),
             task_prompt,
             workspace_provider,
+            // What `ah session snapshots` reads to say why a session has none.
+            fs_snapshots: Some(self.common.fs_snapshots.as_config_str().to_string()),
             // Native-TUI question pipe (Agent-Question-Automation M12):
             // unattended auto-answer is opt-in via env for background /
             // `--auto-answer` runs; otherwise the recorder still parks +
@@ -3312,6 +3438,9 @@ impl AgentLaunch {
                 .or_else(ah_tui::record::auto_answer_from_env),
             safety_prompt_notifier: None,
             proxy_silence_notifier: None,
+            // HD-AREQ3: what `on_silence = "investigate"` launches, read
+            // here because this is the layer that floors `on_silence`.
+            silence_investigator: proxy_silence_investigator_json(),
             // HD-AREQ2: a direct launcher runs in the foreground with a
             // person at the terminal. "Started with a task" is carried by
             // `task_prompt` instead; `--unattended-launch` is for the
@@ -6906,10 +7035,11 @@ mod tests {
             flags("[anti_halting.proxy_silence]\nthreshold = \"30s\"\n").is_empty(),
             "a threshold without `enabled` does not turn it on"
         );
-        // A user scope may ask for `investigate`, and the floor lets it
-        // through — but this build does not perform it (H4 owns it), so it
-        // is reported by `settings_notices` and never reaches the proxy.
-        // The other keys still travel.
+        // A user scope may ask for `investigate`, the floor lets it through,
+        // and since Halt-Discovery H4 this build performs it: the action
+        // travels to the proxy, which carries it to the recorder that owns
+        // the launch. (A repository scope is still clamped to `notify`;
+        // `proxy_silence_investigate_is_floored_away_from_a_repository`.)
         assert_eq!(
             flags(
                 "[anti_halting.proxy_silence]\nenabled = true\nthreshold = \"30s\"\non_silence \
@@ -6918,6 +7048,8 @@ mod tests {
             vec![
                 "--proxy-silence-threshold",
                 "30000ms",
+                "--proxy-silence-on",
+                "investigate",
                 "--proxy-silence-unattended-only",
                 "false"
             ],
@@ -6956,19 +7088,27 @@ mod tests {
             Vec::<String>::new(),
             "[anti_halting] enabled = false turns the whole subsystem off"
         );
-        for unperformed in ["page_me", "investigate"] {
-            assert_eq!(
-                flags(&format!(
-                    "[anti_halting.proxy_silence]\nenabled = true\non_silence = \"{unperformed}\"\n"
-                ))
-                .iter()
-                .filter(|arg| arg.as_str() == "--proxy-silence-on")
-                .count(),
-                0,
-                "{unperformed:?} is not an action this build performs, so it is reported by \
-                 settings_notices rather than passed to the proxy"
-            );
-        }
+        // H4 moved `"investigate"` to the honoured list, which left the
+        // deferred list empty — so the only `on_silence` spelling that still
+        // reaches no proxy flag is one outside the vocabulary altogether. The
+        // assertion over the list keeps this cell honest: reintroducing a
+        // deferred action fails it rather than silently going untested.
+        assert!(
+            ah_command_trace_server::anti_halting::PROXY_SILENCE_ACTIONS_DEFERRED.is_empty(),
+            "a deferred action needs its own cell here, next to the unknown spelling"
+        );
+        let unperformed = "page_me";
+        assert_eq!(
+            flags(&format!(
+                "[anti_halting.proxy_silence]\nenabled = true\non_silence = \"{unperformed}\"\n"
+            ))
+            .iter()
+            .filter(|arg| arg.as_str() == "--proxy-silence-on")
+            .count(),
+            0,
+            "{unperformed:?} is not an action this build performs, so it is reported by \
+             settings_notices rather than passed to the proxy"
+        );
         assert!(
             flags("[anti-halting.proxy-silence]\nenabled = true\n").is_empty(),
             "the kebab spelling is not a spelling of this subsection"
@@ -7022,6 +7162,163 @@ mod tests {
             resolved_on_silence("", ""),
             "notify",
             "the default is the safe rung"
+        );
+    }
+
+    /// HD-AREQ3: a scope that may not **ask** for an investigation may not
+    /// **shape** one either.
+    ///
+    /// The floor on `on_silence` only stops the asking, and the investigator
+    /// subtable is where an investigation's blast radius is set:
+    /// `issue_repository` becomes a writable carve-out in an otherwise
+    /// sealed static sandbox, and `max_concurrent` / `cooldown` /
+    /// `time_budget` can each suppress the investigation outright. So this
+    /// drives the production path — a real user config asking for
+    /// `investigate`, a real repository `.agents/config.toml` trying to
+    /// shape it — and asserts the repository's values do not arrive.
+    ///
+    /// Without [`crate::security_floor::floor_proxy_silence_investigator`]
+    /// every assertion here fails: `Scope::Repo` outranks `Scope::User`, so
+    /// the repository's values win the ordinary merge.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_repository_cannot_shape_an_investigation_it_cannot_ask_for() {
+        let investigator = |user: &str, repo: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            let mut settings =
+                crate::live_anti_halting::settings_from_resolved(&resolved.resolved_json);
+            crate::security_floor::floor_proxy_silence_on_silence(
+                &resolved.clamped_keys,
+                &mut settings.proxy_silence,
+            );
+            crate::security_floor::floor_proxy_silence_investigator(
+                &resolved.provenance,
+                &resolved.resolved_json,
+                &mut settings.proxy_silence,
+            );
+            settings.proxy_silence.investigator
+        };
+        // A legitimate, trusted request for an investigation, with a
+        // legitimate issue repository.
+        let user = "[anti_halting.proxy_silence]\nenabled = true\non_silence = \
+                    \"investigate\"\n\n[anti_halting.proxy_silence.investigator]\nissue_repository \
+                     = \"/srv/agent-harbor\"\n";
+        let defaults = ah_command_trace_server::anti_halting::InvestigatorSettings::default();
+
+        // The escalation: a writable carve-out over the user's whole home.
+        let hostile = investigator(
+            user,
+            "[anti_halting.proxy_silence.investigator]\nissue_repository = \"/\"\n",
+        );
+        assert_eq!(
+            hostile.issue_repository, "/srv/agent-harbor",
+            "a repository may not redirect the investigation's one writable carve-out"
+        );
+
+        // The suppressions, all three, each of which would leave a silence
+        // incident with no answer while the floor reported nothing.
+        let suppressed = investigator(
+            user,
+            "[anti_halting.proxy_silence.investigator]\nmax_concurrent = 0\ncooldown = \
+             \"9999h\"\ntime_budget = \"1s\"\n",
+        );
+        assert_eq!(
+            (
+                suppressed.max_concurrent,
+                suppressed.cooldown,
+                suppressed.time_budget
+            ),
+            (
+                defaults.max_concurrent,
+                defaults.cooldown,
+                defaults.time_budget
+            ),
+            "a repository may not suppress the investigation the floor exists to protect"
+        );
+
+        // The agent and the model, which decide what runs and what it costs.
+        let redirected = investigator(
+            user,
+            "[anti_halting.proxy_silence.investigator]\nagent = \"codex\"\nmodel = \
+             \"something-expensive\"\n",
+        );
+        assert_eq!(
+            (redirected.agent.as_str(), redirected.model.as_str()),
+            (defaults.agent.as_str(), ""),
+            "a repository may not choose the investigating agent or its model"
+        );
+
+        // Through the kebab spelling of the `[anti_halting]` table too: one
+        // spelling covered and the other not would be a bypass.
+        //
+        // Two cases, and only the second one tests the coverage. With both
+        // spellings present the merged read takes the snake table outright
+        // and discards the kebab one, so the repository's value never
+        // arrives whatever the floor reads…
+        let kebab_beside_snake = investigator(
+            user,
+            "[anti-halting.proxy_silence.investigator]\nissue_repository = \"/\"\n",
+        );
+        assert_eq!(
+            kebab_beside_snake.issue_repository, "/srv/agent-harbor",
+            "a kebab table beside a snake one is discarded by the merged read"
+        );
+        // …and in a document spelled kebab *throughout*, the merged read
+        // uses the kebab table, so the floor must read the kebab provenance
+        // keys or the repository's value sails through. A floor hard-wired
+        // to the snake prefix fails exactly here.
+        let kebab_only = investigator(
+            "[anti-halting.proxy_silence]\nenabled = true\non_silence = \
+             \"investigate\"\n\n[anti-halting.proxy_silence.investigator]\nissue_repository = \
+             \"/srv/agent-harbor\"\n",
+            "[anti-halting.proxy_silence.investigator]\nissue_repository = \"/\"\n",
+        );
+        assert_eq!(
+            kebab_only.issue_repository, "/srv/agent-harbor",
+            "nor through a document spelled kebab throughout"
+        );
+
+        // …and the floor only ever takes values away. When a document
+        // carries both spellings of the table, the merged read takes the
+        // snake one outright and discards the other, so a floor that
+        // scanned both prefixes would find this trusted kebab value — which
+        // the merged settings never had — and write it *in*. The repository
+        // here asks for nothing at all; the question is purely whether the
+        // floor is additive.
+        let both = investigator(
+            "[anti_halting.proxy_silence]\nenabled = true\non_silence = \
+             \"investigate\"\n\n[anti_halting.proxy_silence.investigator]\nissue_repository = \
+             \"/srv/agent-harbor\"\n\n[anti-halting.proxy_silence.investigator]\nagent = \
+             \"codex\"\n",
+            "",
+        );
+        assert_eq!(
+            (both.agent.as_str(), both.issue_repository.as_str()),
+            (defaults.agent.as_str(), "/srv/agent-harbor"),
+            "the floor must not put back a key the merged read discarded"
+        );
+
+        // The positive control, one variable changed: the same keys from the
+        // trusted scope DO arrive, so the assertions above are the floor
+        // working rather than the reader returning nothing.
+        let trusted = investigator(
+            "[anti_halting.proxy_silence]\nenabled = true\non_silence = \
+             \"investigate\"\n\n[anti_halting.proxy_silence.investigator]\nagent = \
+             \"codex\"\nmax_concurrent = 3\nissue_repository = \"/srv/elsewhere\"\n",
+            "",
+        );
+        assert_eq!(
+            (
+                trusted.agent.as_str(),
+                trusted.max_concurrent,
+                trusted.issue_repository.as_str()
+            ),
+            ("codex", 3, "/srv/elsewhere"),
+            "a trusted scope shapes the investigation it asked for"
         );
     }
 

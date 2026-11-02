@@ -231,6 +231,11 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.class),
             evt.silent_ms
         )),
+        ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
+            "[silence investigation] {} {}",
+            bytes_to_string(&evt.verdict),
+            bytes_to_string(&evt.mechanism)
+        )),
     };
 
     SessionNotification {
@@ -1325,6 +1330,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "incidentId": bytes_to_string(&evt.incident_id),
             "state": bytes_to_string(&evt.state),
             "class": bytes_to_string(&evt.class),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::InvestigationVerdict(evt) => json!({
+            "type": "investigation_verdict",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "verdict": bytes_to_string(&evt.verdict),
+            "mechanism": bytes_to_string(&evt.mechanism),
             "timestamp": evt.timestamp,
         }),
     }

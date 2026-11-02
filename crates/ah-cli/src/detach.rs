@@ -1720,9 +1720,9 @@ fn recover_final_message(text: &str, format: FinalMessageFormat) -> Option<Final
 /// detached run's log, or `None` when it holds none in the shape `format`
 /// names.
 ///
-/// The log is a recorded terminal — `\r\n` line ends, colour escapes, the
-/// terminal reset the recorder writes as it exits — so each line is cleaned
-/// before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
+/// The log is a recorded terminal — `\r\n` line ends, colour escapes, and in
+/// a log written by an older recorder the terminal reset it appended as it
+/// exited — so each line is cleaned before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
 /// read ([`settle_detached_run`]). What is returned has been through
 /// [`crate::session_report::inert_text`].
 fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String> {

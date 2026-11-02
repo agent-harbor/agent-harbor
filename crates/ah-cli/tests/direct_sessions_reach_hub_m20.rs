@@ -73,6 +73,8 @@ struct Machine {
     session_ids: PathBuf,
     received: PathBuf,
     log: PathBuf,
+    /// Extra environment for every `ah` this machine runs, its daemon included.
+    env: Vec<(String, String)>,
 }
 
 impl Machine {
@@ -88,6 +90,7 @@ impl Machine {
             session_ids: base.join("ids"),
             received: base.join("received"),
             log: log.process_log(&format!("{label}-ah")),
+            env: Vec::new(),
             root: base,
         };
         for dir in [
@@ -170,6 +173,7 @@ impl Machine {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_API_BASE_URL")
             .env_remove("IN_AGENT_SHELL");
+        command.envs(self.env.iter().map(|(name, value)| (name, value)));
         command
     }
 
@@ -235,6 +239,71 @@ impl Machine {
             "ah claude --detach failed; {}",
             log.context()
         );
+        let id = self.wait_for_session_id(log)?;
+        log.record(format!("launched {id} in {took:?}"));
+        Ok((id, took))
+    }
+
+    /// `ah claude <extra>` in the foreground, its terminal a pseudo-terminal
+    /// this test holds: the owner's own terminal on the session's machine.
+    fn launch_in_terminal(&self, extra: &[&str], log: &mut TestLog) -> Result<ForegroundLaunch> {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("open a pseudo-terminal")?;
+        let mut builder = CommandBuilder::new(ah_bin());
+        builder.cwd(&self.work);
+        // The environment `ah` gets everywhere else in this suite.
+        for (name, value) in self.ah(&self.work).get_envs() {
+            match value {
+                Some(value) => builder.env(name, value),
+                None => builder.env_remove(name),
+            }
+        }
+        builder.env_remove("TMUX");
+        builder.args(["claude", "--no-viewer", "--cwd"]);
+        builder.arg(&self.work);
+        builder.args(extra);
+        log.record(format!(
+            "launching in a terminal: {:?}",
+            builder.as_unix_command_line()
+        ));
+        let child = pty.slave.spawn_command(builder).context("spawn ah claude")?;
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader()?;
+        let writer = pty.master.take_writer()?;
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let screen = screen.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+        let mut launch = ForegroundLaunch {
+            child,
+            writer,
+            screen,
+            _master: pty.master,
+            session_id: String::new(),
+        };
+        launch.session_id = self.wait_for_session_id(log)?;
+        log.record(format!("launched {} in a terminal", launch.session_id));
+        Ok(launch)
+    }
+
+    /// The id of the session the fake agent last started as.
+    fn wait_for_session_id(&self, log: &mut TestLog) -> Result<String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             if let Some(id) = std::fs::read_to_string(&self.session_ids)
@@ -242,8 +311,7 @@ impl Machine {
                 .and_then(|text| text.lines().last().map(str::to_string))
                 .filter(|id| !id.is_empty())
             {
-                log.record(format!("launched {id} in {took:?}"));
-                return Ok((id, took));
+                return Ok(id);
             }
             ensure!(
                 Instant::now() < deadline,
@@ -291,6 +359,36 @@ impl Machine {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         let _ = std::fs::remove_file(self.ah_home.join("server.pid"));
+    }
+}
+
+/// A foreground `ah claude`, the terminal it runs in and its session.
+struct ForegroundLaunch {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn std::io::Write + Send>,
+    screen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    session_id: String,
+}
+
+impl ForegroundLaunch {
+    /// Type a line at the session's own terminal.
+    fn type_line(&mut self, line: &str) -> Result<()> {
+        use std::io::Write as _;
+        self.writer.write_all(format!("{line}\r").as_bytes())?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for ForegroundLaunch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -730,6 +828,331 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
     Ok(())
 }
 
+/// Bytes no text encoding round-trips: a NUL, a lone continuation byte and an
+/// invalid UTF-8 lead, so the content endpoint must carry them verbatim.
+const BINARY_CONTENT: &[u8] = b"\x00\x01\xff\xfe\x80binary-on-the-host\xc3\x28\n";
+
+/// `GET` a hub path with the hub's API key: its status and raw body.
+async fn hub_get_raw(hub: &Hub, path: &str) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", hub.rest_base()))
+        .header("Authorization", format!("ApiKey {}", hub.api_key))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .with_context(|| format!("GET {path}"))?;
+    Ok((response.status(), response.bytes().await?.to_vec()))
+}
+
+/// The direct launch's changed files, one file's content and one file's diff
+/// are answered through the hub from another machine exactly as the host
+/// answers them (`specs/CLI/session.md` § "ah session files/file/diff"; the
+/// hub asks the host over its reverse stream, `specs/Auto-Daemonization.md`
+/// § Daemon as local proxy item 6). The hub holds no Git launch baseline for
+/// a workspace on another machine, so answering from its own store fails with
+/// "no recorded Git launch baseline". With the host's daemon gone they fail
+/// as unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_files_file_and_file_diff_are_answered_through_the_hub() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "files_file_and_file_diff")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20f")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let (session_id, _) = host.launch_detached(&mut log)?;
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+
+    std::fs::write(host.work.join("subject.txt"), "base\nchanged-on-the-host\n")?;
+    std::fs::write(host.work.join("blob.bin"), BINARY_CONTENT)?;
+
+    // The host lists the change itself; through the hub the list is the same.
+    let local_args = ["session", "files", session_id.as_str()];
+    let hub_args = ["session", "files", session_id.as_str(), "--server", "hub"];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let local_files = loop {
+        let output = host.run(&local_args, &mut log)?;
+        if output.status.success()
+            && stdout(&output).contains("subject.txt")
+            && stdout(&output).contains("blob.bin")
+        {
+            break stdout(&output);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "ah session files on the host must list its change; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let through_hub = other.run(&hub_args, &mut log)?;
+    ensure!(
+        through_hub.status.success() && stdout(&through_hub) == local_files,
+        "ah session files --server hub must list what the host lists ({local_files:?}); {}",
+        log.context()
+    );
+
+    // Filters reach the host: a path filter narrows the list to one file.
+    let filtered = other.run(
+        &[
+            "session",
+            "files",
+            &session_id,
+            "--path",
+            "subject*",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        filtered.status.success()
+            && stdout(&filtered).contains("subject.txt")
+            && !stdout(&filtered).contains("blob.bin"),
+        "ah session files --path through the hub must apply the filter; {}",
+        log.context()
+    );
+
+    // One file's content and one file's diff, through the hub.
+    let content = other.run(
+        &[
+            "session",
+            "file",
+            &session_id,
+            "subject.txt",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        content.status.success() && stdout(&content) == "base\nchanged-on-the-host\n",
+        "ah session file --server hub must print the host's file; {}",
+        log.context()
+    );
+    let file_diff = other.run(
+        &[
+            "session",
+            "diff",
+            &session_id,
+            "subject.txt",
+            "--server",
+            "hub",
+        ],
+        &mut log,
+    )?;
+    ensure!(
+        file_diff.status.success() && stdout(&file_diff).contains("+changed-on-the-host"),
+        "ah session diff <id> <path> --server hub must show the host's change; {}",
+        log.context()
+    );
+    let files_json = other.run(
+        &["--json", "session", "files", &session_id, "--server", "hub"],
+        &mut log,
+    )?;
+    ensure!(files_json.status.success(), "{}", log.context());
+    let (status, body) = hub_get_raw(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}/files/subject.txt"),
+    )
+    .await?;
+    log.record(format!(
+        "file metadata through the hub: {status} {}",
+        String::from_utf8_lossy(&body)
+    ));
+    ensure!(
+        status.is_success() && String::from_utf8_lossy(&body).contains("\"modified\""),
+        "the hub must answer one file's metadata from the host; {}",
+        log.context()
+    );
+
+    // Raw content survives the trip byte for byte.
+    let (status, body) = hub_get_raw(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}/files/content/blob.bin"),
+    )
+    .await?;
+    ensure!(
+        status.is_success() && body == BINARY_CONTENT,
+        "the hub must relay a binary file's bytes verbatim: {status}, {body:?}; {}",
+        log.context()
+    );
+
+    // None of it told the hub where the workspace is.
+    let work = host.work.to_string_lossy().to_string();
+    ensure!(
+        !stdout(&through_hub).contains(&work) && !stdout(&files_json).contains(&work),
+        "the hub must not learn the session's working directory; {}",
+        log.context()
+    );
+
+    // With the host's daemon gone, the hub cannot answer and says so.
+    host.stop_daemon();
+    let offline = other.run(&hub_args, &mut log)?;
+    let said = format!(
+        "{}{}",
+        stdout(&offline),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    ensure!(
+        !offline.status.success() && said.contains("503"),
+        "ah session files --server hub must fail as unreachable while the host is offline; {}",
+        log.context()
+    );
+    hub_process.stop();
+    Ok(())
+}
+
+/// How long the host's seam holds every live capture of the session's working
+/// copy: longer than the hub waits for an answer (`DAEMON_ANSWER_TIMEOUT`,
+/// 30 s), as the first capture of a 40,000-file working copy was.
+const SLOW_CAPTURE: Duration = Duration::from_secs(35);
+
+/// What `ah` prints while the session's changes are still being captured.
+const STILL_CAPTURING: &str = "still being captured";
+
+/// Run `ah args` on `machine` from a blocking thread: the command, its output
+/// and how long it took.
+fn run_timed(
+    machine: &Machine,
+    args: &[&str],
+) -> std::thread::JoinHandle<Result<(Output, Duration)>> {
+    let mut command = machine.ah(&machine.work);
+    command.args(args);
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let output = command.output().context("run ah")?;
+        Ok((output, started.elapsed()))
+    })
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        stdout(output),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// The first inspection of a direct session whose working copy takes longer
+/// to capture than the hub waits (issue
+/// `2026-10-31-ah-session-diff-of-a-large-working-copy-runs-out-the-hubs-30-second-wait-and-blames-the-host`;
+/// `specs/CLI/session.md` § "ah session files/file/diff"). Through the hub,
+/// `ah session diff` used to wait 30 s and fail `origin_no_answer`, and `ah
+/// session files` on the host failed with a bare 500 after 5 s. Both now say,
+/// within the host's answer deadline, that the changes are still being
+/// captured; the capture keeps running, and a later diff through the hub
+/// shows the change. The capture is held in progress by the host daemon's
+/// `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` seam; the answer deadline is the
+/// production default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_first_capture_says_so_through_the_hub_and_on_the_host() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "slow_first_capture")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20c")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let mut host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.env.push((
+        "AH_TEST_INSPECTION_CAPTURE_DELAY_MS".to_string(),
+        SLOW_CAPTURE.as_millis().to_string(),
+    ));
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let (session_id, _) = host.launch_detached(&mut log)?;
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+    std::fs::write(host.work.join("subject.txt"), "base\nchanged-on-the-host\n")?;
+
+    // The first inspection, from another machine through the hub, starts the
+    // capture; the host's own `files` arrives while it runs.
+    let through_hub = run_timed(&other, &["session", "diff", &session_id, "--server", "hub"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let on_host = run_timed(&host, &["session", "files", &session_id]);
+    let (host_files, host_took) = on_host.join().expect("host files thread")?;
+    log.record(format!(
+        "host files during the capture, {host_took:?}: {}\n{}",
+        host_files.status,
+        said(&host_files)
+    ));
+    let (hub_diff, hub_took) = through_hub.join().expect("hub diff thread")?;
+    log.record(format!(
+        "diff through the hub during the capture, {hub_took:?}: {}\n{}",
+        hub_diff.status,
+        said(&hub_diff)
+    ));
+
+    ensure!(
+        !host_files.status.success()
+            && said(&host_files).contains(STILL_CAPTURING)
+            && !said(&host_files).contains("Internal Server Error"),
+        "ah session files on the host during the capture must say the changes are still being \
+         captured, not fail with an internal error; {}",
+        log.context()
+    );
+    ensure!(
+        !hub_diff.status.success()
+            && said(&hub_diff).contains(STILL_CAPTURING)
+            && !said(&hub_diff).contains("origin_no_answer"),
+        "ah session diff --server hub during the capture must relay the host's answer, not \
+         report that the machine did not answer; {}",
+        log.context()
+    );
+    // The host's answer deadline (10 s by default) and the CLI's start-up,
+    // with slack for a loaded host; well short of the hub's 30 s.
+    ensure!(
+        hub_took < Duration::from_secs(25) && host_took < Duration::from_secs(25),
+        "both must answer within the host's answer deadline ({hub_took:?}, {host_took:?}); {}",
+        log.context()
+    );
+
+    // The capture kept running; once it finishes the diff is there.
+    let deadline = Instant::now() + SLOW_CAPTURE + Duration::from_secs(60);
+    loop {
+        let output = other.run(
+            &["session", "diff", &session_id, "--server", "hub"],
+            &mut log,
+        )?;
+        if output.status.success() {
+            ensure!(
+                stdout(&output).contains("+changed-on-the-host"),
+                "the diff through the hub must show the host's change; {}",
+                log.context()
+            );
+            break;
+        }
+        ensure!(
+            said(&output).contains(STILL_CAPTURING) && Instant::now() < deadline,
+            "ah session diff --server hub must succeed once the capture finished; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    hub_process.stop();
+    Ok(())
+}
+
 /// `ah session logs <id>` (through `server` when named) prints the agent's
 /// screen: the ready marker it painted, with success.
 fn assert_logs_show_the_screen(
@@ -768,6 +1191,162 @@ fn pty_data_records(path: &Path) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+/// A direct launch run in the foreground with filesystem snapshots disabled,
+/// watched read-only through the hub from another machine
+/// (`issues/2026-10-31-ah-session-participants-and-snapshots-print-nothing-for-an-attached-session-without-snapshots.org`):
+/// `ah session participants`, on the host and through the hub, lists the
+/// owner and both live attachments — the terminal it was launched from and
+/// the watcher — and drops the watcher once it leaves; `ah session snapshots`
+/// says on stderr that there are none because snapshots are disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn participants_and_snapshots_of_a_watched_session_without_snapshots() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "participants_and_snapshots")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20p")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    let mut launch = host.launch_in_terminal(
+        &[
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+        ],
+        &mut log,
+    )?;
+    let session_id = launch.session_id.clone();
+    wait_for_hub(
+        &hub,
+        &format!("/api/v1/sessions/{session_id}"),
+        "the hub knows the session",
+        DEADLINE,
+        &mut log,
+        |_| true,
+    )
+    .await?;
+
+    // Watch it read-only through the hub.
+    let attach_deadline = Instant::now() + Duration::from_secs(60);
+    let watcher = loop {
+        match open_hub_terminal(&hub, &session_id, "observer").await {
+            Ok(mut watcher) => {
+                let painted =
+                    read_terminal_until(&mut watcher, READY_MARKER, Duration::from_secs(15)).await;
+                if painted.contains(READY_MARKER) {
+                    break watcher;
+                }
+                log.record(format!("attach painted: {painted:?}"));
+            }
+            Err(err) => log.record(format!("attach failed: {err:#}")),
+        }
+        ensure!(
+            Instant::now() < attach_deadline,
+            "watching through the hub must replay the agent's screen; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let has_owner = |body: &serde_json::Value| {
+        body["participants"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "owner"))
+    };
+    let has_attachment = |body: &serde_json::Value, role: &str, key: &str| {
+        body["attachments"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| entry["role"] == role && entry[key] == true)
+        })
+    };
+    for (machine, server) in [(&host, None), (&other, Some("hub"))] {
+        let mut args = vec!["--json", "session", "participants", session_id.as_str()];
+        if let Some(server) = server {
+            args.extend(["--server", server]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = machine.run(&args, &mut log)?;
+            let body: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_default();
+            if output.status.success()
+                && has_owner(&body)
+                && has_attachment(&body, "driver", "launch_terminal")
+                && has_attachment(&body, "viewer", "relayed")
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "ah {args:?} must list the owner, the terminal the session was launched from \
+                 and the read-only attachment through the hub; {}",
+                log.context()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let text = machine.run(&args[1..], &mut log)?;
+        ensure!(
+            text.status.success()
+                && stdout(&text).contains("Owner")
+                && stdout(&text).contains("\tdriver\t")
+                && stdout(&text).contains("\tviewer\t"),
+            "ah {:?} must print the owner and both attachments; {}",
+            &args[1..],
+            log.context()
+        );
+
+        let mut args = vec!["session", "snapshots", session_id.as_str()];
+        if let Some(server) = server {
+            args.extend(["--server", server]);
+        }
+        let output = machine.run(&args, &mut log)?;
+        ensure!(
+            output.status.success()
+                && stdout(&output).is_empty()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("no snapshots: filesystem snapshots are disabled for this session"),
+            "ah {args:?} must say on stderr that the session keeps no snapshots because they are \
+             disabled; {}",
+            log.context()
+        );
+    }
+
+    // The watcher leaves: it is no longer listed.
+    drop(watcher);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let output = host.run(
+            &["--json", "session", "participants", &session_id],
+            &mut log,
+        )?;
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        if output.status.success()
+            && has_owner(&body)
+            && !has_attachment(&body, "viewer", "relayed")
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "an attachment that left must not stay listed; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    launch.type_line("QUIT")?;
+    log.record(format!("the session's terminal:\n{}", launch.screen()));
+    drop(launch);
+    hub_process.stop();
+    Ok(())
 }
 
 /// Two hubs, the second down when the session starts: the launch neither

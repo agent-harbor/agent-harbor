@@ -10,6 +10,9 @@ use std::time::Duration;
 use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
+    AttachmentRole, ListSessionFsSnapshotsResponse, SessionParticipantsResponse,
+};
+use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
     SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
@@ -1256,16 +1259,10 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                for entry in &response.participants {
-                    write_stdout_line(format!(
-                        "{}\t{:?}\t{:?}\t{}",
-                        entry.participant.participant_id,
-                        entry.participant.kind,
-                        entry.state,
-                        entry.participant.display_name,
-                    ))?;
+                if response.attachments.is_empty() {
+                    crate::rest_cli::write_stderr_line(NO_ATTACHMENTS_NOTE)?;
                 }
-                Ok(())
+                write_stdout(format_session_participants(&response))
             }
         }
         SessionCommands::Share(args) => handle_session_share(config, json, args).await,
@@ -1571,6 +1568,9 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
+                if let Some(note) = empty_snapshots_note(&response, args.branchable) {
+                    crate::rest_cli::write_stderr_line(note)?;
+                }
                 for snapshot in response.snapshots {
                     write_stdout_line(format!("{}\t{}", snapshot.id, snapshot.label))?;
                 }
@@ -3856,6 +3856,53 @@ async fn owner_rest_target_after_failure(
     }
 }
 
+/// The server's `503 inspection_in_progress` (`specs/CLI/session.md` §
+/// "ah session files/file/diff"): the session's changes are still being
+/// captured. The server's sentence is the whole error, and asking the
+/// session's owner instead would only ask the same busy machine again. `ah
+/// session files|file|diff` do not retry on their own: the server already
+/// waited as long as its answer deadline allows.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InspectionInProgress(String);
+
+/// [`InspectionInProgress`] when `status` and `details` are that refusal.
+fn inspection_in_progress_problem(
+    status: reqwest::StatusCode,
+    details: &ah_rest_api_contract::ProblemDetails,
+) -> Option<anyhow::Error> {
+    (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && details.problem_type.ends_with("/errors/inspection-in-progress"))
+    .then(|| InspectionInProgress(details.detail.clone()).into())
+}
+
+/// [`InspectionInProgress`] when a REST client `error` is that refusal.
+fn inspection_in_progress(error: &anyhow::Error) -> Option<anyhow::Error> {
+    match error.downcast_ref::<ah_rest_client::RestClientError>()? {
+        ah_rest_client::RestClientError::ServerError { status, details } => {
+            inspection_in_progress_problem(*status, details)
+        }
+        _ => None,
+    }
+}
+
+/// [`RestTarget::get_raw`], except that the server's `503
+/// inspection_in_progress` is an [`InspectionInProgress`].
+async fn get_session_raw(target: &RestTarget, path: &str) -> Result<RawDocument> {
+    let document = target.get_raw_with_status(path).await?;
+    if document.status.is_success() {
+        return Ok(document);
+    }
+    let text = String::from_utf8_lossy(&document.bytes);
+    if let Some(busy) = serde_json::from_str(&text)
+        .ok()
+        .and_then(|details| inspection_in_progress_problem(document.status, &details))
+    {
+        return Err(busy);
+    }
+    bail!("REST request failed with HTTP {}: {text}", document.status)
+}
+
 async fn fetch_session_files(
     config: &Config,
     args: &SessionFilesArgs,
@@ -3866,6 +3913,9 @@ async fn fetch_session_files(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3897,9 +3947,12 @@ async fn fetch_session_file_content(
 ) -> Result<RawDocument> {
     let target = args.rest.client_or_observe_local_daemon(config).await?;
     let path = session_file_content_path(&args.session_id, &args.path, args.snapshot_id.as_deref());
-    match target.get_raw(&path).await {
+    match get_session_raw(&target, &path).await {
         Ok(response) => Ok(response),
         Err(err) => {
+            if err.is::<InspectionInProgress>() {
+                return Err(err);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3930,6 +3983,9 @@ async fn fetch_session_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -3966,6 +4022,9 @@ async fn fetch_session_file_diff(
         Ok(response) => Ok(response),
         Err(err) => {
             let original_error: anyhow::Error = err.into();
+            if let Some(busy) = inspection_in_progress(&original_error) {
+                return Err(busy);
+            }
             let Some(owner) = owner_rest_target_after_failure(
                 config,
                 &args.rest,
@@ -4018,6 +4077,61 @@ async fn fetch_session_logs(
 /// an empty stdout alone reads as a failure to fetch them.
 fn empty_session_logs_note(session_id: &str) -> String {
     format!("Session {session_id} has no log output yet.")
+}
+
+/// What `ah session participants` says on stderr when no terminal is
+/// attached.
+const NO_ATTACHMENTS_NOTE: &str = "no terminal is attached to this session";
+
+/// `ah session participants`: one line per roster participant, then one per
+/// live attachment (`specs/CLI/session.md` § ah session list/show/logs/prompt).
+fn format_session_participants(response: &SessionParticipantsResponse) -> String {
+    let mut out = String::new();
+    for entry in &response.participants {
+        out.push_str(&format!(
+            "{}\t{:?}\t{:?}\t{}\n",
+            entry.participant.participant_id,
+            entry.participant.kind,
+            entry.state,
+            entry.participant.display_name,
+        ));
+    }
+    for attachment in &response.attachments {
+        let role = match attachment.role {
+            AttachmentRole::Viewer => "viewer",
+            AttachmentRole::Driver => "driver",
+        };
+        let place = if attachment.launch_terminal {
+            "launch-terminal"
+        } else if attachment.relayed {
+            "through-server"
+        } else {
+            "local"
+        };
+        out.push_str(&format!(
+            "attachment\t{}\t{role}\t{place}\tsince {}\n",
+            attachment.attachment_id,
+            attachment.connected_at.to_rfc3339(),
+        ));
+    }
+    out
+}
+
+/// What `ah session snapshots` says on stderr when it lists none, and why:
+/// the server says whether the session takes snapshots at all.
+fn empty_snapshots_note(
+    response: &ListSessionFsSnapshotsResponse,
+    branchable: Option<bool>,
+) -> Option<&'static str> {
+    if !response.snapshots.is_empty() {
+        None
+    } else if response.snapshots_disabled {
+        Some("no snapshots: filesystem snapshots are disabled for this session")
+    } else if branchable == Some(true) {
+        Some("no branchable snapshots recorded yet")
+    } else {
+        Some("no snapshots recorded yet")
+    }
 }
 
 fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
@@ -5238,6 +5352,40 @@ mod tests {
     use chrono::TimeZone;
     use clap::FromArgMatches as _;
 
+    /// The capture-in-progress refusal is printed as the server's sentence;
+    /// any other refusal, even a 503, keeps its usual rendering.
+    #[test]
+    fn a_capture_in_progress_prints_the_servers_sentence() {
+        let problem = |problem_type: &str| ah_rest_api_contract::ProblemDetails {
+            problem_type: problem_type.to_string(),
+            title: "Inspection In Progress".to_string(),
+            status: Some(503),
+            detail: "the session's changes are still being captured; retry shortly".to_string(),
+            errors: Default::default(),
+        };
+        let refusal: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/inspection-in-progress",
+            )),
+        }
+        .into();
+        let busy = inspection_in_progress(&refusal).expect("recognised");
+        assert!(busy.is::<InspectionInProgress>());
+        assert_eq!(
+            format!("{busy:#}"),
+            "the session's changes are still being captured; retry shortly"
+        );
+        let other: anyhow::Error = ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            details: Box::new(problem(
+                "https://docs.example.com/errors/service-unavailable",
+            )),
+        }
+        .into();
+        assert!(inspection_in_progress(&other).is_none());
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn session_model_preserves_configured_override_and_ignores_default_sentinel() {
@@ -6069,6 +6217,59 @@ mod tests {
             next_page: None,
         };
         assert!(format_session_logs(&response).is_empty());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_participants_lists_the_roster_then_each_attachment() {
+        let attachment =
+            |id: &str, role, relayed, launch_terminal| ah_rest_api_contract::SessionAttachment {
+                attachment_id: id.to_string(),
+                role,
+                relayed,
+                launch_terminal,
+                connected_at: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            };
+        let response = SessionParticipantsResponse {
+            session_id: "s".to_string(),
+            participants: ah_rest_api_contract::SessionRoster::default().with_owner().participants,
+            attachments: vec![
+                attachment("launch-terminal", AttachmentRole::Driver, false, true),
+                attachment("a1", AttachmentRole::Viewer, true, false),
+                attachment("a2", AttachmentRole::Driver, false, false),
+            ],
+        };
+        assert_eq!(
+            format_session_participants(&response),
+            "owner\tOwner\tActive\tOwner\n\
+             attachment\tlaunch-terminal\tdriver\tlaunch-terminal\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta1\tviewer\tthrough-server\tsince 2023-11-14T22:13:20+00:00\n\
+             attachment\ta2\tdriver\tlocal\tsince 2023-11-14T22:13:20+00:00\n"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_empty_snapshot_list_says_why_it_is_empty() {
+        let mut response = ListSessionFsSnapshotsResponse {
+            snapshots: Vec::new(),
+            total: 0,
+            footprint: Default::default(),
+            snapshots_disabled: true,
+        };
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots: filesystem snapshots are disabled for this session")
+        );
+        response.snapshots_disabled = false;
+        assert_eq!(
+            empty_snapshots_note(&response, None),
+            Some("no snapshots recorded yet")
+        );
+        assert_eq!(
+            empty_snapshots_note(&response, Some(true)),
+            Some("no branchable snapshots recorded yet")
+        );
     }
 
     /// `ah session logs --follow --json` is accepted and streams NDJSON: one

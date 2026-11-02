@@ -18,9 +18,9 @@
   change, not a defect, so no issue was filed for it; Open Questions 16-22
   hold what it left undecided. Specifying it surfaced one doc/behaviour
   mismatch (the spec said a sync batch carries credential facts; as built it
-  carries windows only), recorded as
-  [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][an issue]]
-  that AL39 closes. They are numbered from AL39 because the
+  carries windows only), recorded as an issue
+  (=2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org=)
+  that AL39 closed (the file is deleted; git history keeps it). They are numbered from AL39 because the
   subscription-model campaign's AL33-AL38 landed meanwhile: AL39 and AL40
   deliver its AL33 (the hub source, handed to this campaign), AL42 moves
   its AL34 verb onto the hub, and AL43 finishes its AL35 page on the hub.
@@ -7747,6 +7747,14 @@
     page has the first and not the second, so the view module is at parity
     with it today.
 
+    Note (2026-11-01, account-limits campaign): the page is reachable since
+    AL43, which opens it from the dashboard's "Limits" header button and
+    =keys:open-account-limits= (=F7=) as a full-screen page rather than a
+    modal, implements =AccountLimitsApi= over the hub-view reader, and
+    rewrote =tests/account_limits_view_tests.rs= for the WebUI dense table
+    (see AL43). This campaign leaves AL35's status to the subscription
+    campaign.
+
 *** Coordination
     As AL34: implemented against the current daemon REST, behind the seam
     AL33 replaces. The page names no transport, URL or daemon, so the
@@ -7885,6 +7893,15 @@
       - Linux and the macOS fallback: =<dir>/.credentials.json=, mode 0600,
         replaced atomically, with =claudeAiOauth= set and every other member
         (notably =mcpOAuth=) preserved.
+    - [ ] **The credential form decides the mechanism.** A claude.ai login
+      (=claudeAiOauth=) is what the directory's store holds, so that is what
+      a rotation writes. A =claude setup-token= (=CLAUDE_CODE_OAUTH_TOKEN=)
+      is **not** of that shape — =ah agent start= already refuses to write
+      the bare token there — and it outranks the stored login anyway
+      (§ Precedence), so such an account is selected and reported with the
+      variable to set, and the directory's login is left untouched. An API
+      key is neither and is refused: it is presented by the proxy, not by a
+      configuration directory's login.
     - [ ] **The credential** comes from the operator's own store: the
       selected account's sealed =claudeAiOauth=
       (=ah_credentials::storage::read_account_credentials=, the shape
@@ -7915,6 +7932,10 @@
       writes but reports the override; with none set, it does not.
     - Idempotence: rotating to the account that is already active is a no-op
       that says so.
+    - The credential forms: a login, a setup token and an API key are told
+      apart (including a payload holding both, which rotates by its login);
+      a setup-token account is selectable rather than refused, reports the
+      environment outcome, and writes nothing.
     - The override: a name, an alias and =claude:<name>= all resolve; an
       account that is not in the registry is refused and the error names what
       is; an inactive account and an out-of-quota account are each rotated to
@@ -7971,7 +7992,7 @@
 
 ** AL39: Hub view completeness: credential facts, the roster and device status reach the hub
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL16 AL17 AL25 AL26
    :prior_milestones: AL6 AL7 AL10
    :complexity: large
@@ -7989,14 +8010,38 @@
     real device daemons and an enrolled executor, the hub's list holds every
     device's facts, the union of the rosters and every device's status, each
     with its device, and a reading recorded on a device reaches the hub
-    within about one round trip. Closes
-    [[file:../issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org][the batch-payload facts issue]].
+    within about one round trip. Closes the batch-payload facts issue
+    (=issues/2026-10-30-account-limit-sync-batches-carry-no-credential-facts.org=,
+    deleted by this milestone).
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every Rust verification test passes under =cargo nextest= (PostgreSQL legs
+    through =scripts/with-ephemeral-postgres.sh=); each falsifying mutation
+    below was applied, turned its test red, and was reverted. Outstanding: the
+    just-recipe leg (snapshot daemon restart pending operator sudo) and the
+    NEEDS-LIVE steps. Spec changes made with it: § "Push: every collection
+    point to the hub", "As implemented (AL39)" (a facts row carries
+    =account_id= and =observation_id=; a session token's batch with members
+    is refused like a proxy's; a hub's own registry counts as its roster; the
+    single-valued =refreshing= / =last_refresh= serve the newest device's;
+    the 30 s restatement; =hub_partial= re-offers after 10 minutes; a roster
+    is not sent when the registry cannot be read); § Batch payload, § Sync
+    status (=hub_partial=), § REST API, the Implementation Status row, and
+    =specs/REST-Service/API.md=. The issue the milestone closes is deleted.
+    The AL16 harness moved to =crates/ah-cli/tests/common/account_limits_fleet.rs=,
+    which both test files use. Reviewed 2026-10-31: every falsifying mutation
+    below was re-applied and turned its test red; the review fixed the WebUI
+    stream handler (=webui/app/src/routes/portal/account-limits.tsx= no longer
+    type-checked once =device_status_updated= joined =AccountLimitsEvent=),
+    made the no-secret test fail when the hub's database file is missing or
+    holds no pushed roster, made the roster test wait for both daemons' first
+    round before asserting their sync status, and added the session-token and
+    sync-worker tests
+    below.
 
 *** Deliverables
-    - [ ] *Contract.* =AccountLimitObservationsBatch= gains the optional
+    - [x] *Contract.* =AccountLimitObservationsBatch= gains the optional
       =facts= (=AccountCredentialFactsUpload=, the facts fields without
       =device_id=, at most 500), =roster= (={accounts: [{account_id, agent,
       name, created_at_ms?}]}=, at most 2000) and =device_status=
@@ -8005,30 +8050,30 @@
       =last_fallback= gain an optional =device_id=. The SSE
       =device_status_updated= event. OpenAPI and the TypeScript mirror
       regenerated. Every addition optional on the wire.
-    - [ ] *Store, both backends.* A migration adds the hub-side tables: the
+    - [x] *Store, both backends.* A migration adds the hub-side tables: the
       latest roster per =(org_id, device_id)= and the latest device status
       per =(org_id, device_id)= (no history); facts reuse
       =account_credential_facts= by =(account_id, device_id)=. A
       =refreshing= entry not restated for 2 minutes is not served.
-    - [ ] *Ingest.* The batch route and the executor report
+    - [x] *Ingest.* The batch route and the executor report
       (=report_executor_observations=) store =facts= under the
       credential's device in the batch's transaction; the REST route also
       stores =roster= and =device_status=; a proxy service token's batch
       carrying any of them is refused =403= and stores nothing; an
       executor's carrying =roster= or =device_status= is refused
       =bad_request=.
-    - [ ] *Listing.* The hub's list, one-account route and SSE =snapshot=
+    - [x] *Listing.* The hub's list, one-account route and SSE =snapshot=
       list exactly the union of the devices' latest rosters when any roster
       exists (else every account with rows, as today), with
       =created_at_ms= the earliest stated, every device's facts, and every
       device's status entries with =device_id=. A daemon fills its own
       =device_id=.
-    - [ ] *Device sender.* The AL16 worker sends unacknowledged own facts,
+    - [x] *Device sender.* The AL16 worker sends unacknowledged own facts,
       the roster when it changed or every 10 minutes, and the device status
       when it changed; it reads =accepted= and reports
       =sync_status.reason= =hub_partial= when the hub stored none of them.
       The AL17 executor sender sends its facts.
-    - [ ] *Push on write.* The worker is woken by every local write to the
+    - [x] *Push on write.* The worker is woken by every local write to the
       account-limit tables (the store's change notification, debounced 250
       ms); the 5 s round remains the floor.
 
@@ -8036,39 +8081,60 @@
     - test_name: e2e_al39_facts_roster_and_device_status_reach_the_hub
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A real hub process (=ah server start=, SQLite) and two real device daemons with named keys, as =account_limits_sync.rs= starts them. Daemon A's registry holds =claude:work-a= and =claude:fresh-b= (no reading), with facts (a setup token expiring in 355 days) and a collector row; daemon B's holds =claude:work-a= with OAuth facts. The hub's =GET /api/v1/account-limits= lists exactly both accounts, =fresh-b= with no windows, both devices' facts each with its =device_id=, and A's collector with A's =device_id=; =credential_summary= is computed over both devices.
-      status: pending (not implemented)
       allowed_mocks: none (real processes and databases); readings and facts are recorded directly through each daemon's store, as in AL16, so no provider is called
-      falsifying_mutation: the worker sends no =roster=: =fresh-b= is not listed on the hub
+      status: passing (2026-10-31, 1/1 under cargo nextest; A's =work-a= has a real invented setup-token credential file, B's an invented OAuth one, so AL6 derives the facts in each daemon; the hub also holds a row of =claude:retired-z=, which no roster names and which is not listed)
+      falsifying_mutation: the worker sends no =roster=: =fresh-b= is not listed on the hub (verified 2026-10-31: the hub, whose own registry is empty, lists neither account and the wait times out)
     - test_name: e2e_al39_a_reading_reaches_the_hub_on_write_not_on_the_round
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: With the round interval raised to 60 s for the test (a =test-support= override), a reading recorded on daemon A is in the hub's list within 2 s.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; =ROUND_PERIOD_OVERRIDE_ENV= = 60000; the reading is recorded from the test's own connection, another process, so the wake-up comes from the SQLite watcher)
       allowed_mocks: none
-      falsifying_mutation: the write wake-up removed: the reading waits for the 60 s round and the test times out
+      falsifying_mutation: the write wake-up removed: the reading waits for the 60 s round and the test times out (verified 2026-10-31)
     - test_name: e2e_al39_an_executor_reports_its_credential_facts
       file: crates/ah-rest-server/tests/account_limits_executor_report.rs
       description: An enrolled executor's report carrying =facts= over its SVID-authenticated QUIC connection is stored under =executor:<executor id>=; the hub's list shows them for the account; a report carrying =roster= is refused =bad_request= and stores nothing of the batch.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the executor's facts are derived by AL6's =derive_registry_credential_facts= from an invented OAuth credential and stored in its database; they reach the server through the production =EnrollmentPool= and gateway and are stored as derived under =executor:<id>=; =read_account_limits_list= shows them; no secret marker in the list or the stored rows; a report with a =roster=, and one with a =device_status=, are =bad_request= and store neither their window nor their facts; the same report without them is stored with =accepted: ["facts"]=)
+      falsifying_mutation: the executor's worker sends no facts (=push_members= returns for a worker without =DaemonMembers=): the test times out waiting for the executor's facts (verified 2026-10-31)
       allowed_mocks: none (the real gateway and executor connection of AL17's test)
     - test_name: test_al39_rosters_device_status_and_pushed_facts_on_both_backends
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: On SQLite and PostgreSQL: a roster replaces the device's previous one whole; the listed accounts are the union of the latest rosters, every account with rows when there is none; a replayed facts row is stored once and an older one never replaces a newer one; a device status replaces the previous one and a =refreshing= entry older than 2 minutes is not served.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, SQLite and PostgreSQL through scripts/with-ephemeral-postgres.sh; also: an empty roster is still a roster, a status whose column is not a JSON list is refused with nothing of its batch stored, another organization sees no roster)
+      falsifying_mutation: the 2-minute filter of =device_statuses= removed: "not restated for two minutes" is red (verified 2026-10-31)
     - test_name: e2e_al39_only_a_device_credential_pushes_roster_facts_and_status
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: A proxy service token's batch with =facts=, =roster= or =device_status= is =403= and stores nothing (its windows neither); a named key's is stored under the device its header binds; a GUI token and the WebUI cookie are =403= as for windows.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; each member alone and all three are =403= for the proxy token with nothing stored; its windows-only batch is stored; the named key's batch is acknowledged with =accepted: [facts, roster, device_status]= and the list shows the facts and the collector under the header's device, not the one the payload named, and the roster-only account with its =created_at_ms=)
+      falsifying_mutation: =check_members_allowed= not called: the proxy's =facts= batch is 200 (verified 2026-10-31)
     - test_name: e2e_al39_an_older_hub_is_told_apart
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Against a hub that ignores the new members (a =test-support= switch that drops them and answers no =accepted=), the daemon keeps pushing windows and its =sync_status.reason= is =hub_partial=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the hub stores no roster, status or facts of A; a later reading still reaches it)
+      falsifying_mutation: the device ignores =accepted=: its reason never becomes =hub_partial= and the test times out (verified 2026-10-31)
     - test_name: e2e_al39_pushed_members_carry_no_secret
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Seeded secret byte strings (a token in the credential file, a cookie value, a TOTP seed) appear in no captured batch, executor report, hub response or SSE frame.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; a byte-recording TCP relay between daemon A and the hub (justified in the file header) captures every batch and answer; vacuity guard: the captured bytes carry =facts=, =roster=, =device_status=, the factor label and the browser account; also scanned: the hub's list and both one-account answers, 25 s of the hub's SSE frames, the executor report built from A's facts with the executor sender's =facts_upload_of=, and the hub's database files)
     - test_name: just test-rust-package ah-cli account_limits_hub_view
       description: The recipe leg of the hub-view tests.
-      status: pending (not implemented)
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: test_al39_a_database_before_the_hub_view_tables_has_no_roster_or_status
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Added. A reader that never migrates (the CLI's offline reading) opening a database an older daemon last migrated reads no roster and no device status instead of failing the whole list on a missing table.
+      status: passing (2026-10-31, 1/1)
+    - test_name: e2e_al39_a_session_token_pushes_no_members
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Added in review. A session token (the daemon's own proxies, sink (b)) whose batch carries =facts=, a =roster= or a =device_status= is =403= and stores nothing, its window neither, although its session's ledger shows the account; its windows-only batch is stored.
+      status: passing (2026-10-31, 1/1)
+      falsifying_mutation: a session token given the device's member policy: the facts batch is 200 (verified 2026-10-31)
+    - test_name: a_push_with_nothing_new_sends_no_request, an_older_hub_is_offered_the_members_again_only_after_ten_minutes, the_workers_own_writes_wake_it_without_a_request_or_a_loop, a_registry_that_cannot_be_read_sends_no_roster
+      file: crates/ah-rest-server/src/account_limits/sync.rs
+      description: Added in review. The worker over a real database with a counting transport (justified in the module): a pass with nothing new makes no request; a changed roster is sent alone and an unchanged one after ten minutes; an older hub is offered nothing for ten minutes, then again; the running worker's own cursor writes wake it within a second to no request and no further wake-up (at most 4 passes in 3 s), and a reading is pushed on its write; an unreadable registry, or none configured, sends no roster.
+      status: passing (2026-10-31, 4/4)
+      falsifying_mutation: the "nothing to send" return removed: the quiet passes post (verified 2026-10-31); the device ignoring =accepted=: the older-hub test is red (verified 2026-10-31); the write wake-up removed: the reading is not pushed within 1.5 s (verified 2026-10-31)
+    - test_name: regression runs of the touched packages
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. With the ephemeral PostgreSQL (=scripts/with-ephemeral-postgres.sh=): every test of ah-rest-api-contract (the OpenAPI golden included), ah-account-limits, ah-executor-control-proto, ah-local-db (migration checksums and policy included) and ah-migrate (the unserved-tenant-table posture), ah-rest-server's lib and every =account_limit*= binary, and the account-limit tests of ah-connectivity and llm-api-proxy: 2864/2864 (review run, 2026-10-31). ah-cli's =account_limits_hub_view=, =account_limits_sync= (the AL16 e2e tests on the shared harness), =credentials_status= and the lib's account-limit and enrollment-pool tests: 52/52. Each AL39 test, the review's included, 5 runs in a row: one failure of =e2e_al39_facts_roster_and_device_status_reach_the_hub= (its output lost; it did not recur in 12 runs alone), whose one race, asserting the daemons' sync status before their first round had ended, the review closed; then 6 runs in a row, all 17 green. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on the touched crates. TypeScript: =tsc --noEmit= clean for js-libs/rest-client and webui/app (after the review's fix of the WebUI stream handler, which the new =device_status_updated= union member broke), vitest 197/197 (rest-client), 6864/6864 (webui/app), 153/153 (webui/shared); the Electron app's =tsc --noEmit= reports only two errors in =chat-history-gemini.test.ts=, a file AL39 does not touch.
+      status: passing (2026-10-31)
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on their hub, workstation and one enrolled
@@ -8093,7 +8159,7 @@
 
 ** AL40: The hub-view reader, the daemon's relay and the local fallback
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL39
    :prior_milestones: AL3 AL16 AL18
    :complexity: large
@@ -8113,10 +8179,62 @@
     fallback answer lacks its mark.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every Rust verification test passes under =cargo nextest= (the regression
+    run's PostgreSQL legs through =scripts/with-ephemeral-postgres.sh=); the
+    falsifying mutation below, and the extra mutations listed with each test,
+    were applied, turned their tests red, and were reverted. Outstanding: the
+    just-recipe leg (snapshot daemon restart pending operator sudo) and the
+    NEEDS-LIVE steps.
+
+    Spec changes made with it: § "Hub as the source of truth" (status), a new
+    § "As implemented (AL40)" (where the text left a choice open: unmarked
+    answers impossible by construction (=Viewed=); a server without a relay
+    is the hub and marks its own answers =hub=; the view of each origin, with
+    =local= always =scope: fleet= and a =sync-server= that names no catalog
+    entry =local_fallback= / =refused=; =as_of_ms= is the sync worker's last
+    successful exchange, after a restart the sync cursor's last contact; the
+    status mapping, with a one-account =404= passed on only when its
+    =detail= is =no such account=; what the relay drops; one upstream stream
+    per distinct query rather than per daemon, since the query shapes the
+    hub's snapshot; a stream turns to the fallback when any read of the same
+    reader starts an outage, because a hub that went away can leave its
+    connection open and silent; the fallback stream re-sends a snapshot
+    after each burst of local writes; =refresh_pushed= only while the sync
+    worker runs with a hub, bounded by 60 s; the settings' bounds; =?view=
+    other than =local= is =400=), § REST API (the AL40 paragraph), the
+    Implementation Status row, =specs/REST-Service/API.md= § Account Limits,
+    =specs/Configuration.md= (the two keys, the =sync-server= comment naming
+    the hub, a "The hub" bullet) and =specs/configuration-keys-inventory.md=.
+
+    Review (2026-10-31). The interim behaviour the implementation left
+    between AL40 and AL42 was a regression and is fixed here, with the other
+    defects the review found, each with a test that failed before its fix:
+    =ah credentials status --refresh= read the relayed hub view right after
+    =refresh_finished= and printed the pre-refresh reading (3 of 3 runs), and
+    it asked the daemon to refresh every account of the hub's view, so another
+    device's account was reported "failed: 404"; it now refreshes the
+    daemon's own accounts (=?view=local=) and, while the daemon relays the
+    hub, waits for each refresh's =refresh_pushed= (at most 15 s) before it
+    reads. The refresh hand-over subscribed only after the sync worker was set
+    up and skipped a refresh made before its first exchange, so a command that
+    starts the daemon could miss =refresh_pushed=; it now subscribes first and
+    asks the push itself whether a hub is configured. An account id =..= (or
+    =.=, or empty) was encoded =%2E%2E=, which the URL resolves as =..=, so
+    the relay's read went to another route of the hub with the daemon's key and
+    the hub's =404= started an outage; such ids are now the caller's =404=, a
+    path above 4 KiB its =400=, and =RestClient::get_response= refuses dot
+    segments and paths leaving the base URL. The relay now keeps at most 32
+    distinct upstream streams (=429= beyond), and the fallback stream sends a
+    snapshot only when what it lists changed (the sync worker's cursor write
+    after every round no longer re-sends it). A relayed subscriber whose first snapshot
+    (a list read) differed from the shared upstream's got no =view= event for
+    the change, which made the stopped-hub test fail 2 of 5 runs; each
+    subscriber now keeps the view it was last told. Spec § "As implemented (AL40)"
+    and =specs/REST-Service/API.md= say so.
 
 *** Deliverables
-    - [ ] *Reader crate.* =crates/ah-account-limits-hub=: =HubViewReader=
+    - [X] *Reader crate.* =crates/ah-account-limits-hub=: =HubViewReader=
       (=list=, =account=, =history=, =events=) over the hub's routes with a
       catalog credential (=server_access::resolve_server_access=), a
       =LocalCopy= trait for the fallback, the =view= object on every
@@ -8125,12 +8243,29 @@
       s), =hub-timeout= per request, 45 s of stream silence as a timeout,
       an 8 MiB answer limit, the =scope: own_device= filter when the copy
       is older than =fallback-max-age=.
-    - [ ] *Contract.* =AccountLimitsView= (=origin=, =hub=, =as_of_ms=,
+      As built: answers are =Viewed<T>= values whose only constructor sets
+      the view (also in the answer's own =view= field); the transport is the
+      =HubTransport= trait with =RestHubTransport= over =ah_rest_client=
+      (=RestClient::get_response=, added, refuses a path naming another
+      origin; =SseDecoder::with_max_bytes=, added, for the 8 MiB event bound);
+      the caller resolves the credential (the daemon with the sync worker's
+      resolver, =ah-cli='s =daemon::account_limits_sync::hub_relay_setup=).
+    - [X] *Contract.* =AccountLimitsView= (=origin=, =hub=, =as_of_ms=,
       =hub_unreachable_since_ms=, =reason=, =scope=) on the list, the
       one-account and history answers and the =snapshot=; the =view= SSE
       event; the daemon's =refresh_pushed= event. A hub serves
       ={origin: hub, as_of_ms}=.
-    - [ ] *Relay.* With a =sync-server=, the daemon answers =GET
+      As built: =ah_rest_api_contract::{AccountLimitsView, view_origin,
+      view_reason, view_scope, AccountLimitsViewQuery,
+      AccountLimitsRefreshPushed, ACCOUNT_LIMITS_VIEW_EVENT,
+      ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_NO_SUCH_ACCOUNT,
+      ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES}=; every addition optional on the
+      wire; =public-repo/api/openapi.json= regenerated (=dump_openapi=) and
+      the TypeScript mirror (=js-libs/rest-client=: =AccountLimitsView=,
+      =AccountLimitsRefreshPushed=, =view?= on the three answers, the =view=
+      and =refresh_pushed= members of =AccountLimitsEvent=); the WebUI's
+      stream handler ignores the two new events until AL41.
+    - [X] *Relay.* With a =sync-server=, the daemon answers =GET
       /account-limits=, =/{account_id}=, =/{account_id}/history= and
       =/events= through its reader: its own catalog credential, never the
       caller's; only the configured hub; the route's query parameters
@@ -8138,54 +8273,125 @@
       per daemon fanned out to its subscribers, with the daemon's own
       refresh events merged in; a fresh =snapshot= after every =view=
       change. Without one, the local store marked =local_only=.
-    - [ ] *Refresh hand-over.* After a manual refresh the daemon wakes the
+      As built: =ah_rest_server::account_limits::relay= (=HubRelaySetup= in
+      =ServerConfig::account_limits_hub=, installed by the daemon runtime in
+      every device daemon; =DaemonLocalCopy=, the daemon's store rendered by
+      its own readers, =own_device= filtering windows, facts and pushed
+      device entries); one upstream per distinct query (spec § As
+      implemented (AL40)); the daemon's own =sync_status= on every relayed
+      snapshot and list.
+    - [X] *Refresh hand-over.* After a manual refresh the daemon wakes the
       sync worker and sends =refresh_pushed= when the hub acknowledged the
       refresh's rows (or the push failed).
-    - [ ] *Settings.* =credentials.account-limits.hub-timeout= (default
+      As built: =SyncStatusHandle::push_now= (a push request the worker
+      serves at once, during a backoff too) and
+      =SyncWorkerHandle::with_refresh_hand_over=; =RefreshEvent::Pushed=.
+    - [X] *Settings.* =credentials.account-limits.hub-timeout= (default
       3s) and =fallback-max-age= (default 24h), any scope, in
       =Configuration.md= and =configuration-keys-inventory.md=; the
       =sync-server= comment there names the hub.
+      As built: =ah_config_types::account_limits= (=hub-timeout= 1 s to
+      60 s, =fallback-max-age= at least 1 s, refused naming the key).
 
 *** Verification
     - test_name: e2e_al40_the_daemon_list_is_the_hubs_view
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A real hub and two real daemons. Daemon B's =GET /api/v1/account-limits= (with its GUI token) equals the hub's list for the same =now_ms= rules, with =view.origin= =hub= and =view.hub= the catalog name; a reading recorded on daemon A appears in B's answer, and in B's SSE stream as =window_updated=, within 3 s, before B's own sync pull could have brought it (B's pull round raised to 60 s for the test).
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; B's GUI token from =ah webui --gui-token=; the lists compared by accounts, every window's device, time, reset and share, every account's fact devices and creation time; after the 3 s, B's own database is checked not to hold A's reading)
       allowed_mocks: none (real processes and databases; readings recorded through the store)
-      falsifying_mutation: the relay answering from the local store: A's reading is absent from B's answer until B's pull, and the test times out
+      falsifying_mutation: the relay answering from the local store (verified 2026-10-31: the list served from B's store, marked =hub=; the test is red at the comparison with the hub's list, whose facts B's copy lacks (the AL16 pull carries windows only), before the 3 s clause). The 3 s clause falsified on its own (review, verified 2026-10-31): the relayed list answered from a 20 s cache of the hub's answer: red at "B's answer holds A's new reading" within 3 s; the upstream fan-out dropping =window_updated=: the list passes and the test is red at "no window_updated for A's reading on B's stream within 3 s"
     - test_name: e2e_al40_a_stopped_hub_turns_every_read_into_the_marked_fallback
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: The hub is killed. Within =hub-timeout= each read route of daemon B answers 200 with =view.origin= =local_fallback=, =reason= =unreachable=, =hub_unreachable_since_ms= and =as_of_ms= = B's last sync, holding B's local copy; the open stream sends =view= then a =snapshot= of the local copy; a second read answers at once (no second timeout). The hub is restarted on the same port and database; within 30 s the stream sends =view= =hub= and a hub =snapshot=, and the list is the hub's again.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the first read after the kill within hub-timeout + 2 s, the second, the one-account and the history reads under 1 s; =as_of_ms= equals the answer's =sync_status.last_sync_at_ms=. Two of three earlier runs failed with no =view= event: a killed hub can leave the stream's connection open and silent, so the stream now also follows an outage any read of the reader starts, spec § As implemented (AL40)). Review: still red in 2 of 5 and 3 of 6 runs with no =view= event (events seen: the subscriber's list snapshot, marked =hub=, then the upstream's first snapshot, already =local_fallback=: the upstream's first open raced the kill and nothing announced the change to this subscriber); fixed by =SubscriberViews= (=each_subscriber_is_told_every_view_change=), then 10 of 10 runs of the six AL40 tests green
       allowed_mocks: none
       vacuity_guard: the local copy holds at least one row of A's (pulled before the outage) and one of B's, and both are asserted present
+      falsifying_mutation: added: no background re-probe (=spawn_probe= returns at once): no =view= =hub= within 30 s, red (verified 2026-10-31)
     - test_name: e2e_al40_a_copy_older_than_the_bound_shows_only_this_devices_rows
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: With =fallback-max-age= 1s and the hub stopped, the fallback has =scope= =own_device= and holds only rows whose =device_id= is B's; with the default bound it has =fleet= and A's rows too.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the bound set in B's user configuration while the daemon runs; every listed window and credential fact asserted B's)
+      falsifying_mutation: added: the scope never narrowed: the wait for =own_device= times out (verified 2026-10-31); =own_device= reported without filtering the rows: red at A's window (verified 2026-10-31)
     - test_name: e2e_al40_every_failure_has_its_reason
       file: crates/ah-account-limits-hub/tests/reader_failures.rs
       description: Against a real =ah-rest-server= hub (=RestHarness=) and a loopback listener that stalls: unreachable port → =unreachable=; a stalled answer → =timeout= after =hub-timeout=; a revoked key → =refused=; a server without the routes → =unsupported=; a 404 for one account is passed on as 404, not a fallback; =--local= equivalent → =local= with =forced_local=; no hub → =local_only=. No reason carries response text.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; the local copy is the daemon's own =DaemonLocalCopy= over a real SQLite database; the revoked key is the hub restarted over its database without the reader's named key; the server without the routes is the real hub under a path it does not serve; the stalled read takes hub-timeout (1.5 s) to under 3.5 s and the second read under 0.5 s; the refused hub's stream also serves the marked snapshot; every view's reason is from the vocabulary and its encoding holds none of the hub's words)
       allowed_mocks: the stalling listener stands in for a hub that accepts and never answers, which a real server cannot be made to do deterministically (external determinism)
+      falsifying_mutation: added: =401=/=403= read as =unavailable=: red (verified 2026-10-31). Review: the account ids =..=, =.= and the empty id are =NotFound= for the one-account and history reads and start no outage, a list query whose path exceeds 4 KiB is =BadRequest= and starts none (=check_events_query= refuses it for the stream); before the fix the reader encoded =..= as =%2E%2E=, which the URL resolved onto =/api/v1/=, the hub's =404= started an outage, and the test was red at "a malformed account id is no outage" (verified 2026-10-31)
     - test_name: test_al40_no_answer_leaves_the_reader_without_a_view
       file: crates/ah-account-limits-hub/src/lib.rs
       description: Property test over the reader's outcomes (hub answer, every failure, forced local, no hub): every list, account, history answer and stream frame sequence the reader yields carries a =view=, and every one whose data came from the local copy has an origin other than =hub=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, 64 cases of =proptest=: a hub answer, statuses 400 to 503, unreachable, stalled, oversized, not the contract, a refused renewal, each in hub and forced-local mode, no hub, an unusable hub; every read twice; the stream up to its first snapshot. The scripted transport and memory copy are justified in the module header. With it in =src/lib.rs=: =each_failure_has_its_reason=, =the_fallback_scope_follows_the_copys_age=, =paths_are_built_from_typed_values=, 3/3)
+      falsifying_mutation: added: the fallback marked =hub=: red, minimal case an unusable hub (verified 2026-10-31)
     - test_name: e2e_al40_the_relay_forwards_no_caller_credential_and_no_target
       file: crates/ah-rest-server/tests/account_limits_hub_relay.rs
       description: A recording hub (a real =ah-rest-server= with request capture) sees the daemon's own key on every relayed read, never the caller's GUI token or cookie; a request naming another target (=?hub=, =?url=, a =Host= header) is ignored or refused; an answer above 8 MiB is refused and served as =unavailable= fallback.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; two =RestHarness= servers, the request capture a byte-recording TCP relay in front of the hub (justified in the file header); every captured request head carries =ApiKey= with the daemon's key, none the GUI token, the cookie or the other host, and the route's own =provider= is forwarded; =?view=local= reaches no hub and =?view=hub-b= is =400=; a bad history query is refused by the daemon; vacuity guard: the big hub's own answer is above 8 MiB (12000 registry accounts))
       allowed_mocks: none
+      falsifying_mutation: added: no answer bound (=usize::MAX=): the oversized answer is served as =hub=, red (verified 2026-10-31). Review: the bound on the stream, the production transport's =stream= against the big hub, whose first event (its snapshot) the SSE decoder refuses as =TooLarge=; the decoder's bound ignored: red (verified 2026-10-31)
     - test_name: e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: A manual refresh on daemon B against the fixture provider (=ah-cred-test-server=) yields =refresh_finished= then =refresh_pushed= =acked: true=, after which the hub's list holds the reading; with the hub stopped, =refresh_pushed= =acked: false=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the refresh waits for B's sync worker's first exchange, since the hand-over runs with the worker; an earlier version that refreshed before it missed the event once)
       allowed_mocks: the fixture provider of =ah-cred-test-server= (spec § Tests and fixtures: no real accounts, external determinism, blast radius)
+      falsifying_mutation: added: a failed push reported =acked: true=: red at the stopped-hub refresh (verified 2026-10-31)
     - test_name: e2e_al40_relayed_and_fallback_answers_carry_no_secret
       file: crates/ah-cli/tests/account_limits_hub_view.rs
       description: Seeded secret byte strings, the hub's API key among them, appear in no relayed answer, fallback answer, SSE frame or daemon log line.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the markers: B's invented OAuth tokens, both hub keys, the caller's GUI token; scanned: the list, the one-account and history answers of both origins, every SSE frame of both origins, B's daemon log; vacuity: both origins asserted among the answers, the key asserted in B's catalog)
+    - test_name: the_hub_view_durations_default_and_are_bounded
+      file: crates/ah-config-types/src/account_limits.rs
+      description: Added. The defaults, a set value, and each bound refused naming the key and not the value.
+      status: passing (2026-10-31, 1/1)
+    - test_name: get_response_stays_on_the_base_origin
+      file: crates/ah-rest-client/src/client.rs
+      description: Added. The relay's raw GET refuses an absolute or scheme-relative path before anything is sent.
+      status: passing (2026-10-31, 1/1)
+    - test_name: get_response_stays_under_the_base_path
+      file: crates/ah-rest-client/src/client.rs
+      description: Added in review. The raw GET refuses a dot segment, literal or percent-encoded (=%2E%2E=, =.%2e=, =%2e=, a backslash form), and an absolute path above a base with a path prefix; a path under the base resolves there, its query untouched.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs)
+      falsifying_mutation: the dot-segment refusal removed: red at =%2E%2E= (verified 2026-10-31)
+    - test_name: the_fallback_stream_sends_a_snapshot_only_for_a_change
+      file: crates/ah-account-limits-hub/src/lib.rs
+      description: Added in review. A stream serving the local copy sends no snapshot after writes that changed nothing it lists, and one after a write that did.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the copy and its write notifications driven by the test, justified in the module header)
+      falsifying_mutation: the comparison with the last snapshot removed: red at "a write that changed nothing sends no snapshot" (verified 2026-10-31)
+    - test_name: each_subscriber_is_told_every_view_change
+      file: crates/ah-rest-server/src/account_limits/relay.rs
+      description: Added in review. A relayed subscriber is told every change of the view it holds: a snapshot of another view than the last it was told is preceded by a =view=, and a =view= it already holds is not repeated.
+      status: passing (2026-10-31, 1/1, and the stopped-hub test 10 of 10 runs after the fix)
+      falsifying_mutation: frames passed through unchanged (as before): red at "a snapshot of another view is announced" (verified 2026-10-31)
+    - test_name: distinct_upstream_streams_are_capped_and_freed
+      file: crates/ah-rest-server/src/account_limits/relay.rs
+      description: Added in review. The relay keeps at most 32 distinct upstream streams; a new query beyond them is =429=, a query already open is shared whatever the count, and a stream whose last subscriber left frees its place.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the reader has no hub and the copy is empty, justified in the module header)
+      falsifying_mutation: no cap: red (verified 2026-10-31)
+    - test_name: a_refresh_ended_before_the_first_exchange_is_handed_over
+      file: crates/ah-rest-server/src/account_limits/sync.rs
+      description: Added in review. A manual refresh that ends before the sync worker exists gets =refresh_pushed= (=acked: true=) once the worker's first push is acknowledged; an unattended one gets none.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the AL39 counting transport, justified in the module's test header)
+      falsifying_mutation: the hand-over subscribing when it is attached to the worker (as before): no =refresh_pushed= within 10 s, red (verified 2026-10-31)
+    - test_name: refresh_waits_for_the_push_while_the_daemon_relays_the_hub
+      file: crates/ah-cli/src/credentials/status.rs
+      description: Added in review. =--refresh= against a daemon whose stream serves the hub's view returns only after the refresh's =refresh_pushed=; against one serving a local copy it does not wait.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; an axum listener stands in for the daemon to order the two events and the read deterministically, justified in the test's comment)
+      falsifying_mutation: no wait for =refresh_pushed=: red (verified 2026-10-31)
+    - test_name: e2e_al40_credentials_status_refresh_prints_the_hubs_refreshed_view
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: Added in review: no regression of =ah credentials status --refresh= while the daemon relays the hub. A real hub, A with an account only A has, B with an invented OAuth login and the fixture provider; =ah credentials status --refresh --json= on B prints the hub's view holding B's refreshed reading, reports B's account refreshed and never asks for A's.
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs)
+      allowed_mocks: the fixture provider of =ah-cred-test-server= (spec § Tests and fixtures)
+      falsifying_mutation: the accounts to refresh read from the hub's view (as before): red, "refresh claude:al40-only-a: failed: the daemon answered 404"; no wait for =refresh_pushed= (as before): red in 3 of 3 runs, the printed view without the refreshed reading (verified 2026-10-31)
+    - test_name: just test-rust-package ah-cli e2e_al40
+      description: The recipe leg of the hub-view tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: just test-rust-package ah-account-limits-hub
+      description: The recipe leg of the reader crate.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+    - test_name: regression runs of the packages AL40 touches
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. With the ephemeral PostgreSQL: every test of ah-rest-api-contract (the OpenAPI golden included), ah-config-types, ah-rest-client, ah-account-limits-hub, and ah-rest-server's lib and every =account_limit*= binary: 2285/2285 (8 pre-existing ignored tests skipped). ah-cli's =account_limits_hub_view= (AL39 and AL40), =account_limits_sync= (AL16) and =credentials_status=, and ah-rest-server's =account_limits_hub_relay=: 34/34 (after the stream fix). ah-tui's account-limit tests and ah-cli's lib account-limit, =server_access= and =credentials::status= tests: 53/53. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on the touched crates. TypeScript: =tsc --noEmit= clean for js-libs/rest-client, webui/shared and webui/app; vitest 197/197 (rest-client), 153/153 (webui/shared), 6864/6864 (webui/app). Review reruns (2026-10-31, after the fixes): with the ephemeral PostgreSQL, every test of ah-rest-api-contract, ah-config-types, ah-rest-client, ah-account-limits-hub and ah-local-db, and ah-rest-server's lib and every =account_limit*= binary: 3018/3019, the one failure =ah-local-db::sds3_history_fts5= aborting with "double free" after its test passed (a crate AL40 does not touch; 3 of 3 reruns of that binary green, 5/5 each). ah-cli's =account_limits_hub_view=, =account_limits_sync= and =credentials_status=, its lib account-limit, =server_access= and =credentials::status= tests, and ah-tui's account-limit tests: 80/80. The AL40 tests 5 times (21 each; the stopped-hub test red twice before the =SubscriberViews= fix) and the six AL40 e2e tests 10 times after it, all green. =cargo clippy --all-targets -D warnings= and =cargo fmt --check= clean on ah-account-limits-hub, ah-rest-client, ah-rest-server, ah-cli, ah-config-types, ah-rest-api-contract and ah-tui; =just check-workspace-dep-alignment check-cargo-lock= green (the reader crate's dev-dependency on ah-rest-server, a dev-only cycle, builds, tests and lints).
+      status: passing (2026-10-31)
 
 *** Manual steps required
     NEEDS-LIVE (the operator, hub and workstation on the new build):
@@ -8200,6 +8406,12 @@
        network (expected: tens of milliseconds over a tailnet) for the
        latency expectation in the spec.
 
+    Until AL41 the WebUI shows no view line or banner (step 1's header and
+    step 2's banner are AL41's); with AL40 alone, step 1 can be checked as
+    =curl= of the daemon's =GET /api/v1/account-limits= with the GUI token
+    showing =view.origin= =hub=, and step 2 as the same read showing
+    =local_fallback= while the hub is stopped.
+
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/server_access.rs= (=resolve_server_access=)
     - =crates/ah-rest-server/src/handlers/account_limits.rs= (the four read handlers, the SSE stream)
@@ -8208,7 +8420,7 @@
 
 ** AL41: WebUI and Electron on the hub view
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL21
    :complexity: medium
    :END:
@@ -8223,48 +8435,202 @@
     hub's view, and an origin switch never notifies.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31; reviewed 2026-10-31, see Review
+    below). Every deliverable is implemented and
+    every verification test passes, the Playwright and Electron ones too; the
+    falsifying mutations listed with each test were applied, turned their
+    tests red, and were reverted. Outstanding: the NEEDS-LIVE steps.
+
+    The WebUI Playwright test first ran outside =start-servers.sh=: that
+    harness re-executes itself under =scripts/with-ephemeral-postgres.sh= for
+    the breakage stack whenever the platform submodule is present, and the
+    disk was below 60 GB (45-47 GB), so the run used the same pieces directly
+    (the =mock_server= daemon with =--account-limits-hub-config=, the SSR dev
+    server proxying to it, the spec's own hub process); the runner script is
+    described with the test. The =start-servers.sh= leg ran on 2026-11-01
+    (548 GB free): the spec file 7/7, the hub-view test among them.
+
+    Spec changes made with it: the Implementation Status row, § "Hub as the
+    source of truth" (status), § "The local fallback copy" (the WebUI names
+    the copy's time rather than the bound), the two AL41 bullets (⚠), and a
+    new § "As implemented (AL41)" under § WebUI dashboard. Gaps it closes:
+    the =view= object carries no =fallback-max-age=, so the WebUI cannot say
+    "older than 24 h" and names the copy's time; the contract carries device
+    ids, not names, so the refresh lines name the =device_id=; the AL21 text
+    said reconnecting the stream never notifies, but a reconnected stream's
+    snapshot was compared with the readings before the drop, so the first
+    snapshot of every connection is now a baseline too; a snapshot whose own
+    =view= names another origin is a baseline without a =view= event (a
+    relayed subscriber's first snapshot comes from a list read).
+
+    Recorded during it:
+    =issues/2026-10-31-a-daemon-whose-sync-server-names-itself-relays-its-account-limits-reads-to-itself-until-the-hub-timeout.org=
+    (found in the AL40 review; not fixed here).
+
+    *Review (2026-10-31).* The claims were checked against the code and
+    the spec. The fallback is never worded like the hub's view (one
+    =role="status"= region, a warning banner with border, background, an
+    =aria-hidden= ⚠ and the words, the hub's name and the copy's time in
+    AL44's =formatClockTime=, no ISO time; a list without =view= is a
+    =local= banner). The Electron change to AL21 (the first snapshot of every
+    connection is a baseline) is what § Electron app says of a reconnect,
+    and a change arriving after the baseline still notifies (the unit tests
+    "the snapshot after a view change is a baseline, both ways" and "a
+    reconnected stream's first snapshot is a baseline"). The
+    =Notification.prototype.show= recorder exists only in the spec's
+    =app.evaluate=. =--named-api-keys-file= and =--account-limits-hub-config=
+    exist only in the =mock_server= binary, the keys reach the real
+    =NamedApiKeys= unchanged, and =start-servers.sh= only adds a flag and two
+    exports (=just webui-test= rebuilds =mock_server= before it runs, and the
+    hub file is absent, =local_only=, for every other spec). The
+    =automation-rpc.test.ts= failures are pre-existing (the same 2 fail on
+    d0d20848ee). Defects found and fixed, each with a page test that failed
+    before the fix:
+    1. /A burst of =device_status_updated= was a request storm./ Every event
+       started its own re-reads (up to 8 each) at once, so a fleet's burst
+       (a hub sends one per accepted push of every device, each device
+       pushing on every write, debounced 250 ms) made one relayed request per
+       account per event, in flight together, and an older answer could land
+       after a newer one. The page now keeps one re-read in flight and
+       re-reads the accounts of the events that arrived meanwhile together
+       after it ("coalesces a burst of device_status_updated into one
+       re-read at a time": 11 events made 11 reads, now 2).
+    2. /A page the hub serves itself waited for a push that never comes./
+       The Refresh outcome waited for =refresh_pushed= whenever the origin
+       was =hub=, but a hub marks its own answers without a catalog name and
+       pushes nowhere, so its WebUI said "sending it to the hub…" for 120 s
+       and then that the hub had not confirmed the reading. It now waits only
+       under a named hub's view ("does not wait for refresh_pushed on a page
+       the hub serves itself").
+    Mutations re-run in the review, each red and reverted: the fallback line
+    a quiet =info= line (the view model's 4 tests, the component's and the
+    page's, and the Playwright test at =data-banner=); no wait for the push;
+    =role="status"= removed; the =view= event ignored; =device_status_updated=
+    re-reading the list; no coalescing; an unnamed hub waiting; a changed
+    origin not a baseline (2 unit tests, and the Electron spec with an extra
+    "Account available"); the feed not calling =onOpen=; =rebaseline= a
+    no-op. Repeated runs: the changed vitest files 5 times (165/165 each),
+    the Electron notification unit tests 5 times (180/180), the Electron
+    spec 5 times (10/10), the Playwright hub-view test 5 times (5/5) and its
+    spec file once (7/7) with the direct runner, the =mock_account_limits=
+    tests 5 times (5/5).
+
 
 *** Deliverables
-    - [ ] *View model.* =toViewLine= in =account-limits-vm.ts= words each
+    - [X] *View model.* =toViewLine= in =account-limits-vm.ts= words each
       origin, reason and scope (spec § "The local fallback copy"), with a
       tone (=info= for =hub= and =local_only=, =warning= for
       =local_fallback= and =local=); =applyView= and =applyDeviceStatus=;
       the refresh line names the device that refreshed.
-    - [ ] *Component.* The header line, the warning banner
+      As built: =ViewLineModel= (=origin=, =tone=, =banner=, =text=), the
+      hub's line with the page's live mode ("· live"); =toPushLine=, the AL16
+      line under a =view=; =applyDeviceStatus(state, event, reread,
+      receivedAt)= takes the re-read accounts' collectors, refresh mark and
+      records; =applyRefreshPushed= and =applyRefreshFinished(…, {awaitPush})=;
+      =RefreshRecordModel.deviceId= and "on <device_id>" in the record and
+      the "Refreshing…" mark; =DashboardModel.viewLine=.
+    - [X] *Component.* The header line, the warning banner
       (=role="status"=) replaced in place on a =view= event; the AL16 sync
       line only when this device's push fails; the Refresh outcome waits
       for =refresh_pushed=.
-    - [ ] *Electron.* =account-limits-notifications.ts= treats the
+      As built: one =account-limits-view= status region (=data-origin=,
+      =data-tone=, =data-banner=), the banner's border, background and ⚠
+      glyph beside the words; the route applies =view=, re-reads the
+      accounts =device_status_updated= names (the list for more than 8, an
+      unknown account or a failed re-read), and waits for =refresh_pushed=
+      while the page shows a named hub's view (review: one re-read in
+      flight at a time, the events meanwhile coalesced).
+    - [X] *Electron.* =account-limits-notifications.ts= treats the
       =snapshot= after a =view= change as a baseline; notifications for
       readings of other devices (the relayed fleet stream).
-    - [ ] *TypeScript client.* =AccountLimitsView=, the =view=,
+      As built: the notifier records =view.origin= from =view= events and
+      snapshots; a changed origin, and the first snapshot of every stream
+      the feed opens (=AccountLimitsEventFeed= =onOpen=,
+      =AccountLimitsNotifier.rebaseline=), is a baseline; =view= is passed on
+      by the feed.
+    - [X] *TypeScript client.* =AccountLimitsView=, the =view=,
       =device_status_updated= and =refresh_pushed= events in
       =js-libs/rest-client=.
+      As built: the types were added by AL39/AL40; AL41 makes
+      =subscribeAccountLimits= listen to the three events.
+    - [X] Added: *the WebUI e2e's hub.* =mock_server=
+      =--account-limits-hub-config <PATH>= (the daemon's real relay over
+      =mock_account_limits::file_hub_relay_setup=, a hub file re-read on every
+      read; no file, no hub) and =--named-api-keys-file <PATH>= (a mock that
+      stands in for the hub requires the daemon's key); =start-servers.sh=
+      passes the first and exports =AH_E2E_MOCK_SERVER_BIN= and
+      =AH_E2E_ACCOUNT_LIMITS_HUB_CONFIG=; =test-helpers/account-limits-hub.ts=
+      starts, kills and restarts the hub; =resetAccountLimits= /
+      =seedAccountLimits= take a base URL. The Node mock server of the
+      Electron tests gains =POST /__mock__/account-limits/events= (scripted
+      events to every open stream).
 
 *** Verification
     - test_name: account-limits view model words every view origin (AL41)
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
       description: =toViewLine= for =hub=, =local_fallback= (=fleet= and =own_device=, each reason), =local= and =local_only=; no wording of a fallback reads like the hub's; a list without =view= reads as =local=.
-      status: pending (not implemented)
+      status: passing (2026-10-31; the describe's 9 tests, and in the file's new describe "account-limits view model follows other devices and the hub acknowledgement (AL41)" 4 more: =applyDeviceStatus=, the device named or not, the Refresh outcome and =refresh_pushed=; the file 121/121. The "no wording" test sweeps 6 reasons × 2 scopes × copy time or none × named hub or not, =local= and an unknown origin, under each live mode)
+      falsifying_mutation: the =local_fallback= line made =info=, not a banner, worded "Fleet view from hub …": 4 of the describe red, and the component and page tests below (verified 2026-10-31); =applyRefreshFinished= never waiting for the push: the =refresh_pushed= test red, and the page's (verified 2026-10-31)
     - test_name: AccountLimitsDashboard view banner (AL41)
       file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The banner appears on a =view= event to =local_fallback= with the hub's name and the copy's time, is a status region, and goes on =view= =hub=; =device_status_updated= marks another device's refresh.
-      status: pending (not implemented)
+      status: passing (2026-10-31, the describe's 3 tests: the region is the same element across hub → fallback → hub, =role="status"=, the friendly times "since 11:00" and "as of 10:00", the ⚠ glyph =aria-hidden=; another device's mark and record "on device-b"; the AL16 line under the hub's view while this device's push fails. The file's earlier tests unchanged and green)
+      falsifying_mutation: =role="status"= removed from the region: red (verified 2026-10-31)
     - test_name: account limits page follows the hub and its fallback
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: Playwright against a real daemon and a real hub (the =start-servers.sh= harness extended with a hub process): the page shows the hub's view, the banner when the hub is stopped, and the hub's view again when it is restarted.
-      status: pending (not implemented)
-      allowed_mocks: none (real daemon, real hub, real browser)
+      status: passing (2026-10-31, 1/1 and 3 of 3 repeated runs; the whole spec file 7/7, the AL5–AL44 tests unchanged, against the daemon with the relay installed. The daemon is the harness's =mock_server= with the daemon's real relay; the hub a second =mock_server= with a named key, started, killed (SIGKILL) and restarted on the same port by the test. Run without =start-servers.sh= (disk below 60 GB, see Status): the =mock_server= daemon, =yarn workspace ah-webui-ssr-sidecar run dev= proxying to it, and =playwright test … -g "hub view"= with the harness's environment. The fallback is =own_device= (the harness runs no sync worker), so the assertions are the banner's origin, "Hub al41-hub unreachable", "showing this device's own readings only", the account only the other device used gone and the daemon's registry account listed, a reload still marked, and the hub's line and that account back within 60 s of the restart. An earlier version that also gave the daemon a device id (=--account-limits-device-id=) broke the AL4b assertion of the first test (the daemon then derives its own credential facts), so the harness names none)
+      allowed_mocks: none (real daemon code, real hub code, real browser; the two servers are =mock_server= processes, whose account-limits routes and relay are the production handlers)
+      falsifying_mutation: the =local_fallback= line not a banner: red at the banner's =data-banner= (verified 2026-10-31)
     - test_name: account limits notifications ignore an origin switch
       file: electron-app/tests/account-limits.spec.ts
       description: A pinned account limited before a hub outage and available in the fallback's =snapshot= does not notify; a reading from another device that crosses 90 % does, once.
-      status: pending (not implemented)
+      status: passing (2026-10-31, under =scripts/xvfb-run-test.sh= after =just electron-build-mock-server=, =just electron-build-webui= and =build:dev=; the file 2/2. The app's own feed, notifier, settings store (=config.json= in the user-data directory) and =showNotification= run; =Notification.prototype.show= is replaced by a recorder in the main process (justified in the file header). The scripted stream: the hub's snapshot (limited), =view= =local_fallback= and the copy's snapshot (available), =view= =hub= and the hub's snapshot, another device's =window_updated= at 95 % then 97 %, then a limited → available pair as the end marker; exactly two notifications, "near its limit" and "available", carrying no device id, hub name or percentage)
+      falsifying_mutation: a changed origin not making the next snapshot a baseline: red, an extra "Account available" from the switch (verified 2026-10-31)
+    - test_name: account limits notifications: the hub view (AL41)
+      file: electron-app/src/main/__tests__/account-limits-notifications.test.ts
+      description: Added. The snapshot after a view change is a baseline both ways; a snapshot of another origin is one without a =view= event, and one of the same origin is not; another device's reading notifies once; a reconnected stream's first snapshot is a baseline; the feed passes =view= on and calls =onOpen= only for an opened stream.
+      status: passing (2026-10-31, 5/5; the file 36/36)
+      falsifying_mutation: as above: 2 of the 5 red (verified 2026-10-31)
+    - test_name: the account limits page on the hub view (AL41)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added. The real route over the file's faked =fetch= and =EventSource=: the view line from the snapshot, the banner on a =view= event before the snapshot, the hub's line again; =device_status_updated= re-reads the named account (no list read) and marks its refresh, and an unknown account re-reads the list; a refresh's outcome waits for =refresh_pushed=.
+      status: passing (2026-10-31, 3/3; the file 15/15. The review added 2: a burst of =device_status_updated= is re-read one round at a time, and a page the hub serves itself does not wait for =refresh_pushed=; 5/5 and the file 17/17)
+      falsifying_mutation: the =view= event ignored: red, no banner before the snapshot; =device_status_updated= re-reading the list as before: red, no one-account read (verified 2026-10-31)
+    - test_name: the_mock_hub_follows_its_file
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The mock daemon's hub file: none is no hub, a file is the named hub with its timeout (out of range: the default) and an unchanged file keeps its client, an unparseable one is an unusable hub, a removed one no hub again.
+      status: passing (2026-10-31, 1/1; =cargo nextest=, =AH_TEST_RESOURCE_GUARD=1=)
+    - test_name: regression runs of the packages AL41 touches
+      description: Added. =tsc --noEmit= clean for js-libs/rest-client, webui/shared, webui/app (=tsc -b=) and webui/mock-server; the Electron package's has only the 2 pre-existing errors of =chat-history-gemini.test.ts= (also on origin/agents d0d20848ee, before any AL41 change). =eslint= (Electron with =--max-warnings 0=) and =prettier --check= clean on every touched file. vitest 197/197 (js-libs/rest-client, whose AL26 test "subscribes to the account limits events and parses their data" AL41 extends: =subscribeAccountLimits= listens to =device_status_updated=, =view= and =refresh_pushed= too and passes their data on), 153/153 (webui/shared), 6883/6883 (webui/app; 6885/6885 after the review). Electron unit project 1079/1081: the 2 failures are =automation-rpc.test.ts= ("startSession keeps the Chromium root and primes cookies …", "startSession skips oversized Chromium cookie databases …"), browser-automation tests of a file AL41 does not touch (they fail the same way on d0d20848ee, the merge base before any AL41 change, checked in the review in a scratch worktree). Rust: =cargo fmt --check= and =cargo clippy --all-targets -D warnings= clean on ah-rest-server; ah-rest-server's lib =mock_account_limits= tests 5/5 and its =account_limits_hub_relay= and =account_limits_api= binaries 30/30 under =cargo nextest= (no PostgreSQL leg needed).
+      status: passing (2026-10-31)
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: The harness leg of the Playwright test (=start-servers.sh=, which needs the ephemeral PostgreSQL of the breakage stack).
+      status: passing (2026-11-01, 7/7 at 98a48bc0b9: the six AL5–AL44 tests and "account limits page follows the hub and its fallback". Run inside =scripts/nix-env.sh= with 548 GB free on =/home=; =just webui-test= rebuilt =mock_server=, =ah-admin-api= and =ah-breakage-ingest=, and =start-servers.sh= re-executed itself under =scripts/with-ephemeral-postgres.sh= (database =breakage_e2e=), migrated and seeded the breakage stack, and ran the spec with the harness's =mock_server= daemon, its hub file and the spec's own hub process. The harness touches no AgentHarborFS store, snapshot or branch. No server or PostgreSQL process was left running)
 
 *** Manual steps required
-    NEEDS-LIVE: on the operator's desktop app, pin an account, use it to its
-    limit on an executor, and check the notification; stop the hub and check
-    the banner on the dashboard page.
+    NEEDS-LIVE (the operator, hub and workstation on the new build; reported
+    by origin and wording only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= with the hub up: above the table a
+       quiet line "Fleet view from hub <name> · live", no banner, and an
+       account used only on an executor shows its reading; a row's detail
+       names the device of its last refresh ("Last refresh 2m ago on
+       <device id> via …").
+    2. Press Refresh on one of this workstation's accounts: the line says
+       "… on this device; sending it to the hub…", then "…; the hub has it".
+    3. Stop the hub (=systemctl stop ah-fleet-hub= or its equivalent): within
+       a few seconds the line becomes a warning banner (⚠, amber) naming the
+       hub, "unreachable since <time>" and "showing this device's local copy
+       as of <time>" (or "own readings only" when the copy is older than
+       =fallback-max-age=); a screen reader announces the change. Start the
+       hub again: within about 30 s the banner turns back into the quiet hub
+       line without a reload.
+    4. In the desktop app, with =gui.accountLimitsNotifications= on and an
+       account pinned: use the pinned account to its limit on an executor
+       and check the "near its limit" notification; then stop the hub and
+       start it again, and check that no notification appears for the
+       switch; the dashboard window shows the banner while the hub is down.
 
 *** Modules to Study & Entry Points
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=toSyncLine=, =stateFromList=)
@@ -8273,7 +8639,7 @@
 
 ** AL42: The ah account-limits CLI verb, and ah credentials status on the hub view
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL34
    :prior_milestones: AL4 AL4b AL11 AL18
    :complexity: medium
@@ -8291,64 +8657,208 @@
     table's divergence from =ah credentials status= is Open Question 22.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-10-31). Every deliverable is implemented and
+    every verification test passes under =cargo nextest=
+    (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=); each
+    falsifying mutation below was applied, turned its test red, and was
+    reverted. Outstanding: the just-recipe leg (snapshot daemon restart
+    pending operator sudo) and the NEEDS-LIVE steps.
+
+    Runs (2026-10-31): the five e2e tests of =account_limits_cli_hub.rs=
+    5/5, and the binary 5 more times, 25/25 (after the credentials test
+    waits for both devices' readings in the hub's history before it asks
+    the CLI: without the wait it failed 3 of 5 runs of the binary under
+    parallel load, A's write-triggered push not yet at the hub; alone it
+    passed 5 of 5). The regression set of the touched areas, 90/90: ah-cli's
+    lib tests of =account_limits=, =credentials::{status, dense_table,
+    hub_view}=, =completions=, =server_access= and =account_limits_sync=
+    (51), the AL42 binary (5), and the AL16, AL39/AL40 and AL4-AL44 binaries
+    =account_limits_sync=, =account_limits_hub_view= and =credentials_status=
+    (34). =cargo clippy --all-targets -D warnings= clean for ah-cli
+    (=account-limits-test-support=) and ah-rest-server (=--all-features=);
+    =cargo fmt --check= clean on both. ah-rest-server's own test binaries
+    were not run: its change is one additive type (=StoreLocalCopy=), which
+    the AL42 fallback test exercises (the copy read with the daemon
+    stopped). =cli_doc_flag_parity=: the =ah credentials status= row (now
+    with the hub options) passes; two of its tests fail on rows this
+    milestone does not touch (=ah inbox list=/=watch=, =ah session
+    status=/=transcript= documented but not accepted; =ah review milestone=
+    =--diff-base=, =--shared-context-fork=).
+
+    *Design decisions* (recorded in spec § CLI, "As implemented (AL42)"):
+    - *No hub configured keeps the AL34 path*: the local daemon is found or
+      started and is the whole view (=local_only=), the database read-only
+      with the offline note when none can be reached. A hub-less device's
+      staleness refresh (AL25) runs in that daemon, and the AL4-AL44
+      =credentials_status= tests (34 of the regression set) depend on it.
+      =--no-fallback= there exits 4.
+    - *The local copy never starts a daemon*: a running daemon's
+      =?view=local= routes (control socket within 2 s, GUI token as
+      before), else the database read-only through
+      =ah_rest_server::account_limits::relay::StoreLocalCopy= (the readers of
+      =DaemonLocalCopy=); =own_device= is always read from the database.
+    - *The column names*: the milestone and the spec said "RESETS,
+      BANKABLE"; AL44 renamed the WebUI's bankable column "Resets" at the
+      operator's request, beside "Resets in". The CLI follows: RESETS IN
+      (the times) and RESETS (the count). Spec, CLI page and this milestone
+      changed together.
+    - *Exit statuses*: a =LimitsExit= error that =main= turns into the
+      status (2, 3, 4) after the command said why on stderr; a =--hub= URL
+      is refused by the argument parser (2), an unknown catalog name by the
+      command (2). A =--refresh= no daemon could make prints the hub's view
+      and exits 1.
+    - *Lines*: the view line on stderr for every origin but the hub's; the
+      hub's own view is the dense table's title on stdout ("Fleet view from
+      hub hub-a · 6 accounts"), and =ah credentials status= prints "Fleet
+      view from hub hub-a" on stderr where the AL16 line was.
+
+    *Review (2026-10-31 to 11-01).* Two defects fixed, each red before its
+    fix and green after:
+    - With no hub configured, no daemon reachable and no readable database
+      (none, or one without the account limits store) the command exited 1;
+      the exit status table makes "no local copy exists" 4. Fixed
+      (=status::no_local_copy=, the list and =--history=);
+      =e2e_credentials_status_offline_reads_stored_state= now asserts 4 and
+      an empty stdout for the old-schema database (red without the fix:
+      exit 1).
+    - =--local= with no copy said "Hub … could not be read", though
+      =--local= never asks the hub. Fixed (=hub_view::unavailable_line=,
+      unit test =the_nothing_printed_line_blames_only_what_was_read=, red
+      with the =--local= branch disabled).
+    The no-secret test gained the forms it lacked: =--watch --json= and the
+    redrawn =--watch= table (until its snapshot and two redraws, then
+    SIGINT, exit 0), the exit-2 forms (an unknown =--hub= name for both
+    verbs, a =--hub= URL) and, with the hub stopped, the exit-4 forms
+    (=--no-fallback=, with =--json=, and =ah credentials status
+    --no-fallback=), each asserted to exit as specified, to say why on
+    stderr, and to print no seeded secret; red when a watch, or the exit-4
+    path, prints the user configuration.
+
+    Review runs (2026-11-01, after the fixes): the AL42 binary with the help
+    test 5 times, 30/30; the credentials test alone 10 times, 10/10; the
+    regression set of the touched areas, 92/92 (the 90 above, the new unit
+    test, and a =completions= test the filter now matches).
+    Every falsifying mutation below re-applied and red: sorted by id; the
+    fallback's exit 0; the watch dropping =view=; the =--hub-timeout= value
+    name; the hub path not asking the daemon to refresh; no wait for
+    =refresh_pushed= (3 of 3). ah-rest-server's lib and =account_limits*=
+    binaries 1588/1591 on SQLite, the 3 others the =_on_postgres= tests,
+    which refuse to run without =DATABASE_URL=; with
+    =scripts/with-ephemeral-postgres.sh= the Postgres legs 5/5. Clippy
+    =-D warnings= and =fmt --check= clean on ah-cli and ah-rest-server.
+    =cli_doc_flag_parity='s two failures are identical on =origin/agents=
+    =d22cfc4aa6= (a scratch worktree), so they predate AL42; they are
+    recorded already in
+    =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=.
+
+    Changes to earlier tests, each for the spec'd behaviour change, none
+    weakened: the fleet harness's =Node::list= reads the daemon's own list
+    with =ah credentials status --local --json= (a plain read is the hub's
+    view from AL42; the AL16 and AL39 tests check the daemon's own copy and
+    sync status); the AL16 outage test's CLI step expects exit 3 and the
+    fallback line instead of the AL16 "Server hub unreachable" note.
 
 *** Deliverables
-    - [ ] AL34's =DaemonConnection= seam implemented over =HubViewReader=,
+    - [X] AL34's =DaemonConnection= seam implemented over =HubViewReader=,
       so =ah account-limits= (the table, =ACCOUNT=, =ACCOUNT --history=) and
       =ah credentials status= read the hub; its =LocalCopy= the daemon's
       routes with =view=local=, else the daemon database read-only through
       the REST server's own list and history readers.
-    - [ ] The table (ACCOUNT, 5H, WEEKLY, RESETS, BANKABLE, DATA), the
-      =under= / =over= / =full= words from =ah_account_limits::pacing='s
-      =expected_fraction=, =--sort= with the WebUI's orders (default
-      =underutilization=, the pacing order at the command's clock), the
-      width fitting in the WebUI's collapse order.
-    - [ ] =--hub= (a catalog name; a URL exits 2), =--local=,
+      As built: =ah_cli::credentials::hub_view= (=HubArgs=, =HubPlan=,
+      =CliHub=, =CliLocalCopy=, =view_lines=); =run_status= reads through
+      it whenever a hub is configured or named; =DaemonConnection::
+      connect_running= (no start); =StoreLocalCopy= in
+      =ah_rest_server::account_limits::relay=.
+    - [X] The table (ACCOUNT, 5H, WEEKLY, RESETS IN, RESETS, DATA; RESETS is
+      the bankable count, AL44's "Resets"), the =under= / =over= / =full=
+      words from =ah_account_limits::pacing='s =expected_fraction=, =--sort=
+      with the WebUI's orders (default =underutilization=, the pacing order
+      at the command's clock), the width fitting in the WebUI's collapse
+      order.
+      As built: =ah_cli::credentials::dense_table= (=sort_accounts=, the
+      cells, =render= with four layouts), the presumed reset applied at the
+      command's clock; the row detail adds "5h pace".
+    - [X] =--hub= (a catalog name; a URL exits 2), =--local=,
       =--no-fallback=, =--hub-timeout=; the fallback line on stderr; exit
       statuses 0, 1, 2, 3, 4; =--watch= over the hub's stream (NDJSON with
       =--json=), redrawn every second.
-    - [ ] =ah credentials status= on the reader: the hub first, the
+    - [X] =ah credentials status= on the reader: the hub first, the
       existing daemon-or-database path as the marked fallback (exit 3), the
       new flags, =--refresh= waiting for =refresh_pushed= before it reads
-      the hub, =--history= from the hub.
-    - [ ] Clap help text matching =specs/CLI/account-limits.md=; shell
-      completion.
+      the hub, =--history= from the hub. (Since the AL40 review the daemon
+      path already does the wait, and refreshes the daemon's own accounts,
+      =?view=local=; keep both when the read moves to the reader.)
+      As built: both kept: =--refresh= asks the daemon (starting it) for its
+      =?view=local= accounts and waits for each =refresh_pushed=, then the
+      reader reads the hub.
+    - [X] Clap help text matching =specs/CLI/account-limits.md=; shell
+      completion (clap_complete over the same command tree; the help test
+      reads the real tree, whose usage line is the spec's synopsis).
+    - [ ] Run =just test-rust-package ah-cli account_limits_cli_hub= once
+      this worktree's ah-fs-snapshots daemon runs.
+    - [ ] The NEEDS-LIVE step below.
 
 *** Verification
     - test_name: e2e_al42_account_limits_lists_the_fleet_from_the_hub
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: A real hub and two real daemons with invented accounts. =ah account-limits --json= on device B equals the hub's list plus =view.origin= =hub=; the table lists A's and B's accounts in the underutilization order of the shared pacing vectors, with =under=, =over= and =full= where the vectors put them, and exits 0. B's daemon is stopped first, to show the command needs no daemon.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs of the binary; six vectors of =vectors.json= recorded as invented accounts, alternately on A and B, times moved to now; the order asserted against the vectors' expected states and scores; the 5H and WEEKLY cells of each row asserted; the list compared by accounts, windows with their devices, and fact devices; B's daemon asserted not alive after both commands)
       allowed_mocks: none (real processes and databases; readings recorded through the store)
-      falsifying_mutation: the table sorted by account id: the order assertion fails
+      falsifying_mutation: the table sorted by account id: the order assertion fails (verified 2026-10-31: red, printed v0..v5 against v2, v0, v1, v5, v3, v4)
     - test_name: e2e_al42_the_cli_falls_back_marked_and_exits_3
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: With the hub stopped, =ah account-limits= prints the local copy, the fallback line on stderr naming the hub and the copy's time, and exits 3; =--json= has =view.origin= =local_fallback=; =--no-fallback= prints nothing and exits 4; =--local= prints the copy and exits 0; =--hub https://example.com= exits 2; with no hub configured, exit 0 and the no-hub line.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; also: an unknown =--hub= name exits 2, and with B's daemon stopped the copy is read from the database, still =local_fallback=, exit 3, no daemon started)
+      falsifying_mutation: added: the fallback's exit status 0: red at the first exit status (verified 2026-10-31)
     - test_name: e2e_al42_watch_follows_the_hub_and_its_outage
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: =ah account-limits --watch --json= prints =snapshot= with =view= =hub=, a =window_updated= for a reading recorded on daemon A, then =view= =local_fallback= and a =snapshot= when the hub is stopped; Ctrl-C (SIGINT) exits 0.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; the =window_updated= carries A's device and share)
+      falsifying_mutation: added: the watch drops =view= frames: red, "no view event after the hub stopped" (verified 2026-10-31)
     - test_name: e2e_al42_credentials_status_reads_the_hub_and_refreshes_through_the_daemon
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: =ah credentials status --json= on B lists A's facts (from the hub); =--refresh claude:work-a= against the fixture provider waits for =refresh_pushed= and prints the refreshed reading as the hub holds it; =--history 5h= lists A's and B's readings from the hub.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, 5 of 5 alone and 5 of 5 repeated runs of the binary after the history wait; A holds =work-a= as an invented setup token, B as an invented OAuth login)
       allowed_mocks: the fixture provider of =ah-cred-test-server= for the refresh (spec § Tests and fixtures)
+      falsifying_mutation: added: the hub path not asking the daemon to refresh: red; no wait for =refresh_pushed= (the relayed view never taken for the hub's): red in 3 of 3 runs, the printed view without the refreshed reading (verified 2026-10-31)
     - test_name: e2e_al42_cli_output_carries_no_secret
       file: crates/ah-cli/tests/account_limits_cli_hub.rs
       description: Seeded secrets, the hub's API key among them, appear in no stdout, stderr or =--json= output of any form (the table, ACCOUNT, --history), in either origin.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1, and 5 of 5 repeated runs; six forms in each origin, exit 0 with the hub and 3 without it, and =ah credentials status --json= in both; vacuity guard: B's catalog entry holds the hub's key and B's store the OAuth tokens, both read back, and both origins asserted among the exit statuses; review 2026-11-01: also =--watch --json= and the redrawn =--watch= table in both origins, the exit-2 forms and the exit-4 =--no-fallback= forms, exit statuses 0, 2, 3 and 4 all asserted reached; 5 of 5 runs of the binary)
+      falsifying_mutation: added: a diagnostic quoting the user configuration (the catalog entry): red (verified 2026-10-31); added 2026-11-01: a watch printing the user configuration, and the exit-4 path printing it: each red
     - test_name: the_account_limits_help_matches_the_cli_spec
       file: crates/ah-cli/src/account_limits.rs
       description: The clap help's synopsis and options equal the blocks in =specs/CLI/account-limits.md=.
-      status: pending (not implemented)
+      status: passing (2026-10-31, 1/1; read from the real =ah= command tree: the usage line equals the synopsis, the flags and value names equal the two blocks' option entries, the sort orders and the defaults of =--sort=, =--timeout-seconds= and =--limit= equal the spec's)
+      falsifying_mutation: added: =--hub-timeout='s value name =SECONDS=: red (verified 2026-10-31)
+    - test_name: account_limits, dense_table and hub_view unit tests
+      file: crates/ah-cli/src/account_limits.rs, crates/ah-cli/src/credentials/dense_table.rs, crates/ah-cli/src/credentials/hub_view.rs
+      description: Added. The verb's options mapping (the bare verb, every option including the hub options, history, the guards with exit status 2); the default order over every shared pacing vector; the under/over/full words and the no-data and absent cells; RESETS IN and the collapse order; the other orders; each origin's line (no fallback worded like the hub's view); the =--hub= and =--hub-timeout= parsers.
+      status: passing (2026-10-31, 10/10; 2026-11-01, 11/11 with the review's =the_nothing_printed_line_blames_only_what_was_read=)
+    - test_name: just test-rust-package ah-cli account_limits_cli_hub
+      description: The recipe leg of the AL42 tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
 
 *** Manual steps required
-    NEEDS-LIVE: on the workstation, =ah account-limits= and =ah account-limits
-    --watch= with the hub up, then with it stopped (the line and =echo $?=
-    printing 3), and =ah account-limits --json | grep -ciE
-    'bearer|sk-|ya29|eyJ|gho_'= printing =0=.
+    NEEDS-LIVE (the operator, hub and workstation on the new build; reported
+    by origin, exit status and wording only, never an account name, id or
+    token):
+
+    1. =ah account-limits= with the hub up: the first line "Fleet view from
+       hub <name> · N accounts", the columns ACCOUNT, 5H, WEEKLY, RESETS IN,
+       RESETS, DATA, the accounts in the WebUI dashboard's default order
+       (compare it side by side), and =echo $?= printing 0.
+    2. =ah account-limits --watch= with the hub up: the table redraws every
+       second; stop the hub (=systemctl stop ah-fleet-hub= or its
+       equivalent): within a few seconds the screen's first line becomes
+       "Hub <name> unreachable since …; showing this device's local copy as
+       of …"; start it again: the hub's line comes back within about 30 s;
+       Ctrl-C, =echo $?= printing 0.
+    3. With the hub stopped, =ah account-limits=: the fallback line on
+       stderr and =echo $?= printing 3; =ah account-limits --no-fallback=
+       printing nothing and 4; =ah account-limits --local= printing 0.
+    4. =ah account-limits --json | grep -ciE 'bearer|sk-|ya29|eyJ|gho_'=
+       printing =0=, with the hub up and with it stopped.
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/credentials/= (=status=, its offline reader and watch loop)
@@ -8357,7 +8867,7 @@
 
 ** AL43: The ah tui limits page, live from the hub
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL40 AL28 AL35
    :complexity: medium
    :END:
@@ -8370,39 +8880,219 @@
     the fallback in its header.
 
 *** Status
-    Planned (2026-10-30). Not started.
+    Partially completed (2026-11-01; reviewed 2026-11-01, see Review
+    below). Every deliverable is implemented and every verification test
+    passes under =cargo nextest=
+    (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=); each
+    falsifying mutation below was applied, turned its test red, and was
+    reverted. Outstanding: the just-recipe leg (snapshot daemon restart
+    pending operator sudo) and the NEEDS-LIVE step.
+
+    *Design decisions* (recorded in spec § "TUI limits page", "As
+    implemented (AL43)"):
+    - *Shared rules, not a second copy.* The dense table's rules that
+      =ah account-limits= (AL42) had in =ah_cli::credentials::dense_table=
+      and =status= (the six orders, the bar's reading of the ideal-burn
+      marker, the reset, bankable-reset and freshness cells, the durations)
+      moved to =ah_account_limits_hub::dense=, beside the reader both
+      surfaces already depend on (=ah-tui= cannot depend on =ah-cli=, which
+      depends on it). The CLI keeps its text layout over them, its output
+      unchanged (its unit tests unchanged and green). Added there: the ETA's
+      words (AL44's =toLimitEtaModel=), =friendly_clock= (AL44's
+      =formatClockTime=), the availability and provider orders evaluated at
+      the clock (the CLI keeps the server's for those two).
+    - *The reader is the CLI's.* =CliLocalCopy= stays private to =ah-cli=:
+      =hub_view::display_reader= returns the reader =ah account-limits=
+      builds with no option (the hub and the CLI's local copy; with no hub
+      the local copy marked =local_only=), and =ah tui= hands it to the
+      dashboard as an =AccountLimitsSource= (=TuiDependencies.account_limits=).
+    - *A page like Analytics, not a modal.* The page takes over the
+      viewport as the Analytics screen does (=ViewModel.account_limits_page=,
+      drawn first by =dashboard_view::render=) rather than a new
+      =ModalType= in both view models (=dashboard_model.rs= is the legacy
+      copy): it has a live feed, a clock and its own key map, and the
+      modal plumbing would have added an exhaustive arm to every modal
+      match for none of them. =keys:dismiss-overlay= closes it.
+    - *The header button.* The dashboard draws no header row beyond the
+      logo, and no Settings or Analytics button exists in the code
+      (Analytics is Ctrl+G only), so "Limits F7" sits in the top-right
+      corner on the row of the draft card's tab, drawn only when the
+      dashboard has a source (so no golden of a source-less dashboard
+      changed). =keys:open-account-limits= defaults to F7: no draft text
+      area consumes it, and no dashboard or session-viewer action is bound
+      to it.
+    - *No percentage in a row* (AL44, which the spec's TUI text predated:
+      it said "the percentage after it" and "Bankable"); the word after the
+      bar is always printed. Each account is two lines, as the WebUI's row:
+      the provider and plan, the ETAs and the weekly reset under the
+      account, the bars and the 5-hour reset.
+    - *Narrow terminals*: after Data's source, Data and the plan line, the
+      bars shorten to six cells and the ETAs take their compact form; at 70
+      columns every row keeps its account, both bars and words, both resets
+      and the bankable count.
+    - *Sort persistence*: =tui-state.toml= in the Agent Harbor
+      configuration directory (=$AH_HOME= first), =[account-limits] sort=,
+      the WebUI's spelling; the TUI had no per-user state file before.
+    - *No refresh key*: AL35's =R= (a re-read) is gone; the page never
+      asks for a refresh and follows the stream.
+    - *Credential badges from fixed vocabularies only* (the agent
+      credential through =agent_credential_label=, factor kinds mapped to
+      TOTP/passkey/email/other), so no served free-text credential field
+      reaches a frame.
+
+    Changes to earlier tests, each for the spec'd behaviour change, none
+    weakened: AL35's =tests/account_limits_view_tests.rs= rewritten for the
+    AL43 forms (its percentages-in-the-row and AL16 source-note assertions
+    contradict AL44 and the view line), keeping each of its intents (the
+    account-wide windows, an unstated share unknown, a no-source account
+    saying so, where the rows come from, the key map, an unreadable source
+    reported, the render) and adding the stream, the feed and the dashboard
+    plumbing; =ah-cli='s fleet harness (=tests/common/account_limits_fleet.rs=,
+    =private_daemon.rs=) names =ah= through =ah_binary()= (=CARGO_BIN_EXE_ah=
+    when the includer is =ah-cli=, else =AH_TEST_AH_BINARY=) and parses the
+    pid file through =ah_server::pidfile::DaemonPidFile= (the type
+    =ah_cli::daemon= re-exports), so =ah-tui= can include it; the nextest
+    setup script =build-ah-for-account-limits-tests= builds =ah= for it;
+    =mock-tui-dashboard= passes =account_limits: None=.
+
+    *Review (2026-11-01).* No defect in the page's code. Found and fixed,
+    each test red under its mutation and green without it:
+    - The rewrite had dropped one of AL35's intents, availability "now, a
+      wait or a stated reason": the page words it in the row detail, but
+      only "available now" was ever drawn. Restored as
+      =availability_reads_as_now_a_wait_or_a_stated_reason= (now, "available
+      in 22m (08:22)", "unknown (signed out)"; red with the wait's words
+      changed).
+    - Nothing drew the "Limits F7" button: =the_limits_button_is_drawn_only_with_a_source=
+      renders the dashboard without and with a source and clicks the drawn
+      cell's hit zone (red with the button drawn without a source, and with
+      its hit zone not registered).
+    - Nothing checked that closing the page stops its feed:
+      =closing_the_page_stops_its_feed= holds a drop guard in a stream that
+      never yields and sees it dropped after Esc (red with the page's =Drop=
+      not aborting the feed). The reader's own outage re-probe (AL40) is
+      not the page's: it lives as long as the reader, so with the page
+      closed during an outage it keeps trying the hub, at most every 30 s,
+      until the hub answers or the TUI exits.
+    - The =single= nextest profile (=just test-rust-package-focused=) has
+      its own setup scripts and lacked =build-ah-for-account-limits-tests=,
+      so the e2e test fell back to whatever =target/debug/ah= held; now
+      declared there too (the run shows the setup step and passes).
+    Not as claimed: =view.rs= was not =rustfmt=-clean and =ah-tui='s
+    =Cargo.toml= not =cargo-sort=-ed (the =bytes= dev-dependency); both
+    fixed before the commits, whose hooks (workspace =clippy
+    --all-features --all-targets -D warnings=, =cargo fmt=, =cargo-sort=)
+    then passed on every intermediate commit. Checked and found as the
+    spec says: the CLI's output (AL42's tests unchanged and green), the
+    rules against =account-limits-vm.ts= (=applyWindowUpdated=,
+    =applyCredentialsUpdated=, =applyDeviceStatus=, =toViewLine=,
+    =toLimitBarModel=, =limitEtaOf=, the orders), no dependency cycle and
+    no =test-support= feature in =ah-cli='s normal dependency tree, F7
+    bound nowhere else, the feed on a Tokio task with the render loop only
+    draining a channel, =tui-state.toml= written to a temporary file and
+    renamed over, and an unreadable or unknown value read as the default.
+    One difference from the WebUI, which no spec decides: "By provider"
+    groups by the limit provider's id (the TUI shows the id), the WebUI by
+    its label.
+
+    Review runs (2026-11-01, after the fixes): the AL43 set (the render,
+    view and e2e binaries and the dense and state-file unit tests) 5 times,
+    21/21 each; the e2e alone under the =single= profile, 1/1; =ah-tui=
+    and =ah-account-limits-hub= complete but for
+    =snapshot_indicator_integration= (not run: it records real agents
+    through =ah agent fs snapshot=), 2095/2103; the 8 failures are the
+    agent-catalog ones named below, the same 8 on =origin/agents=
+    =0d2479ae04= in a scratch worktree, recorded in
+    =issues/2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org=;
+    =ah-cli= with =account-limits-test-support= (the AL42, AL40/AL39, AL16,
+    AL4-AL44 and scheduler-spawn binaries over the changed harness, and the
+    lib tests named below), 153/153. Every falsifying mutation below
+    re-applied and red: sorted by id; Data's source kept first; no marker;
+    no word; the fallback line quiet (also red in the e2e test); the served
+    credential label; raw factor kinds; F7 not handled; =window_updated=
+    dropped from the stream; the stream ended at once.
 
 *** Deliverables
-    - [ ] AL35's page (=ah_tui::account_limits=) made reachable (Model,
+    - [X] AL35's page (=ah_tui::account_limits=) made reachable (Model,
       ViewModel, View per =TUI-Testing-Architecture.md=, the modal plumbing
       AL35 names): the header button "Limits",
       =keys:open-account-limits= with its default binding recorded in
       =TUI-Keyboard-Shortcuts.md=, =keys:dismiss-overlay= back.
-    - [ ] AL35's =AccountLimitsApi= implemented over =HubViewReader= (the
+      As built: =account_limits::{model, view_model, view, page, prefs}=;
+      =KeyboardOperation::OpenAccountLimits= (F7, =[tui.keymap]
+      open-account-limits=); =ViewModel::{set_account_limits_source,
+      open_account_limits, close_account_limits, handle_account_limits_key,
+      pump_account_limits}= (pumped from =Msg::Tick=);
+      =MouseAction::OpenAccountLimits= and =dashboard_view::render_limits_button=;
+      a full-screen page rather than a =ModalType= (Status, design
+      decisions).
+    - [X] AL35's =AccountLimitsApi= implemented over =HubViewReader= (the
       =sync-server= hub; the local copy as for the CLI), the hub's stream
       applied in place, the reader's reconnect backoff.
-    - [ ] The columns, the bars with the =│= ideal-burn marker and the
+      As built: =AccountLimitsApi= gains =account= and =events=
+      (=FeedEvent=); =HubAccountLimitsApi=; =ah_cli::credentials::hub_view::display_reader=
+      and =tui::account_limits_source=; the page's feed (=page::feed=: the
+      list once, the stream, =device_status_updated= re-reads up to 8
+      accounts, an unknown account re-reads the list); reconnects are the
+      reader's.
+    - [X] The columns, the bars with the =│= ideal-burn marker and the
       =under= / =over= / =full= words, the collapse order, the one-open row
       detail, the sort key cycling the WebUI's orders (persisted with the
       TUI's per-user state), the one-second tick.
-    - [ ] The view line in the page's header, warning style plus words for
+      As built: =ah_account_limits_hub::dense= (shared with the CLI);
+      =view::LAYOUTS=; =s= cycles =DenseOrder::ALL=, kept in
+      =tui-state.toml= (=prefs::TuiStateFile=); the page redraws when the
+      second changes.
+    - [X] The view line in the page's header, warning style plus words for
       the fallback.
+      As built: =view_model::view_line= (the WebUI's =toViewLine= wording;
+      =⚠= and the warning color for every origin but =hub= and
+      =local_only=; "· connecting" until the stream's first frame, then
+      "· live").
+    - [ ] Run =just test-rust-package ah-tui account_limits= once this
+      worktree's ah-fs-snapshots daemon runs.
+    - [ ] The NEEDS-LIVE step below.
 
 *** Verification
     - test_name: tui_al43_limits_page_renders_the_dense_table_in_pacing_order
       file: crates/ah-tui/tests/account_limits_page.rs
       description: Golden =TestBackend= frames at 160, 100 and 70 columns from a scenario of contract-typed list and events: the columns, the pacing order of the shared vectors, the marker and words, and the collapse order.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs of the binary; insta goldens =tests/snapshots/account_limits_page__al43_dense_table_{160,100,70}.snap=; the scenario's list is one account per shared pacing vector (14, listed in reverse) plus MiniMax with no stated share, a no-limit-source account, one with no reading, Codex with banked resets and a plan, a stale reading; its events (a =window_updated= that moves =claude:v03= from the top, a =credentials_updated= changing the plan) are applied in place; the vector accounts' order asserted against the vectors' own states and scores; the layouts asserted (160 all columns, 100 without Data's source, 70 without Data and plan, shortened bars); every frame's table, its border cut off, holds =│=, =under=, =over=, =full=, =reset=, both resets and =3 banked=, and no =%=; fake time (the vectors' clock), UTC)
       allowed_mocks: the scenario-driven REST client of =TUI-Testing-Architecture.md= for rendering only (fake time makes the countdown frames deterministic); the data path is tested against a real hub below
+      falsifying_mutation: added: the underutilization order replaced by account id (=dense::sort_accounts=): red at the order assertion; Data's source not the first column to go (=LAYOUTS[0].source= false): red at "160: every column"; no marker (=marker: None=): red, no =│= in the table; no word beside the bars: red, no =under= (each verified 2026-11-01)
+    - test_name: tui_al43_the_fallback_header_and_the_open_detail_render
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Added. The stream's =view= to =local_fallback= and the copy's snapshot: the header line "⚠ Hub hub-al43 unreachable since 11:59; showing this device's local copy as of 11:56" in the warning color, never the hub's words; the Codex row's detail open (percentages, absolute resets, the plan, the banked resets, the availability); golden =account_limits_page__al43_fallback_detail_100.snap=.
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs)
+      allowed_mocks: as above
+      falsifying_mutation: added: the =local_fallback= line in the quiet style (=warning: false=): red here, in =the_view_line_says_where_the_rows_come_from= and in the e2e test below (verified 2026-11-01)
     - test_name: e2e_al43_limits_page_follows_the_hub_and_marks_the_fallback
       file: crates/ah-tui/tests/account_limits_page_hub.rs
       description: The page's model fed by a real =HubViewReader= against a real hub process and a real daemon: a reading recorded on another daemon appears within 3 s; stopping the hub puts the fallback line, with the hub's name and the copy's time, in the header; restarting it removes it.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 runs, about 10 s each; A's reading on the page after 1.0 s; the hub and workstations A and B are real =ah= processes (=ah-cli='s fleet harness, included by path), the =ah= binary built with =account-limits-test-support= by the new nextest setup script =build-ah-for-account-limits-tests=; the page is =AccountLimitsPage= with its feed task over =HubAccountLimitsApi=, the reader assembled as =display_reader= assembles it (the hub's catalog entry with B's own key, B's local copy through =StoreLocalCopy= over B's database read-only); the fallback line asserted against the view's =hub_unreachable_since_ms= and =as_of_ms= and drawn with the =⚠=; after the restart the hub's quiet line and A's reading again)
       allowed_mocks: none (real processes)
+      falsifying_mutation: added: =window_updated= dropped from the page's stream (=HubAccountLimitsApi::events=): red, "timed out after 2.97 s waiting until A's reading is on the page within 3 s"; the stream ended at once: red, never live; the fallback line quiet: red (each verified 2026-11-01)
     - test_name: tui_al43_limits_page_frames_carry_no_secret
       file: crates/ah-tui/tests/account_limits_page.rs
       description: Seeded secrets in the scenario's credential fields never reach a rendered frame.
-      status: pending (not implemented)
+      status: passing (2026-11-01, 1/1, and 5 of 5 repeated runs; ten invented secret strings (each carrying =AL43SEED=) seeded in every free-text credential field of two accounts: the facts' kind, source, verification result, urgency, factor kinds and labels, the summary's served label and kind and plan source, the vault credential's id, label, kinds, minting, holder, local copy and conflict; scanned: 6 orders × the hub's view and a refused own-device fallback × every row's detail open and none × 160/100/70 columns, 720 frames, every account's detail drawn; vacuity guard: every secret asserted in the scenario JSON and in the decoded list, the seeded accounts' details asserted drawn, and their credential line asserted drawn from the fixed vocabulary)
+      falsifying_mutation: added: the credential line printing the served =agent_credential.label=: red; factor kinds printed raw: red (each verified 2026-11-01)
+    - test_name: account_limits_view_tests (AL35's binary, rewritten for AL43)
+      file: crates/ah-tui/tests/account_limits_view_tests.rs
+      description: Added/rewritten. The row reads the account-wide windows and the detail the rest; an unstated share stays unknown (=?=, no fill); a no-source account says so; the view line of every origin and reason; the stream applied in place (an unknown account and an un-reread device status not applied); an unreadable source reported; the page's feed (the list, then the stream: a =device_status_updated= re-read, an unknown account re-reading the list, the one-second redraw); the dashboard plumbing (F7 opens, the page takes the keys, =s= cycles and keeps the order, Esc closes, the reopened page keeps it, the header button's action opens it). Review additions: availability in the detail (now, a wait, a stated reason; AL35's intent); the "Limits F7" button drawn only with a source, top right, its cell the hit zone that opens the page; closing the page drops the stream it followed.
+      status: passing (2026-11-01, 11/11 after the review, and 5 of 5 repeated runs)
+      allowed_mocks: =MockAccountLimitsApi= and =ScenarioAccountLimitsApi= (justified in the file header: the page's own logic; the data path is the e2e test's)
+      falsifying_mutation: added: =keys:open-account-limits= not handled: red, "F7 opens the page" (verified 2026-11-01); review: the wait's words changed, the button drawn without a source, its hit zone not registered, the page's =Drop= not aborting the feed: each red (verified 2026-11-01)
+    - test_name: dense rules and the state file (unit tests)
+      file: crates/ah-account-limits-hub/src/dense.rs, crates/ah-tui/src/account_limits/prefs.rs
+      description: Added. The order cycle and spellings; the bar against the marker, depleted, rolled over and an unstated share; the ETA's words; friendly clock times (today, a weekday, a date, another year, an offset); the availability and provider orders at the clock; the sort order in =tui-state.toml= (survives a new reader, keeps the file's other keys, an unknown or unreadable value reads as none).
+      status: passing (2026-11-01, 5/5 and 1/1)
+    - test_name: regression runs of the packages AL43 touches
+      description: Added. =cargo nextest= with =AH_TEST_RESOURCE_GUARD=1=. ah-tui and ah-account-limits-hub, every test: 2182/2193; the 11 failures are outside AL43's code: 8 read the agent catalog (=arena_opponent_defaults_tests= ×3, =dashboard_defaults_tests::test_default_fallback_labels_include_claude_opus=, =event_loop_harness_tests::ds030_claude_opus_in_model_list=, =model_viewmodel_tests= ×2, =prd_input_tests::mouse::deselect_agent_enter_preserves_remaining_selection=: "Opus should be in catalog"; the catalog now lists "Claude Fable", not Opus) and 3 are =snapshot_indicator_integration= real-agent captures (two timed out at 250 s, =snapshot_indicator_goose= failed at 40 s); the same 8 fail on =origin/agents= 0d2479ae04 (checked in the review; the 3 were not run there, see Review). The AL43 set (the two render/plumbing binaries, the state-file and dense unit tests) 5 times, 17/17 each; the e2e 5 times, 1/1 each. ah-cli with =account-limits-test-support=: the AL42, AL40/AL39, AL16 and AL4-AL44 binaries =account_limits_cli_hub=, =account_limits_hub_view=, =account_limits_sync=, =credentials_status= (over the changed shared harness) and the lib tests of =account_limits=, =credentials::status=, =dense_table=, =hub_view=, =completions=, =server_access= and =tui::=: 152/152. =cargo clippy --all-targets -D warnings= clean for ah-account-limits-hub, ah-tui and ah-cli (=account-limits-test-support=); =rustfmt --check= clean on every touched Rust file (no untouched file reformatted).
+      status: passing (2026-11-01; the failures named are outside AL43's code)
+    - test_name: just test-rust-package ah-tui account_limits
+      description: The recipe leg of the AL43 tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
 
 *** Manual steps required
     NEEDS-LIVE: in =ah tui= on the workstation, open the limits page, compare
@@ -8413,6 +9103,254 @@
     - =specs/TUI-PRD.md= § Simplified Task-Centric Layout (the header buttons), § Scheduled Tasks View (a page added to the dashboard)
     - =specs/TUI-Testing-Architecture.md=, =crates/ah-tui-test=
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (the dense table's rules to mirror)
+
+** AL44: AL-WEBUI-POLISH: provider icons, "Resets", the ETA to a limit, friendly times, and a "Refresh all" that leaves no row silently stale
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL11b AL25 AL26 AL27 AL28
+   :external_prereqs: none
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requests of 2026-10-30 on =/portal/account-limits= (the
+    page "is not pretty"), recorded in the spec and, for the defect, in
+    =issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org=.
+    Spec § "Pacing and the underutilization score" ("The ETA to a limit"),
+    § WebUI dashboard ("Dense table": the columns, "Times", "Style"),
+    § Staleness and presumed resets, § Merge rule (the idle instance),
+    § Refresh scheduler ("An accepted refresh waits for the per-host cap",
+    "Refresh all, per row"), § REST API (=limit_eta=), Open Question 23:
+    - (a) provider icons instead of the provider label in the dense table:
+      neutral monogram badges in a per-provider hue, named by the provider
+      label (=role="img"=, =aria-label=, =title=), a neutral fallback;
+    - (b) the "Bankable" column and label renamed "Resets" wherever the page
+      shows them (test ids and card field names keep the AL27 word);
+    - (c) "Refresh all" refreshes every account it accepts, and an account
+      it does not refresh says why in its own row;
+    - (d) no percentage printed beside the bars; the share stays in the
+      meter's accessible value and value text and in the row detail;
+    - (e) the ETA to each limit at the current burn rate, defined beside the
+      pacing score, served as =limit_eta=, shown under the 5-hour and weekly
+      bars, with shared vectors so the server and the view model cannot
+      drift;
+    - (f) human-friendly times: relative, and a friendly absolute in the
+      browser's time zone on hover and in the detail; no raw ISO timestamp;
+    - (g) a restrained restyle of the dense table within the portal's tokens,
+      keeping the collapse order and keyboard access;
+    - (h) the element the operator questioned ("what is this presumed
+      thing?") is held, not removed: it waits for the operator to name it.
+
+*** Status
+    Partially completed (2026-10-31). Every deliverable but the held one,
+    the just-recipe legs and the NEEDS-LIVE step is implemented and its
+    automated verification passes.
+
+    Runs (2026-10-31, re-run in review, =AH_TEST_RESOURCE_GUARD=1 cargo
+    nextest run= inside =scripts/nix-env.sh=, the PostgreSQL legs under
+    =scripts/with-ephemeral-postgres.sh=): ah-account-limits and
+    ah-rest-api-contract --all-features 501 of 503, the two failures the
+    OpenAPI golden tests (=public_contract_tests=), which fail identically
+    on =84407b1a0b= in a clean worktree: =public-repo/api/openapi.json=
+    lacks a description b303ef46ec changed in =types.rs= (another
+    campaign's; recorded in review, then closed when the merge of
+    =origin/agents= brought 652448159d, which regenerated the document:
+    after that merge both golden tests pass and the generated document
+    equals the committed one, AL44's schemas included); ah-rest-server
+    --all-features (lib and the eight account-limits binaries) 1527 of
+    1527, Postgres included; ah-local-db =account_limits_store= with the
+    account-limits, scheduler and API binaries 251 of 251; ah-cli
+    (account-limits-test-support: =credentials_status=, lib
+    =credentials::status=) with ah-tui =account_limits_view_tests= 54 of 54,
+    after the AL31 =subscription= field was admitted to the =--json=
+    additions check (it failed on =84407b1a0b= too); every new Rust test
+    (20, merge properties included) five times, 100 of 100; clippy
+    =--all-targets -D warnings= clean for ah-account-limits,
+    ah-rest-api-contract, ah-rest-server, ah-local-db, ah-tui
+    (--all-features) and ah-cli (account-limits-test-support);
+    =cargo fmt --check= clean. WebUI: the full app vitest suite 267 files,
+    6864 tests passing; =tsc -b --noEmit= (app) and the rest-client =tsc=
+    clean; eslint (app, shared view model, the e2e spec) and prettier
+    clean; the Playwright spec 6 of 6 (=just webui-test=).
+
+    Falsifying mutations, each run red and restored (=cmp=): the idle merge
+    instance disabled (the merge and idle-refresh tests red); the host-cap
+    wait absent (the refresh-all test red: =work-06=, =work-07= =host_cap=);
+    the ETA's one-minute floor removed in Rust (edge cases and shared vectors
+    red) and in the view model (shared vectors and the live test red); the
+    row note never shown (five view model, component and page tests red).
+    In review: the idle instance raised to the ceiling (three merge tests
+    red, the new idle property among them); the idle clause dropped from
+    the live-limited property (red).
+
+    *Refresh-all root causes* (evidence: the two daemon tests below, red
+    before the fix):
+    1. =ManualRefresh::refresh_all= accepts every account of a host while
+       one per-host slot is free (=prepare_refresh= checks each alone without
+       taking a slot); the background run then met the cap of six calls a
+       minute and ended the rest =host_cap= at once. Every Claude account
+       shares =api.anthropic.com=, so with more than six (fewer, while stale
+       turns run) the last rows stayed stale. Red run: eight accounts, the
+       last two =host_cap=.
+    2. An idle reading (=used_percent= 0, no reset: the Claude usage API's
+       answer between windows) took the merge rule's =i64::MIN= instance
+       and never replaced a rolled-over row: the refresh said =ok= with one
+       window and the row kept its four-hour-old observation.
+    3. The page showed a skipped or refused account's reason only inside its
+       closed row detail, and gave queued accounts no mark and a timeout
+       from the =202=.
+    Checked and ruled out: the request names every registry account (the
+    list is exactly the registry), a duplicate reading still advances
+    =observed_at_ms=, and the SSE feed sends a =window_updated= for every
+    changed row.
+
+    *Interaction with the held item (h)*: the idle merge instance and the
+    host-cap wait make the presumed 0 rarer. A rolled-over row that "Refresh
+    all" re-reads stops being presumed, whether the provider answers with a
+    new window or idle; only a row nothing re-reads stays presumed.
+
+    *Design decisions* (recorded in the spec):
+    - *The ETA is per window, from the score's inputs*: =start = reset -
+      L=, =exhausted = start + max(now - start, 1 min) / u= (the score's
+      floor), rounded to the millisecond; =exhausts_at= before the reset,
+      else =not_before_reset=; =limited= (until the reset) for a depleted
+      window; =idle= for =u = 0= (a presumed 0 included); =unknown= without a
+      share, a reset or a length. The manager's "none" for =u = 0= is
+      spelled =idle= on the wire, to say why there is no ETA.
+    - *Served and evaluated*: =limit_eta {rolling_5h?, weekly?}= beside
+      =pacing=; the view model's =limitEtaOf= evaluates it at render time
+      (the projection moves with the clock), and
+      =crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json= is
+      asserted by both.
+    - *The wait keeps the cap*: an accepted account the cap defers at run
+      time waits on the scheduler's clock (=SchedulerClock::wait_until=; the
+      test clock moves itself) until the minute's oldest call leaves it, up
+      to two waits, then ends =host_cap= as before. A POST made while the
+      cap is spent is still refused or skipped up front.
+    - *Idle instance*: =ceiling - 1= (the observation's own bucket), so the
+      delayed-batch guard and the live-limited guarantee still hold; a
+      non-zero share without a reset stays =i64::MIN=. Narrowed in review to
+      readings of the provider's usage API (=provider_api=): as first written
+      any source's 0 % without a reset was idle, so one 0 % reading of a
+      page that never states a reset (Grok's) outranked every later reading
+      of it for good, and the AL18 prune test (=ah-local-db=
+      =account_limits_store=, whose first weekly row is 0 %) went red.
+    - *Per-row word*: the view model's =rowRefreshNote= ("queued", "no
+      refresh path", "backing off until 14:32", …; the outcome sentence on
+      hover, "Not refreshed:" for assistive technology); it goes once a
+      newer reading arrives or a timed wait ends. A queued account's
+      timeout restarts at each progress of its refresh.
+    - *Times*: =formatClockTime= now reads "15:00" today, "Thu 15:00" within
+      six days, "Oct 31, 09:30" beyond, with the year when not the current
+      one; =formatFriendlyDate= for date-only values. The AL5 test that
+      expected the date one day ahead now expects the weekday (the spec
+      change), with a new assertion for the date form.
+    - *Icons*: no icon set is in the WebUI's dependencies and the repo ships
+      no provider icons, so the marks are monograms (=providerMark=), never
+      logos.
+
+*** Deliverables
+    - [X] Issue: =issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org= (searched first; grounded in § Refresh scheduler, § Staleness and presumed resets, § Merge rule).
+    - [X] Spec: § Pacing ("The ETA to a limit"), § Staleness and presumed resets, § Merge rule (the idle instance), § Refresh scheduler ("An accepted refresh waits for the per-host cap", "Refresh all, per row"), § REST API (=limit_eta=), § WebUI dashboard (the dense table's columns, "Times", "Style", the collapse order), Open Question 23, Implementation Status, Planned Changes; =specs/REST-Service/API.md= (=limit_eta=, the refresh-all wait); =specs/WebUI-PRD.md= § Account Limits Page.
+    - [X] Data layer: =ah_account_limits::{limit_eta, limit_etas, LimitEta, LimitEtaState, LimitEtas}= beside =pacing= (=pacing.rs=), re-exported; =merge::is_idle= and the idle instance.
+    - [X] Contract and REST: =AccountLimitEta=, =AccountLimitEtas=, =limit_eta_state=, =AccountLimits.limit_eta= (optional on the wire), registered in the OpenAPI document (=public-repo/api/openapi.json=, additions only); =limit_eta_view= in =handlers/account_limits.rs= (the list, the one-account route, the snapshot); TS types in =js-libs/rest-client=.
+    - [X] Refresh-all fix: =manual::run_within_host_cap= (=HOST_CAP_WAITS=), =SchedulerClock::wait_until= (the system clock sleeps, =ManualClock= moves), =AccountLimitsScheduler::wait_until=.
+    - [X] WebUI view model: =limitEtaOf=, =toLimitEtaModel=, =LimitBarModel.eta=; =providerMark=; =formatClockTime= (weekday and year), =formatFriendlyDate=, =ExpiryRowModel.at=, =ProvenanceModel.observedAt=, no ISO date in the render model; =toRowRefreshNote= and =AccountCardModel.rowRefreshNote=; the running state's =started= and the queued timeout (=withQueuedProgress=); "each row says why".
+    - [X] WebUI component: =ProviderIcon= in the Account cell (the agent and plan line under the name), the "Resets" header and titles, no printed percentage, the ETA under each bar, the Data cell's colored freshness word, hover time and per-row refresh word, the restyle (header, padding, bar tracks, hover, focus ring, detail spacing).
+    - [X] Tests updated, none weakened: the row percentage assertions read the meter's accessible value (and assert that no percentage is printed), the provider-label assertions read the icon's accessible name, the summary line reads "each row says why", the clock assertions follow the new forms.
+    - [ ] Remove or justify the element the operator questioned (awaiting identification; likely the presumed 0 % of a rolled-over window: =percentLabel= "0% (presumed)" in =account-limits-vm.ts=, the dashed empty bar and "reset … not observed since"; spec Open Question 23). Nothing removed until the operator names it.
+    - [ ] Run =just test-rust-package ah-account-limits= and =just test-rust-package ah-rest-server account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: test_al44_refresh_all_waits_for_the_host_cap_instead_of_dropping_accounts
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: Eight invented accounts on one host; "Refresh all" accepts all eight, every =refresh_finished= is =ok=, eight calls, never more than six in any minute, and the clock moved a minute for the last two.
+      status: passing
+      falsifying_mutation: before the fix (=run_refresh= without the wait): red, =work-06= and =work-07= =host_cap=.
+    - test_name: test_al44_an_idle_refresh_replaces_a_rolled_over_window
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: A rolled-over 5-hour row; a manual refresh reads it idle (0 %, no reset); the latest row is the new observation, fresh.
+      status: passing
+      falsifying_mutation: the idle instance disabled: red (refresh =ok=, 1 window, the row still four hours old).
+    - test_name: test_al44_an_idle_reading_replaces_a_rolled_over_row_but_no_live_window
+      file: crates/ah-account-limits/src/merge.rs
+      description: An idle reading after the reset replaces the rolled-over row in every arrival order; its instance is its own bucket; a delayed idle reading, a running window of a later bucket and a live limited row within its bucket keep their row; a non-zero share without a reset stays =NO_INSTANCE=.
+      status: passing
+      falsifying_mutation: the idle instance removed: red.
+    - test_name: test_al44_the_host_cap_wait_is_bounded_and_never_exceeds_the_cap
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: (Added in review.) Eight invented accounts on one host under a clock whose wait never moves it: six are called, the other two wait twice each and end =host_cap=; six calls in all, four waits, the clock unmoved.
+      status: passing
+    - test_name: test_al44_idle_orders_against_idle_and_a_share_without_reset
+      file: crates/ah-account-limits/src/merge.rs
+      description: (Added in review.) Idle against idle orders by observation time, and two idle rows observed together still order one way; an idle row outranks a share without a reset (=NO_INSTANCE=) observed before or after it; a reading with no share is not idle.
+      status: passing
+    - test_name: test_merge_key_idle_row_against_a_later_row_is_exactly_bounded
+      file: crates/ah-account-limits/src/merge.rs
+      description: (Added in review; proptest, 256 cases.) The generator now draws =used_percent= from 0, 40 and none, so idle rows occur in every merge property; against a later row an idle row wins exactly when that row is neither live limited nor idle and has no reset or resets in an earlier bucket. =test_merge_key_live_limited_cost_is_exactly_bounded= now states that a later idle row observed at or after =E= lifts a live limited row (it was red against idle rows before the amendment).
+      status: passing
+    - test_name: test_al44_the_eta_projects_the_burn_since_the_window_opened
+      file: crates/ah-account-limits/src/pacing.rs
+      description: 50 % an hour in runs out in an hour; on pace lands on the reset (=not_before_reset=); under pace resets first; a projection is never before now.
+      status: passing
+    - test_name: test_al44_the_eta_edge_cases
+      file: crates/ah-account-limits/src/pacing.rs
+      description: u = 0 (with and without a reset) is idle; 100 % and a limited status are limited until the reset; the one-minute floor; a rolled-over window as served is idle; no share, no reset and no length are unknown; =limit_etas= leaves out a window the account lacks.
+      status: passing
+    - test_name: test_al44_the_shared_eta_vectors_hold_for_the_server_rule
+      file: crates/ah-account-limits/src/pacing.rs
+      description: The fifteen vectors of =tests/fixtures/pacing/eta_vectors.json= hold exactly (state and =at_ms=). The view model's test reads the same file.
+      status: passing
+    - test_name: test_al44_the_account_carries_its_limit_eta_and_reads_without_it
+      file: crates/ah-rest-api-contract/src/account_limits.rs
+      description: An account from a server that predates AL44 decodes with no =limit_eta= and keeps it off the wire; =exhausts_at= with =at_ms=, =not_before_reset= with =null=, a missing window left out; each round-trips.
+      status: passing
+    - test_name: e2e_al44_the_list_carries_each_accounts_limit_eta
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A real server over SQLite with a real registry: Claude A's 5-hour window =exhausts_at= at the projected time and its held weekly window =limited=; a share without a reset =unknown=; an account with no window has neither; every account's served value equals =ah_account_limits::limit_etas= over its served windows; the one-account route carries the same.
+      status: passing
+    - test_name: credentials_status --json additions list (AL44 update)
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: (Updated: =e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet=.) The additions list names =limit_eta= beside AL28's fields. In review it also admits AL31's =subscription=, present exactly for the account whose limit provider is =xai=; without that the test failed on =84407b1a0b= already (its own commit).
+      status: passing
+    - test_name: account-limits view model polishes the dense table (AL44)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Eight tests. "agrees with the server rule on every shared ETA vector"; "projects the ETA live: edge cases and a window that rolls over while open"; "labels the ETA compactly, with the friendly time on hover"; "names each provider with a neutral monogram and falls back for an unknown one"; "formats times relative and friendly in the given zone, never as raw ISO" (Asia/Tokyo, a fixed clock); "says per row why an account was not refreshed, and nothing once it was"; "measures a queued account's timeout from its refresh's last progress"; "puts the note on the card through the dashboard model".
+      status: passing
+    - test_name: AccountLimitsDashboard polish (AL44)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Five tests. "shows a provider icon with an accessible name instead of the provider label"; "heads the bankable column \"Resets\" and prints no percentage beside the bars"; "shows the ETA to each limit under its bar, with the friendly time on hover"; "shows Refresh all's per-row outcome in the Data cell: queued, and why not refreshed"; "colors a stale reading in the Data cell, so it stands out".
+      status: passing
+    - test_name: Refresh all: queued rows, a skipped row says why in its row, and a read row turns fresh (AL44)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: The real route over a faked =fetch= and =EventSource= (the file's mock justification): two stale accounts; "Refresh all" accepts one and skips one; without opening a row the accepted one reads "queued" and the skipped one "Not refreshed: no refresh path"; its =refresh_started=, =window_updated= and =refresh_finished= make it fresh with no note, while the skipped one stays stale with its reason.
+      status: passing
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts (AL44 additions)
+      description: Provider icons with accessible names, the "Resets" header, no percentage text in a row, the ETA cell, no ISO timestamp in the page text, "Refresh all" leaving no stale row for the refreshable accounts, and the narrow-viewport collapse order.
+      status: passing (2026-10-31, 6 of 6 through =just webui-test=; =start-servers.sh= provisions only =scripts/with-ephemeral-postgres.sh=, no AgentHarborFS or snapshot daemon. One assertion of the first test predated R13 (an unobserved Claude reset count expected =data-supported="false"=) and failed before any AL44 change; it now asserts R13's =true= with =data-observed="false"=.)
+    - test_name: just test-rust-package ah-account-limits / ah-rest-server account_limits
+      description: The new tests through the just recipe.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries AL44; reported by account kind and provider only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= (=ah webui --open=, then Account limits). Success: each row starts with a small coloured monogram badge (hover names the provider), and no provider label is printed in the row.
+    2. The fifth column is headed "Resets" (no "Bankable" anywhere on the page).
+    3. No percentage is printed beside the 5-hour and weekly bars; hovering a bar says "5h limit 42% used, ideal burn …", and opening the row shows the percentages.
+    4. Under each bar a short ETA: "limit in ~1h40m" (amber) on an account burning faster than its window allows, "ok until reset" otherwise, "limited" on a limited window, "idle" with nothing used; hovering it gives a local time ("Thu 15:00").
+    5. Times: "Resets in" shows =5h 2h14m= / =wk 3d6h= with a local time on hover; the detail's resets, expiries and refresh lines read local times ("14:05", "Thu 15:00", "Oct 31, 09:30"), and no raw timestamp (=2026-…T…Z=) appears anywhere.
+    6. Press "Refresh all". Success: every row the daemon can refresh turns fresh within a couple of minutes (accounts beyond six on one host read "queued" first); a row it cannot refresh says why in its Data cell ("no refresh path", "backing off until 14:32"), with the full reason on hover; no row is left stale without a word.
+    7. Narrow the window: the Data column goes first, then the agent and plan line; the icon, the bars, the reset times and the Resets count remain.
+    8. Name the element that should not exist (Open Question 23), so the held deliverable can be closed.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/pacing.rs= (=limit_eta=), =merge.rs= (=instance=, =is_idle=); =tests/fixtures/pacing/eta_vectors.json=.
+    - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
 
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.

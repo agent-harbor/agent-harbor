@@ -4,6 +4,7 @@
 pub mod account_cache;
 pub mod account_cache_simulator;
 pub mod account_limits;
+pub mod admin;
 pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
@@ -35,6 +36,7 @@ pub mod openai_responses_types;
 pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
+pub mod proxy_admin;
 /// RAR5: the wait-out policy, client hold limits, session binding and the
 /// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;

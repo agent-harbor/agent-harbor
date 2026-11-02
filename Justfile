@@ -2472,6 +2472,26 @@ test-tpwi-m22-browser-e2e:
     "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=tpwi-m22/playwright.config.ts
 
+# Self-Hosted-Fleet M14: the local WebUI's fleet launch
+# (test_workstation_launches_on_chosen_fleet_executor) and the OSS guard on
+# hosted-only routes (test_oss_hides_hosted_routes), in a real browser against
+# real `ah` binaries — an `ah server start` hub, `ah server enrollment-agent`
+# executors and a workstation `ah daemon serve` serving the CSR WebUI build
+# (shf-m14/fleet-harness.ts). No mock server and no dev server. Builds the
+# `ah` binary, the WebUI libraries and the CSR WebUI first, so the run never
+# exercises stale artifacts. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:
@@ -6374,6 +6394,104 @@ smoke-hosted-local-with-negative-control:
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
+# TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM
+# ----------------------------------------------------------------------------
+# `tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs`
+# drives an AcpScenarioPlaybackAgent scenario through the production REST server
+# against REAL PostgreSQL — a per-run database carrying the platform's
+# forced-RLS security layer, served under the production signed org context —
+# with `llm-api-proxy test-server` as the only mock, and asserts that the
+# scenario's real `writeFile` steps left real
+# artifacts on a real filesystem. Every arm is in the one target, so this single
+# command runs the positive arm AND its negative control (the same stack driven
+# by the scenario that withholds the artifact-producing steps, required to
+# report them absent) AND the tripwire on the fail-closed org-context guard the
+# first two satisfy. A smoke check only ever observed in its passing arm cannot
+# be distinguished from one that asserts nothing.
+#
+# The serving login is the cluster's migration-capable identity and NOT the
+# restricted request role, so this recipe establishes nothing about forced-RLS
+# read scoping. That is a measured product constraint — no single non-superuser
+# login can serve a deployment that also runs the session — recorded in the
+# test's module header and filed as
+# `issues/2026-10-31-a-postgresql-deployment-outside-the-hosted-plane-cannot-serve-under-a-least-privilege-login.org`.
+# The restricted-role readings live in
+# `crates/ah-rest-server/tests/{hosted_rls_boot,draft_store_request_role_pg,hosted_boot_pg}.rs`.
+#
+# Three things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a superuser `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping: C1's subject is the real
+#    database, so a skip would be indistinguishable from a pass. It needs a
+#    SUPERUSER URL because the designated migrator creates the platform's
+#    schemas and roles. It provisions its own database inside that cluster and
+#    releases both the database and the cluster-global roles through
+#    `ah_platform_api::test_support::HostedFixture`'s `Drop` guard.
+#  - the two binaries the stack spawns are built first. `mock-agent` is the
+#    AcpScenarioPlaybackAgent itself and `llm-api-proxy` is the one permitted
+#    mock; the test fails rather than skips when either is missing, so building
+#    them here is what makes a run possible, not merely faster.
+#  - `--test scenario_task_only_llm_mocked_m29` narrows the build to this ONE
+#    test target. `cargo nextest run -p acp-client-runs-scenario` compiles all
+#    ~110 of this package's test binaries to run four of them — the same trap
+#    the durable-HA recipe below documents.
+
+# TPWI M29 C1: the scenario task against real Postgres, AND its negative control
+test-tpwi-m29-c1: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_task_only_llm_mocked_m29 --profile single'
+
+# ----------------------------------------------------------------------------
+# TPWI M29 C2: a session through the real relay
+# ----------------------------------------------------------------------------
+# Drives C1's vehicle — the production REST server on a per-run PostgreSQL
+# database carrying the platform's security layer, real tools on a real
+# filesystem — at the **API** LLM boundary rather than C1's agent boundary: the
+# real `opencode-local acp` process issues real HTTP requests and
+# `llm-api-proxy test-server` answers them from the scenario file. The facts of
+# that real exchange are then carried through a real relay attach and a real
+# relay frame: `RelaySessionSupervisor::attach` and `accept_frame`, which are
+# the production entry points `Plane::exercise` declares for the two
+# already-`Covered` planes `relay_attach` and `relay_frames`.
+#
+# The figure that separates this recipe from `test-tpwi-m29-c1` is
+# `llm_request_records`. C1 asserts it is ZERO in every arm, because a playback
+# agent displaces the LLM at the agent boundary and the endpoint has nothing
+# left to serve; C2's vehicle arm asserts it is NON-ZERO, because the plan's
+# Phase C preamble requires this row's relay frames to originate from a real
+# request/response exchange. Both readings are in this one command: arm 2 drives
+# the identical stack and the identical scenario file with the
+# AcpScenarioPlaybackAgent and requires the zero, so the non-zero figure is
+# discriminated rather than merely observed. Arms 3 and 4 are the controls for
+# the attach and the frame — a foreign key is refused, and a body changed after
+# signing is refused — so a green cannot be reported for a relay that admits
+# anything.
+#
+# Four things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a SUPERUSER `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping, for C1's reason: a skip is
+#    indistinguishable from a pass. The designated migrator needs a superuser to
+#    create the platform's schemas and roles; the test provisions its own
+#    database inside that cluster and releases both the database and the
+#    cluster-global roles through `HostedFixture`'s `Drop` guard.
+#  - the two workspace binaries the stack spawns are built first: `llm-api-proxy`
+#    (the one permitted mock) and `mock-agent` (the AcpScenarioPlaybackAgent arm
+#    2 drives). The test fails rather than skips when either is missing.
+#  - the real agent, `opencode-local`, comes from the dev shell rather than from
+#    this recipe — it is not a workspace binary. A MISSING `opencode-local`
+#    fails the run; only the runner's own CPU-compatibility pre-flight
+#    (`AH_TEST_OPENCODE_INCOMPATIBLE`, set by `run-test-suite.sh`) produces a
+#    tracked skip, because that is the one condition no assertion can fix.
+#  - `--test scenario_session_through_the_real_relay_m29` narrows the build to
+#    this ONE target instead of this package's ~110 test binaries.
+test-tpwi-m29-c2: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_session_through_the_real_relay_m29 --profile single'
+
+# ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
 # ----------------------------------------------------------------------------
 # Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test
@@ -7360,6 +7478,12 @@ build-docker-admin-api:
 # Build the WebUI CSR client bundle and git-add it so the Nix flake embeds it.
 build-webui-csr-embed:
     ./scripts/build-webui-csr-embed.sh
+
+# Repin the WebUI dependency fingerprint and fixed-output Yarn cache together
+# (nix/webui-csr.nix) after a manifest, yarn.lock or platform-pin change. The
+# `webui-deps-pin` pre-push hook refuses a push that needs this.
+repin-webui-deps:
+    ./scripts/repin-webui-deps.sh
 
 # Verify the embedded WebUI bundle exists and is usable. Use as a release/deploy
 # preflight before building or pinning an `agent-harbor` revision that a hosted

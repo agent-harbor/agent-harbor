@@ -11,11 +11,14 @@
 //! stream open on its outbound connection: `GET /api/v1/daemon-channel`, named
 //! by its device id. That stream is the only way this server can reach such a
 //! session — the machine holds no inbound port — so attaching to a direct
-//! session, diffing it and reading its logs travel down it as
+//! session, diffing it, reading its logs and reading its files (the list, one
+//! file's metadata, raw content or diff) travel down it as
 //! [`DaemonChannelRequest`]s, and the daemon answers each on
 //! `POST /api/v1/daemon-channel/{requestId}`:
 //!
-//! * a **diff** or **logs** request with one JSON body ([`DaemonDiffAnswer`]);
+//! * a **diff**, **logs** or **file** request with one JSON body
+//!   ([`DaemonDiffAnswer`]; raw content base64-encoded in a
+//!   [`ah_rest_api_contract::DaemonFileContent`]);
 //! * an **attach** with a streamed body: one length-prefixed JSON
 //!   `AttachOk`/`AttachErr` (the enrollment channel's answers), then the
 //!   session's follower-protocol frames, for as long as the attachment lasts.
@@ -35,7 +38,10 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
-use ah_rest_api_contract::{DaemonDiffAnswer, LogQuery};
+use ah_rest_api_contract::{
+    DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
+    SessionFileDiffQuery, SessionFileQuery,
+};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -75,6 +81,47 @@ pub enum DaemonChannelRequest {
         session_id: String,
         query: LogQuery,
     },
+    /// The session's roster and live attachments, as its origin's own
+    /// `GET /api/v1/sessions/{id}/participants` answers them: the origin
+    /// serves every attachment, the relayed ones included.
+    Participants { id: String, session_id: String },
+    /// The session's filesystem snapshots, as its origin's own
+    /// `GET /api/v1/sessions/{id}/fs-snapshots` answers them for `query`.
+    FsSnapshots {
+        id: String,
+        session_id: String,
+        query: ListSessionFsSnapshotsQuery,
+    },
+    /// The session's changed files, as its origin's own
+    /// `GET /api/v1/sessions/{id}/files` answers them for `query`.
+    Files {
+        id: String,
+        session_id: String,
+        query: ListSessionFilesQuery,
+    },
+    /// One changed file's metadata (`GET /api/v1/sessions/{id}/files/{path}`).
+    FileMetadata {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileQuery,
+    },
+    /// One file's raw content
+    /// (`GET /api/v1/sessions/{id}/files/content/{path}`), answered as a
+    /// base64 [`ah_rest_api_contract::DaemonFileContent`].
+    FileContent {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileQuery,
+    },
+    /// One file's diff (`GET /api/v1/sessions/{id}/diff/{path}`).
+    FileDiff {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileDiffQuery,
+    },
 }
 
 /// Why a request could not reach its daemon or got no answer.
@@ -105,7 +152,7 @@ pub struct AttachDelivery {
 }
 
 enum Pending {
-    /// A diff or logs request: one JSON answer.
+    /// A diff, logs or file request: one JSON answer.
     Json {
         origin: OriginKey,
         reply: oneshot::Sender<DaemonDiffAnswer>,
@@ -307,6 +354,107 @@ impl DaemonChannels {
         .await
     }
 
+    /// Ask `device_id` for the roster and live attachments of `session_id`.
+    pub async fn request_participants(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Participants {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the filesystem snapshots of `session_id`.
+    pub async fn request_fs_snapshots(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FsSnapshots {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the changed files of `session_id`, filtered and
+    /// paged by `query`.
+    pub async fn request_files(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &ListSessionFilesQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Files {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the metadata of `path` in `session_id`.
+    pub async fn request_file_metadata(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileMetadata {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the raw content of `path` in `session_id`.
+    pub async fn request_file_content(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileContent {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the diff of `path` in `session_id`.
+    pub async fn request_file_diff(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileDiff {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
     /// Send the request `build` makes for a fresh request id down the stream
     /// of `device_id`, and wait for its one JSON answer.
     async fn request_json(
@@ -397,8 +545,8 @@ impl DaemonChannels {
         }
     }
 
-    /// Deliver a daemon's diff or logs answer to request `id`. `false` when no
-    /// request of that origin awaits it.
+    /// Deliver a daemon's diff, logs or file answer to request `id`. `false`
+    /// when no request of that origin awaits it.
     pub fn answer_json(
         &self,
         org_id: &str,
@@ -522,8 +670,134 @@ mod tests {
             serde_json::to_value(&logs).unwrap(),
             serde_json::json!({"kind": "logs", "id": "r", "sessionId": "s", "query": {"tail": 5}})
         );
+        let files = DaemonChannelRequest::Files {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: ListSessionFilesQuery {
+                status: Some("modified".into()),
+                path: Some("src/*".into()),
+                snapshot_id: None,
+                page: Some(2),
+                per_page: Some(10),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&files).unwrap(),
+            serde_json::json!({"kind": "files", "id": "r", "sessionId": "s", "query":
+                {"status": "modified", "path": "src/*", "page": 2, "perPage": 10}})
+        );
+        let content = DaemonChannelRequest::FileContent {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileQuery {
+                snapshot_id: Some("snap".into()),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&content).unwrap(),
+            serde_json::json!({"kind": "fileContent", "id": "r", "sessionId": "s",
+                "path": "a/b.txt", "query": {"snapshotId": "snap"}})
+        );
+        let file_diff = DaemonChannelRequest::FileDiff {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileDiffQuery {
+                snapshot_id: None,
+                context: Some(5),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&file_diff).unwrap()["kind"],
+            "fileDiff"
+        );
+        let metadata = DaemonChannelRequest::FileMetadata {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileQuery::default(),
+        };
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            serde_json::json!({"kind": "fileMetadata", "id": "r", "sessionId": "s",
+                "path": "a/b.txt", "query": {}})
+        );
+        for request in [files, content, file_diff, metadata] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+                request
+            );
+        }
         let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[tokio::test]
+    async fn file_requests_carry_their_path_and_query_and_get_their_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = SessionFileDiffQuery {
+            snapshot_id: Some("snap".into()),
+            context: Some(7),
+        };
+        assert_eq!(
+            channels.request_file_diff("org", "dev", "s", "a.txt", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let asker = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(async move {
+                channels.request_file_diff("org", "dev", "s", "a.txt", &query).await
+            })
+        };
+        let Some(DaemonChannelRequest::FileDiff {
+            id,
+            session_id,
+            path,
+            query: sent,
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a fileDiff request");
+        };
+        assert_eq!(
+            (session_id.as_str(), path.as_str(), &sent),
+            ("s", "a.txt", &query)
+        );
+        let answer = DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::json!({"detail": "not modified"}),
+        };
+        assert!(!channels.answer_json("org", "other", &id, answer.clone()));
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+
+        let files_query = ListSessionFilesQuery {
+            page: Some(3),
+            ..Default::default()
+        };
+        let asker = {
+            let channels = channels.clone();
+            let files_query = files_query.clone();
+            tokio::spawn(
+                async move { channels.request_files("org", "dev", "s", &files_query).await },
+            )
+        };
+        let Some(DaemonChannelRequest::Files {
+            id, query: sent, ..
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a files request");
+        };
+        assert_eq!(sent, files_query);
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"items": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
     }
 
     #[tokio::test]
@@ -596,6 +870,71 @@ mod tests {
         };
         assert!(channels.answer_json("org", "dev", &id, answer.clone()));
         assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn participants_and_snapshot_requests_name_their_session_and_get_their_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = ListSessionFsSnapshotsQuery {
+            branchable: Some(true),
+            limit: None,
+        };
+        assert_eq!(
+            channels.request_participants("org", "dev", "s").await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        assert_eq!(
+            channels.request_fs_snapshots("org", "dev", "s", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let roster = {
+            let channels = channels.clone();
+            tokio::spawn(async move { channels.request_participants("org", "dev", "s").await })
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a participants request");
+        };
+        let DaemonChannelRequest::Participants { id, session_id } = request.clone() else {
+            panic!("expected a participants request, got {request:?}");
+        };
+        assert_eq!(session_id, "s");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"kind": "participants", "id": id, "sessionId": "s"})
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"session_id": "s", "participants": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(roster.await.unwrap(), Ok(answer));
+
+        let snapshots = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(
+                async move { channels.request_fs_snapshots("org", "dev", "s", &query).await },
+            )
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a snapshots request");
+        };
+        let DaemonChannelRequest::FsSnapshots { id, .. } = request.clone() else {
+            panic!("expected a snapshots request, got {request:?}");
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "kind": "fsSnapshots", "id": id, "sessionId": "s", "query": {"branchable": true}
+            })
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"snapshots": [], "total": 0, "snapshotsDisabled": true}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(snapshots.await.unwrap(), Ok(answer));
     }
 
     #[tokio::test]

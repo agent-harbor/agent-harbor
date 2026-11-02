@@ -6,17 +6,14 @@
 
 ---
 
-> **Status:** ⚠ The verb exists (milestone AL34): `ah account-limits [ACCOUNT]`
-> takes the options of `ah credentials status` and is the same view, read from
-> the local daemon ([credentials.md § ah account-limits](credentials.md#ah-account-limits)).
-> ☐ Everything else on this page is planned (operator decision of 2026-10-30;
-> milestone AL42 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)):
-> the hub as the source, the hub options, the exit statuses 3 and 4, `view`,
-> and the dense table. Behaviour is specified in
-> [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md), § "Hub as the
-> source of truth" and § CLI, "`ah account-limits`"; this page is the command
-> surface.
+> **Status:** ⚠ Implemented (milestone AL42 in
+> [2026-10-21-Account-Limits-Dashboard.milestones.org](../../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org),
+> operator decision of 2026-10-30; the verb itself is AL34's): the hub as the
+> source, the hub options, the exit statuses, `view`, and the dense table. Its
+> tests pass; the live check on the operator's workstation has not run yet.
+> Behaviour is specified in [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md),
+> § "Hub as the source of truth" and § CLI, "`ah account-limits`" (with its
+> "As implemented (AL42)"); this page is the command surface.
 
 `ah account-limits` is the account limits dashboard on the command line: every
 account's limit windows, reset times, bankable resets and the age of its newest
@@ -53,7 +50,7 @@ OPTIONS
                                 --local
   --hub-timeout <DURATION>      How long to wait for the hub before the fallback
                                 (default: credentials.account-limits.hub-timeout,
-                                3s)
+                                3s; 1s to 60s)
   --json                        Machine-readable output (below)
 ```
 
@@ -61,8 +58,10 @@ The hub is read directly, with the catalog entry's credential
 (`server_access::resolve_server_access`: the stored `ah login` session, else the
 entry's API key); a read needs no daemon and never starts one (only `--refresh`
 asks the local daemon, starting it). With no hub
-configured and no `--hub`, the command reads the local copy and says "This
-device's data only (no hub configured)".
+configured and no `--hub`, the local daemon is the whole view, as before
+AL42 (found or started, else its database read-only), and the command says
+"This device's data only (no hub configured)"; `--no-fallback` then prints
+nothing and exits 4.
 
 When the hub cannot be read (not reachable, no answer within the timeout, a
 refused credential, a `5xx`, or a server that does not serve account limits),
@@ -83,13 +82,13 @@ hub's view.
 
 ## Exit status
 
-| Status | Meaning                                                                                                    |
-| ------ | ---------------------------------------------------------------------------------------------------------- |
-| 0      | The hub's view was printed; or the local copy, asked for with `--local` or because no hub is configured    |
-| 1      | An error: an unknown or ambiguous ACCOUNT, an unreadable answer, a `--refresh` no daemon could make        |
-| 2      | A usage error, a URL given to `--hub`, a `--hub` name the catalog does not have                            |
-| 3      | The hub could not be read, and the local copy was printed in its place, marked                             |
-| 4      | Nothing could be printed: the hub could not be read and `--no-fallback` was given, or no local copy exists |
+| Status | Meaning                                                                                                         |
+| ------ | --------------------------------------------------------------------------------------------------------------- |
+| 0      | The hub's view was printed; or the local copy, asked for with `--local` or because no hub is configured         |
+| 1      | An error: an unknown or ambiguous ACCOUNT, an unreadable answer, a `--refresh` no daemon could make             |
+| 2      | A usage error, a URL given to `--hub`, a `--hub` name the catalog does not have, a `--hub-timeout` out of range |
+| 3      | The hub could not be read, and the local copy was printed in its place, marked                                  |
+| 4      | Nothing could be printed: the hub could not be read and `--no-fallback` was given, or no local copy exists      |
 
 `--watch` ends with status 0 on Ctrl-C, whatever the origin was meanwhile.
 
@@ -184,13 +183,13 @@ Invented example:
 
 ```text
 Fleet view from hub hub-a · 6 accounts
-ACCOUNT               5H            WEEKLY        RESETS        BANKABLE     DATA
-claude:work-a  max    12% under     40% under     4h40m · 3d6h  1 available  fresh · 2m · api
-codex:team-1          30% under     55% over      2h14m · 18h   3 banked     fresh · 40s · proxy
-claude:fresh-b        —             —             —             —            no data yet
-codex:team-2          81% over      62% over      1h05m · 2d    0 banked     stale · 3h · proxy
-claude:work-c  pro    100% full     71% over      48m · 4d2h    -            fresh · 5m · proxy
-amp:main              -             -             -             -            no limit source
+ACCOUNT             5H         WEEKLY     RESETS IN     RESETS        DATA
+claude:work-a  max  5% under   40% under  4h40m · 3d6h  1 available?  fresh · 2m · api
+codex:team-1        30% under  55% over   2h14m · 18h   3 banked      fresh · <1m · proxy
+claude:fresh-b      —          —          —             —             no data yet
+codex:team-2        81% over   62% over   1h05m · 2d    0 banked      stale · 3h · proxy
+claude:work-c  pro  100% full  71% over   48m · 4d2h    —             fresh · 5m · proxy
+amp:main            -          -          -             -             no limit source
 ```
 
 - **ACCOUNT** is `<agent>:<name>`, then the plan when one is known (with the
@@ -201,23 +200,27 @@ amp:main              -             -             -             -            no 
   depleted window (limited, or 100 % used). A window whose reset passed since it
   was observed reads `0% (reset, not observed since)`. `—` is no data yet, `-` a
   window the account does not have.
-- **RESETS** is the time to the 5-hour reset, then to the weekly one.
-- **BANKABLE** is the banked-reset reading's label (`3 banked`, `1 available`,
-  `next: 18:00`), `?` after an unconfirmed one and `stale` after a stale one;
-  `—` for a Claude or Codex account whose count was not observed yet and `-` for
-  a provider without the feature.
+- **RESETS IN** is the time to the 5-hour reset, then to the weekly one (the
+  WebUI's "Resets in"); `-` for a side with no reset ahead.
+- **RESETS** is the banked-reset reading's label (`3 banked`, `1 available`,
+  `next: 18:00`), `?` after an unconfirmed one (Claude's mapping) and `stale`
+  after a stale one; `—` for a Claude or Codex account whose count was not
+  observed yet and `-` for a provider without the feature. It is the WebUI's
+  "Resets" column, named "Bankable" before AL44's rename (the operator's
+  request).
 - **DATA** is the freshness, age and source of the newest reading, or
   `refreshing…` while some device refreshes the account.
 
 On a terminal the table is fitted to its width, dropping DATA's source first,
-then DATA, then the plan; the windows, resets and bankable count stay. Off a
+then DATA, then the plan; the windows, the reset times and the reset count stay. Off a
 terminal it is unstyled and never truncated. Color, where used, always comes
 with the words above.
 
 ### One account
 
 The detail lists every window (kind, scope, status, used share and raw numbers,
-absolute reset, source, age and device), the 5-hour pace (`0.40× ideal pace`),
+absolute reset, source, age and device), the 5-hour pace (`5h pace: 0.40× ideal
+pace`),
 the availability, the banked resets with their as-of time, each device's
 collector state and last refresh ("dev-desk: last refresh 2m ago via provider
 API"), and the credential and session badges of `ah credentials status`. Times

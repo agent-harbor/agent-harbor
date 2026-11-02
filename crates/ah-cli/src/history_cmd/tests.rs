@@ -233,16 +233,24 @@ fn renderings_are_markdown_documents() {
 
 #[test]
 #[serial_test::parallel(env)]
-fn the_mcp_tools_are_the_four_history_operations() {
+fn the_mcp_tools_are_the_five_history_operations() {
     let tools = mcp::tool_definitions();
     let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+    // Five since SDS17 added `screen_activity_search`. `mcp.rs`'s own module
+    // documentation was updated with it ("five tools: ... and (SDS17)
+    // `screen_activity_search`") and this guard was not, so it failed on
+    // `Rust tests | aarch64-darwin` reporting the real surface as the wrong
+    // one. The list stays exhaustive and ordered on purpose: that is what
+    // catches a SIXTH tool appearing without a decision, which is the thing
+    // this test is for.
     assert_eq!(
         names,
         [
             "history_list_sources",
             "history_search",
             "history_get_conversation",
-            "history_get_thread"
+            "history_get_thread",
+            "screen_activity_search"
         ]
     );
     for tool in &tools {

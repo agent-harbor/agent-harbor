@@ -105,6 +105,26 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
         let _ = account_id;
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// The sink's buffer counters, for the admin surface
+    /// (`crate::remote::observability`). Only a buffering sink
+    /// ([`IngestBufferSink`]) has them.
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        None
+    }
+}
+
+/// The counters of an [`IngestBufferSink`] at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct IngestSnapshot {
+    /// Observations waiting for the receiver.
+    pub buffered: usize,
+    /// The most observations the buffer holds.
+    pub capacity: usize,
+    /// Observations dropped because the buffer was full.
+    pub dropped: u64,
+    /// Observations the receiver refused for good.
+    pub rejected: u64,
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -409,6 +429,16 @@ impl IngestBufferSink {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The buffer's counters now ([`IngestSnapshot`]).
+    pub fn snapshot(&self) -> IngestSnapshot {
+        IngestSnapshot {
+            buffered: self.pending(),
+            capacity: self.capacity,
+            dropped: self.dropped(),
+            rejected: self.rejected(),
+        }
+    }
+
     /// How many observations wait for the receiver.
     pub fn pending(&self) -> usize {
         self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
@@ -515,6 +545,11 @@ impl IngestBufferSink {
                     .collect(),
                 // These sinks keep no latest rows, so they refresh none (AL16).
                 refreshed: Vec::new(),
+                // A proxy reports windows only (milestone AL39): the hub refuses
+                // a proxy's batch carrying facts, a roster or a device status.
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
@@ -593,6 +628,10 @@ impl AccountLimitSink for IngestBufferSink {
             self.push(observations)?;
             self.flush().await
         })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        Some(self.snapshot())
     }
 }
 
@@ -1793,6 +1832,7 @@ mod ingest_buffer_tests {
                             .last()
                             .map_or(0, |upload| upload.local_seq),
                         clock_skew_ms: 0,
+                        accepted: Vec::new(),
                     },
                 ))
             })

@@ -1,0 +1,153 @@
+#+TITLE: AhrEventWriterRegistry never closes per-session events.ahr writers, SecureFileWriter re-hardens all retained logs on every log line, and TerminalStreamRegistry warns on every evicted frame
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (nixos-ci-bare-002:fix-ahr-event-writer-registry-never-closes-w)
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor 0.6.16 and agents @ cb1cf9567
+  :area: crates/ah-rest-server/src/ahr_events.rs (AhrEventWriterRegistry::finalize_session), crates/ah-rest-server/src/handlers/recording.rs (finalize_recording), crates/ah-server/src/recorder.rs (RecordingAggregator), crates/ah-logging/src/file_logging.rs (ManagedLog::write_record_bounded), crates/ah-rest-server/src/task_socket.rs (TerminalStreamRegistry::push)
+  :END:
+
+* Observed
+
+  A system resource audit of the fleet hub and host daemons (`ah 0.6.16`, code
+  verified unchanged on `origin/agents` @ `cb1cf9567`) uncovered three concrete
+  file-descriptor and CPU leaks in the recording and logging hot paths:
+
+** Defect A: =AhrEventWriterRegistry::finalize_session= has zero production callers, leaking open =events.ahr= file descriptors for the lifetime of the server
+
+  =crates/ah-rest-server/src/ahr_events.rs= caches an open =Arc<Mutex<AhrWriter>>=
+  (holding a read/write file descriptor to
+  =<recordings_dir>/<session_id>/events.ahr=) in
+  =AhrEventWriterRegistry::writers= (=Mutex<HashMap<String, CachedWriter>>=) on
+  first write. The registry defines =finalize_session(&self, session_id: &str)=
+  specifically to remove the cached entry and drop its =AhrWriter= when a
+  session completes:
+
+  #+begin_src rust
+  /// Remove and finalize the writer for a session (e.g., when session completes).
+  pub fn finalize_session(&self, session_id: &str) {
+  #+end_src
+
+  However, =finalize_session= is called *only in tests*
+  (=ahr_events.rs=, =vm_session_launch.rs=, =hydration_catchup.rs=) and has zero
+  callers in production code:
+  - =crates/ah-rest-server/src/handlers/recording.rs= (=finalize_recording=)
+    calls =registry.flush_session(&session_id)= instead of
+    =registry.finalize_session(&session_id)=.
+  - =crates/ah-server/src/recorder.rs= (=RecordingAggregator=) calls
+    =self.inner.registry.flush_session(&session_id)= when a recorder connection
+    ends or a session completes, never =finalize_session(&session_id)=.
+  - =crates/ah-rest-server/src/handlers/direct_sessions.rs= updates terminal
+    session status without closing the session's cached writer.
+
+  Measured on the fleet hub after 20h 53m of uptime: =/proc/<pid>/fd= held 39
+  open read/write file descriptors to =recordings/<uuid>/events.ahr= for
+  sessions that had finished hours earlier. Over weeks of uptime or thousands
+  of sessions, =AhrEventWriterRegistry::writers= grows without bound until the
+  process hits =RLIMIT_NOFILE=.
+
+** Defect B: =ManagedLog::write_record_bounded= runs directory scans and =fchmod= across all retained log files on every single log line
+
+  In =crates/ah-logging/src/file_logging.rs=, =ManagedLog::write_record_bounded=
+  (invoked by the =ah-log-writer= thread for every formatted log event) executes
+  the following sequence under =FileExt::lock_exclusive(&self.lock_file)= on
+  *every single log record*:
+
+  1. =self.directory.validate_directory_identity()= (walks every path component
+     from =/= with =openat(O_NOFOLLOW)= + =fstat=).
+  2. =self.directory.validate_file_identity(&self.lock_name, &self.lock_file)=.
+  3. =self.prune_extra_rotations_locked()= (=read_dir= over the entire log
+     directory).
+  4. =self.harden_retained_files_locked()= (for the active file and each
+     retained rotation =.1=..=.4=, checks existence and calls
+     =open_private_regular=, which performs =openat=, =fstat=, =fchmod(0600)=,
+     and =close= — 5 open/chmod/close cycles per log line).
+  5. =self.directory.open_private_regular(&self.file_name, true)= (opens the
+     active log file again, stats its length, writes the single record, flushes,
+     and closes the file descriptor).
+
+  Measured on the fleet hub (`top -H -b -n 1 -p <pid>`): the =ah-log-writer=
+  thread alone consumed 50m 16s of CPU time in 20h 53m (nearly double any
+  individual Tokio worker thread). Pruning extra rotations and hardening
+  =.1=..=.4= permissions only need to happen on initialization and when a
+  rotation actually occurs (`prepare_locked` and `rotate_locked`), not on every
+  single log line.
+
+** Defect C: =TerminalStreamRegistry::push= logs a =WARN!= on every PTY frame after a session's 1024-frame ring buffer fills and miscounts =evicted_sessions=
+
+  In =crates/ah-rest-server/src/task_socket.rs= (=TerminalStreamRegistry::push=):
+
+  #+begin_src rust
+  let evicted = terminal.push(msg.clone());
+  if evicted > 0 {
+      self.evicted_frames.fetch_add(evicted as u64, Ordering::Relaxed);
+      self.evicted_sessions.fetch_add(1, Ordering::Relaxed);
+      warn!(
+          session_id = session,
+          evicted_frames = evicted,
+          total_frames = terminal.frames.len(),
+          total_bytes = terminal.total_bytes,
+          "Dropping terminal backlog frames to stay within caps"
+      );
+  }
+  #+end_src
+
+  Once an interactive TUI session produces 1,024 PTY frames (a few minutes of
+  normal work), *every subsequent PTY frame* evicts the oldest frame from the
+  ring buffer (`evicted == 1`), increments `evicted_sessions` (so
+  `evicted_sessions` counts frame eviction events rather than distinct sessions
+  that experienced eviction), and emits a `WARN!` log line. On a fleet host
+  running three interactive sessions, `daemon.log` was flooded with dozens of
+  `WARN ah_rest_server::task_socket: Dropping terminal backlog frames to stay
+  within caps` lines per second, driving the daemon to 14% continuous CPU usage
+  (4h 27m of CPU time).
+
+* Expected
+
+  - *Not specified for writer cache eviction; grounded in
+    =specs/Session-Recording-Format.md= and =specs/Auto-Daemonization.md=:*
+    When a session's recording is finalized (`finalize_recording`) or reaches a
+    terminal state (`Completed`, `Failed`, `Cancelled`), or after a bounded idle
+    TTL / LRU cap in `AhrEventWriterRegistry`, its cached `AhrWriter` must be
+    finalized and removed from `AhrEventWriterRegistry::writers` so open
+    `events.ahr` file descriptors cannot accumulate without bound.
+  - *Bounded file logging (`crates/ah-logging/src/file_logging.rs`):*
+    `write_record_bounded` must keep the security guarantees of `ManagedLog`
+    (`0600` mode, lock serialization, rotation at `max_file_size_bytes`,
+    detection of lock/directory replacement) without running `read_dir`
+    (`prune_extra_rotations_locked`) and `fchmod` on all `.1`..`.4` rotated
+    files (`harden_retained_files_locked`) on every non-rotating write.
+  - *Terminal backlog ring buffer (`crates/ah-rest-server/src/task_socket.rs`):*
+    Ring-buffer eviction at steady state is normal ring-buffer operation, not a
+    per-frame warning condition: `evicted_sessions` should be incremented only
+    the first time a session's backlog evicts a frame (and logged at most once
+    per session at `debug!` or `info!`).
+
+* Evidence
+
+  - Code read on `origin/agents` @ `cb1cf9567`:
+    - `crates/ah-rest-server/src/ahr_events.rs`: `AhrEventWriterRegistry::finalize_session`.
+    - `crates/ah-rest-server/src/handlers/recording.rs`: `finalize_recording`.
+    - `crates/ah-server/src/recorder.rs`: `RecordingAggregator::handle_connection_from`.
+    - `crates/ah-logging/src/file_logging.rs`: `ManagedLog::write_record_bounded`.
+    - `crates/ah-rest-server/src/task_socket.rs`: `TerminalStreamRegistry::push`.
+
+* Suggested direction
+
+  1. Call `registry.finalize_session(&session_id)` in `finalize_recording` (and
+     when a session transitions to a terminal status), and add an LRU/idle cap
+     (e.g., at most 64 open writers in `AhrEventWriterRegistry::writers`) so
+     even unfinalized or abandoned sessions release their file descriptors.
+  2. In `ManagedLog::write_record_bounded`, run `prune_extra_rotations_locked`
+     and `harden_retained_files_locked` only in `prepare_locked` and
+     `rotate_locked`.
+  3. Track a per-`TerminalStream` boolean `ever_evicted: bool` in
+     `crates/ah-rest-server/src/task_socket.rs`: increment `self.evicted_sessions`
+     and emit a single `debug!` log only when `ever_evicted` transitions from
+     `false` to `true`.
+
+* Related
+
+  - `specs/Session-Recording-Format.md`
+  - `specs/Auto-Daemonization.md`

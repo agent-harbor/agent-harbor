@@ -132,6 +132,38 @@ impl PeerProcess {
         }
     }
 
+    /// The peer of a connected Unix-domain socket named by its descriptor.
+    ///
+    /// The same account as [`Self::of_unix_stream`], for the endpoints that
+    /// are built on `std::os::unix::net::UnixStream` and a thread rather
+    /// than on Tokio — `ah_background_proc::control` is one. The credentials
+    /// are read from the kernel exactly as Tokio reads them, because
+    /// `std`'s own `peer_cred` is still unstable.
+    ///
+    /// `fd` must be a connected socket this process owns for the duration of
+    /// the call; nothing is taken over, and the descriptor stays the
+    /// caller's.
+    #[cfg(unix)]
+    pub fn of_unix_fd(fd: std::os::fd::RawFd) -> Self {
+        let Some((uid, pid)) = unix_peer_credentials(fd) else {
+            return Self::unknown();
+        };
+        #[cfg(target_os = "linux")]
+        let pidfd = linux::peer_pidfd(fd, pid);
+        #[cfg(target_os = "macos")]
+        let audit_token = crate::codesign::macos::peer_audit_token(fd);
+        Self {
+            inner: Inner::Unix {
+                uid,
+                pid,
+                #[cfg(target_os = "macos")]
+                audit_token,
+                #[cfg(target_os = "linux")]
+                pidfd,
+            },
+        }
+    }
+
     /// Whether the peer is signed like this process (SDS5). On macOS this is
     /// the audit-token code-signature check of [`crate::codesign`]; Linux and
     /// Windows have no code signature to check and answer
@@ -229,6 +261,71 @@ impl PeerProcess {
                 "peer sandbox attestation is not implemented on this platform".to_string(),
             ),
         }
+    }
+}
+
+/// The connected peer's uid and pid, as the kernel recorded them at
+/// `connect(2)`. `None` when the descriptor is not a connected Unix-domain
+/// socket, which [`PeerProcess::of_unix_fd`] reads as "nothing is known".
+#[cfg(unix)]
+fn unix_peer_credentials(fd: std::os::fd::RawFd) -> Option<(u32, Option<i32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut length = u32::try_from(std::mem::size_of::<libc::ucred>()).ok()?;
+        // SAFETY: the buffer is valid for `length` bytes, which the kernel
+        // updates to what it wrote.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        (read == 0).then_some((credentials.uid, Some(credentials.pid)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: two valid out-pointers, and a descriptor the caller owns.
+        let read = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if read != 0 {
+            return None;
+        }
+        Some((uid, peer_pid(fd)))
+    }
+}
+
+/// The connected peer's pid, where the platform reports one beside its uid.
+/// macOS has `LOCAL_PEERPID`; elsewhere `getpeereid` gives only credentials,
+/// and `None` leaves [`PeerProcess::sandbox_attestation`] to say it cannot
+/// tell.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_pid(fd: std::os::fd::RawFd) -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut length = u32::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+        // SAFETY: a valid out-pointer for `length` bytes, which the kernel
+        // updates to what it wrote; `LOCAL_PEERPID` writes one pid_t.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut length,
+            )
+        };
+        (read == 0).then_some(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
     }
 }
 
@@ -425,6 +522,22 @@ mod macos {
         }
     }
 }
+
+/// Whichever of [`nested_namespace_peer`] and [`seatbelt_peer`] this target
+/// has: a process the kernel places inside a sandbox, connected to a socket,
+/// for tests of what such a process can and cannot do through it.
+///
+/// A boundary that has to hold on both platforms is tested through this
+/// alias, so one cell proves it on each. Only [`spawn`](seatbelt_peer::spawn)
+/// is common: the Linux module's `listen` (a sandboxed process squatting a
+/// path a client is about to connect to) has no macOS counterpart yet, and a
+/// test that needs it stays Linux-only.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use self::nested_namespace_peer as sandboxed_peer;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use self::seatbelt_peer as sandboxed_peer;
 
 /// A process inside a new user and PID namespace — the shape of every Agent
 /// Harbor Linux sandbox — connected to a socket, for tests of what such a
@@ -670,6 +783,162 @@ pub mod nested_namespace_peer {
             }
             libc::_exit(0);
         }
+    }
+}
+
+/// A process under a macOS Seatbelt profile — the shape of every Agent Harbor
+/// macOS sandbox (`ah_sandbox_macos`, which compiles an SBPL profile and
+/// applies it with `sandbox_init`) — connected to a socket, for tests of what
+/// such a process can and cannot do through it. The Linux counterpart is
+/// [`nested_namespace_peer`]; [`sandboxed_peer`] is whichever this target has.
+///
+/// # The profile is the weakest one there is, on purpose
+///
+/// `(version 1)(allow default)` permits everything. What
+/// [`PeerProcess::sandbox_attestation`] reads on macOS is whether the peer
+/// runs under a profile *at all* (`sandbox_check` with a null operation), so a
+/// peer confined only by the most permissive profile that exists is the
+/// hardest case a gate built on that attestation has to refuse — and a real
+/// Agent Harbor profile, which is deny-default, is refused a fortiori. A
+/// deny-default profile would also have to be granted the endpoint's socket
+/// before it could reach it at all, which would make the cell prove the
+/// profile rather than the gate.
+///
+/// # Why `sandbox-exec` and `nc` rather than `fork` + `sandbox_init`
+///
+/// The Linux peer forks and calls `unshare`, which allocates nothing. Its
+/// macOS analogue would be `fork` then `sandbox_init`, and `sandbox_init`
+/// allocates: a `fork` from the multi-threaded process a test runs in can
+/// inherit a held allocator lock and deadlock in the child. `posix_spawn`
+/// (what [`std::process::Command`] uses) has no such hazard, and
+/// `sandbox-exec(1)` is the supported way to put another program under a
+/// profile. `nc -U` then makes the connection, so the peer the kernel reports
+/// is a process under a Seatbelt profile — which is the whole of what the
+/// attestation is about. `nc` being Apple-signed rather than this executable
+/// matters only to [`PeerProcess::code_signature_attestation`], a separate
+/// check that no sandbox gate consults.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod seatbelt_peer {
+    use std::io::{self, Read as _, Write as _};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+
+    /// The Seatbelt profile the peer runs under. See the module docs for why
+    /// it is the permissive one.
+    const PROFILE: &str = "(version 1)(allow default)";
+
+    /// The spawned peer. Dropping it kills it.
+    pub struct SeatbeltPeer {
+        child: Option<Child>,
+    }
+
+    impl SeatbeltPeer {
+        /// Everything the peer read from its connection, until the other end
+        /// closed it. Blocking.
+        pub fn read_until_closed(&mut self) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(stdout) = self.child.as_mut().and_then(|child| child.stdout.take()) {
+                let mut stdout = stdout;
+                stdout.read_to_end(&mut bytes)?;
+            }
+            Ok(bytes)
+        }
+
+        /// How the peer ended: `0` when it connected and wrote its opener and
+        /// the other end then closed, non-zero when it could not connect
+        /// (`nc`'s own exit status) or was signalled (`-1`).
+        pub fn wait(mut self) -> io::Result<i32> {
+            let Some(mut child) = self.child.take() else {
+                return Err(io::Error::other("the seatbelt peer was already reaped"));
+            };
+            drop(child.stdout.take());
+            let status = child.wait()?;
+            Ok(status.code().unwrap_or(-1))
+        }
+    }
+
+    impl Drop for SeatbeltPeer {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Spawn a process under a Seatbelt profile that connects to `socket`,
+    /// writes `opener`, and copies everything it then reads where
+    /// [`SeatbeltPeer::read_until_closed`] can read it.
+    ///
+    /// The opener is written from a thread, so an opener larger than a pipe
+    /// buffer cannot deadlock against an endpoint that answers before reading
+    /// all of it.
+    pub fn spawn(socket: &Path, opener: &[u8]) -> io::Result<SeatbeltPeer> {
+        let mut child = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", PROFILE, "/usr/bin/nc", "-U"])
+            .arg(socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("the seatbelt peer has no stdin"))?;
+        let opener = opener.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&opener);
+            let _ = stdin.flush();
+        });
+        Ok(SeatbeltPeer { child: Some(child) })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_sandbox_attestation_tests {
+    use super::*;
+
+    /// The macOS half of `this_process_is_unsandboxed_and_a_nested_pid_namespace_is_not`:
+    /// without it, every macOS gate built on [`PeerProcess::sandbox_attestation`]
+    /// rests on a function never once observed to say `Sandboxed` on this
+    /// platform, and a cell asserting a refusal could pass because the gate
+    /// refuses everything.
+    #[tokio::test]
+    async fn this_process_is_unsandboxed_and_a_seatbelt_peer_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+
+        // A peer outside every profile: this very process.
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(std::process::id() as i32));
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+
+        // A peer under a Seatbelt profile, as every Agent Harbor macOS
+        // sandbox runs its workload.
+        let mut confined =
+            seatbelt_peer::spawn(&path, b"x").expect("spawn a peer under a Seatbelt profile");
+        let (server, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+                .await
+                .expect("the confined peer connects within 30s")
+                .expect("accept the confined peer");
+        let peer = PeerProcess::of_unix_stream(&server);
+        let attestation = peer.sandbox_attestation();
+        assert!(
+            matches!(attestation, SandboxAttestation::Sandboxed(_)),
+            "a process under a Seatbelt profile must not attest as unsandboxed: {attestation:?}"
+        );
+        drop(server);
+        let _ = confined.read_until_closed();
+
+        assert!(matches!(
+            PeerProcess::unknown().sandbox_attestation(),
+            SandboxAttestation::Unknown(_)
+        ));
     }
 }
 

@@ -13,6 +13,7 @@
 //!
 //! ```text
 //! base_path/
+//!   .gitignore            (`*`, see `ArtifactStore::keep_out_of_git`)
 //!   YYYY-MM-DD/
 //!     {diagnosis_id}.json
 //! ```
@@ -39,6 +40,14 @@ use super::bundle::HangEvidenceBundle;
 
 /// Default retention period in days for stored artifacts.
 const DEFAULT_RETENTION_DAYS: u32 = 30;
+
+/// The ignore file [`ArtifactStore::keep_out_of_git`] writes at the store's root.
+const GIT_IGNORE_FILE: &str = ".gitignore";
+
+/// Its contents: everything in the store, the file itself included.
+const GIT_IGNORE_CONTENTS: &str = "# Written by Agent Harbor: anti-halting evidence bundles are session\n\
+     # diagnostics and are never committed (specs/Agent-Anti-Halting.md).\n\
+     *\n";
 
 /// Storage backend for evidence bundles.
 ///
@@ -116,6 +125,57 @@ impl ArtifactStore {
     /// Returns the retention period in days.
     pub fn retention_days(&self) -> u32 {
         self.retention_days
+    }
+
+    /// Keeps the store's directory out of Git: creates it if needed and
+    /// writes a `.gitignore` containing `*` at its root, which ignores the
+    /// bundles and itself. Returns whether the file was written.
+    ///
+    /// A store placed in a working tree (the monitor's default,
+    /// `.ah/diagnostics`) must never show in `git status` or be committed
+    /// (`specs/Agent-Anti-Halting.md` § "The conclusion, and what reaches the
+    /// agent's queue"). A self-ignoring `.gitignore` is chosen over an entry
+    /// in the repository's `info/exclude` because it needs no `git` process
+    /// and no write outside the store: it applies to whichever repository the
+    /// directory is in (a linked worktree, a `GIT_DIR` layout or a nested
+    /// repository alike, where `info/exclude` lives in a Git directory that
+    /// may be shared with other worktrees or lie outside a sandbox), still
+    /// applies when the directory is copied or the repository is initialised
+    /// later, ignores nothing beyond the store (the rest of `.ah/` holds
+    /// tracked configuration), and is a harmless extra file in a store
+    /// outside any working tree.
+    ///
+    /// Nothing is written when the directory already has a `.gitignore`
+    /// (ours from an earlier bundle, or the user's own) or is itself the root
+    /// of a working tree (holds `.git`), where `*` would ignore the whole
+    /// repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be created or the file
+    /// cannot be written; the bundle itself can still be stored.
+    pub fn keep_out_of_git(&self) -> Result<bool, io::Error> {
+        fs::create_dir_all(&self.base_path)?;
+        if fs::symlink_metadata(self.base_path.join(".git")).is_ok() {
+            return Ok(false);
+        }
+        let path = self.base_path.join(GIT_IGNORE_FILE);
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&path);
+        match file {
+            Ok(mut file) => {
+                if let Err(e) = io::Write::write_all(&mut file, GIT_IGNORE_CONTENTS.as_bytes()) {
+                    // A truncated file would be taken for ours on every later
+                    // call and never completed; remove it so the next bundle
+                    // tries again.
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Stores an evidence bundle and returns the path where it was saved.
@@ -684,5 +744,46 @@ mod tests {
             Err(e) => panic!("Failed to list IDs: {}", e),
         };
         assert_eq!(ids.len(), 10, "Should have stored 10 bundles");
+    }
+
+    /// The store ignores itself once, leaves an existing `.gitignore` alone,
+    /// and never ignores a directory that is itself a working tree's root.
+    #[test]
+    fn test_artifact_store_keeps_itself_out_of_git() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let base = temp_dir.path().join(".ah/diagnostics");
+        let store = ArtifactStore::new(base.clone());
+        assert!(store.keep_out_of_git().expect("write the ignore file"));
+        let written = fs::read_to_string(base.join(GIT_IGNORE_FILE)).expect("read it");
+        assert!(written.lines().any(|line| line == "*"), "{written}");
+        assert!(
+            !temp_dir.path().join(".ah").join(GIT_IGNORE_FILE).exists(),
+            "nothing outside the store is ignored"
+        );
+        assert!(
+            !store.keep_out_of_git().expect("idempotent"),
+            "written once"
+        );
+
+        let own = temp_dir.path().join("own");
+        fs::create_dir_all(&own).expect("create");
+        fs::write(own.join(GIT_IGNORE_FILE), "keep.me\n").expect("write");
+        assert!(!ArtifactStore::new(own.clone()).keep_out_of_git().expect("keep"));
+        assert_eq!(
+            fs::read_to_string(own.join(GIT_IGNORE_FILE)).expect("read"),
+            "keep.me\n"
+        );
+
+        let root = temp_dir.path().join("checkout");
+        fs::create_dir_all(root.join(".git")).expect("create");
+        assert!(!ArtifactStore::new(root.clone()).keep_out_of_git().expect("skip"));
+        assert!(
+            !root.join(GIT_IGNORE_FILE).exists(),
+            "a repository root is never ignored"
+        );
+
+        // The ignore file is not a bundle.
+        store.store_bundle(&create_test_bundle()).expect("store");
+        assert_eq!(store.list_bundle_ids().expect("list").len(), 1);
     }
 }

@@ -178,6 +178,62 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: webui-deps-fingerprint
+        name: the WebUI dependency fingerprint matches its pin
+        # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
+        # the flake's consumers -- when a WebUI dependency input (package.json,
+        # yarn.lock, .yarnrc.yml, any workspace member's package.json) moves
+        # without a repin. Only CI's `lint` job evaluated that, after the push:
+        # bd442f4bee reached `agents` with a new electron-app devDependency, no
+        # lockfile entry and no repin, and broke the Nix build of every pin
+        # cut from it. This recomputes the fingerprint without Nix (a dozen
+        # file reads) from the working tree, at commit time, and names
+        # `just repin-webui-deps`. The push is gated by `webui-deps-pin`
+        # below, which has Nix evaluate the commit actually pushed.
+        entry: python3 scripts/hooks/check-webui-deps-fingerprint.py
+        language: system
+        # `always_run`: the platform package.json it hashes moves with a
+        # gitlink change, which the changed-file list does not surface.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, manual]
+
+      - id: webui-deps-pin
+        name: the WebUI dependency fingerprint is repinned
+        # nix/webui-csr.nix asserts its pinned fingerprint against a hash of
+        # every input of the fixed-output Yarn cache, but only when something
+        # builds the WebUI: a manifest or lock change pushed without a repin
+        # broke `nix build .#ah` downstream three times (11ee00dc7/be07ff4a2,
+        # 4179bbe584, bd442f4bee). Evaluating the fingerprint takes seconds
+        # and builds nothing; the failure names `just repin-webui-deps`.
+        # `webui-deps-fingerprint` above says the same at commit time without
+        # Nix; this is the authoritative check, on the pushed commit.
+        entry: python3 scripts/hooks/check-webui-deps-pin.py
+        language: system
+        # `always_run`: the platform input moves through flake.lock and the
+        # gitlink, and a merge brings in manifest changes from the other
+        # parent; a changed-file filter would miss either.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: verify-webui-deps-pin-guard
+        name: verify the WebUI dependency-pin gate
+        entry: python3 -m unittest scripts.test_check_webui_deps_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
+        pass_filenames: false
+
+      - id: webui-csr-deps-contract
+        name: the WebUI dependency oracle agrees with nix/webui-csr.nix
+        # The oracle hard-codes both pins; a repin that moves only the Nix
+        # side turns `lint` red (4179bbe584). Pure Python, no Nix.
+        entry: python3 tests/webui_csr_deps_contract.py
+        language: system
+        files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: tpwi-ledger-citations
         name: TPWI ledger citations resolve to their parts
         # M14 residual 10 split the campaign ledger into an index plus six

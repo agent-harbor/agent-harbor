@@ -257,7 +257,8 @@ enum Fingerprint {
 }
 
 /// The PostgreSQL fingerprint: an MD5 digest of every row's `xmin` in the
-/// windows, credential facts and collector tables, each in primary-key order.
+/// windows, credential facts and collector tables, and in the hub's device
+/// rosters and statuses (milestone AL39), each in primary-key order.
 ///
 /// `xmin` is the id of the transaction that wrote a row version
 /// (<https://www.postgresql.org/docs/current/ddl-system-columns.html>). Every
@@ -283,4 +284,8 @@ const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
                  FROM account_credential_facts), '') || '|' || \
        COALESCE((SELECT string_agg(xmin::text, ',' \
                    ORDER BY org_id, account_id, collector) \
-                 FROM account_limit_collector_state), '')) AS fingerprint";
+                 FROM account_limit_collector_state), '') || '|' || \
+       COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
+                 FROM account_limit_device_rosters), '') || '|' || \
+       COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
+                 FROM account_limit_device_status), '')) AS fingerprint";

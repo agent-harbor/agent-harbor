@@ -2603,6 +2603,7 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
             })
         } else {
             // Local mode
@@ -2792,6 +2793,7 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
             })
         };
         deps
@@ -2888,6 +2890,8 @@ controlling TTY is available for tmux.",
             current_repository,
             experimental_features,
             terminal_config: None,
+            // Headless recording shows no dashboard.
+            account_limits: None,
         })
     }
 
@@ -2917,6 +2921,34 @@ controlling TTY is available for tmux.",
         )
         .await
     }
+}
+
+/// The dashboard's account limits source (milestone AL43;
+/// `specs/Account-Limits-Dashboard.md` § "TUI limits page"): the hub-view
+/// reader `ah account-limits` reads through
+/// ([`crate::credentials::hub_view::display_reader`]), the sort order kept
+/// in `tui-state.toml`. `None` (no "Limits" button) only when the
+/// configuration cannot be read, which is logged.
+fn account_limits_source() -> Option<ah_tui::account_limits::page::AccountLimitsSource> {
+    let reader = crate::config::load_config(None, None, None)
+        .and_then(|config| crate::credentials::commands::credentials_config_for(&config))
+        .and_then(|credentials| crate::credentials::hub_view::display_reader(&credentials));
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "account limits: the limits page has no source");
+            return None;
+        }
+    };
+    let prefs: Arc<dyn ah_tui::account_limits::prefs::OrderPreference> =
+        match ah_tui::account_limits::prefs::TuiStateFile::for_user() {
+            Some(file) => Arc::new(file),
+            None => Arc::new(ah_tui::account_limits::prefs::MemoryOrder::default()),
+        };
+    Some(ah_tui::account_limits::page::AccountLimitsSource::new(
+        Arc::new(ah_tui::account_limits::HubAccountLimitsApi::new(reader)),
+        prefs,
+    ))
 }
 
 #[cfg(test)]

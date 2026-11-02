@@ -124,15 +124,18 @@ pub enum PlaceholderDescriptor {
     /// session-scoped home.
     #[serde(rename = "gemini-google")]
     GeminiGoogle {},
-    /// An OpenCode login the proxy presents without custody: a Zen or Go key
-    /// or the Copilot login (`{"shape": "opencode-key", "provider":
-    /// "opencode"}`; `specs/Remote-LLM-Proxy-Coverage.md` G5). The device's
-    /// OpenCode runs with a placeholder entry for that provider, so it uses
-    /// that provider's models.
+    /// An OpenCode login the proxy presents without custody: a Zen or Go key,
+    /// the Copilot login, or a provider API key (`{"shape": "opencode-key",
+    /// "provider": "opencode"}`; `specs/Remote-LLM-Proxy-Coverage.md` G5).
+    /// The device's OpenCode runs with a placeholder entry for that provider
+    /// alone, so it uses that provider's models, and the launch's model
+    /// policy follows the provider (decision Q106).
     #[serde(rename = "opencode-key")]
     OpencodeKey {
-        /// The provider id: `opencode` (Zen), `opencode-go` (Go) or
-        /// `github-copilot`.
+        /// The provider id OpenCode files the login under: `opencode` (Zen),
+        /// `opencode-go` (Go), `github-copilot`, or `openai`, `anthropic` or
+        /// `google` for a provider API key
+        /// ([`crate::opencode_login::PROVIDER_KEY_PROVIDERS`]).
         provider: String,
     },
     /// An Amp account (`{"shape": "amp", "oauth": true}`;
@@ -235,11 +238,15 @@ fn is_scope_name(scope: &str) -> bool {
 }
 
 /// The OpenCode provider ids an [`PlaceholderDescriptor::OpencodeKey`] may
-/// name.
-const OPENCODE_KEY_PROVIDERS: [&str; 3] = [
+/// name: the gateways, Copilot, and the providers whose API keys an OpenCode
+/// account stores ([`crate::opencode_login::PROVIDER_KEY_PROVIDERS`]).
+const OPENCODE_KEY_PROVIDERS: [&str; 6] = [
     crate::opencode_login::ZEN_PROVIDER,
     crate::opencode_login::GO_PROVIDER,
     crate::opencode_login::COPILOT_PROVIDER,
+    crate::opencode_login::PROVIDER_KEY_PROVIDERS[0],
+    crate::opencode_login::PROVIDER_KEY_PROVIDERS[1],
+    crate::opencode_login::PROVIDER_KEY_PROVIDERS[2],
 ];
 
 /// Why a [`PlaceholderDescriptor`] is refused.
@@ -1813,5 +1820,40 @@ mod tests {
                 .is_none()
         );
         assert!(PlaceholderDescriptor::agy_google().validate_for(AgentSoftware::Goose).is_err());
+    }
+
+    /// Decision Q106 as amended: an `opencode-key` descriptor may name a
+    /// provider whose API key an OpenCode account stores (`openai`,
+    /// `anthropic`, `google`), beside the gateways and Copilot; it then
+    /// writes that provider's placeholder entry and names the provider. Any
+    /// other id is refused by the device, as before.
+    #[test]
+    fn opencode_key_descriptor_names_a_provider_key_provider() {
+        for provider in crate::opencode_login::PROVIDER_KEY_PROVIDERS {
+            let key = PlaceholderDescriptor::OpencodeKey {
+                provider: provider.to_string(),
+            };
+            key.validate_for(AgentSoftware::Opencode).expect(provider);
+            assert_eq!(key.opencode_provider(), Some(provider));
+            let content = key
+                .opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME)
+                .expect("auth content");
+            assert_eq!(content[provider]["type"], "api");
+            assert_eq!(content[provider]["key"], PLACEHOLDER_REFRESH_TOKEN);
+            assert!(
+                key.proxy_hosts().is_empty(),
+                "{provider}: no host beyond the provider's"
+            );
+        }
+        for provider in ["xai", "openrouter", "OpenAI", ""] {
+            let key = PlaceholderDescriptor::OpencodeKey {
+                provider: provider.to_string(),
+            };
+            assert_eq!(
+                key.validate_for(AgentSoftware::Opencode),
+                Err(PlaceholderError::InvalidField { field: "provider" }),
+                "{provider:?}"
+            );
+        }
     }
 }

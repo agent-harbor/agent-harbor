@@ -133,7 +133,8 @@ kept for analytics that only need the coarse split).
   Sharing (so the agent is told before their first message).
 - A participant is **active** while it holds a live drive grant or an open channel
   binding, and goes **idle** after an inactivity window. The Owner is always in the
-  roster.
+  roster: a roster read lists an active Owner even when no participant event
+  was ever recorded for them (a session nobody co-drove records none).
 - A participant **leaves** when a drive grant is revoked/expires or a co-driver
   closes the session. Leaving emits a departure announcement (below).
 

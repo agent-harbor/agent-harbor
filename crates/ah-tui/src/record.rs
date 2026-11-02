@@ -8,9 +8,13 @@
 
 use crate::agent_session_loop::run_session_viewer;
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
+use crate::switchable::{
+    ActiveUi, CrosstermModeSwitch, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession,
+};
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
 use crate::view::TuiDependencies;
+use crate::view_model::agent_session_model::AgentSessionMsg;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
     GutterConfig, GutterPosition, SessionViewerMsg, SessionViewerViewModel,
@@ -853,6 +857,11 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     {
         payload["workspace_provider"] = serde_json::json!(workspace_provider);
     }
+    if let Some(fs_snapshots) =
+        args.fs_snapshots.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        payload["fs_snapshots"] = serde_json::json!(fs_snapshots);
+    }
     if let Some(remote_starting_point) =
         args.remote_starting_point.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
     {
@@ -1519,7 +1528,7 @@ async fn feed_direct_session_file_event(
     session: &mut RecordingSession,
     tool_names: &mut HashMap<String, String>,
     projector: &mut ah_agents::NativeSessionApiProjector,
-    client: &mut Option<DaemonEventForwarder>,
+    client: &mut impl SessionEventSink,
     event: &ah_agents::SessionFileEvent,
 ) {
     feed_session_file_event_into_fusion(session, tool_names, event);
@@ -1585,6 +1594,7 @@ mod session_metadata_tests {
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
+            fs_snapshots: None,
             remote_starting_point: None,
             llm_proxy: None,
             rows: None,
@@ -1613,6 +1623,7 @@ mod session_metadata_tests {
             auto_answer: None,
             safety_prompt_notifier: None,
             proxy_silence_notifier: None,
+            silence_investigator: None,
             unattended_launch: false,
             one_shot_agent: None,
         }
@@ -1985,6 +1996,33 @@ mod session_metadata_tests {
             payload["workspace_provider"].as_str(),
             Some("remote-vm"),
             "payload must carry trimmed workspace_provider: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn session_metadata_event_records_the_fs_snapshots_selector() {
+        let log = write_test_log(
+            "session-metadata-fs-snapshots",
+            "verifies the launch's --fs-snapshots reaches the recorder metadata, where a session \
+             view reads whether snapshots are disabled\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        args.fs_snapshots = Some("disable".to_string());
+
+        let Some(SessionEvent::Orchestration(orchestration)) = session_metadata_event(&args) else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let payload: serde_json::Value =
+            serde_json::from_slice(&orchestration.payload.unwrap_or_default()).unwrap_or_default();
+        assert_eq!(
+            payload["fs_snapshots"].as_str(),
+            Some("disable"),
+            "payload must carry fs_snapshots: {payload}; {}",
             log_failure_hint(&log)
         );
     }
@@ -2825,6 +2863,21 @@ struct RecordedSilence {
     incident_id: String,
     /// What to do on the notification channel.
     channel: SilenceChannelAction,
+    /// Whether this incident asks for an investigating session (HD-AREQ3):
+    /// the proxy carried `on_silence = "investigate"` and this is a period
+    /// the rule did not suppress.
+    ///
+    /// A **linked** incident asks for one too, although it publishes
+    /// nothing: the monitor's open incident says a command stalled, not why
+    /// the session stopped, and that is the question the investigation
+    /// answers. What linking suppresses is a second alarm, not the
+    /// investigation.
+    investigate: bool,
+    /// The silence class, in the spelling the AHR event uses.
+    class: &'static str,
+    /// The `interventionId` of the open Anti-Halting Monitor incident this
+    /// silence was linked to, empty when none explains it.
+    linked_intervention_id: String,
 }
 
 /// The notification-channel half of a [`RecordedSilence`].
@@ -2998,6 +3051,15 @@ impl RecorderSilencePolicy {
                     channel != SilenceChannelAction::Silent,
                 );
                 Some(RecordedSilence {
+                    // HD-AREQ3. The proxy carried the floored `on_silence`
+                    // with the incident, so the decision to investigate was
+                    // made (and clamped) by the launcher before this
+                    // process saw it. Only an `opened` period that reached
+                    // here asks for one: a suppressed period returned above.
+                    investigate: data.on_silence
+                        == ah_core::expected_events_client::silence_actions::INVESTIGATE,
+                    class,
+                    linked_intervention_id: linked_id.clone(),
                     event: SessionEvent::proxy_silence(
                         incident_id.clone(),
                         ah_rest_api_contract::PROXY_SILENCE_STATE_OPENED,
@@ -3019,6 +3081,11 @@ impl RecorderSilencePolicy {
                 // the rule suppressed left nothing standing to close.
                 let published = self.raised.remove(&data.incident_id)?;
                 Some(RecordedSilence {
+                    // A period that ended starts nothing: the session is
+                    // talking again, and there is no halt left to explain.
+                    investigate: false,
+                    class,
+                    linked_intervention_id: String::new(),
                     event: SessionEvent::proxy_silence(
                         incident_id.clone(),
                         ah_rest_api_contract::PROXY_SILENCE_STATE_CLOSED,
@@ -3041,6 +3108,185 @@ impl RecorderSilencePolicy {
             _ => None,
         }
     }
+}
+
+/// `[anti_halting.proxy_silence.investigator]` as the launcher passed it, or
+/// the spec's defaults when it passed nothing or something unreadable
+/// (HD-AREQ3).
+///
+/// Unreadable rather than refused: a silence worth investigating is not
+/// worth declining to record over a configuration key, and the defaults
+/// investigate and file no issue, which is the conservative half of what
+/// the key chooses.
+fn investigator_settings_from(
+    json: Option<&str>,
+) -> ah_command_trace_server::anti_halting::InvestigatorSettings {
+    let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) else {
+        return Default::default();
+    };
+    serde_json::from_str(json).unwrap_or_else(|error| {
+        warn!(
+            %error,
+            "Could not read [anti_halting.proxy_silence.investigator]; its defaults are used"
+        );
+        Default::default()
+    })
+}
+
+/// The most characters of a substituted verdict's reason that are logged.
+///
+/// The reason can quote the agent's own refused value, and nothing else
+/// bounds its length: the value never reaches a recorded event, so the log
+/// line is the only place it appears, and an unbounded one is a log flood a
+/// runaway agent produces as easily as a hostile one.
+const MAX_SUBSTITUTION_REASON_CHARS: usize = 512;
+
+/// Start the investigating session a silence incident asks for, and record
+/// its verdict when it ends (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §
+/// "Investigation of silent sessions").
+///
+/// Detached: the recorder's job is the session it is recording, and an
+/// investigation that takes its whole budget must not hold up the
+/// notification listener for a session that is, by construction, still
+/// running. The per-session budget is taken **inside** the task and
+/// released when it ends, so `max_concurrent` counts investigations that
+/// are actually running rather than ones that were queued.
+///
+/// An incident the budget refuses is logged and recorded as the incident it
+/// already is: a silence nobody investigated is still a silence the reader
+/// was told about.
+fn spawn_silence_investigation(
+    budget: Arc<tokio::sync::Mutex<crate::silence_investigation::SilenceInvestigations>>,
+    brief: crate::silence_investigation::InvestigationBrief,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    notifier: Option<Arc<dyn ah_notification_routing::ProxySilenceNotifier>>,
+) {
+    tokio::spawn(async move {
+        let settings = {
+            let mut budget = budget.lock().await;
+            if let Err(refused) = budget.admit(std::time::Instant::now()) {
+                info!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    incident_id = %brief.incident_id,
+                    "a silent session is not investigated: {refused}"
+                );
+                return;
+            }
+            budget.settings().clone()
+        };
+        let Some(scratch) = crate::silence_investigation::investigation_scratch_dir(
+            &brief.session_id,
+            &brief.incident_id,
+        ) else {
+            warn!(
+                component = "ah-tui",
+                operation = "silence_investigation",
+                incident_id = %brief.incident_id,
+                "no runtime-state directory for this session's investigation; nothing is started"
+            );
+            budget.lock().await.finished();
+            return;
+        };
+        // This build, not whatever `ah` the stalled session's PATH names.
+        let ah_bin = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                warn!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    %error,
+                    "cannot resolve this executable, so no investigation can be launched"
+                );
+                budget.lock().await.finished();
+                return;
+            }
+        };
+
+        let prompt = crate::silence_investigation::investigation_prompt(&brief, &settings);
+        info!(
+            component = "ah-tui",
+            operation = "silence_investigation",
+            incident_id = %brief.incident_id,
+            agent = %settings.agent,
+            scratch = %scratch.display(),
+            "investigating a silent session"
+        );
+        let outcome =
+            crate::silence_investigation::run_investigation(&ah_bin, &settings, &scratch, &prompt)
+                .await;
+        // The slot is released as soon as the investigation ends, before
+        // its verdict is recorded: `max_concurrent` counts investigations
+        // that are running, not bookkeeping that follows one.
+        budget.lock().await.finished();
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(
+                    component = "ah-tui",
+                    operation = "silence_investigation",
+                    incident_id = %brief.incident_id,
+                    %error,
+                    "could not prepare the investigation's scratch directory"
+                );
+                return;
+            }
+        };
+        if let Some(substituted) = &outcome.substituted {
+            // Truncated and `Debug`-escaped. On a validation failure this
+            // reason quotes the agent's own value: `{:?}` escapes control
+            // characters so it cannot drive the reader's terminal, and the
+            // truncation keeps a runaway agent from flooding the log of the
+            // session it was investigating. The full value is never recorded
+            // anywhere else, which is the point of refusing it.
+            // By `char`, not by byte: a byte slice could land mid-character
+            // and `str::get` would then quietly hand back the whole value,
+            // which is the opposite of a bound.
+            let reason: String = substituted.chars().take(MAX_SUBSTITUTION_REASON_CHARS).collect();
+            warn!(
+                component = "ah-tui",
+                operation = "silence_investigation",
+                incident_id = %brief.incident_id,
+                reason = ?reason,
+                truncated = reason.len() < substituted.len(),
+                "the investigation reached no usable verdict, so the incident is recorded as \
+                 inconclusive"
+            );
+        }
+
+        let verdict = &outcome.verdict;
+        let _ = events.send(SessionEvent::investigation_verdict(
+            brief.incident_id.clone(),
+            verdict.verdict.clone(),
+            verdict.mechanism.clone(),
+            verdict.detector.clone(),
+            verdict.missing_evidence.clone(),
+            verdict.issue.clone(),
+            verdict.session.clone(),
+            u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX),
+            ah_recorder::now_ns() / 1_000_000_000,
+        ));
+        if let Some(notifier) = notifier {
+            if let Err(error) = notifier
+                .publish_verdict(&ah_notification_routing::InvestigationVerdict {
+                    incident_id: brief.incident_id.clone(),
+                    verdict: verdict.verdict.clone(),
+                    mechanism: verdict.mechanism.clone(),
+                    detector: verdict.detector.clone(),
+                    missing_evidence: verdict.missing_evidence.clone(),
+                })
+                .await
+            {
+                warn!(
+                    incident_id = %brief.incident_id,
+                    %error,
+                    "Could not deliver a silence investigation's verdict on the notification \
+                     channel"
+                );
+            }
+        }
+    });
 }
 
 /// What the recorder does with the proxy's LLM traffic notifications
@@ -3652,6 +3898,117 @@ mod request_capture_record_tests {
             unattended_only,
             on_silence: 0,
             received_at_ns: 42_000_000_000,
+        }
+    }
+
+    /// HD-AREQ3: an incident asks for an investigating session exactly when
+    /// the proxy carried `on_silence = "investigate"` and the period was
+    /// recorded.
+    ///
+    /// The decision is the launcher's — it is the layer that floors
+    /// `on_silence` — and travels with the incident, so this process only
+    /// reads it. A period the attended rule suppressed never reaches here,
+    /// which is the point: a session a person is sitting at must not spawn
+    /// an agent to explain why it is quiet.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_an_investigate_incident_starts_an_investigation() {
+        use ah_core::expected_events_client::{silence_actions, silence_classes, silence_states};
+
+        let decide = |on_silence: u8, class: u8, unattended: Option<&'static str>| {
+            let mut policy = RecorderSilencePolicy::new(
+                Arc::new(AtomicU64::new(0)),
+                unattended,
+                Default::default(),
+            );
+            let mut opened = silence_notification(silence_states::OPENED, class, 0, true);
+            opened.on_silence = on_silence;
+            let recorded = policy.decide(&opened);
+            // Close the same period, to see what a `closed` notification
+            // asks for.
+            let closed = recorded.as_ref().map(|_| {
+                let mut closed = silence_notification(silence_states::CLOSED, class, 0, true);
+                closed.on_silence = on_silence;
+                policy.decide(&closed)
+            });
+            (recorded, closed)
+        };
+
+        let (opened, closed) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::AWAITING_TOOL,
+            None,
+        );
+        let opened = opened.expect("an awaiting_tool silence is a halt whoever is watching");
+        assert!(opened.investigate, "the proxy asked for an investigation");
+        assert_eq!(opened.class, "awaiting_tool", "the brief carries the class");
+        assert!(
+            !closed.expect("the period closes").expect("it was raised").investigate,
+            "a period that ended starts nothing: the session is talking again"
+        );
+
+        let (notify, _) = decide(
+            silence_actions::NOTIFY,
+            silence_classes::AWAITING_TOOL,
+            None,
+        );
+        assert!(
+            !notify.expect("still recorded").investigate,
+            "`notify` records and delivers the incident and starts nothing"
+        );
+
+        // The attended rule runs first: an attended `turn_ended` period is
+        // not a halt, so there is nothing to investigate.
+        let (suppressed, _) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::TURN_ENDED,
+            None,
+        );
+        assert!(
+            suppressed.is_none(),
+            "an attended session's wait is not a halt, whatever on_silence says"
+        );
+        let (unattended, _) = decide(
+            silence_actions::INVESTIGATE,
+            silence_classes::TURN_ENDED,
+            Some("the launch was non-interactive"),
+        );
+        assert!(
+            unattended.expect("an unattended wait is a halt").investigate,
+            "and an unattended one does start an investigation"
+        );
+    }
+
+    /// `[anti_halting.proxy_silence.investigator]` reaches the recorder as
+    /// the launcher's JSON, and anything unreadable falls back to the
+    /// spec's defaults rather than refusing to record the silence.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_investigator_settings_survive_the_trip_or_fall_back() {
+        let configured = ah_command_trace_server::anti_halting::InvestigatorSettings {
+            agent: "codex".to_string(),
+            model: "gpt-5".to_string(),
+            max_concurrent: 3,
+            cooldown: Duration::from_secs(60),
+            time_budget: Duration::from_secs(120),
+            issue_repository: "/srv/agent-harbor".to_string(),
+        };
+        let json = serde_json::to_string(&configured).expect("serialize");
+        assert_eq!(investigator_settings_from(Some(&json)), configured);
+
+        let default = ah_command_trace_server::anti_halting::InvestigatorSettings::default();
+        for unusable in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("{"),
+            Some("{\"agent\": 7}"),
+        ] {
+            assert_eq!(
+                investigator_settings_from(unusable),
+                default,
+                "{unusable:?} must fall back rather than refuse the incident"
+            );
         }
     }
 
@@ -5210,6 +5567,132 @@ fn close_session_hint() -> Option<String> {
         .map(|key| format!(" {key} Close session "))
 }
 
+/// Build the switchable session the live viewer drives: it co-owns the native
+/// view and the Agent Activity view through the same switchable session the
+/// post-record viewer uses, so the footer offers the runtime switch and
+/// `keys:toggle-agent-activity-ui` flips views. The Activity model is fed the
+/// recorder's structured `SessionEvent` stream (`live_view_events_rx`); it has
+/// no composer, since input to the agent is typed in its own TUI.
+///
+/// Boxed, and built outside [`execute`]: both view models are large, and
+/// keeping them inline in `execute`'s future (and its debug-build poll frame)
+/// overflows the entrypoint stack of the `ah <agent>` launch path.
+#[inline(never)]
+fn build_live_switchable_session(
+    native: crate::view_model::session_viewer_model::SessionViewerViewModel,
+    viewer_config: &ViewerConfig,
+    settings: &crate::Settings,
+    autocomplete: Arc<AutocompleteDependencies>,
+    theme: &Theme,
+    live_config: TerminalConfig,
+    agent_display_name: Option<String>,
+) -> Box<SwitchableSession> {
+    let mut activity = crate::agent_session_loop::build_agent_activity_view_model(
+        viewer_config,
+        settings.clone(),
+        Some(autocomplete),
+        theme.clone(),
+    );
+    activity.set_show_task_entry(false);
+    Box::new(SwitchableSession::for_live_recording(
+        native,
+        activity,
+        live_config,
+        settings.clone(),
+        theme.clone(),
+        agent_display_name,
+    ))
+}
+
+/// Render the live viewer's active view: the agent's terminal (its row metadata
+/// refreshed with auto-follow first, so it is current whenever it is shown) or
+/// the Agent Activity view.
+fn render_live_viewer(
+    switchable: &mut SwitchableSession,
+    viewer_config: &ViewerConfig,
+    terminal: &mut RatatuiTerminal,
+) -> std::io::Result<()> {
+    update_row_metadata_with_autofollow(switchable.native_mut(), viewer_config);
+    switchable.render(terminal)
+}
+
+/// Whether the live viewer hands `key` to the switchable session rather than
+/// to its own native-view key handling: every key while the Agent Activity
+/// view is shown, and the `keys:toggle-agent-activity-ui` press on the native
+/// view (unless the instruction overlay, which takes every key, is open).
+fn live_viewer_routes_key_to_switch(
+    switchable: &mut SwitchableSession,
+    key: crossterm::event::KeyEvent,
+) -> bool {
+    if !matches!(
+        key.kind,
+        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+    ) {
+        // A release never reaches the agent either; the Activity view ignores it.
+        return switchable.active().is_activity();
+    }
+    switchable.active().is_activity()
+        || (!switchable.native().task_entry_visible && switchable.key_resolves_toggle(key))
+}
+
+/// Dispatch a key the live viewer routed to the switchable session
+/// ([`live_viewer_routes_key_to_switch`]). The toggle flips views; other keys
+/// drive the Agent Activity view. The Activity view's dismiss / dashboard
+/// request returns to the agent's terminal: in the live recorder, leaving the
+/// AH view must never close the session (that is
+/// `keys:close-session-to-dashboard`).
+fn handle_live_switch_key(switchable: &mut SwitchableSession, key: crossterm::event::KeyEvent) {
+    if !matches!(
+        key.kind,
+        crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+    ) {
+        return;
+    }
+    let mut switch = CrosstermModeSwitch;
+    match switchable.handle_key(key, &mut switch) {
+        Ok(SwitchKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
+                warn!(%error, "Failed to return the live viewer to the agent's terminal");
+            }
+        }
+        Ok(outcome) => trace!(?outcome, "live viewer: switchable key handled"),
+        Err(error) => warn!(%error, "live viewer: runtime UI switch failed"),
+    }
+}
+
+/// Offer a left click to the switchable session first: a click on the footer
+/// switch affordance flips views, and while the Agent Activity view is shown
+/// every click is that view's. Returns whether the click was consumed, i.e.
+/// must not reach the native view's selection / gutter handling.
+fn handle_live_switch_click(switchable: &mut SwitchableSession, column: u16, row: u16) -> bool {
+    let was_activity = switchable.active().is_activity();
+    let mut switch = CrosstermModeSwitch;
+    match switchable.handle_mouse_click(column, row, &mut switch) {
+        Ok(SwitchMouseOutcome::Toggled) => true,
+        Ok(SwitchMouseOutcome::Activity(Some(AgentSessionMsg::QuitRequested))) => {
+            if let Err(error) = switchable.set_active(ActiveUi::Native, &mut switch) {
+                warn!(%error, "Failed to return the live viewer to the agent's terminal");
+            }
+            true
+        }
+        Ok(_) => was_activity,
+        Err(error) => {
+            warn!(%error, "live viewer: runtime UI switch failed");
+            true
+        }
+    }
+}
+
+/// The recorded agent's concise display name (e.g. "Claude", "Codex") from
+/// `--agent-software`, naming the destination TUI in the Agent Activity view's
+/// footer switch affordance; `None` (⇒ "Switch to Native TUI") when unknown.
+fn recorded_agent_short_name(args: &RecordArgs) -> Option<String> {
+    args.agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .map(|software| software.short_display_name().to_string())
+}
+
 /// Whether this recording is non-interactive, logged once with the reason.
 ///
 /// The decision belongs here rather than inside the recorder: this is the
@@ -5498,6 +5981,17 @@ pub struct RecordArgs {
     )]
     pub workspace_provider: Option<String>,
 
+    /// The `--fs-snapshots` selector the launch runs with, recorded as session
+    /// metadata so a session view can say why it has no snapshot
+    /// (`disable` takes none).
+    #[arg(
+        long = "fs-snapshots",
+        value_name = "SELECTOR",
+        hide = true,
+        env = "AH_RECORD_FS_SNAPSHOTS"
+    )]
+    pub fs_snapshots: Option<String>,
+
     /// Enable the unattended native-TUI question pipe (Agent-Question-Automation
     /// M12): when the recorded agent renders a question on its terminal, the
     /// recorder parks it (surfacing `SessionAwaitingInput` + `AgentQuestion`)
@@ -5627,6 +6121,30 @@ pub struct RecordArgs {
     /// reads it there — it just reaches no reader's queue.
     #[arg(skip)]
     pub proxy_silence_notifier: Option<ProxySilenceNotifierHandle>,
+
+    /// `[anti_halting.proxy_silence.investigator]` as JSON, for the launch a
+    /// silence incident starts under `on_silence = "investigate"`
+    /// (HD-AREQ3, `specs/Halt-Discovery.md` § "Investigation of silent
+    /// sessions").
+    ///
+    /// Resolved by the **launcher**, which is the layer that loads the
+    /// configuration and applies the monotonic policy floor to
+    /// `on_silence`; by the time the setting reaches this process the
+    /// decision to investigate has already been made and floored, and these
+    /// keys only shape the launch it asked for. Absent means the spec's
+    /// defaults, which investigate and file nothing, because
+    /// `issue_repository` is then empty.
+    ///
+    /// A value that does not parse is reported and the defaults are used:
+    /// a silence that is worth investigating is not worth refusing to
+    /// record over a configuration key.
+    #[arg(
+        long = "silence-investigator",
+        value_name = "JSON",
+        hide = true,
+        env = "AH_RECORD_SILENCE_INVESTIGATOR"
+    )]
+    pub silence_investigator: Option<String>,
 
     /// The agent of a one-shot launch, whose output the recorder watches
     /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast",
@@ -6230,13 +6748,45 @@ impl DaemonEventForwarder {
     }
 }
 
-async fn send_sse_event(
-    daemon_client: &mut Option<DaemonEventForwarder>,
-    event: SessionEvent,
-) -> Result<()> {
-    if let Some(client) = daemon_client {
-        client.send(event);
+/// A destination for the structured `SessionEvent`s the recorder emits besides
+/// the AHR (which `write_session_event_record` writes).
+trait SessionEventSink {
+    fn deliver(&mut self, event: SessionEvent);
+}
+
+impl SessionEventSink for Option<DaemonEventForwarder> {
+    fn deliver(&mut self, event: SessionEvent) {
+        if let Some(client) = self {
+            client.send(event);
+        }
     }
+}
+
+/// The recorder's structured-event fan-out: the daemon projection, when one is
+/// connected, and the live viewer's Agent Activity view, when the viewer runs
+/// (`specs/ah-agent-record.md` §6.0.2: the hidden Activity model keeps
+/// ingesting the structured stream). The live-view channel is unbounded and
+/// created before the first event, so events emitted before the viewer exists
+/// are buffered and the Activity view catches up from them.
+struct RecorderEventSinks {
+    daemon: Option<DaemonEventForwarder>,
+    live_view: Option<mpsc::UnboundedSender<SessionEvent>>,
+}
+
+impl SessionEventSink for RecorderEventSinks {
+    fn deliver(&mut self, event: SessionEvent) {
+        if let Some(tx) = &self.live_view {
+            // A closed receiver means the viewer is gone; nothing to tell it.
+            if tx.send(event.clone()).is_err() {
+                self.live_view = None;
+            }
+        }
+        self.daemon.deliver(event);
+    }
+}
+
+async fn send_sse_event(sink: &mut impl SessionEventSink, event: SessionEvent) -> Result<()> {
+    sink.deliver(event);
     Ok(())
 }
 
@@ -7335,16 +7885,20 @@ pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>
 /// it, and the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
 /// `LD_PRELOAD`. Without a built shim library the socket is still exported
 /// and nothing is preloaded (logged).
+///
+/// The log switches are always passed explicitly, as this recorder's own
+/// value or `0`, never left to inheritance: the PTY spawn
+/// (`ah_recorder::pty`) withholds an inherited `AH_CMDTRACE_LOG` the
+/// recording did not name, so a caller's `0` (every agent in an Agent Harbor
+/// session has it) would reach the agent as unset.
 fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
     let mut env_vars = vec![(
         "AH_CMDTRACE_SOCKET".to_string(),
         socket_path.to_string_lossy().into_owned(),
     )];
-    if env::var_os("AH_CMDTRACE_LOG").is_none() {
-        env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
-    }
-    if env::var_os("STACKABLE_HOOKS_LOG").is_none() {
-        env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+    for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+        let value = env::var(key).unwrap_or_else(|_| "0".into());
+        env_vars.push((key.into(), value));
     }
 
     // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
@@ -7379,6 +7933,67 @@ fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
         shim.into_owned()
     } else {
         format!("{shim}:{existing}")
+    }
+}
+
+#[cfg(test)]
+mod command_trace_shim_env_tests {
+    use super::command_trace_shim_env_vars;
+    use std::path::Path;
+
+    /// Sets (`Some`) or removes (`None`) an environment variable for the
+    /// duration of a test and restores what was there before.
+    struct EnvGuard {
+        key: &'static str,
+        old_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(key: &'static str, value: Option<&str>) -> Self {
+            let old_value = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, old_value }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.old_value.as_ref() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn passed(env_vars: &[(String, String)], key: &str) -> Option<String> {
+        env_vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// The shim log switches reach the recorded agent as explicit entries:
+    /// the PTY spawn (`ah_recorder::pty`) withholds an inherited
+    /// `AH_CMDTRACE_LOG` the recording did not name, which would leave the
+    /// agent to the shim's default instead of the caller's choice (and that
+    /// default was once "log"). A caller inside an Agent Harbor session
+    /// has `AH_CMDTRACE_LOG=0`, and its sub-agent's one-shot answer — the
+    /// caller's result — must not fill with the shim's log; an operator who
+    /// asked for the log with `1` gets it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_shim_log_switches_reach_the_agent_as_the_caller_set_them() {
+        let socket = Path::new("/nonexistent/cmdtrace.sock");
+        for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+            for (caller, agent) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
+                let _guard = EnvGuard::new(key, caller);
+                assert_eq!(
+                    passed(&command_trace_shim_env_vars(socket), key).as_deref(),
+                    Some(agent),
+                    "{key} set to {caller:?} by the caller"
+                );
+            }
+        }
     }
 }
 
@@ -7963,7 +8578,7 @@ async fn start_passthrough_anti_halting(
 /// REST server's event replay and analytics read it, and to the daemon.
 async fn record_anti_halting_event(
     session: &RecordingSession,
-    daemon_client: &mut Option<DaemonEventForwarder>,
+    daemon_client: &mut impl SessionEventSink,
     agent_event_idx: &mut u32,
     event: SessionEvent,
 ) {
@@ -8761,6 +9376,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 ///    so tmux preserves scrollback history and `#{alternate_on}` remains 0.
 ///    This means WheelUpPane always enters copy-mode (critical for dead-pane
 ///    scroll) and text selection in copy-mode has scrollback content to show.
+///    The switches are emulated rather than ignored: the leave redraws the
+///    main screen saved at the switch (see [`HeadlessPaneFilter`]).
 ///
 /// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>
 /// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>
@@ -8796,25 +9413,69 @@ const HEADLESS_STRIPPED_MODES: &[&[u8]] = &[
 /// if only some are stripped, the remaining modes are preserved.
 ///
 /// The filter is stateful to handle sequences split across chunk boundaries.
+///
+/// **Alternate screen.** A stripped switch is emulated on the pane's one
+/// screen, as [`ah_recorder::TerminalState`] does for the session viewer
+/// (`specs/ah-agent-record.md` § 7.2, "Alternate screen"). The filter keeps a
+/// model of the pane — a vt100 parser fed exactly the bytes it writes — and
+/// saves the model's main screen at a switch to the alternate screen. At the
+/// leave it writes the bytes that redraw that screen, in the leave's place in
+/// the stream, so what the agent drew on the alternate screen (agy's "You are
+/// currently not signed in" interstitial) is no longer on the pane, and the
+/// agent's next output lands where it expects. The redraw begins with
+/// `CSI H CSI J`, which tmux (`scroll-on-clear`, on by default) scrolls into
+/// the pane's history, so the alternate screen's last frame stays reachable
+/// in copy-mode, as the session viewer keeps it in its frame scrollback.
 struct HeadlessPaneFilter {
     /// Pending bytes from an incomplete escape sequence at a chunk boundary.
     pending: Vec<u8>,
+    /// The pane as the filter's output has drawn it. It needs no scrollback:
+    /// only its visible screen is ever saved.
+    pane: vt100::Parser,
+    /// The pane's main screen saved at the agent's switch to the alternate
+    /// screen, or `None` while the agent is on the main screen.
+    main_screen_before_alternate: Option<ah_recorder::SavedMainScreen>,
 }
 
+/// An alternate-screen switch found in a stripped DEC private mode sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlternateScreenSwitch {
+    /// `CSI ? 1049 h`, `CSI ? 1047 h` or `CSI ? 47 h`.
+    Enter,
+    /// `CSI ? 1049 l`, `CSI ? 1047 l` or `CSI ? 47 l`.
+    Leave,
+}
+
+/// The DEC private modes that switch between the main and alternate screens.
+const ALTERNATE_SCREEN_MODES: &[&[u8]] = &[b"47", b"1047", b"1049"];
+
 impl HeadlessPaneFilter {
-    fn new() -> Self {
+    /// A filter for a pane of `rows` x `cols` cells that the filter's output
+    /// starts drawing on (the recorder's PTY has the pane's size).
+    fn new(rows: u16, cols: u16) -> Self {
         Self {
             pending: Vec::new(),
+            pane: vt100::Parser::new(rows.max(1), cols.max(1), 0),
+            main_screen_before_alternate: None,
         }
+    }
+
+    /// The pane, and the agent's PTY with it, now has `rows` x `cols` cells.
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.pane.screen_mut().set_size(rows.max(1), cols.max(1));
     }
 
     /// Process a chunk of data, appending filtered output to `out`.
     ///
     /// DEC private mode sequences for modes in [`HEADLESS_STRIPPED_MODES`] are
-    /// removed; all other bytes pass through unchanged. Incomplete sequences
-    /// at the end of a chunk are buffered and resolved when the next chunk
-    /// arrives.
+    /// removed; all other bytes pass through unchanged, and an
+    /// alternate-screen leave adds the redraw of the saved main screen in its
+    /// place. Incomplete sequences at the end of a chunk are buffered and
+    /// resolved when the next chunk arrives.
     fn filter_chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        // `out[fed..]` is output the pane model has not been fed yet; it is
+        // fed before each switch is handled, so the model is at the switch.
+        let mut fed = out.len();
         for &byte in data {
             if !self.pending.is_empty() {
                 self.pending.push(byte);
@@ -8822,14 +9483,20 @@ impl HeadlessPaneFilter {
                     PendingState::Incomplete => {
                         // Keep buffering — we haven't seen enough to decide.
                     }
-                    PendingState::StrippedSequence => {
+                    PendingState::StrippedSequence(switch) => {
                         // Entire sequence consists of stripped modes → discard.
                         self.pending.clear();
+                        if let Some(switch) = switch {
+                            self.switch_screen(switch, out, &mut fed);
+                        }
                     }
-                    PendingState::MixedSequence(reconstructed) => {
+                    PendingState::MixedSequence(reconstructed, switch) => {
                         // Some modes are stripped, some aren't. Keep the rest.
                         out.extend_from_slice(&reconstructed);
                         self.pending.clear();
+                        if let Some(switch) = switch {
+                            self.switch_screen(switch, out, &mut fed);
+                        }
                     }
                     PendingState::NotStrippedSequence => {
                         // Not a DEC private mode we care about → flush as-is.
@@ -8844,6 +9511,29 @@ impl HeadlessPaneFilter {
                 out.push(byte);
             }
         }
+        self.pane.process(&out[fed..]);
+    }
+
+    /// Emulate an alternate-screen switch at the end of `out`, with
+    /// `out[..*fed]` already fed to the pane model. A second switch before a
+    /// leave keeps the first saved screen, and a leave without a switch
+    /// changes nothing, as on a terminal.
+    fn switch_screen(&mut self, switch: AlternateScreenSwitch, out: &mut Vec<u8>, fed: &mut usize) {
+        self.pane.process(&out[*fed..]);
+        *fed = out.len();
+        match switch {
+            AlternateScreenSwitch::Enter => {
+                if self.main_screen_before_alternate.is_none() {
+                    self.main_screen_before_alternate =
+                        Some(ah_recorder::SavedMainScreen::save(self.pane.screen()));
+                }
+            }
+            AlternateScreenSwitch::Leave => {
+                if let Some(saved) = self.main_screen_before_alternate.take() {
+                    out.extend_from_slice(&saved.redraw(self.pane.screen()));
+                }
+            }
+        }
     }
 
     /// Flush any pending bytes to `out`.
@@ -8852,6 +9542,7 @@ impl HeadlessPaneFilter {
     /// buffered bytes from a partial escape sequence are not silently dropped.
     #[cfg(test)]
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
+        self.pane.process(&self.pending);
         out.extend_from_slice(&self.pending);
         self.pending.clear();
     }
@@ -8918,6 +9609,7 @@ impl HeadlessPaneFilter {
         }
         let mut all_stripped = true;
         let mut any_stripped = false;
+        let mut switch = None;
         let mut kept_modes: Vec<&[u8]> = Vec::new();
 
         for mode in params.split(|&b| b == b';') {
@@ -8926,6 +9618,13 @@ impl HeadlessPaneFilter {
             }
             if HEADLESS_STRIPPED_MODES.contains(&mode) {
                 any_stripped = true;
+                if ALTERNATE_SCREEN_MODES.contains(&mode) {
+                    switch = Some(if terminator == b'h' {
+                        AlternateScreenSwitch::Enter
+                    } else {
+                        AlternateScreenSwitch::Leave
+                    });
+                }
             } else {
                 all_stripped = false;
                 kept_modes.push(mode);
@@ -8933,7 +9632,7 @@ impl HeadlessPaneFilter {
         }
 
         if all_stripped && any_stripped {
-            PendingState::StrippedSequence
+            PendingState::StrippedSequence(switch)
         } else if any_stripped {
             // Mixed: reconstruct `\x1b[?<kept-modes>h/l`.
             let mut reconstructed = Vec::with_capacity(4 + kept_modes.len() * 5);
@@ -8945,7 +9644,7 @@ impl HeadlessPaneFilter {
                 reconstructed.extend_from_slice(mode);
             }
             reconstructed.push(terminator);
-            PendingState::MixedSequence(reconstructed)
+            PendingState::MixedSequence(reconstructed, switch)
         } else {
             // No stripped modes at all — not our concern.
             PendingState::NotStrippedSequence
@@ -8957,13 +9656,103 @@ impl HeadlessPaneFilter {
 enum PendingState {
     /// Not enough bytes yet to determine the sequence type.
     Incomplete,
-    /// The complete sequence consists entirely of stripped modes — discard it.
-    StrippedSequence,
+    /// The complete sequence consists entirely of stripped modes — discard it,
+    /// emulating the alternate-screen switch among them, if any.
+    StrippedSequence(Option<AlternateScreenSwitch>),
     /// The sequence contained a mix of stripped and non-stripped modes.
-    /// The `Vec<u8>` is the reconstructed sequence with only non-stripped modes.
-    MixedSequence(Vec<u8>),
+    /// The `Vec<u8>` is the reconstructed sequence with only non-stripped modes;
+    /// the switch is the alternate-screen switch among the stripped ones.
+    MixedSequence(Vec<u8>, Option<AlternateScreenSwitch>),
     /// The buffered bytes contain no stripped modes — flush them.
     NotStrippedSequence,
+}
+
+/// The headless recorder's copy of the agent's output on its own stdout.
+///
+/// Everything the recorder does to that copy is for a terminal, normally a
+/// tmux pane: the [`HeadlessPaneFilter`] keeps the pane on its main screen,
+/// and at the end [`Self::write_teardown`] restores the pane's modes and
+/// re-dumps a full-screen agent's frames into the dead pane. A stdout that is
+/// not a terminal (a pipe or a file, as a one-shot launch's caller reads) is
+/// the caller's result, so it gets the agent's bytes unchanged and nothing
+/// after them (`specs/CLI/direct-launchers.md` § "One-shot launches end after
+/// the answer", `specs/ah-agent-record.md` § 7.2).
+enum HeadlessMirror {
+    /// stdout is a terminal: the copy is filtered for the pane.
+    Pane(Box<HeadlessPaneFilter>),
+    /// stdout is not a terminal: the copy is the agent's bytes, verbatim.
+    Verbatim,
+}
+
+impl HeadlessMirror {
+    /// The mirror for a stdout that is a terminal (`stdout_is_terminal`) of
+    /// `rows` x `cols` cells, or that is not one.
+    fn new(stdout_is_terminal: bool, rows: u16, cols: u16) -> Self {
+        if stdout_is_terminal {
+            Self::Pane(Box::new(HeadlessPaneFilter::new(rows, cols)))
+        } else {
+            Self::Verbatim
+        }
+    }
+
+    /// The agent's PTY, and the pane with it, now has `rows` x `cols` cells.
+    fn resize(&mut self, rows: u16, cols: u16) {
+        if let Self::Pane(filter) = self {
+            filter.resize(rows, cols);
+        }
+    }
+
+    /// Append to `out` what the mirror writes for the agent's output `data`.
+    fn mirror_chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Self::Pane(filter) => filter.filter_chunk(data, out),
+            Self::Verbatim => out.extend_from_slice(data),
+        }
+    }
+
+    /// Write what the mirror leaves on stdout after the agent has ended.
+    ///
+    /// On a pane: the agent may have been killed (SIGKILL) or crashed without
+    /// leaving the alternate screen, and tmux would then still think the pane
+    /// is in alternate screen mode: the frame dump would go to the alternate
+    /// buffer (no scrollback), and WheelUpPane would see `alternate_on=1` and
+    /// send C-Up to the dead pane (a no-op) instead of entering copy-mode.
+    /// So the pane leaves the alternate screen (DEC private mode 1049), mouse
+    /// tracking goes off (so tmux's drag-to-select and wheel bindings work on
+    /// the dead pane) and the scrolling region is reset. Then, when the agent
+    /// drew frames (`frames.frame_scrollback_line_count() > 0`), the captured
+    /// frames are dumped so the dead pane's primary screen fills with
+    /// scrollable content; a line-oriented agent never draws a frame, and its
+    /// output is already in tmux's native scrollback.
+    ///
+    /// Anywhere else: nothing.
+    ///
+    /// Ref: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+    fn write_teardown(&self, out: &mut impl Write, frames: &TerminalState) {
+        if matches!(self, Self::Verbatim) {
+            return;
+        }
+        // Leave alternate screen (DEC private mode 1049).
+        let _ = out.write_all(b"\x1b[?1049l");
+        // Disable all mouse tracking modes.
+        let _ = out.write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+        // Reset scrolling region to full screen.
+        let _ = out.write_all(b"\x1b[r");
+
+        let fs_count = frames.frame_scrollback_line_count();
+        if fs_count > 0 {
+            let total = frames.total_output_lines_in_memory();
+            for i in 0..total {
+                let _ = writeln!(out, "{}", frames.line_content(InMemoryLineIndex(i)));
+            }
+            info!(
+                frame_scrollback_lines = fs_count,
+                total_lines = total,
+                "Dumped frame scrollback to stdout for scrollable dead pane"
+            );
+        }
+        let _ = out.flush();
+    }
 }
 
 /// Execute the record command
@@ -9600,7 +10389,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // PtyData/PtyResize/ExitStatus framing fanned out by the REST
     // server's TaskSocketHub for terminal followers, plus inbound
     // InjectInput / Signal messages from the task manager.
-    let mut daemon_client: Option<DaemonEventForwarder> = if args.task_manager_socket.is_some() {
+    let daemon = if args.task_manager_socket.is_some() {
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
         Some(DaemonEventForwarder::new(open_daemon_session_client(
             &session_id,
@@ -9608,6 +10397,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         )))
     } else {
         None
+    };
+    // The live viewer's Agent Activity view is fed the same structured stream
+    // (§6.0.2). Created now, before the first event, so it can catch up.
+    let (live_view_event_tx, mut live_view_events_rx) = if args.headless {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::unbounded_channel::<SessionEvent>();
+        (Some(tx), Some(rx))
+    };
+    let mut daemon_client = RecorderEventSinks {
+        daemon,
+        live_view: live_view_event_tx,
     };
 
     if let Some(event) = session_metadata_event(&args) {
@@ -9729,6 +10530,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .proxy_silence_notifier
             .as_ref()
             .map(crate::record::ProxySilenceNotifierHandle::notifier);
+        // HD-AREQ3: what an `investigate` incident launches, and the budget
+        // that admits it. One budget per recorder is one per stalled
+        // session, which is the scope `max_concurrent` and `cooldown` are
+        // specified in.
+        let investigations = Arc::new(tokio::sync::Mutex::new(
+            crate::silence_investigation::SilenceInvestigations::new(investigator_settings_from(
+                args.silence_investigator.as_deref(),
+            )),
+        ));
+        // Everything the investigation is told about this session, resolved
+        // once: the recording it reads the screen and the traffic from, the
+        // workspace it may read and not write, and the hang diagnoses of
+        // its commands.
+        let investigation_session = args.session_id.clone().unwrap_or_default();
+        let investigation_ahr = args.out_file.clone();
+        let investigation_workspace = args.repo.clone().map(std::path::PathBuf::from);
+        let investigation_evidence_dir = investigation_workspace
+            .as_ref()
+            .map(|repo| repo.join(ah_command_trace_server::anti_halting::DEFAULT_EVIDENCE_DIR));
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let notification_capture_attached = notification_capture_attached.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
@@ -9990,6 +10810,30 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // the link to an incident that already explains
                             // it, are this process's to apply.
                             if let Some(recorded) = silence_policy.decide(&data) {
+                                // HD-AREQ3: `on_silence = "investigate"`.
+                                // Detached, so the listener keeps serving
+                                // the session that is still running.
+                                if recorded.investigate {
+                                    spawn_silence_investigation(
+                                        Arc::clone(&investigations),
+                                        crate::silence_investigation::InvestigationBrief {
+                                            session_id: investigation_session.clone(),
+                                            incident_id: recorded.incident_id.clone(),
+                                            class: recorded.class.to_string(),
+                                            detail: String::from_utf8_lossy(&data.detail)
+                                                .into_owned(),
+                                            silent: Duration::from_millis(data.silent_ms),
+                                            linked_intervention_id: recorded
+                                                .linked_intervention_id
+                                                .clone(),
+                                            ahr_path: investigation_ahr.clone(),
+                                            evidence_dir: investigation_evidence_dir.clone(),
+                                            workspace: investigation_workspace.clone(),
+                                        },
+                                        silence_event_tx.clone(),
+                                        silence_notifier.clone(),
+                                    );
+                                }
                                 let _ = silence_event_tx.send(recorded.event);
                                 let delivered = match (&silence_notifier, &recorded.channel) {
                                     (Some(notifier), SilenceChannelAction::Publish(silence)) => {
@@ -10476,7 +11320,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     });
 
     // Send initial status event if SSE streaming is enabled
-    if daemon_client.is_some() {
+    if daemon_client.daemon.is_some() {
         let status_event = recorder_status_event(ah_domain_types::TaskState::Running);
         debug!(
             "Sending initial status event via DaemonSessionClient: {:?}",
@@ -10731,6 +11575,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // to the terminal, but we set the flag here too for clarity and in
         // case the viewer setup path ever runs independently.
         config.bracketed_paste = true;
+        let live_config = config.clone();
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
@@ -10746,7 +11591,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // agent's (HL22).
         view_model.close_session_hint = close_session_hint();
 
-        Some((view_model, viewer_config, terminal))
+        // The live viewer co-owns the native view and the Agent Activity view
+        // (`specs/ah-agent-record.md` §6.0.2 / §6.0.4).
+        let switchable = build_live_switchable_session(
+            view_model,
+            &viewer_config,
+            &deps.settings,
+            autocomplete_dependencies.clone(),
+            &theme,
+            live_config,
+            recorded_agent_short_name(&args),
+        );
+
+        Some((switchable, viewer_config, terminal))
     } else {
         // Headless mode: no viewer, no terminal setup
         None
@@ -10857,8 +11714,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // In headless mode, strip mouse tracking and alternate screen escape
     // sequences from the stdout mirror so tmux handles mouse events via its
     // own bindings (drag-to-select, wheel scroll) and keeps the pane in
-    // primary screen (preserving scrollback for dead-pane scroll).
-    let mut headless_filter = HeadlessPaneFilter::new();
+    // primary screen (preserving scrollback for dead-pane scroll). A stdout
+    // that is not a terminal gets the agent's bytes unchanged.
+    let mut headless_mirror =
+        HeadlessMirror::new(std::io::stdout().is_terminal(), pty_rows, pty_cols);
     let mut filtered_buf = Vec::with_capacity(4096);
 
     // Overlay state for headless mode. When `record_mode` is `Overlay`, the session
@@ -10876,12 +11735,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut overlay_viewer: Option<ViewerBundle> = None;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
-    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-        update_row_metadata_with_autofollow(view_model, viewer_config);
-        let recorded_dims = view_model.recording_dims();
-        if let Err(e) = terminal.draw(|f| {
-            render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
-        }) {
+    if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
+        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
             error!("Failed to render initial viewer frame: {}", e);
         }
     }
@@ -11003,7 +11858,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             } => {
                 if let Some(event) = input_event {
                     // Only process input events if we have a viewer.
-                    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                         needs_redraw = true;
                         match event {
                             Event::Key(key) => {
@@ -11012,7 +11867,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     key_code = ?key.code,
                                     modifiers = ?key.modifiers,
                                     key_kind = ?key.kind,
-                                    focus_element = ?view_model.focus_element,
+                                    focus_element = ?switchable.native().focus_element,
+                                    active_ui = ?switchable.active(),
                                     "Key event received in recorder"
                                 );
 
@@ -11025,7 +11881,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // recorder's own key for closing a running session, so
                                 // that ESC stays the agent's (HL22 of the Host-Home
                                 // Launch Composition milestones).
-                                if !view_model.task_entry_visible && closes_session_to_dashboard(&key) {
+                                if !switchable.native().task_entry_visible && closes_session_to_dashboard(&key) {
                                     info!(
                                         "close-session-to-dashboard pressed, switching focus to dashboard and exiting recorder"
                                     );
@@ -11040,7 +11896,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     break;
                                 }
 
-                                if key.code == crossterm::event::KeyCode::Esc {
+                                // The runtime UI switch (`specs/ah-agent-record.md`
+                                // §6.0.2): the toggle key flips between the agent's
+                                // terminal and the Agent Activity view, and while the
+                                // Activity view is shown every key is that view's —
+                                // none reaches the agent or the native view.
+                                if live_viewer_routes_key_to_switch(switchable, key) {
+                                    handle_live_switch_key(switchable, key);
+                                    forward_to_pty = false;
+                                    call_view_model_update = false;
+                                }
+                                let view_model = switchable.native_mut();
+
+                                if call_view_model_update && key.code == crossterm::event::KeyCode::Esc {
                                     // ESC (`specs/ah-agent-record.md` § "Keys in the live
                                     // recorder"; HL22): it dismisses the recorder's own
                                     // overlay or search when one is open, closes the
@@ -11156,7 +12024,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Mouse(mouse_event) => {
+                                // A click on the footer switch affordance flips
+                                // views; the Agent Activity view owns every mouse
+                                // event while it is shown.
+                                let consumed = (matches!(
+                                    mouse_event.kind,
+                                    MouseEventKind::Down(MouseButton::Left)
+                                ) && handle_live_switch_click(
+                                    switchable,
+                                    mouse_event.column,
+                                    mouse_event.row,
+                                )) || switchable.active().is_activity();
+                                let view_model = switchable.native_mut();
                                 match mouse_event.kind {
+                                    _ if consumed => {}
                                     MouseEventKind::Down(MouseButton::Left) => {
                                         // Gutter click handling for snapshot navigation
                                         handle_mouse_click_for_view(
@@ -11248,7 +12129,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Paste(text) => {
-                                if view_model.task_entry_visible {
+                                let activity_shown = switchable.active().is_activity();
+                                let view_model = switchable.native_mut();
+                                if activity_shown {
+                                    // The Agent Activity view has no composer and
+                                    // keys there never reach the agent.
+                                    debug!("Paste ignored while the Agent Activity view is shown");
+                                } else if view_model.task_entry_visible {
                                     // Route paste to the task entry text field when the
                                     // instruction overlay is focused. Normalize line endings
                                     // because tmux converts \n → \r in raw-mode terminals.
@@ -11531,7 +12418,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 if let Some((paste, pending)) =
                     tui_injection.handle_event(event, std::time::Instant::now(), screen)
                 {
-                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                        let view_model = switchable.native_mut();
                         view_model.refocus_on_agent_input();
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
@@ -11557,7 +12445,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         "Received injected input from task manager ({} bytes)",
                         bytes.len()
                     );
-                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                        let view_model = switchable.native_mut();
                         view_model.refocus_on_agent_input();
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
@@ -11687,6 +12576,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     // The monitor is gone: stop polling its channel.
                     None => anti_halting_events_rx = None,
+                }
+            }
+            // The structured `SessionEvent` stream, for the live viewer's Agent
+            // Activity view (§6.0.2): ingested whichever view is shown, so the
+            // Activity view is caught up whenever it is opened.
+            live_view_event = async {
+                if let Some(rx) = live_view_events_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    future::pending().await
+                }
+            } => {
+                match live_view_event {
+                    Some(event) => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            // Also redraws the native footer's `Context: N%`.
+                            if switchable.feed_contract_session_event(event) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    None => live_view_events_rx = None,
                 }
             }
             // HD-AREQ2: a session-silence incident — a session fact, written
@@ -11909,7 +12820,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
 
                         // Send exit status event if SSE streaming is enabled
-                        if daemon_client.is_some() {
+                        if daemon_client.daemon.is_some() {
                             use ah_domain_types::TaskState;
                             let status_event = recorder_status_event(if code == Some(0) {
                                 TaskState::Completed
@@ -12326,6 +13237,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // follow — otherwise a question below the old row count
                         // would scroll off the emulated screen.
                         if let PtyEvent::Resize { cols, rows } = &pty_event {
+                            // The headless mirror's model of the pane follows
+                            // it too: the redraw at an alternate-screen leave
+                            // is of the pane's size.
+                            headless_mirror.resize(*rows, *cols);
                             if let Some(pipe) = question_pipe.as_mut() {
                                 pipe.resize(*cols, *rows);
                             }
@@ -12387,7 +13302,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         if viewer_setup.is_none() && record_mode == RecordMode::Headless {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
-                                headless_filter.filter_chunk(data, &mut filtered_buf);
+                                headless_mirror.mirror_chunk(data, &mut filtered_buf);
                                 if !filtered_buf.is_empty() {
                                     let _ = std::io::stdout().write_all(&filtered_buf);
                                     let _ = std::io::stdout().flush();
@@ -12572,12 +13487,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
 
         if needs_redraw {
-            if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-                update_row_metadata_with_autofollow(view_model, viewer_config);
-                let recorded_dims = view_model.recording_dims();
-                if let Err(e) = terminal.draw(|f| {
-                    render_view_frame(f, view_model, viewer_config, false, recorded_dims, &theme);
-                }) {
+            if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
+                if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
                     error!("Failed to render viewer: {}", e);
                 }
             } else if record_mode == RecordMode::Overlay {
@@ -12823,6 +13734,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // in ManuallyDrop so its Drop (which can panic when stdout is closed) never
     // runs. We rely on cleanup_terminal() for all terminal state restoration.
     drop(viewer_setup);
+    // The live view is gone: later session events go to the daemon only.
+    drop(live_view_events_rx);
 
     // Drop the overlay viewer (headless+overlay mode) before terminal cleanup.
     // If overlay was active when recording ended, leave alternate screen first.
@@ -12855,51 +13768,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     } else {
         // In headless mode, the agent's native TUI rendered directly in the tmux
         // pane. When the agent exits it sends LeaveAlternateScreen, restoring the
-        // (empty) primary screen. Dump captured TUI frames to stdout so the dead
-        // pane's primary screen fills with scrollable content.
-        //
-        // Only dump when frame_scrollback_line_count > 0 — line-oriented agents
-        // never trigger frame boundaries, so their output is already in tmux's
-        // native scrollback and doesn't need re-dumping.
-
-        // Explicitly reset terminal state before the frame scrollback dump.
-        // If the agent was killed (SIGKILL) or crashed without sending
-        // LeaveAlternateScreen, tmux still thinks the pane is in alternate
-        // screen mode. This causes two problems:
-        //   1. The frame dump writes to the alternate buffer (no scrollback).
-        //   2. WheelUpPane sees `alternate_on=1` and sends C-Up to the dead
-        //      pane (a no-op), instead of entering copy-mode for scrollback.
-        // Also disable mouse tracking to ensure tmux bindings work on the
-        // dead pane (drag-to-select, wheel scroll).
-        //
-        // Ref: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-        {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            // Leave alternate screen (DEC private mode 1049).
-            let _ = out.write_all(b"\x1b[?1049l");
-            // Disable all mouse tracking modes.
-            let _ = out.write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
-            // Reset scrolling region to full screen.
-            let _ = out.write_all(b"\x1b[r");
-            let _ = out.flush();
-        }
-
-        let ts = recording_terminal_state.borrow();
-        let fs_count = ts.frame_scrollback_line_count();
-        if fs_count > 0 {
-            let total = ts.total_output_lines_in_memory();
-            let stdout = std::io::stdout();
-            let mut out = std::io::BufWriter::new(stdout.lock());
-            for i in 0..total {
-                let _ = writeln!(out, "{}", ts.line_content(InMemoryLineIndex(i)));
-            }
-            info!(
-                frame_scrollback_lines = fs_count,
-                total_lines = total,
-                "Dumped frame scrollback to stdout for scrollable dead pane"
-            );
-        }
+        // (empty) primary screen. The mirror restores the pane's modes and dumps
+        // the captured TUI frames so the dead pane's primary screen fills with
+        // scrollable content; on a stdout that is not a terminal it writes
+        // nothing (see `HeadlessMirror::write_teardown`).
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        headless_mirror.write_teardown(&mut out, &recording_terminal_state.borrow());
     }
 
     // Optional post-recording session viewer playback. Session-Viewer-UI-
@@ -12981,11 +13856,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // affordance from the recorder's agent software (e.g. "Codex",
             // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise
             // form so the label plus the trailing footer status both fit.
-            agent_display_name: args
-                .agent_software
-                .as_deref()
-                .and_then(|value| value.parse::<AgentSoftware>().ok())
-                .map(|software| software.short_display_name().to_string()),
+            agent_display_name: recorded_agent_short_name(&args),
             // Post-record playback is not attached to a live in-process follower.
             live_pty_rx: None,
             keystroke_tx: None,
@@ -13008,7 +13879,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     info!(ahr_file = ?out_file, "Recording complete");
 
     // Drain any pending SessionEvents to the daemon before returning.
-    if let Some(client) = daemon_client.take() {
+    if let Some(client) = daemon_client.daemon.take() {
         let _ = client.close().await;
     }
 
@@ -15770,7 +16641,7 @@ mod headless_pane_filter_tests {
 
     /// Helper: filter a single chunk and return the output bytes.
     fn filter_one(data: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new();
+        let mut f = HeadlessPaneFilter::new(24, 80);
         let mut out = Vec::new();
         f.filter_chunk(data, &mut out);
         f.flush_pending(&mut out);
@@ -15779,7 +16650,7 @@ mod headless_pane_filter_tests {
 
     /// Helper: filter across two chunks and return the combined output.
     fn filter_two(chunk1: &[u8], chunk2: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new();
+        let mut f = HeadlessPaneFilter::new(24, 80);
         let mut out = Vec::new();
         f.filter_chunk(chunk1, &mut out);
         f.filter_chunk(chunk2, &mut out);
@@ -16120,6 +16991,232 @@ mod headless_pane_filter_tests {
         assert_eq!(
             result, expected,
             "realistic startup should strip alt screen and mouse sequences"
+        );
+    }
+
+    /// agy's sign-in interstitial (HL19, `specs/ah-agent-record.md` § 7.2):
+    /// a line on the main screen, a switch to the alternate screen, which is
+    /// cleared and gets the banner, the leave, and the session drawn from the
+    /// cursor the leave restores, clearing only from there down.
+    const MAIN_LINE: &[u8] = b"main screen line\r\n";
+    const BANNER: &str = "You are currently not signed in.";
+    fn agy_like_stream() -> Vec<u8> {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(MAIN_LINE);
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        stream.extend_from_slice(b"Welcome to the Antigravity CLI. ");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\r\nSigning in...\r\n\r\nSelect login method:\r\n");
+        stream.extend_from_slice(b"\x1b[?1049l");
+        stream.extend_from_slice(b"session prompt >\x1b[J");
+        stream
+    }
+
+    /// The pane's visible text after `output` is written to a 24x80 terminal.
+    fn pane_after(output: &[u8]) -> String {
+        let mut pane = vt100::Parser::new(24, 80, 0);
+        pane.process(output);
+        pane.screen().contents()
+    }
+
+    /// The leave redraws the main screen saved at the switch, in its place in
+    /// the stream: the banner is gone from the pane, the main screen's line
+    /// is back, and the session lands under it, where the agent drew it. The
+    /// switches themselves never reach the pane. Fails with the leave
+    /// ignored, as before HL19 (the banner stays above the session).
+    #[test]
+    fn headless_filter_leave_redraws_the_main_screen() {
+        let mut log = TestLog::new("headless_filter_leave_redraws_the_main_screen");
+        let output = filter_one(&agy_like_stream());
+        let pane = pane_after(&output);
+        let _ = writeln!(
+            log.file,
+            "output={:?}\npane:\n{pane}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+        assert!(
+            !pane.contains("Select login method"),
+            "nor the menu:\n{pane}"
+        );
+        assert_eq!(
+            pane.lines().take(2).collect::<Vec<_>>(),
+            ["main screen line", "session prompt >"],
+            "the main screen is back, the session under it:\n{pane}"
+        );
+        assert!(
+            !output.windows(5).any(|w| w == b"\x1b[?10" || w == b"\x1b[?47"),
+            "no alternate-screen switch reaches the pane: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    /// The same stream, split at every byte: the switches are recognised
+    /// across chunk boundaries and the pane model is fed in order.
+    #[test]
+    fn headless_filter_leave_redraws_across_chunk_boundaries() {
+        let mut log = TestLog::new("headless_filter_leave_redraws_across_chunks");
+        let stream = agy_like_stream();
+        let mut f = HeadlessPaneFilter::new(24, 80);
+        let mut output = Vec::new();
+        for byte in &stream {
+            f.filter_chunk(std::slice::from_ref(byte), &mut output);
+        }
+        f.flush_pending(&mut output);
+        let pane = pane_after(&output);
+        let _ = writeln!(log.file, "pane:\n{pane}");
+        assert_eq!(
+            pane,
+            pane_after(&filter_one(&stream)),
+            "chunking changes nothing"
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+    }
+
+    /// A switch combined with mouse modes (`CSI ? 1049 ; 1006 h`) and with a
+    /// mode that is kept (`CSI ? 1049 ; 2004 l`) is emulated too; a second
+    /// switch before the leave keeps the first saved screen, and a leave
+    /// without a switch writes nothing.
+    #[test]
+    fn headless_filter_emulates_combined_and_repeated_switches() {
+        let mut log = TestLog::new("headless_filter_emulates_combined_switches");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(MAIN_LINE);
+        stream.extend_from_slice(b"\x1b[?1049;1006h\x1b[H\x1b[2J");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\x1b[?47h");
+        stream.extend_from_slice(b"\x1b[?1049;2004l");
+        let output = filter_one(&stream);
+        let pane = pane_after(&output);
+        let _ = writeln!(
+            log.file,
+            "output={:?}\npane:\n{pane}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            !pane.contains(BANNER),
+            "the banner is not on the pane:\n{pane}"
+        );
+        assert!(
+            pane.starts_with("main screen line"),
+            "the first saved screen:\n{pane}"
+        );
+        assert!(
+            output.windows(8).any(|w| w == b"\x1b[?2004l"),
+            "the kept mode still reaches the pane: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            filter_one(b"\x1b[?1049l").is_empty(),
+            "a leave without a switch"
+        );
+    }
+
+    /// The pane model follows a resize: a main screen of the new size is
+    /// redrawn whole (a line below the old last row survives the leave).
+    #[test]
+    fn headless_filter_redraw_follows_a_resize() {
+        let mut log = TestLog::new("headless_filter_redraw_follows_a_resize");
+        let mut f = HeadlessPaneFilter::new(5, 40);
+        f.resize(10, 40);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b[9;1Hrow nine");
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\x1b[?1049l");
+        let mut output = Vec::new();
+        f.filter_chunk(&stream, &mut output);
+        let mut pane = vt100::Parser::new(10, 40, 0);
+        pane.process(&output);
+        let text = pane.screen().contents();
+        let _ = writeln!(log.file, "pane:\n{text}");
+        assert!(
+            text.contains("row nine"),
+            "the resized main screen is redrawn:\n{text}"
+        );
+        assert!(
+            !text.contains(BANNER),
+            "the banner is not on the pane:\n{text}"
+        );
+    }
+
+    /// The restore the headless teardown writes on a pane.
+    const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
+
+    /// An agent's output that draws two full-screen frames, and the recorded
+    /// terminal state it leaves, which has frame scrollback to dump.
+    fn framed_agent() -> (&'static [u8], ah_recorder::TerminalState) {
+        let output: &[u8] = b"\x1b[?1049h\x1b[HFRAME-ONE\r\n\x1b[HFRAME-TWO\x1b[?1049lANSWER\r\n";
+        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 0);
+        state.process_data(output);
+        assert!(
+            state.frame_scrollback_line_count() > 0,
+            "the stand-in output draws frames"
+        );
+        (output, state)
+    }
+
+    /// A stdout that is not a terminal (a pipe or a file, a one-shot launch's
+    /// result) gets the agent's bytes unchanged, and nothing at the end: no
+    /// restore of a pane's modes, no frame dump
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches end after the
+    /// answer"). Fails with the mirror filtering, or the teardown writing,
+    /// regardless of what stdout is.
+    #[test]
+    fn headless_mirror_off_a_terminal_writes_only_the_agents_bytes() {
+        let mut log = TestLog::new("headless_mirror_off_a_terminal_writes_only_the_agents_bytes");
+        let (agent_output, state) = framed_agent();
+        let mut mirror = super::HeadlessMirror::new(false, 5, 40);
+        let mut out = Vec::new();
+        for chunk in agent_output.chunks(7) {
+            mirror.mirror_chunk(chunk, &mut out);
+        }
+        mirror.write_teardown(&mut out, &state);
+        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            out,
+            agent_output,
+            "stdout holds exactly the agent's bytes; got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// On a terminal (a tmux pane) the mirror still filters for the pane and
+    /// the teardown still restores the pane's modes and dumps the frames.
+    #[test]
+    fn headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames() {
+        let mut log =
+            TestLog::new("headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames");
+        let (agent_output, state) = framed_agent();
+        let mut mirror = super::HeadlessMirror::new(true, 5, 40);
+        let mut mirrored = Vec::new();
+        mirror.mirror_chunk(agent_output, &mut mirrored);
+        let mut teardown = Vec::new();
+        mirror.write_teardown(&mut teardown, &state);
+        let _ = writeln!(
+            log.file,
+            "mirrored={:?}\nteardown={:?}",
+            String::from_utf8_lossy(&mirrored),
+            String::from_utf8_lossy(&teardown)
+        );
+        assert!(
+            !mirrored.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "the pane's mirror strips the alternate-screen switch"
+        );
+        assert!(
+            teardown.starts_with(PANE_RESTORE),
+            "the teardown restores the pane's modes first"
+        );
+        let dump = String::from_utf8_lossy(&teardown[PANE_RESTORE.len()..]).into_owned();
+        assert!(
+            dump.contains("FRAME-ONE"),
+            "the teardown dumps the captured frames: {dump:?}"
         );
     }
 }

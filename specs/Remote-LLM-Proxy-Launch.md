@@ -485,7 +485,7 @@ Claude Code 2.1.312 reports any non-`200` answer to its `CONNECT` as
 the tunnel: check its credentials and that it allows this host`, after retrying
 (measured with `claude -p` and a stand-in proxy answering every `CONNECT`
 `502`: about 50 `CONNECT`s to `api.anthropic.com` over three minutes before
-that message; a `403` is retried the same way). Before Q104 the device relay, which answers most of those
+that message; a `403` is retried the same way). OpenCode 1.19.4 behaves differently: it retries a `CONNECT` `502` nine times over 66 s and a `403` once, failing within 5 s, which is why the proxy answers its own policy refusals `403` since decision Q111 ([Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)). Before Q104 the device relay, which answers most of those
 refusals itself, logged them only on its stderr, which in an interactive
 session is the agent's terminal and is drawn over by the agent's screen, and
 it did not log the most frequent ones at all (a target it could not dial from

@@ -1,0 +1,162 @@
+#+TITLE: A stop signal leaves the launch's Git worktree behind: one that arrives before the agent spawns exits through =stop_before_spawn= without cleanup, and on Linux the delegated-scope supervisor SIGKILLs the inner =ah= 250 ms after forwarding it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
+  :area: crates/ah-cli/src/agent/launch_wait.rs (stop_before_spawn, watch_before_spawn, die_by), crates/ah-cli/src/session_priority.rs, crates/ah-cli/src/sandbox.rs (relaunch_in_delegated_scope, terminate_delegated_scope), crates/ah-cli/src/agent/start.rs (GitWorktreeRemovedOnReturn)
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
+  :END:
+
+  These are two signal paths that skip the Git cleanup HL16 added to
+  =ah agent start= (and the cleanup =ah sandbox= runs at its end). They
+  share a cause: the process that owns the worktree is the only thing that
+  removes it, and both paths end that process before it can. That is why
+  they are recorded together. The other leak paths of the HL16 audit are in
+  =2026-10-31-ah-sandbox-leaves-its-git-worktree-on-an-early-error-and-after-every-macos-run.org=,
+  =2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree.org=
+  and
+  =2026-10-31-the-rest-executor-forgets-the-git-workspaces-it-provisioned-when-the-daemon-restarts.org=.
+
+* Expected
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md § "Operational Notes":
+
+  #+begin_quote
+  Cleanup is explicit via =cleanup(token)=; the CLI ensures cleanup on normal
+  exit and on SIGINT via shutdown hooks.
+  #+end_quote
+
+  specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup": "When a session
+  ends […] Remove worktrees created by the session". And
+  specs/Task-Resource-Management.md, on the launcher lifecycle:
+
+  #+begin_quote
+  /=SIGTERM=, =SIGINT=, =SIGHUP=./ =ah sandbox= requests the launcher lifecycle
+  […]: the signals are forwarded to the sandbox, so =ah= survives them and
+  still runs its teardown. Its delegated-scope supervisor stops the scope with
+  the same signal.
+  #+end_quote
+
+  The same section gives only *ZFS objects* a reaper for when the owner
+  dies ("the detached owner-liveness worker (=ah agent workspace
+  heartbeat=) […] tears the closure down"). A Git worktree has none, so a
+  forwarded stop signal must leave the owner time to remove it.
+
+* Observed
+
+** Path 1: =stop_before_spawn=
+
+  =crates/ah-cli/src/agent/launch_wait.rs=:
+
+  #+begin_src rust
+  async fn stop_before_spawn(
+      location: Option<&crate::session_priority::AdoptedRowLocation>,
+      received: ReceivedSignal,
+  ) -> ! {
+      // … settles the adopted session row as Stopped, then
+      // #[cfg(unix)] die_by(received.signal)   // raise(signal), then process::exit
+  #+end_src
+
+  =die_by= re-raises the signal and exits, so no destructor runs, and
+  =GitWorktreeRemovedOnReturn= (=start.rs=, armed right after
+  =settle_launch_workspace=) is skipped. Its own doc comment says
+  "=process::exit= and =exec= skip the guard". There are two ways in:
+  =LaunchWait::spawn=, and the background task =watch_before_spawn=,
+  spawned by =PendingStopSignals::watch=. The background task can fire at
+  any point after the worktree was created and before the agent is
+  spawned. It is installed for a launch adopted by the local task manager
+  without an existing session row (=settle_unrecorded_launch_priority=,
+  =crates/ah-cli/src/session_priority.rs=, handed over in =hand_to=).
+
+** Path 2: the Linux delegated-scope relaunch
+
+  When =ah sandbox= or a sandboxed =ah agent start= is not already in a
+  delegated cgroup, it relaunches itself in a transient scope
+  (=relaunch_in_delegated_scope=, =crates/ah-cli/src/sandbox.rs=,
+  =systemd-run --user --scope … --property=KillMode=control-group=). The
+  inner =ah= prepares the worktree. On a stop signal the outer supervisor
+  runs =terminate_delegated_scope= (around lines 583-592):
+
+  #+begin_src rust
+  let graceful_deadline = Instant::now() + Duration::from_millis(250);
+  while delegated_scope_is_active(systemctl, scope)? && Instant::now() < graceful_deadline {
+      std::thread::sleep(Duration::from_millis(10));
+  }
+  let kill_status = if delegated_scope_is_active(systemctl, scope)? {
+      Some(std::process::Command::new(systemctl)
+          .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
+  #+end_src
+
+  250 ms is shorter than stopping a sandbox plus =git worktree remove
+  --force= and =git worktree prune= on a large checkout (HL16's leaked
+  worktrees were full checkouts of about 100 MB each). The comment near
+  =relaunch_in_delegated_scope= relies on "its workspace's owner-liveness
+  worker … tears the workspace down", but that worker is ZFS-only
+  (=crates/ah-cli/src/agent/workspace.rs=: "a git worktree, neither of
+  which gets an owner-liveness worker"). The =PR_SET_PDEATHSIG= chain
+  (=arm_death_signal=) ends the inner =ah= the same way when the
+  supervisor itself is SIGKILLed.
+
+  On every path, a SIGKILLed =ah= leaves its worktree. With
+  =AH_BRANCH_EPHEMERAL_OWNER= set (every internal launcher sets it), the
+  worktree is not in the branch catalog either, so =ah branch rm= cannot
+  reclaim it (=BranchCreateArgs::run_local= skips =record_branch_workspace=
+  for session-owned workspaces; =reclaim_local_branch= then fails with
+  "unknown local branch").
+
+* Reproduction
+
+  Host: Linux with a systemd user manager (for path 2), the dev shell, a
+  scratch repository and a scratch =AH_CACHE_HOME= / =XDG_CACHE_HOME= /
+  =HOME= / =AH_HOME= (as in HL16's regression test). Never use the
+  operator's real cache or tmux.
+
+  - Path 2: from a shell that is /not/ inside a delegated scope, run
+    =ah --fs-snapshots git sandbox -- sleep 30= in the scratch repository.
+    Wait until =git worktree list= shows the =ah_<pid>_…_0_main= entry,
+    then send =SIGTERM= to the outer =ah=. Observed: the scope is killed
+    about 250 ms later, and the worktree stays in the cache and registered.
+    A large repository makes the race certain. Expected: removed.
+  - Path 1: launch =ah agent start --fs-snapshots git --working-copy
+    worktree …= through the path that installs =watch_before_spawn= (an
+    unrecorded launch adopted by the local task manager), with a stand-in
+    agent binary that blocks before it starts (for example a scenario or
+    =AH_*_BINARY= stand-in whose start is delayed). Send =SIGINT= after the
+    worktree appears and before the agent spawns. Observed: =ah= dies by
+    the signal and the worktree stays. A test-only delay seam between
+    =settle_launch_workspace= and the spawn makes this deterministic;
+    justify it in the test header.
+
+* Suggested tests
+
+  - =a_stop_signal_before_spawn_removes_the_git_worktree=
+    (=crates/ah-cli/tests/=, next to =account_selection_integration.rs=):
+    path 1 with the delay seam. Assert that the exit status is
+    signal-shaped (as today), the scratch cache is empty and
+    =git worktree list= shows only the main worktree.
+  - =a_stopped_delegated_scope_removes_the_inner_launchs_git_worktree=
+    (Linux, skips without =systemd-run --user=): path 2, asserting the same.
+    It must fail on the current tree with a repository large enough that
+    the removal takes over 250 ms, or with a test-only slow-cleanup seam.
+
+* Suggested direction
+
+  - Path 1: run the Git cleanup in =stop_before_spawn= before =die_by=.
+    Pass the launch-owned worktree to it, or register it in a process-wide
+    slot the stop path drains.
+  - Path 2: let the supervisor wait for the inner =ah='s own exit, up to a
+    bound that covers a cleanup (seconds, not 250 ms), before
+    =--signal=KILL=. Keep the short deadline only for the PID-1 case the
+    comment describes. A different option that also covers SIGKILL is a
+    Git owner-liveness reaper analogous to ZFS's =ah agent workspace
+    heartbeat=, recorded in specs/Task-Resource-Management.md. That is a
+    larger change; HL16 points age-based collection of leftovers to the
+    db-isolation campaign's GC.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16
+    (WTLEAK), Outstanding Tasks (first item).
+  - specs/Task-Resource-Management.md (launcher lifecycle, ZFS objects).

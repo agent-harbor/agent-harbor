@@ -512,7 +512,14 @@ fn describe_unreachable(state: ConnectionState, last_error: Option<&str>) -> Str
 
 /// A session id is spliced into a URL path, so only the characters session
 /// ids are made of are accepted (a UUID, optionally with a `.<suffix>`).
-fn validate_session_id(session_id: &str) -> Result<(), String> {
+///
+/// `pub(crate)` because the routed reads are not the only place a
+/// caller-chosen session id reaches a URL: `SubscribeSessionEvents` splices
+/// one into the elevation's event and PTY paths
+/// (`crate::adaptive_stream::AdaptiveStreamManager::subscribe_on`), and that
+/// path does not go through [`SessionRoutingTable::route`]. One predicate for
+/// "an id the daemon will put in a URL", applied at every entry that does.
+pub(crate) fn validate_session_id(session_id: &str) -> Result<(), String> {
     let well_formed = !session_id.is_empty()
         && session_id.len() <= MAX_SESSION_ID_LEN
         && session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:~".contains(&b))

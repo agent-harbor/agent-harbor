@@ -35,6 +35,10 @@ members = [
   # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
   # It must never depend on ah-credentials, which holds the login drivers.
   "crates/ah-account-limits",
+  # The account limits hub-view reader (Account-Limits-Dashboard.md, AL40):
+  # the fleet view pulled from the hub, with the marked local fallback, shared
+  # by the daemon's relay, the CLI and the TUI.
+  "crates/ah-account-limits-hub",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
@@ -257,6 +261,10 @@ members = [
   "crates/ah-recorder",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
+  # SDS20 Remote key holders: client/holder pairing, split read keys, the
+  # confidential-VM attestation client and the FIDO2 PRF touch contract
+  # (specs/Sensitive-Data-Sources.md § "Remote key holders").
+  "crates/ah-remote-holder",
   # SSH Remote Sessions — client-side session orchestrator (SSH-Remote-Sessions.md, M1)
   "crates/ah-remote-session",
   # SSH Remote Sessions — remote-session daemon (SSH-Remote-Sessions.md, M0)
@@ -477,6 +485,7 @@ agentharborfs-test-helper = { path = "./crates/agentharborfs-test-helper" }
 agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-account-limits = { path = "./crates/ah-account-limits" }
+ah-account-limits-hub = { path = "./crates/ah-account-limits-hub" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }
@@ -552,6 +561,7 @@ ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
+ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
 ah-local-db = { path = "./crates/ah-local-db" }
@@ -582,6 +592,7 @@ ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
+ah-remote-holder = { path = "./crates/ah-remote-holder" }
 ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }

@@ -334,6 +334,22 @@ pub struct GetServerConnectionsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Self-Hosted-Fleet M14: the daemon's connected servers and each one's
+/// executors, for the TUI's Fleet picker (`ah_core::fleet_target`). Any local
+/// peer may ask; the reply carries names and ids, never a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetTargetsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetFleetTargetsRequest`]: `result_json` is a JSON
+/// `Result<Vec<ah_server::fleet_tasks::FleetTargetServer>, String>`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetTargetsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
 /// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
 /// Elevation").
@@ -676,6 +692,8 @@ pub enum ControlRequest {
     GetSessionTimeline(GetSessionTimelineRequest),
     // Self-Hosted-Fleet M13: the routed terminal attach. Appended.
     AttachSessionTerminal(AttachSessionTerminalRequest),
+    // Self-Hosted-Fleet M14: the TUI's Fleet picker. Appended.
+    GetFleetTargets(GetFleetTargetsRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -722,6 +740,8 @@ pub enum ControlResponse {
     GetSessionTimeline(SessionRouteResponse),
     // Self-Hosted-Fleet M13: the reply to `AttachSessionTerminal`.
     AttachSessionTerminal(SessionRouteResponse),
+    // Self-Hosted-Fleet M14: the reply to `GetFleetTargets`.
+    GetFleetTargets(GetFleetTargetsResponse),
 }
 
 impl ControlRequest {
@@ -756,6 +776,7 @@ impl ControlRequest {
             ControlRequest::GetSessionDiff(r) => r.request_id,
             ControlRequest::GetSessionTimeline(r) => r.request_id,
             ControlRequest::AttachSessionTerminal(r) => r.request_id,
+            ControlRequest::GetFleetTargets(r) => r.request_id,
         }
     }
 
@@ -1137,6 +1158,34 @@ mod tests {
         let reply = ControlResponse::AttachSessionTerminal(SessionRouteResponse {
             request_id: 31,
             result_json: br#"{"Ok":{"route":"remote","server":"hub","body":null}}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_fleet_targets_round_trips_after_attach_session_terminal() {
+        let previous = ControlRequest::AttachSessionTerminal(AttachSessionTerminalRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            server: Vec::new(),
+            options_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id: 32 });
+        assert_eq!(request.request_id(), 32);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::GetFleetTargets(GetFleetTargetsResponse {
+            request_id: 32,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
         });
         assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
         round_trip_response(reply).await;

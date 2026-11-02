@@ -61,6 +61,8 @@ pub mod structured_prompt;
 pub mod repository_isolation;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
+pub mod fleet_target;
+pub mod scratch_workspace;
 pub mod session_identity;
 pub mod session_report_file;
 pub mod session_writer;

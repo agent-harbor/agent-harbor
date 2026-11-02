@@ -278,6 +278,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
@@ -585,6 +586,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTraffic(_) => "LlmTraffic",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
+        SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
     }
 }
 

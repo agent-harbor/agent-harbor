@@ -32,6 +32,10 @@ pub mod session_safety;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
+/// The investigating agent session a silence incident starts, its read-only
+/// boundary, its per-session budget and the verdict it ends with.
+/// @spec specs/Halt-Discovery.md
+pub mod silence_investigation;
 pub mod switchable;
 pub mod task;
 pub mod terminal;

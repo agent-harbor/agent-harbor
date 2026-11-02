@@ -133,6 +133,18 @@ const MAX_CREDENTIAL_FILES: usize = 512;
 pub trait SchedulerClock: Send + Sync {
     /// Now.
     fn now_ms(&self) -> i64;
+
+    /// Wait until this clock reads `at_ms` (milestone AL44: a manual
+    /// refresh waiting for a slot of the per-host cap). The default sleeps
+    /// on the runtime's timer; a clock that is not the wall clock moves
+    /// itself instead ([`ManualClock`]).
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let delay_ms = u64::try_from(at_ms.saturating_sub(self.now_ms())).unwrap_or(0);
+        Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms)))
+    }
 }
 
 /// The system clock.
@@ -170,6 +182,16 @@ impl ManualClock {
 impl SchedulerClock for ManualClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Moves the clock to `at_ms` (never back) rather than sleeping, so a
+    /// test of a wait does not wait.
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.0.fetch_max(at_ms, Ordering::SeqCst);
+        Box::pin(tokio::task::yield_now())
     }
 }
 
@@ -1258,6 +1280,12 @@ impl AccountLimitsScheduler {
     /// clock.
     pub fn now_ms(&self) -> i64 {
         self.deps.clock.now_ms()
+    }
+
+    /// Wait until the scheduler's clock reads `at_ms` (a manual refresh
+    /// waiting for a slot of the per-host cap; milestone AL44).
+    pub async fn wait_until(&self, at_ms: i64) {
+        self.deps.clock.wait_until(at_ms).await;
     }
 
     /// The refreshes running now, oldest first (milestone AL25): what REST

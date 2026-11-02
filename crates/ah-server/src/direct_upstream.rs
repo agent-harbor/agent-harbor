@@ -42,22 +42,25 @@
 //! `5xx` are retried.
 //!
 //! The same workers also hold each server's **reverse stream**
-//! (`GET /api/v1/daemon-channel`): the server sends attach, diff and logs requests
-//! for this machine's sessions down it, and the daemon serves them from its
-//! own copy of the session ([`LocalSessions`]), enforcing read-only itself.
+//! (`GET /api/v1/daemon-channel`): the server sends attach, diff, logs and
+//! file requests for this machine's sessions down it, and the daemon serves
+//! them from its own copy of the session ([`LocalSessions`]), enforcing
+//! read-only itself.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration, LogQuery,
-    RecordingAppendRequest, RecordingFinalizeRequest, SessionStatus,
+    DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
+    DaemonFileContent, DirectSessionRegistration, ListSessionFilesQuery,
+    ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest, RecordingFinalizeRequest,
+    SessionFileDiffQuery, SessionFileQuery, SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
@@ -88,6 +91,67 @@ pub trait LocalSessions: Send + Sync {
     /// interactive agent. Asked for, never uploaded.
     async fn logs(&self, session_id: &str, query: &LogQuery) -> DaemonDiffAnswer;
 
+    /// The session's roster and live attachments: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/participants` answers. The
+    /// default serves none.
+    async fn participants(&self, _session_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// The session's filesystem snapshots for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/fs-snapshots` answers. The
+    /// default serves none.
+    async fn fs_snapshots(
+        &self,
+        _session_id: &str,
+        _query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// List an attachment a server relays among the session's attachments,
+    /// for as long as the returned guard lives. The default lists nothing.
+    fn relayed_attachment(
+        &self,
+        _session_id: &str,
+        _read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        None
+    }
+
+    /// The session's changed files for `query`: the status and body this
+    /// machine's own `GET /api/v1/sessions/{id}/files` answers. Like the diff,
+    /// measured from the launch baseline only this machine holds.
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer;
+
+    /// One changed file's metadata: what `GET /api/v1/sessions/{id}/files/{path}`
+    /// answers here.
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's raw content: what `GET
+    /// /api/v1/sessions/{id}/files/content/{path}` serves here, as a
+    /// [`DaemonFileContent`] (base64) when it succeeds.
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer;
+
+    /// One file's diff: what `GET /api/v1/sessions/{id}/diff/{path}` answers
+    /// here.
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer;
+
     /// The session's terminal: its backlog and its live frames.
     async fn subscribe_pty(
         &self,
@@ -107,6 +171,14 @@ pub trait LocalSessions: Send + Sync {
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16);
 }
 
+/// The answer of a [`LocalSessions`] that does not serve a request.
+fn not_served() -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 404,
+        body: serde_json::Value::Null,
+    }
+}
+
 /// Tuning; [`Default`] is the production setting.
 #[derive(Debug, Clone)]
 pub struct DirectUpstreamConfig {
@@ -123,6 +195,11 @@ pub struct DirectUpstreamConfig {
     pub channel_idle_timeout: Duration,
     /// The longest the delay between failed passes grows to.
     pub max_backoff: Duration,
+    /// Whether this daemon holds the machine's reverse stream on each server.
+    /// A server keeps one reverse stream per device, a newer one replacing the
+    /// older, so only the machine's primary daemon may hold it (see the
+    /// runtime's `holds_reverse_stream`).
+    pub reverse_stream: bool,
 }
 
 impl Default for DirectUpstreamConfig {
@@ -134,6 +211,7 @@ impl Default for DirectUpstreamConfig {
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
             max_backoff: Duration::from_secs(30),
+            reverse_stream: true,
         }
     }
 }
@@ -274,17 +352,23 @@ struct Inner {
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
     live: Mutex<HashSet<String>>,
-    workers: Mutex<BTreeMap<String, Vec<JoinHandle<()>>>>,
+    /// One upload worker per catalog name.
+    workers: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    /// One reverse-stream worker per server, held by the server's first name
+    /// (see [`reverse_stream_names`]).
+    channels: Mutex<BTreeMap<String, JoinHandle<()>>>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         let workers = self.workers.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, handles) in std::mem::take(workers) {
-            for handle in handles {
-                handle.abort();
-            }
+        for (_, handle) in std::mem::take(workers) {
+            handle.abort();
+        }
+        let channels = self.channels.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in std::mem::take(channels) {
+            handle.abort();
         }
         if let Some(handle) = self
             .supervisor
@@ -379,6 +463,7 @@ impl DirectUpstream {
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
+                channels: Mutex::new(BTreeMap::new()),
                 supervisor: Mutex::new(None),
             }),
         };
@@ -432,10 +517,11 @@ impl DirectUpstream {
 
     /// Stop every worker.
     pub fn shutdown(&self) {
-        for (_, handles) in std::mem::take(&mut *lock(&self.inner.workers)) {
-            for handle in handles {
-                handle.abort();
-            }
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.workers)) {
+            handle.abort();
+        }
+        for (_, handle) in std::mem::take(&mut *lock(&self.inner.channels)) {
+            handle.abort();
         }
         if let Some(handle) = lock(&self.inner.supervisor).take() {
             handle.abort();
@@ -443,21 +529,27 @@ impl DirectUpstream {
     }
 }
 
-/// Keep one upload worker and one reverse-stream worker per server of the
-/// pool, in step with its catalog.
+/// Keep one upload worker per catalog name, and one reverse-stream worker per
+/// distinct server, of the pool, in step with its catalog.
 async fn supervise(weak: std::sync::Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
-        let names: BTreeSet<String> =
-            inner.pool.status().into_iter().map(|status| status.name).collect();
+        let mut statuses = inner.pool.status();
+        statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: BTreeSet<String> = statuses.iter().map(|status| status.name.clone()).collect();
+        let channel_names = if inner.config.reverse_stream {
+            reverse_stream_names(
+                statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
+            )
+        } else {
+            BTreeSet::new()
+        };
         {
             let mut workers = lock(&inner.workers);
-            workers.retain(|name, handles| {
+            workers.retain(|name, handle| {
                 let keep = names.contains(name);
                 if !keep {
-                    for handle in handles.iter() {
-                        handle.abort();
-                    }
+                    handle.abort();
                 }
                 keep
             });
@@ -465,9 +557,24 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
                 if !workers.contains_key(name) {
                     let upload =
                         tokio::spawn(run_upload_worker(Arc::downgrade(&inner), name.clone()));
+                    workers.insert(name.clone(), upload);
+                }
+            }
+        }
+        {
+            let mut channels = lock(&inner.channels);
+            channels.retain(|name, handle| {
+                let keep = channel_names.contains(name);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for name in &channel_names {
+                if !channels.contains_key(name) {
                     let channel =
                         tokio::spawn(run_channel_worker(Arc::downgrade(&inner), name.clone()));
-                    workers.insert(name.clone(), vec![upload, channel]);
+                    channels.insert(name.clone(), channel);
                 }
             }
         }
@@ -475,6 +582,40 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
         drop(inner);
         tokio::time::sleep(interval).await;
     }
+}
+
+/// The catalog names that hold a reverse stream: the first name of each
+/// distinct server. Two entries that name one server share its single stream;
+/// were both to hold one, each would replace the other's.
+///
+/// `servers` are the `(name, url)` pairs of the catalog, in name order.
+fn reverse_stream_names<'a>(
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeSet<String> {
+    let mut first_name_of_server = BTreeMap::new();
+    for (name, url) in servers {
+        first_name_of_server
+            .entry(canonical_server_url(url))
+            .or_insert_with(|| name.to_string());
+    }
+    first_name_of_server.into_values().collect()
+}
+
+/// The key two catalog URLs share when they name the same server: the parsed
+/// form, with the scheme and host lower-cased, the default port dropped and
+/// `/` for an empty path. A URL that does not parse is its own key.
+///
+/// Two URLs that reach one server by different addresses (a LAN and a VPN name,
+/// say) have different keys: the server reports no identity to compare.
+fn canonical_server_url(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_string(), |parsed| parsed.to_string())
+}
+
+/// The wait after the next failed or rapidly ended reverse stream: the poll
+/// interval (at least 100 ms) at first, doubling, up to `max_backoff`.
+fn next_channel_backoff(current: Duration, config: &DirectUpstreamConfig) -> Duration {
+    let first = config.poll_interval.max(Duration::from_millis(100));
+    (current * 2).max(first).min(config.max_backoff)
 }
 
 /// How one pass of a worker for one session ended.
@@ -909,6 +1050,13 @@ pub fn upstream_record(record: &Record) -> Record {
 type AttachInputs = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>>;
 
 async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
+    // The wait before the next attempt. It grows while the server refuses the
+    // stream or ends it soon after opening, so a stream that keeps being
+    // replaced is not reopened at wire speed.
+    let mut backoff = Duration::ZERO;
+    // Whether the next open is news: the first one, or one after a healthy
+    // stream ended or an open failed. Any other reopening is routine: debug.
+    let mut announce = true;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let Some(status) = inner.pool.status_of(&server) else {
@@ -940,19 +1088,28 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             Ok(stream) => stream,
             Err(err) => {
                 debug!(server = %server, error = %err, "cannot open the reverse stream; retrying");
-                let wait = inner.config.poll_interval * 4;
+                backoff = next_channel_backoff(backoff, &inner.config);
+                announce = true;
+                let wait = backoff;
                 drop(inner);
                 tokio::time::sleep(wait).await;
                 continue;
             }
         };
-        info!(server = %server, "reverse stream open");
-        let idle = inner.config.channel_idle_timeout;
+        if announce {
+            info!(server = %server, "reverse stream open");
+        } else {
+            debug!(server = %server, "reverse stream reopened");
+        }
+        announce = false;
+        let opened_at = Instant::now();
+        let config = inner.config.clone();
         let inputs: AttachInputs = Arc::default();
         let local = inner.local.clone();
         drop(inner);
         loop {
-            let item = match tokio::time::timeout(idle, stream.next()).await {
+            let item = match tokio::time::timeout(config.channel_idle_timeout, stream.next()).await
+            {
                 Ok(Some(Ok(item))) => item,
                 Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
             };
@@ -970,7 +1127,22 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
         }
         // Every attachment of this stream ends with it.
         lock(&inputs).clear();
-        debug!(server = %server, "reverse stream closed; reopening");
+        // A stream that lived a third of the idle timeout (one keep-alive
+        // interval, 15 s, by default) was healthy: reopen it at once. One that
+        // ended sooner is retried after a growing backoff.
+        if opened_at.elapsed() >= config.channel_idle_timeout / 3 {
+            backoff = Duration::ZERO;
+            announce = true;
+            debug!(server = %server, "reverse stream closed; reopening");
+        } else {
+            backoff = next_channel_backoff(backoff, &config);
+            debug!(
+                server = %server,
+                backoff = ?backoff,
+                "reverse stream closed soon after opening; reopening after a backoff"
+            );
+            tokio::time::sleep(backoff).await;
+        }
     }
 }
 
@@ -996,6 +1168,65 @@ fn handle_request(
             let local = local.clone();
             answer_json(client, device_id, id, "logs", async move {
                 local.logs(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::Participants { id, session_id } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "participants", async move {
+                local.participants(&session_id).await
+            });
+        }
+        DaemonChannelRequest::FsSnapshots {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "snapshots", async move {
+                local.fs_snapshots(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::Files {
+            id,
+            session_id,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "files", async move {
+                local.files(&session_id, &query).await
+            });
+        }
+        DaemonChannelRequest::FileMetadata {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file metadata", async move {
+                local.file_metadata(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileContent {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file content", async move {
+                local.file_content(&session_id, &path, &query).await
+            });
+        }
+        DaemonChannelRequest::FileDiff {
+            id,
+            session_id,
+            path,
+            query,
+        } => {
+            let local = local.clone();
+            answer_json(client, device_id, id, "file diff", async move {
+                local.file_diff(&session_id, &path, &query).await
             });
         }
         DaemonChannelRequest::Attach {
@@ -1089,6 +1320,8 @@ async fn serve_attach(
             return;
         }
     };
+    // Listed among the session's attachments until the attachment ends.
+    let _presence = local.relayed_attachment(session_id, read_write);
     let ok = ControlMessage::AttachOk(AttachOk {
         execution_id: session_id.to_string(),
         cols: attach.cols,
@@ -1196,10 +1429,63 @@ async fn json_answer(
     DaemonDiffAnswer { status, body }
 }
 
+/// The daemon's own raw file answer as a `fileContent` answer: the bytes,
+/// base64-encoded so they survive the JSON answer, beside the content type,
+/// snapshot and path it served them with ([`DaemonFileContent`]). A refusal is
+/// relayed as [`json_answer`] relays it. A file larger than
+/// [`DAEMON_FILE_CONTENT_MAX_BYTES`] is answered `413
+/// file_too_large_for_relay` rather than as an answer the server would refuse
+/// for its size, which would leave the client waiting for the server's
+/// timeout.
+async fn file_content_answer(
+    response: Result<axum::response::Response, ah_rest_server::error::ServerError>,
+) -> DaemonDiffAnswer {
+    use axum::response::IntoResponse as _;
+    use base64::Engine as _;
+    let response = response.unwrap_or_else(|err| err.into_response());
+    if !response.status().is_success() {
+        return json_answer(Ok(response)).await;
+    }
+    let (parts, body) = response.into_parts();
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let content_type = header("content-type");
+    let snapshot_id = header("x-ah-snapshot-id");
+    let path = header("x-ah-file-path");
+    let Ok(bytes) = axum::body::to_bytes(body, DAEMON_FILE_CONTENT_MAX_BYTES).await else {
+        return DaemonDiffAnswer {
+            status: 413,
+            body: serde_json::json!({
+                "code": "file_too_large_for_relay",
+                "message": format!(
+                    "the file is larger than the {} MiB this machine relays through a server",
+                    DAEMON_FILE_CONTENT_MAX_BYTES / (1024 * 1024)
+                ),
+            }),
+        };
+    };
+    let content = DaemonFileContent {
+        path,
+        snapshot_id,
+        content_type,
+        bytes_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    };
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::to_value(content).unwrap_or(serde_json::Value::Null),
+    }
+}
+
 /// [`LocalSessions`] over the daemon's own REST state: the same answers its
 /// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff`,
-/// `GET /api/v1/sessions/{id}/logs` and terminal WebSocket give a local
-/// client.
+/// `GET /api/v1/sessions/{id}/logs`, file and per-file diff endpoints and
+/// terminal WebSocket give a local client.
 pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
 }
@@ -1252,6 +1538,121 @@ impl LocalSessions for AppStateLocalSessions {
                 axum::extract::State(self.state.clone()),
                 axum::extract::Path(session_id.to_string()),
                 axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn participants(&self, session_id: &str) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_participants(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+            )
+            .await
+            .map(axum::response::IntoResponse::into_response),
+        )
+        .await
+    }
+
+    async fn fs_snapshots(
+        &self,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_fs_snapshots(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    fn relayed_attachment(
+        &self,
+        session_id: &str,
+        read_write: bool,
+    ) -> Option<ah_rest_server::session_presence::AttachmentGuard> {
+        let role = if read_write {
+            ah_rest_api_contract::AttachmentRole::Driver
+        } else {
+            ah_rest_api_contract::AttachmentRole::Viewer
+        };
+        Some(self.state.session_presence.attach(session_id, role, true))
+    }
+
+    async fn files(&self, session_id: &str, query: &ListSessionFilesQuery) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::list_session_files(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path(session_id.to_string()),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_metadata(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        // The whole file, with no `Range`: the server serves ranges itself.
+        file_content_answer(
+            ah_rest_server::handlers::sessions::read_session_file_content(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
+                axum::http::HeaderMap::new(),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        json_answer(
+            ah_rest_server::handlers::sessions::get_session_file_diff(
+                axum::Extension(ah_local_db::TenantContext::default()),
+                axum::extract::State(self.state.clone()),
+                axum::extract::Path((session_id.to_string(), path.to_string())),
+                axum::extract::Query(query.clone()),
+                axum::extract::Query(Default::default()),
             )
             .await,
         )
@@ -1362,6 +1763,62 @@ mod tests {
     }
 
     #[test]
+    fn two_urls_for_one_server_in_different_spellings_share_one_key() {
+        assert_eq!(
+            canonical_server_url("HTTPS://Hub.Example:443"),
+            canonical_server_url("https://hub.example/")
+        );
+        assert_ne!(
+            canonical_server_url("http://hub.example"),
+            canonical_server_url("https://hub.example")
+        );
+        // A URL that does not parse is its own key, and matches only itself.
+        assert_eq!(canonical_server_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn the_first_name_of_each_server_holds_its_reverse_stream() {
+        let names = reverse_stream_names([
+            ("hub", "https://hub.example"),
+            ("hub-alias", "https://HUB.example:443/"),
+            ("lan", "http://10.0.0.5:8080"),
+        ]);
+        assert_eq!(
+            names,
+            BTreeSet::from(["hub".to_string(), "lan".to_string()])
+        );
+        assert!(reverse_stream_names(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn the_backoff_starts_at_the_poll_interval_doubles_and_stops_at_the_maximum() {
+        let config = DirectUpstreamConfig {
+            poll_interval: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(2),
+            ..DirectUpstreamConfig::default()
+        };
+        let mut backoff = Duration::ZERO;
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            backoff = next_channel_backoff(backoff, &config);
+            steps.push(backoff);
+        }
+        assert_eq!(
+            steps,
+            [500, 1000, 2000, 2000, 2000].map(Duration::from_millis)
+        );
+        // A poll interval of zero still backs off: the first step is 100 ms.
+        let zero = DirectUpstreamConfig {
+            poll_interval: Duration::ZERO,
+            ..config
+        };
+        assert_eq!(
+            next_channel_backoff(Duration::ZERO, &zero),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
     fn an_outbox_persists_and_only_unsettled_ones_are_owed() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ensure_outbox(dir.path(), "s-1", "hub").unwrap());
@@ -1383,5 +1840,64 @@ mod tests {
             vec![("s-1".to_string(), "hub".to_string())]
         );
         assert_eq!(read_outbox(dir.path(), "s-2", "hub").unwrap().acked, 3);
+    }
+
+    /// A raw file served by the daemon's own handler, as `raw_file_response`
+    /// shapes it.
+    fn raw_file(bytes: Vec<u8>) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .header("x-ah-snapshot-id", "head")
+            .header("x-ah-file-path", "blob.bin")
+            .body(axum::body::Body::from(bytes))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_answer_carries_binary_bytes_base64_encoded() {
+        use base64::Engine as _;
+        let bytes = b"\x00\xff\xfe\x80not-utf8\xc3\x28".to_vec();
+        let answer = file_content_answer(Ok(raw_file(bytes.clone()))).await;
+        assert_eq!(answer.status, 200);
+        let content: DaemonFileContent = serde_json::from_value(answer.body).unwrap();
+        assert_eq!(
+            (
+                content.path.as_str(),
+                content.snapshot_id.as_str(),
+                content.content_type.as_str()
+            ),
+            ("blob.bin", "head", "application/octet-stream")
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(content.bytes_b64).unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_is_relayed_as_its_refusal() {
+        let answer = file_content_answer(Err(ah_rest_server::error::ServerError::NotFound(
+            "not modified".to_string(),
+        )))
+        .await;
+        assert_eq!(answer.status, 404);
+        assert!(answer.body.to_string().contains("not modified"));
+    }
+
+    #[tokio::test]
+    async fn a_file_too_large_to_relay_is_answered_413() {
+        let answer =
+            file_content_answer(Ok(raw_file(vec![b'x'; DAEMON_FILE_CONTENT_MAX_BYTES + 1]))).await;
+        assert_eq!(answer.status, 413);
+        assert_eq!(answer.body["code"], "file_too_large_for_relay");
+        // The largest file that is relayed fits the answer a server accepts.
+        let answer =
+            file_content_answer(Ok(raw_file(vec![0xff; DAEMON_FILE_CONTENT_MAX_BYTES]))).await;
+        assert_eq!(answer.status, 200);
+        assert!(
+            serde_json::to_vec(&answer).unwrap().len()
+                < ah_rest_api_contract::DAEMON_ANSWER_MAX_BYTES
+        );
     }
 }

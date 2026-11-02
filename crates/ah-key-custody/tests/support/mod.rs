@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ah_key_custody::ReadKey;
 use ah_key_custody::linux::{Broker, Outcome, PeerPolicy, PinnedExecutables};
+use ah_key_custody::{BudgetLimits, ContentStore, CustodyService, ReadBudget, ReadKey};
 
 /// The probe as Cargo built it, at a user-writable path in the target dir.
 pub fn built_probe() -> PathBuf {
@@ -148,6 +148,39 @@ impl TestBroker {
             min_ptrace_scope: 1,
         };
         let broker = Broker::bind(&socket, 0o600, policy, key).expect("bind the broker");
+        let thread = std::thread::spawn(move || broker.serve(Some(connections)).expect("serve"));
+        Self {
+            socket,
+            expected_key,
+            thread: Some(thread),
+            _dir: dir,
+        }
+    }
+
+    /// A broker serving the full SDS21 custody service: the same peer policy
+    /// as [`TestBroker::start`], but behind a [`CustodyService`] holding
+    /// `content` and a budget with `limits`, so verified peers can drive
+    /// budgeted, masked `FETCH` queries as well as the `MAC` served-proof.
+    pub fn start_service(
+        pinned: &[PathBuf],
+        connections: usize,
+        content: ContentStore,
+        limits: BudgetLimits,
+    ) -> Self {
+        let dir = short_tempdir();
+        let socket = dir.path().join("custody.sock");
+        let key = ReadKey::generate().expect("random key");
+        let expected_key = ReadKey::from_bytes(*key.expose_for_storage());
+        let policy = PeerPolicy {
+            // SAFETY: geteuid cannot fail.
+            served_uid: unsafe { libc::geteuid() },
+            pinned: PinnedExecutables::new(pinned, 0).expect("pin the store probe"),
+            trusted_owner_uid: 0,
+            min_ptrace_scope: 1,
+        };
+        let service = CustodyService::new(key, content, ReadBudget::new(limits));
+        let broker =
+            Broker::bind_service(&socket, 0o600, policy, service).expect("bind the broker");
         let thread = std::thread::spawn(move || broker.serve(Some(connections)).expect("serve"));
         Self {
             socket,

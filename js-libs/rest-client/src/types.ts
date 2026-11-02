@@ -302,6 +302,14 @@ export interface CreateTaskRequest {
   /** Fleet assignment requirements for executor selection. */
   fleet?: FleetConfig;
   /**
+   * Capabilities the executor running this task must advertise
+   * (`specs/Self-Hosted-Fleet.md` §3.4): each entry an executor-feature
+   * catalog name (`os.linux`, `gpu.cuda`) with an optional semver
+   * requirement. A server with enrolled executors places the task on one that
+   * meets them all, or refuses it naming what is unmet.
+   */
+  requires?: RequiredFeatureRequest[];
+  /**
    * LLM provider configuration (API URL, key, style).
    *
    * When specified, spawned agents will use this provider instead of defaults.
@@ -507,6 +515,74 @@ export interface CreateTaskResponse {
    * Undefined when the creation time is not available.
    */
   elapsed_ms?: number;
+  /**
+   * Where each session runs, for a task the local daemon created on one of
+   * its connected servers (Self-Hosted-Fleet M14). Absent otherwise.
+   */
+  origins?: SessionOrigin[];
+}
+
+/**
+ * One required executor feature of a task (`CreateTaskRequest.requires`).
+ */
+export interface RequiredFeatureRequest {
+  /** The executor-feature catalog name, e.g. `os.linux`. */
+  feature: string;
+  /** An optional semver requirement on the advertised version. */
+  versionReq?: string;
+}
+
+/**
+ * The task label naming the connected server (a `[servers.<name>]` catalog
+ * entry of the local daemon) to create the task on (Self-Hosted-Fleet M14).
+ */
+export const TASK_SERVER_LABEL = 'agentHarbor.server';
+
+/**
+ * The task label naming the enrolled executor the server places the task on
+ * (Self-Hosted-Fleet M4).
+ */
+export const TASK_EXECUTOR_LABEL = 'agentHarbor.executorId';
+
+/**
+ * One connected server of the local daemon (`GET /api/v1/fleet/servers`).
+ */
+export interface FleetServer {
+  /** The `[servers.<name>]` catalog name. */
+  name: string;
+  /** The server's base URL. */
+  url: string;
+  /** `connecting`, `online` or `offline`. */
+  state: string;
+}
+
+/** `GET /api/v1/fleet/servers`. */
+export interface FleetServersResponse {
+  servers: FleetServer[];
+}
+
+/** One executor of a connected server (`GET /api/v1/fleet/servers/{name}/executors`). */
+export interface FleetExecutor {
+  id: string;
+  os?: string;
+  health?: string;
+  capabilities?: { os?: string; arch?: string; entitled?: boolean };
+}
+
+/** `GET /api/v1/fleet/servers/{name}/executors`: the server's executor inventory. */
+export interface FleetExecutorsResponse {
+  items: FleetExecutor[];
+  total: number;
+}
+
+/**
+ * Where a session created through the local daemon runs: the connected
+ * server and the executor it placed the session on.
+ */
+export interface SessionOrigin {
+  sessionId: string;
+  server: string;
+  executorId?: string;
 }
 
 /**
@@ -7264,6 +7340,8 @@ export interface ListSessionFsSnapshotsResponse {
   snapshots: SessionFsSnapshot[];
   total: number;
   footprint: SessionSnapshotFootprint;
+  /** The session runs with filesystem snapshots disabled, so it takes none. */
+  snapshotsDisabled?: boolean;
 }
 
 export interface ReclaimSessionFsSnapshotsRequest {
@@ -8114,10 +8192,27 @@ export interface RosterEntry extends Participant {
   state: ParticipantState;
 }
 
+/** What a terminal attached to a session may do. */
+export type AttachmentRole = 'viewer' | 'driver';
+
+/** One terminal attached to a session right now (live presence, never recorded). */
+export interface SessionAttachment {
+  attachment_id: string;
+  role: AttachmentRole;
+  /** Relayed by a server the session's machine is connected to. */
+  relayed: boolean;
+  /** The terminal a foreground launch runs in: the owner's own. */
+  launch_terminal: boolean;
+  connected_at: string;
+}
+
 /** Response body for `GET /api/v1/sessions/{id}/participants`. */
 export interface SessionParticipantsResponse {
   session_id: string;
+  /** The roster; the Owner is always among them. */
   participants: RosterEntry[];
+  /** The terminals attached while this was answered. */
+  attachments?: SessionAttachment[];
 }
 
 /**
@@ -8241,6 +8336,11 @@ export interface AccountLimitCollector {
    * more exercises in a row; absent otherwise (milestone AL23).
    */
   disagrees_with?: string | null;
+  /**
+   * The device whose collector this row is (AL39): a daemon fills its own,
+   * a hub serves every device's rows. Absent from an older server.
+   */
+  device_id?: string;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */
@@ -8314,6 +8414,13 @@ export interface AccountLimits {
    */
   pacing?: AccountPacing;
   /**
+   * When the account-wide 5-hour and weekly windows run out at the current
+   * burn rate, as of the list's `now_ms` (AL44; spec § "Pacing and the
+   * underutilization score", "The ETA to a limit"). Absent from a server that
+   * predates it; the view model evaluates the same rule over `windows`.
+   */
+  limit_eta?: AccountLimitEtas;
+  /**
    * When the account was added to the credential registry (Unix ms; AL28,
    * the "account age" order). Absent for an account known only from stored
    * observations, and from a server that predates it.
@@ -8325,6 +8432,8 @@ export interface AccountLimits {
    * Absent when the server reads no registry or the account has none.
    */
   vault_credentials?: AccountVaultCredential[];
+  /** Where the one-account answer comes from (AL40); set on `GET /account-limits/{account_id}` only. */
+  view?: AccountLimitsView;
 }
 
 /**
@@ -8345,6 +8454,24 @@ export interface AccountPacing {
   depleted_window: string | null;
   /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
   nearest_reset_at_ms: number | null;
+}
+
+/**
+ * One window's ETA to its limit (AL44; `ah_account_limits::limit_eta`): the
+ * burn since the window opened (`reset_at - length`) reaches the limit at
+ * `start + max(now - start, 1 min) / u`.
+ */
+export interface AccountLimitEta {
+  /** A state a later server adds reads as `unknown`. */
+  state: 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown' | (string & {});
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known. Unix ms. */
+  at_ms: number | null;
+}
+
+/** The ETAs of the account-wide `rolling_5h` and `weekly` windows (AL44); absent without one. */
+export interface AccountLimitEtas {
+  rolling_5h?: AccountLimitEta;
+  weekly?: AccountLimitEta;
 }
 
 /**
@@ -8406,6 +8533,8 @@ export interface AccountRefreshing {
   collector?: string;
   /** `scheduled`, `stale` or `manual`. */
   trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The device that runs it (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
@@ -8439,6 +8568,8 @@ export interface AccountLastRefresh {
   fell_back: boolean;
   /** The paths passed over, then the paths called, in order. */
   attempts: AccountRefreshAttempt[];
+  /** The device whose refresh this was (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /**
@@ -8476,6 +8607,31 @@ export interface AccountLimitsList {
   accounts: AccountLimits[];
   /** The device daemon's server synchronization (AL16); omitted by a server and by older daemons. */
   sync_status?: AccountLimitsSyncStatus;
+  /** Where the answer comes from (AL40); omitted by an older daemon. */
+  view?: AccountLimitsView;
+}
+
+/**
+ * Where an account limits answer comes from (AL40;
+ * specs/Account-Limits-Dashboard.md § "The `view` object"): the hub's fleet
+ * view, or a marked local copy. On every list, one-account answer, history
+ * answer and SSE `snapshot`, and as the SSE `view` event when it changes (a
+ * fresh `snapshot` follows). An answer without it (an older daemon) reads as
+ * `local`.
+ */
+export interface AccountLimitsView {
+  /** `hub`, `local_fallback` (the hub could not be read), `local` (asked for), `local_only` (no hub configured). */
+  origin: 'hub' | 'local_fallback' | 'local' | 'local_only' | (string & {});
+  /** The hub's `[servers.<name>]` catalog name, when one is configured; never its URL. */
+  hub?: string;
+  /** `hub`: the hub's `now_ms`; otherwise the local copy's last merge with the hub, or `null` when it never merged (Unix ms). */
+  as_of_ms: number | null;
+  /** `local_fallback`: the first failure of the current outage (Unix ms). */
+  hub_unreachable_since_ms?: number;
+  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; never response text. */
+  reason?: string;
+  /** `fleet` (the merged copy) or `own_device` (this device's rows only: the copy is older than `fallback-max-age`). */
+  scope?: 'fleet' | 'own_device' | (string & {});
 }
 
 /** Where a device daemon's merged view comes from (AL16; SSE `sync_status`). */
@@ -8568,6 +8724,8 @@ export interface AccountLimitHistory {
   truncated: boolean;
   /** Oldest first. */
   rows: AccountLimitHistoryRow[];
+  /** Where the answer comes from (AL40); omitted by an older server. */
+  view?: AccountLimitsView;
 }
 
 /** SSE `window_updated`. */
@@ -8671,7 +8829,10 @@ export type AccountLimitsEvent =
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
   | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
   | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
-  | { type: 'sync_status'; data: AccountLimitsSyncStatus };
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus }
+  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated }
+  | { type: 'view'; data: AccountLimitsView }
+  | { type: 'refresh_pushed'; data: AccountLimitsRefreshPushed };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8709,12 +8870,106 @@ export interface AccountLimitObservationsBatch {
    * refreshed without a history row, on the server's clock (AL16 review).
    */
   refreshed?: AccountLimitObservationUpload[];
+  /** The sender's own credential facts the hub has not acknowledged (AL39). */
+  facts?: AccountCredentialFactsUpload[];
+  /** A device daemon's registry accounts (AL39). */
+  roster?: AccountLimitsRoster;
+  /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+  device_status?: AccountLimitsDeviceStatus;
+}
+
+/**
+ * One credential-facts row of a batch (AL39): the facts without `device_id`,
+ * which the hub takes from the credential. Never a token, cookie or seed.
+ */
+export interface AccountCredentialFactsUpload {
+  account_id: string;
+  observation_id: string;
+  signed_in: string;
+  credential_kind?: string;
+  access_expires_at_ms?: number;
+  refresh_expires_at_ms?: number;
+  issued_token_expires_at_ms?: number;
+  session_expires_at_ms?: number;
+  plan_tier?: string;
+  last_verified_at_ms?: number;
+  last_verify_result?: string;
+  refresh_urgency?: string;
+  factors?: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** A device daemon's registry accounts (AL39): names and agents only. */
+export interface AccountLimitsRoster {
+  accounts: AccountLimitsRosterAccount[];
+}
+
+/** One account of a roster (AL39). */
+export interface AccountLimitsRosterAccount {
+  account_id: string;
+  agent: string;
+  name: string;
+  created_at_ms?: number;
+}
+
+/** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+export interface AccountLimitsDeviceStatus {
+  collectors: AccountLimitsDeviceCollector[];
+  refreshing: AccountLimitsDeviceRefreshing[];
+  last_refresh: AccountLimitsDeviceRefreshRecord[];
+}
+
+/** One collector row of a device status (AL39). */
+export interface AccountLimitsDeviceCollector extends AccountLimitCollector {
+  account_id: string;
+}
+
+/** One in-flight refresh of a device status (AL39). */
+export interface AccountLimitsDeviceRefreshing extends AccountRefreshing {
+  account_id: string;
+}
+
+/** One account's refresh records in a device status (AL39). */
+export interface AccountLimitsDeviceRefreshRecord {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+}
+
+/**
+ * SSE `device_status_updated` (AL39): a device's collector state, in-flight
+ * refreshes or refresh records changed on the hub; re-read those accounts.
+ */
+export interface AccountLimitsDeviceStatusUpdated {
+  device_id: string;
+  accounts: string[];
+  now_ms: number;
+}
+
+/**
+ * SSE `refresh_pushed` (AL40): after a manual refresh, the daemon pushed its
+ * rows to the hub; `acked` says whether the hub acknowledged them. Sent only
+ * by a daemon with a hub; the reading then arrives as the hub's
+ * `window_updated`.
+ */
+export interface AccountLimitsRefreshPushed {
+  refresh_id: string;
+  account_id: string;
+  acked: boolean;
+  now_ms: number;
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+  /**
+   * The optional members the hub stored (`facts`, `roster`,
+   * `device_status`; AL39). Absent for a batch that carried none, and from a
+   * hub older than AL39.
+   */
+  accepted?: string[];
 }
 
 /**

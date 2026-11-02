@@ -24,6 +24,13 @@
 //! (no window, no `used_percent`, or a used share without a reset time) is
 //! `unknown`, between every finite score and the depleted accounts.
 //!
+//! From the same inputs, [`limit_eta`] projects when a window runs out at
+//! the current burn rate (milestone AL44): the burn since the window opened,
+//! `u` over the floored elapsed time, reaches the limit at
+//! `start + elapsed / u`; before the reset that is `exhausts_at`, else the
+//! window resets first (`not_before_reset`). A depleted window is `limited`
+//! until its reset, `u = 0` is `idle`, and missing inputs are `unknown`.
+//!
 //! This is the one definition. The REST server serves it with each account
 //! (`AccountLimits.pacing` in `ah-rest-api-contract`), the WebUI view model
 //! (`webui/shared/src/viewmodel/account-limits-vm.ts`, `pacingOf`) evaluates
@@ -245,6 +252,147 @@ pub fn pacing(windows: &[PacingWindow<'_>], now_ms: i64) -> Pacing {
         expected_fraction,
         depleted_window,
         nearest_reset_at_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ETA to a limit (milestone AL44)
+// ---------------------------------------------------------------------------
+
+/// When a window runs out at the current burn rate, in classes (milestone
+/// AL44; spec § "Pacing and the underutilization score", "The ETA to a
+/// limit").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitEtaState {
+    /// The projection reaches the limit before the window resets, at
+    /// [`LimitEta::at_ms`].
+    ExhaustsAt,
+    /// The projection reaches the limit at or after the reset: the window
+    /// resets first.
+    NotBeforeReset,
+    /// The window is depleted (`limited`, or at least 100 % used): limited
+    /// until [`LimitEta::at_ms`], its reset, when known.
+    Limited,
+    /// Nothing is used (`u = 0`, a presumed reset included): there is no
+    /// burn to project.
+    Idle,
+    /// No share, or a share without a reset time or a known length: the
+    /// window's start, and so the rate, is not known.
+    Unknown,
+}
+
+impl LimitEtaState {
+    /// The served spelling (`exhausts_at`, `not_before_reset`, `limited`,
+    /// `idle`, `unknown`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitEtaState::ExhaustsAt => "exhausts_at",
+            LimitEtaState::NotBeforeReset => "not_before_reset",
+            LimitEtaState::Limited => "limited",
+            LimitEtaState::Idle => "idle",
+            LimitEtaState::Unknown => "unknown",
+        }
+    }
+}
+
+/// A window's ETA to its limit at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitEta {
+    /// The class.
+    pub state: LimitEtaState,
+    /// For `exhausts_at`, the projected exhaustion; for `limited`, the reset
+    /// the limit holds until (`None` when the provider gave none). `None`
+    /// for every other class. Unix milliseconds.
+    pub at_ms: Option<i64>,
+}
+
+/// The ETA to the limit of one window at `now_ms`, from the inputs of the
+/// pacing score (spec § "Pacing and the underutilization score", "The ETA to
+/// a limit"): with `u` the used share (0-1), `L` the window length and
+/// `start = reset_at - L`, the burn since the window opened projects the
+/// limit at
+///
+/// ```text
+/// elapsed   = max(now - start, 1 min)          (the score's floor)
+/// exhausted = start + elapsed / u
+/// ```
+///
+/// `exhausts_at` when that is before `reset_at`, else `not_before_reset`.
+/// A depleted window is `limited` until its reset; `u = 0` (a rolled-over
+/// window's presumed 0 included) is `idle`; a window with no share, or a
+/// share without a reset time or a known length, is `unknown`. Since
+/// `u < 1` below depletion and `elapsed >= now - start`, `exhausted` is never
+/// before `now`.
+pub fn limit_eta(window: &PacingWindow<'_>, now_ms: i64) -> LimitEta {
+    let unknown = LimitEta {
+        state: LimitEtaState::Unknown,
+        at_ms: None,
+    };
+    if is_depleted(window) {
+        return LimitEta {
+            state: LimitEtaState::Limited,
+            at_ms: window.reset_at_ms,
+        };
+    }
+    let Some(used) = window.used_percent.filter(|used| used.is_finite()) else {
+        return unknown;
+    };
+    let used_fraction = used.max(0.0) / 100.0;
+    if used_fraction == 0.0 {
+        return LimitEta {
+            state: LimitEtaState::Idle,
+            at_ms: None,
+        };
+    }
+    let (Some(reset_at_ms), Some(length_ms)) = (
+        window.reset_at_ms,
+        window_length_ms(window.kind, window.window_seconds),
+    ) else {
+        return unknown;
+    };
+    let start_ms = reset_at_ms.saturating_sub(length_ms);
+    let elapsed_ms = now_ms.saturating_sub(start_ms).max(MIN_PACING_ELAPSED_MS);
+    // Rounded to the millisecond, so a projection that lands on the reset
+    // within floating-point error reads as the reset (`not_before_reset`).
+    // An `f64` to `i64` cast saturates.
+    let to_limit_ms = (elapsed_ms as f64 / used_fraction).round() as i64;
+    let exhausted_at_ms = start_ms.saturating_add(to_limit_ms);
+    if exhausted_at_ms >= reset_at_ms {
+        LimitEta {
+            state: LimitEtaState::NotBeforeReset,
+            at_ms: None,
+        }
+    } else {
+        LimitEta {
+            state: LimitEtaState::ExhaustsAt,
+            at_ms: Some(exhausted_at_ms),
+        }
+    }
+}
+
+/// The ETAs of an account's account-wide `rolling_5h` and `weekly` windows
+/// ([`limit_eta`]): what the dashboard shows beside each bar. `None` for a
+/// window the account does not report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitEtas {
+    /// The account-wide `rolling_5h` window's.
+    pub rolling_5h: Option<LimitEta>,
+    /// The account-wide `weekly` window's.
+    pub weekly: Option<LimitEta>,
+}
+
+/// [`LimitEtas`] of `windows` (as served) at `now_ms`.
+pub fn limit_etas(windows: &[PacingWindow<'_>], now_ms: i64) -> LimitEtas {
+    let of = |kind| {
+        windows
+            .iter()
+            .find(|window| window.is_account_wide(kind))
+            .map(|window| limit_eta(window, now_ms))
+    };
+    LimitEtas {
+        rolling_5h: of(WindowKind::Rolling5h),
+        weekly: of(WindowKind::Weekly),
     }
 }
 
@@ -556,6 +704,110 @@ mod tests {
                 read.nearest_reset_at_ms,
                 expected["nearest_reset_at_ms"].as_i64(),
                 "{name}: nearest_reset_at_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn test_al44_the_eta_projects_the_burn_since_the_window_opened() {
+        // One hour into a 5-hour window at 50 %: the limit two hours after
+        // the window opened, an hour from now, three hours before the reset.
+        let over = limit_eta(&five_hour(Some(50.0), Some(4 * HOUR)), NOW);
+        assert_eq!(over.state, LimitEtaState::ExhaustsAt);
+        assert_eq!(over.at_ms, Some(NOW + HOUR));
+        // On pace (40 % two hours in) the projection lands on the reset:
+        // the window resets first.
+        let on_pace = limit_eta(&five_hour(Some(40.0), Some(3 * HOUR)), NOW);
+        assert_eq!(
+            (on_pace.state, on_pace.at_ms),
+            (LimitEtaState::NotBeforeReset, None)
+        );
+        let under = limit_eta(&five_hour(Some(20.0), Some(150 * MINUTE)), NOW);
+        assert_eq!(under.state, LimitEtaState::NotBeforeReset);
+        // A projection is never before now.
+        let heavy = limit_eta(&five_hour(Some(99.0), Some(4 * HOUR)), NOW);
+        assert_eq!(heavy.state, LimitEtaState::ExhaustsAt);
+        assert!(heavy.at_ms.is_some_and(|at| at > NOW));
+    }
+
+    #[test]
+    fn test_al44_the_eta_edge_cases() {
+        // u = 0, with or without a reset: no burn.
+        for window in [five_hour(Some(0.0), Some(HOUR)), five_hour(Some(0.0), None)] {
+            assert_eq!(limit_eta(&window, NOW).state, LimitEtaState::Idle);
+        }
+        // u >= 1 or a limited status: limited until the reset.
+        let full = limit_eta(&five_hour(Some(100.0), Some(HOUR)), NOW);
+        assert_eq!(
+            (full.state, full.at_ms),
+            (LimitEtaState::Limited, Some(NOW + HOUR))
+        );
+        let mut limited = five_hour(Some(62.0), Some(HOUR));
+        limited.status = WindowStatus::Limited;
+        assert_eq!(limit_eta(&limited, NOW).state, LimitEtaState::Limited);
+        // The elapsed floor: 1 % in a window that just opened projects the
+        // limit 100 minutes after it opened, not now.
+        let started = limit_eta(&five_hour(Some(1.0), Some(5 * HOUR)), NOW);
+        assert_eq!(started.at_ms, Some(NOW + 100 * MINUTE));
+        // A rolled-over window, as served: a presumed 0 % with status
+        // unknown, its reset behind.
+        let mut rolled = five_hour(Some(0.0), Some(-HOUR));
+        rolled.status = WindowStatus::Unknown;
+        assert_eq!(limit_eta(&rolled, NOW).state, LimitEtaState::Idle);
+        // Unknown data: no share, a share without a reset, no length.
+        assert_eq!(
+            limit_eta(&five_hour(None, Some(HOUR)), NOW).state,
+            LimitEtaState::Unknown
+        );
+        assert_eq!(
+            limit_eta(&five_hour(Some(40.0), None), NOW).state,
+            LimitEtaState::Unknown
+        );
+        let monthly = PacingWindow {
+            kind: WindowKind::Monthly,
+            window_seconds: None,
+            ..five_hour(Some(30.0), Some(10 * 24 * HOUR))
+        };
+        assert_eq!(limit_eta(&monthly, NOW).state, LimitEtaState::Unknown);
+        // The account's two bars: the weekly window and no 5-hour window.
+        let etas = limit_etas(&[weekly(10.0, WindowStatus::Ok)], NOW);
+        assert_eq!(etas.rolling_5h, None);
+        assert!(etas.weekly.is_some());
+    }
+
+    /// The ETA vectors the WebUI view model is checked against too.
+    const SHARED_ETA_VECTORS: &str = include_str!("../tests/fixtures/pacing/eta_vectors.json");
+
+    #[test]
+    fn test_al44_the_shared_eta_vectors_hold_for_the_server_rule() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(SHARED_ETA_VECTORS).expect("eta vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let vectors = fixture["vectors"].as_array().expect("vectors");
+        assert!(vectors.len() >= 12, "the fixture lost its vectors");
+        for vector in vectors {
+            let name = vector["name"].as_str().expect("name");
+            let row = &vector["window"];
+            let window = PacingWindow {
+                kind: WindowKind::parse(row["window_kind"].as_str().expect("kind"))
+                    .expect("a known kind"),
+                scope: row["scope"].as_str().expect("scope"),
+                used_percent: row["used_percent"].as_f64(),
+                status: WindowStatus::parse(row["status"].as_str().expect("status"))
+                    .expect("a known status"),
+                reset_at_ms: row["reset_at_ms"].as_i64(),
+                window_seconds: row["window_seconds"].as_i64(),
+            };
+            let eta = limit_eta(&window, now_ms);
+            assert_eq!(
+                eta.state.as_str(),
+                vector["expected"]["state"],
+                "{name}: state"
+            );
+            assert_eq!(
+                eta.at_ms,
+                vector["expected"]["at_ms"].as_i64(),
+                "{name}: at_ms"
             );
         }
     }

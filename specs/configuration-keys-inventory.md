@@ -373,8 +373,21 @@ Configuration keys (re-read on every scheduler tick):
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
     Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
-  this device syncs observations with (milestone AL16)
-  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+  this device syncs observations with (milestone AL16): **the hub**, whose fleet view every
+  display surface reads from milestone AL40 (the daemon's account limits routes relay it). User
+  configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Multi-device synchronization", §"Hub as the source of truth"
+- `credentials.account-limits.hub-timeout` (duration, default `"3s"`; 1 s to 60 s; any scope) -
+  How long a display read waits for the hub before it serves the local copy, marked (milestone
+  AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
+- `credentials.account-limits.fallback-max-age` (duration, default `"24h"`; at least 1 s; any
+  scope) - The oldest merged fleet copy the local fallback shows; older (or never merged), the
+  fallback holds this device's own rows only (`scope: own_device`; milestone AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
 - `credentials.account-limits.fallback-exercise.device-class` (`"production"` |
   `"development"`, default `"production"`; **security-critical**, ladder `development` <
   `production`) - This device's class; never inferred. A repository scope may only set
@@ -519,9 +532,8 @@ one accepted, because the policy floor matches the literal dotted path:
   - **Sources**: Halt-Discovery.md §"Session silence detection"
 - `anti_halting.proxy_silence.on_silence` (`"notify"` | `"investigate"`, default `"notify"`) -
   What to do with a silence incident; `investigate` launches an investigating session
-  (Halt-Discovery H4, not implemented yet and reported as such). **Security-critical**:
-  the lattice is `investigate` → `notify` with `notify` the safe rung, so only a trusted
-  scope may ask for `investigate`
+  (Halt-Discovery H4). **Security-critical**: the lattice is `investigate` → `notify`
+  with `notify` the safe rung, so only a trusted scope may ask for `investigate`
   - **CLI** (proxy): `--proxy-silence-on` (passed only for an action this build performs)
   - **Sources**: Halt-Discovery.md §"Session silence detection", §"Investigation of
     silent sessions", Configuration.md §"Security-critical keys and the monotonic policy
@@ -532,7 +544,50 @@ one accepted, because the policy floor matches the literal dotted path:
   - **CLI** (proxy): `--proxy-silence-unattended-only`
   - **Sources**: Halt-Discovery.md §"Session silence detection"
 
-**Subsystem Config Type**: `ProxySilenceSettings` (inside `AntiHaltingSettings`)
+Configuration keys under `[anti_halting.proxy_silence.investigator]`, read only when
+`on_silence = "investigate"` and therefore behind that key's floor. The **whole subsection**
+is read from trusted scopes only — the `repo`, `repo-user` and un-enrolled workspace-file
+layers are dropped from it — rather than each key carrying a floor, so a key added here
+later is covered on the day it is added. That is the subsection's rule because each of these
+keys shapes what `on_silence`'s floor exists to bound: `issue_repository` becomes a
+writable sandbox carve-out, `agent` decides what runs, and `max_concurrent`, `cooldown`
+and `time_budget` can each suppress the investigation outright. Underscores only, for the
+same reason as the parent table. They do not travel through the proxy — the launcher
+resolves and floors them and passes them to the recorder, which owns the launch:
+
+- `anti_halting.proxy_silence.investigator.agent` (string, default `"claude"`) - The agent
+  that investigates; an allowlist of the direct launchers (`claude`, `codex`, `goose`,
+  `grok`, `muse`, `opencode`), each sandboxed by default. A value outside it falls back to
+  the default; `ah agent start` is deliberately not on the list
+  - **CLI** (recorder): `--silence-investigator` (the whole table, as JSON)
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.model` (string, default `""`) - The model it
+  runs; empty leaves the agent's own
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.max_concurrent` (integer, default `1`) - How many
+  investigations of **one** stalled session may run at once
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.cooldown` (duration text, default `"1h"`) - How
+  long after an investigation of this session before another may start; needs a unit
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.time_budget` (duration text, default `"30m"`) -
+  How long an investigation may run before it is stopped and recorded as `inconclusive`;
+  needs a unit
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.issue_repository` (string, default `""`) - Where
+  bug reports are filed; empty files none rather than guessing a repository. Tilde-expanded,
+  and required to be absolute after expansion — the value becomes a writable carve-out, and
+  a relative one would point the carve-out and the task at different places
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions",
+    ah-lib/guides/Recording-Issues.md
+
+**Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
+`AntiHaltingSettings`)
 
 ### Fleet Configuration
 

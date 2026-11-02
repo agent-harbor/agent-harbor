@@ -215,6 +215,31 @@
   snapshot+clone pairs that no branch record names) remain open — both are
   larger, and item 2 is destructive, safety-critical reaper work.
 
+* Update 2026-10-31 — item 2, the orphaned-origin case, addressed in =ah gc=
+
+  =ah gc zfs-snapshots= now reaps an expired, AH-owned, =ephemeral-workspace=
+  origin snapshot whose clone is gone. Before, such a snapshot was reported
+  "incomplete or mixed ephemeral closure" on every pass. The snapshot must
+  pass every gate a pair passes. It must also carry AH's origin naming for
+  its branch (=<dataset>@ah_snapshot_<ah:branch>=, lease id
+  =zfs-workspace:<ah:branch>=). Its ZFS =clones= property must be empty when
+  it is reported and again right before its non-recursive destroy. See
+  [[file:2026-10-29-sandbox-git-dir-tests-snapshot-the-real-home-dataset-through-the-system-daemon.org][2026-10-29-sandbox-git-dir-tests-snapshot-the-real-home-dataset-through-the-system-daemon.org]]
+  (Resolution 3) and =specs/Durable-Execution-State-and-HA.md=, "Manual GC is
+  separate authority".
+
+  Item 2 remains open for the pairs it describes:
+  - a snapshot+clone pair that no branch record names, while the clone still
+    exists;
+  - the periodic pass of § 4 that would join the substrate inventory against
+    =branch_workspaces= and =resource_intents=;
+  - the holder scan (=/proc/*/{cwd,fd,maps,mountinfo}=);
+  - the two-scan quarantine.
+
+  =ah gc= still decides from ZFS properties alone. It runs only when invoked,
+  and a pair whose lease is still renewed stays protected. Item 1 is
+  unchanged.
+
 * Related
 
   - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]]:

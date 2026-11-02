@@ -512,6 +512,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     phase: None,
                     executive_summary: None,
                     elapsed_ms: None,
+                    origins: Vec::new(),
                 })
             }
             ah_core::TaskLaunchResult::Failure { error } => {

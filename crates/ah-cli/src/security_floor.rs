@@ -78,7 +78,153 @@ pub fn floor_proxy_silence_on_silence(
     }
 }
 
-/// Extract the per-scope requested history for every security-critical key./// Extract the per-scope requested history for every security-critical key.
+/// The dotted prefix of `[anti_halting.proxy_silence.investigator]` under
+/// the spelling `resolved` is actually read through.
+///
+/// `[anti_halting]` is accepted under either spelling, and provenance keys
+/// carry the **literal** path a layer wrote, so a floor that read only one
+/// spelling would be a boundary with a bypass. It reads whichever spelling
+/// [`crate::live_anti_halting::anti_halting_table_key`] selected, and not
+/// both, which is what keeps the floor **restrictive**:
+///
+/// When a document carries both tables, the merged read takes the snake one
+/// outright and discards the other entirely. A floor that scanned both
+/// prefixes would find a trusted `[anti-halting…investigator]` value that
+/// the merged settings never had, and write it in — putting a key *back*
+/// rather than taking one away. Trusted-only, so never a hole, but the floor
+/// is specified as purely restrictive and an additive one is harder to
+/// reason about than the thing it guards.
+fn investigator_table_prefix(resolved: &Json) -> Option<String> {
+    crate::live_anti_halting::anti_halting_table_key(resolved)
+        .map(|table| format!("{table}.proxy_silence.investigator."))
+}
+
+/// Rebuild `[anti_halting.proxy_silence.investigator]` from the layers that
+/// are allowed to shape an investigation, and write it over `settings`.
+///
+/// # Why the whole subtable, and why by trust tier
+///
+/// [`floor_proxy_silence_on_silence`] stops an untrusted layer *asking* for
+/// an investigation. It does not stop one **shaping** an investigation a
+/// trusted layer asked for, and every key in this subtable shapes one in a
+/// way that matters:
+///
+/// - `issue_repository` becomes a writable carve-out in an otherwise sealed
+///   static sandbox. `"/home/<user>"` or `"/"` hands the investigating agent
+///   the user's whole home — `~/.ssh`, `~/.claude`, shell rc files — with
+///   write access, which inverts the guarantee the spec states and turns an
+///   accepted read-only gap into write-and-persist.
+/// - `agent` becomes the `ah` subcommand the investigation runs as.
+/// - `max_concurrent = 0`, `cooldown = "9999h"` and `time_budget = "1s"`
+///   each **suppress** the investigation (refuse every admission, refuse
+///   every admission after the first, and guarantee an overrun), so a
+///   repository could disable the very protection the floor exists to keep.
+///   The monotonic floor is monotonic in one direction only: it stops a
+///   repository turning protection *up*, and these turn it off.
+///
+/// So the rule is the subtable's, not any single key's: a layer may shape an
+/// investigation only if it could have asked for one. That is
+/// [`ConfigScopeTier::Untrusted`] — the `repo`, `repo-user` and
+/// un-enrolled workspace-file layers — dropped, and every other layer kept,
+/// at the same tier the floor itself reads
+/// ([`Provenance::trust_tier`], which is the *loaded layer's* tier and not
+/// the scope's, so an un-enrolled workspace revision is untrusted).
+///
+/// # Why this shape rather than six floor keys
+///
+/// Adding the six keys to [`SecurityCriticalKey`] would floor *these six*.
+/// A seventh key added later would default to unfloored — the same
+/// wildcard-default defect that let two session-steering request types
+/// through the control plane's gate. This reads the provenance by **prefix**,
+/// so a key that does not exist yet is covered on the day it is added, and
+/// there is no second list to drift. It is also the honest lattice answer:
+/// there is no order over repository paths or agent names to clamp *to*, so
+/// the only safe verdict is the one [`Monotonicity::TrustedScopesOnly`]
+/// already names for the routing-rule attributes — do not listen.
+///
+/// [`Monotonicity::TrustedScopesOnly`]: ah_config_types::policy_floor::Monotonicity::TrustedScopesOnly
+/// [`ConfigScopeTier::Untrusted`]: ah_config_types::policy_floor::ConfigScopeTier::Untrusted
+pub fn floor_proxy_silence_investigator(
+    provenance: &Provenance,
+    resolved: &Json,
+    settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
+) {
+    let Some(prefix) = investigator_table_prefix(resolved) else {
+        // No `[anti_halting]` table at all, so the merged read produced the
+        // defaults and there is nothing for this to restrict.
+        return;
+    };
+    let trusted = trusted_investigator_table(provenance, &prefix);
+    let floored = match serde_json::from_value::<
+        ah_command_trace_server::anti_halting::InvestigatorSettings,
+    >(Json::Object(trusted.clone()))
+    {
+        Ok(floored) => floored,
+        Err(error) => {
+            // Only a trusted layer's value can reach here, and
+            // `load_config` already validated the document, so this is a
+            // "cannot happen" that still must not launch an investigation
+            // shaped by a value nobody could parse. The defaults are the
+            // spec's.
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "security_floor",
+                error = %error,
+                "[anti_halting.proxy_silence.investigator] could not be rebuilt from the trusted \
+                 layers; the spec's defaults are used"
+            );
+            Default::default()
+        }
+    };
+    if floored != settings.investigator {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "security_floor",
+            "[anti_halting.proxy_silence.investigator] was rebuilt from the trusted layers only: \
+             a scope that may not ask for an investigation may not shape one either"
+        );
+        settings.investigator = floored;
+    }
+}
+
+/// The investigator subtable as the trusted layers left it: for each key the
+/// subtable carries, the value of the **highest-precedence layer that is not
+/// untrusted**, or nothing when only untrusted layers set it.
+///
+/// `Provenance::changes` records each key's history lowest-precedence first,
+/// so the last surviving entry is the winner among the layers we listen to.
+fn trusted_investigator_table(
+    provenance: &Provenance,
+    prefix: &str,
+) -> serde_json::Map<String, Json> {
+    use ah_config_types::policy_floor::ConfigScopeTier as Tier;
+    let mut table = serde_json::Map::new();
+    for (dotted, history) in &provenance.changes {
+        let Some(leaf) = dotted.strip_prefix(prefix) else {
+            continue;
+        };
+        // Only the subtable's own leaves, never a deeper path: a nested
+        // table under a key this version does not know is not a value this
+        // function can vouch for.
+        if leaf.contains('.') {
+            continue;
+        }
+        let winner = history
+            .iter()
+            .rfind(|(scope, _)| provenance.trust_tier(*scope) != Tier::Untrusted);
+        if let Some((_, value)) = winner {
+            // A later `null` is a layer unsetting the key, which the floor
+            // reads as "nothing requested" exactly as `security_value_from_json`
+            // does.
+            if !value.is_null() {
+                table.insert(leaf.to_string(), value.clone());
+            }
+        }
+    }
+    table
+}
+
+/// Extract the per-scope requested history for every security-critical key.
 ///
 /// The sweep is over [`SecurityCriticalKey::ALL`], so a key added to the closed
 /// set is picked up here with no edit — the alternative (a list in this module)

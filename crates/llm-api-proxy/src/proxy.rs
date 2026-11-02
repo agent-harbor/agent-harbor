@@ -1796,6 +1796,12 @@ impl SessionManager {
         Ok(())
     }
 
+    /// How many sessions are prepared now (expired ones count until the
+    /// next cleanup).
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
     /// Clean up expired sessions
     pub async fn cleanup_expired_sessions(&self) -> usize {
         let mut sessions = self.sessions.write().await;
@@ -4907,6 +4913,19 @@ impl LlmApiProxy {
     /// Get metrics collector
     pub fn metrics(&self) -> &Arc<MetricsCollector> {
         &self.metrics
+    }
+
+    /// How many sessions `/prepare-session` prepared and are still held.
+    pub async fn prepared_session_count(&self) -> usize {
+        self.session_manager.session_count().await
+    }
+
+    /// The local inference backends, when `--backends` configured any.
+    pub fn local_backends(&self) -> &[Arc<crate::backends::backend::Backend>] {
+        self.backend_router
+            .as_ref()
+            .map(|router| router.registry.backends())
+            .unwrap_or(&[])
     }
 
     /// Check if scenario playback is enabled

@@ -726,18 +726,12 @@ async fn start_session_and_configure_model(
 ) -> anyhow::Result<()> {
     session.start().await?;
 
+    // Only an explicit request selects a model; otherwise the bridge keeps the
+    // agent's own default (specs/Model-Selection.md).
     let model = config
         .model_id
         .clone()
-        .filter(|model| !model.trim().is_empty() && model != "default")
-        .or_else(|| {
-            let agent = ah_domain_types::model_defaults::acp_agent(&config.acp_command)?;
-            let home = config.session_home.clone().or_else(ah_core::resolve_real_user_home)?;
-            ah_agents::native_policy_model(
-                agent,
-                &ah_agents::AgentLaunchConfig::new(home).copy_credentials(false),
-            )
-        });
+        .filter(|model| !model.trim().is_empty() && model != "default");
     if let Some(model_id) = model {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -745,18 +739,7 @@ async fn start_session_and_configure_model(
         )
         .await
         .context("ACP model selection timed out")?;
-        if let Err(error) = result {
-            let implicit = config
-                .model_id
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty() || value == "default");
-            if implicit && format!("{error:#}").contains("-32601") {
-                tracing::warn!(%error, "ACP bridge has no model selection method; retaining native selection");
-            } else {
-                return Err(error)
-                    .with_context(|| format!("ACP model selection failed for {model_id}"));
-            }
-        }
+        result.with_context(|| format!("ACP model selection failed for {model_id}"))?;
     }
 
     Ok(())
@@ -5686,14 +5669,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn claude_acp_selects_explicit_default_before_first_prompt() {
+    async fn claude_acp_selects_no_model_unless_requested() {
         let log_path = std::env::temp_dir().join(format!(
-            "claude_acp_selects_explicit_default_before_first_prompt-{}.log",
+            "claude_acp_selects_no_model_unless_requested-{}.log",
             uuid::Uuid::new_v4()
         ));
         std::fs::write(
             &log_path,
-            "Running claude_acp_selects_explicit_default_before_first_prompt\n",
+            "Running claude_acp_selects_no_model_unless_requested\n",
         )
         .unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -5715,14 +5698,8 @@ mod tests {
 
         assert_eq!(
             session.calls,
-            vec![
-                "start".to_string(),
-                format!(
-                    "set_model:{}",
-                    ah_domain_types::model_defaults::provider_model("claude")
-                ),
-                "prompt:hello".to_string()
-            ]
+            vec!["start".to_string(), "prompt:hello".to_string()],
+            "no model was requested, so none is selected: {log_path:?}"
         );
         std::fs::create_dir(home.path().join(".claude")).unwrap();
         std::fs::write(

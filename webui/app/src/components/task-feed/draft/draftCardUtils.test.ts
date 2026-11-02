@@ -9,8 +9,10 @@ import {
   buildDraftTaskRequest,
   buildRepositoryUpdate,
   NO_REPOSITORY,
+  requiredFeature,
   toRepository,
 } from './draftCardUtils';
+import { parseRequiredFeatures } from './LaunchOptionsModal';
 
 const repositoryFreeDraft: DraftTask = {
   id: 'draft-byo',
@@ -44,6 +46,46 @@ describe('repository-free draft utilities', () => {
       agents: [{ type: 'codex', version: 'latest' }],
       output: { format: 'text', flavor: 'native' },
     });
+  });
+
+  // Self-Hosted-Fleet M14: a fleet target from the launch dialog becomes the
+  // server label the local daemon routes on, the executor placement label and
+  // the task's required features.
+  it('carries a fleet target as the server and executor labels and requires', () => {
+    expect(
+      buildDraftTaskRequest({
+        prompt: repositoryFreeDraft.prompt,
+        repository: NO_REPOSITORY,
+        branch: '',
+        agents: repositoryFreeDraft.agents,
+        fleet: {
+          server: 'hub',
+          executor: 'exec-a',
+          requires: parseRequiredFeatures('os.linux, gpu.cuda@>=12'),
+        },
+      }),
+    ).toEqual({
+      prompt: 'Reply from the enrolled executor',
+      repo: { mode: 'none' },
+      runtime: { type: 'local' },
+      agents: [{ type: 'codex', version: 'latest' }],
+      output: { format: 'text', flavor: 'native' },
+      labels: { 'agentHarbor.server': 'hub', 'agentHarbor.executorId': 'exec-a' },
+      requires: [{ feature: 'os.linux' }, { feature: 'gpu.cuda', versionReq: '>=12' }],
+    });
+    expect(requiredFeature(' os.macos ')).toEqual({ feature: 'os.macos' });
+  });
+
+  it('leaves a launch on this machine without fleet labels', () => {
+    const request = buildDraftTaskRequest({
+      prompt: repositoryFreeDraft.prompt,
+      repository: NO_REPOSITORY,
+      branch: '',
+      agents: repositoryFreeDraft.agents,
+      fleet: { server: '  ', executor: 'exec-a' },
+    });
+    expect(request.labels).toBeUndefined();
+    expect(request.requires).toBeUndefined();
   });
 
   it('keeps Git repository updates explicit', () => {

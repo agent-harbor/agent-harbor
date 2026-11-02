@@ -399,17 +399,14 @@ async fn test_default_catalog_contents() {
     );
 
     // Non-experimental agents should not be marked as experimental
-    // The offline fallback advertises exactly the configured quality default.
+    // The catalog launches the agent's own default, never a model Agent Harbor picked.
     let claude_agents: Vec<_> = catalog
         .agents
         .iter()
         .filter(|a| a.agent.software == AgentSoftware::Claude)
         .collect();
     assert_eq!(claude_agents.len(), 1);
-    assert_eq!(
-        claude_agents[0].default_model,
-        ah_domain_types::model_defaults::provider_model("claude")
-    );
+    assert_eq!(claude_agents[0].default_model, "default");
     for claude in &claude_agents {
         assert!(
             !claude.experimental,
@@ -498,7 +495,7 @@ fn test_default_catalog_per_model_entries() {
             "one offline policy entry for {software:?}"
         );
         let expected = ah_domain_types::model_defaults::agent_model(software).unwrap();
-        assert_eq!(entries[0].default_model, expected);
+        assert_eq!(entries[0].default_model, "default");
         assert_eq!(entries[0].capabilities.supported_models, vec![expected]);
         assert_eq!(
             entries[0].to_agent_choice().display_name(),
@@ -648,7 +645,7 @@ async fn test_copilot_multiple_models() {
     }
 }
 
-/// Copilot uses the configured GitHub quality default.
+/// Copilot launches its own default model.
 #[tokio::test]
 async fn test_copilot_default_model() {
     let catalog = RemoteAgentCatalog::default_catalog();
@@ -660,9 +657,8 @@ async fn test_copilot_default_model() {
         .expect("Copilot should be present in default catalog");
 
     assert_eq!(
-        copilot.default_model,
-        ah_domain_types::model_defaults::provider_model("github"),
-        "Copilot must follow the shared model policy"
+        copilot.default_model, "default",
+        "Agent Harbor must not choose Copilot's model"
     );
 }
 

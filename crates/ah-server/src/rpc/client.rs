@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
-    ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
-    GetServerConnectionsRequest, LaunchCommandsRequest, LaunchTaskRequest,
+    ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetFleetTargetsRequest,
+    GetInitialTasksRequest, GetServerConnectionsRequest, LaunchCommandsRequest, LaunchTaskRequest,
     OpenSessionSocketTunnelRequest, PrepareSessionRequest, PrepareWorkspaceRequest,
     ReconcileFleetRequest, RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest,
     SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
@@ -26,7 +26,7 @@ use ah_ipc::BoxedIpcStream;
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast, oneshot};
-use tracing::warn;
+use tracing::{debug, warn};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -212,6 +212,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 | ControlResponse::GetSessionDiff(r)
                 | ControlResponse::GetSessionTimeline(r)
                 | ControlResponse::AttachSessionTerminal(r) => r.request_id,
+                ControlResponse::GetFleetTargets(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -284,6 +285,30 @@ impl TaskManager for RpcTaskManager {
             Err(e) => TaskLaunchResult::Failure {
                 error: format!("RpcTaskManager: transport error: {e}"),
             },
+        }
+    }
+
+    /// Self-Hosted-Fleet M14: the daemon's connected servers and their
+    /// executors as Fleet choices. A daemon that keeps no connections, or
+    /// predates the request, offers the workstation alone.
+    async fn fleet_target_choices(&self) -> Vec<String> {
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::GetFleetTargets(GetFleetTargetsRequest {
+                request_id: id,
+            }))
+            .await;
+        let targets = match resp {
+            Ok(ControlResponse::GetFleetTargets(r)) => decode_fleet_targets(&r.result_json),
+            Ok(other) => Err(format!("unexpected reply to GetFleetTargets: {other:?}")),
+            Err(e) => Err(format!("transport error: {e}")),
+        };
+        match targets {
+            Ok(targets) => fleet_choices_of(&targets),
+            Err(error) => {
+                debug!(%error, "RpcTaskManager: no fleet targets; offering the workstation only");
+                ah_core::fleet_target::fleet_choices(std::iter::empty())
+            }
         }
     }
 
@@ -870,6 +895,49 @@ pub async fn server_connections_on_stream(
         other => Err(format!(
             "unexpected reply to GetServerConnections: {other:?}"
         )),
+    }
+}
+
+/// Decode a `GetFleetTargets` reply.
+fn decode_fleet_targets(
+    result_json: &[u8],
+) -> std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> {
+    serde_json::from_slice::<
+        std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String>,
+    >(result_json)
+    .unwrap_or_else(|e| Err(format!("decode GetFleetTargets result: {e}")))
+}
+
+/// The Fleet choices `targets` offer ([`ah_core::fleet_target::fleet_choices`]).
+pub fn fleet_choices_of(targets: &[crate::fleet_tasks::FleetTargetServer]) -> Vec<String> {
+    ah_core::fleet_target::fleet_choices(
+        targets
+            .iter()
+            .map(|target| (target.server.name.as_str(), target.executors.as_slice())),
+    )
+}
+
+/// Self-Hosted-Fleet M14: ask a running daemon for its connected servers and
+/// their executors, on an already-connected control stream.
+pub async fn fleet_targets_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id });
+    req.write_to(stream).await.map_err(|e| format!("write GetFleetTargets: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read GetFleetTargets response: {e}"))?;
+    match resp {
+        ControlResponse::GetFleetTargets(r) if r.request_id == request_id => {
+            decode_fleet_targets(&r.result_json)
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to GetFleetTargets: {other:?}")),
     }
 }
 

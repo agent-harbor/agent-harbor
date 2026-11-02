@@ -160,7 +160,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -178,6 +178,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 20] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
     "cache_gap_samples",
     "session_prompt_snapshots",
     "direct_sessions",
@@ -4029,6 +4031,65 @@ impl DefaultServerDependencies {
             )
         } else if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
+        } else if crate::config::is_postgres(&config.database_path)
+            && config.platform.org_context_signer.is_some()
+        {
+            // A PostgreSQL deployment that is NOT the hosted plane still needs
+            // an org-context authority, and until this branch existed it had no
+            // way to be given one.
+            //
+            // `Database::begin_tenant_tx` fails closed on PostgreSQL whenever no
+            // `TenantTransactionContext` is attached
+            // (`ah_local_db::connection::Database::begin_tenant_tx`: *"PostgreSQL
+            // always requires an explicit provider and fails closed when it is
+            // absent"*), and every tenant-store operation goes through it — the
+            // task path reaches it through `resolve_database_configuration`
+            // before it has written anything. The hosted branch above was the
+            // only code that ever attached a provider, so a server configured
+            // with a PostgreSQL `database_path` outside the hosted plane
+            // answered every such operation with that refusal and could serve
+            // nothing at all.
+            //
+            // The authority is the SAME typed
+            // `ah_platform_api::security::OrgContextSigner` the hosted branch
+            // uses, through the same `PlatformTenantTransactionContext` adapter,
+            // and it arrives only through typed configuration (the deployment's
+            // `AH_ORG_CONTEXT_HMAC_KEY`; `crate::config::PlatformConfig`). There
+            // is no environment or process-global rediscovery here, and a
+            // deployment that configures NO signer keeps the fail-closed refusal
+            // exactly as before — this branch widens nothing for such a
+            // deployment, because its condition does not hold.
+            //
+            // Like the hosted branch, it connects to an ALREADY-PREPARED schema
+            // rather than migrating. That is forced rather than chosen: a
+            // database carrying the signed-org-context security layer was
+            // prepared by the designated migrator (`ah_migrate::run_migration`
+            // with `platform_names`), and `Database::open` would drop and
+            // recreate it, destroying that layer along with the roles the
+            // serving login authenticates as.
+            //
+            // The signer is re-bound to `hosted_pg_names`' security schema when
+            // the deployment names one, for the same reason the hosted branch
+            // does it: the schema lives in the signer, and a signer decoded from
+            // the environment carries the production default.
+            let signer = config
+                .platform
+                .org_context_signer
+                .clone()
+                .expect("the branch condition established that a signer is configured");
+            let signer = match config.hosted_pg_names.as_ref() {
+                Some(names) => signer.with_security_schema(&names.sec_schema).map_err(|error| {
+                    anyhow::anyhow!("invalid security schema for the org-context signer: {error}")
+                })?,
+                None => signer,
+            };
+            Arc::new(
+                Database::connect_existing_postgres(&config.database_path, &Default::default())
+                    .await?
+                    .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext {
+                        signer,
+                    })),
+            )
         } else {
             // Ensure the database path has a proper URL scheme prefix.
             // If a raw path is provided (e.g., "/path/to/db.sqlite"), we add "sqlite:".
@@ -4843,6 +4904,7 @@ impl DefaultServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens,
             ui_auth: Default::default(),
             data_access,

@@ -24,6 +24,12 @@ export interface NavItem {
   requires?: keyof PlatformCapabilities;
   /** Show when at least one listed capability is enabled. */
   requiresAny?: (keyof PlatformCapabilities)[];
+  /**
+   * Only in a hosted deployment (`capabilities.mode === 'hosted'`): the route
+   * is guarded by `HostedOnlyRoute` and an open-source server hides the item
+   * (Self-Hosted-Fleet M14).
+   */
+  hostedOnly?: boolean;
 }
 
 /**
@@ -51,12 +57,14 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal',
       icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'API Keys',
       href: '/portal/api-keys',
       icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Credentials',
@@ -79,6 +87,7 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal/usage',
       icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Documentation',
@@ -91,6 +100,7 @@ const PORTAL_CORE_SECTION: NavSection = {
       href: '/portal/support',
       icon: 'M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
       exact: true,
+      hostedOnly: true,
     },
     {
       name: 'Billing',
@@ -285,6 +295,7 @@ function filterSections(sections: NavSection[], capabilities: PlatformCapabiliti
       ...section,
       items: section.items.filter(
         item =>
+          (!item.hostedOnly || capabilities.mode === 'hosted') &&
           (!item.requires || capabilities[item.requires] === true) &&
           (!item.requiresAny ||
             item.requiresAny.some(capability => capabilities[capability] === true)),

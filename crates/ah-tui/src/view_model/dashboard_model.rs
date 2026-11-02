@@ -2709,10 +2709,10 @@ impl ViewModel {
                         software: AgentSoftware::Codex,
                         version: "latest".to_string(),
                     },
-                    model: ah_domain_types::model_defaults::provider_model("openai"),
+                    model: "default".to_string(),
                     count: 1,
                     settings: std::collections::HashMap::new(),
-                    display_name: Some("Codex (quality default)".to_string()),
+                    display_name: Some("Codex".to_string()),
                     acp_stdio_launch_command: None,
                     tier: None,
                 }]
@@ -6647,7 +6647,7 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            // Resolve native configuration before the shared policy at launch.
+                            // "default": the agent chooses its own model (specs/Model-Selection.md).
                             model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),

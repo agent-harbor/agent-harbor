@@ -483,16 +483,22 @@ impl World {
     }
 }
 
+/// A launch environment: the variables set, and the variables removed.
+type LaunchEnv = (Vec<(String, String)>, Vec<&'static str>);
+
 /// How a launch ended.
 struct Outcome {
     /// `None` when it was still running at the timeout and was killed.
     success: Option<bool>,
     /// stdout and stderr (or the terminal's output) together.
     output: String,
+    /// stdout alone, byte for byte (a pipe). Empty for a launch on a
+    /// terminal, whose output is all in `output`.
+    stdout: Vec<u8>,
     log_path: PathBuf,
 }
 
-/// Run `ah args` with stdin not a terminal (`/dev/null`).
+/// Run `ah args` with stdin not a terminal (`/dev/null`) and stdout a pipe.
 async fn run_without_terminal(
     world: &World,
     args: &[String],
@@ -519,12 +525,14 @@ async fn run_without_terminal(
             Outcome {
                 success: Some(output.status.success()),
                 output: text,
+                stdout: output.stdout,
                 log_path,
             }
         }
         Err(_) => Outcome {
             success: None,
             output: String::new(),
+            stdout: Vec::new(),
             log_path,
         },
     }
@@ -618,6 +626,7 @@ fn run_on_terminal(
     Outcome {
         success,
         output: text,
+        stdout: Vec::new(),
         log_path,
     }
 }
@@ -2195,6 +2204,116 @@ async fn one_shot_silence_stops_only_an_agent_that_streams_its_output() {
     );
 }
 
+/// A one-shot launch whose stdout is a pipe or a file hands the caller the
+/// agent's bytes and nothing else (`specs/CLI/direct-launchers.md` § "One-shot
+/// launches end after the answer"). The headless recorder's terminal handling
+/// is for a terminal: the restore at its teardown (leave the alternate screen,
+/// mouse tracking off, full scrolling region), the re-dump of a full-screen
+/// agent's frames for a dead tmux pane, and the mirror's alternate-screen
+/// emulation all wrote bytes after or into the answer
+/// (`issues/2026-10-31-a-one-shot-launch-ends-its-answer-with-terminal-reset-escapes-on-a-pipe.org`).
+/// Three claude `-p` stand-ins, stdin `/dev/null` and stdout a pipe:
+///
+/// - one that prints its answer: the teardown's restore was appended;
+/// - one that redraws from the top-left corner, as a full-screen agent does:
+///   its frames were dumped again after the answer;
+/// - one that draws on the alternate screen before answering: the mirror
+///   dropped the switches and wrote a redraw of the main screen in their place.
+///
+/// On a terminal (`--no-viewer`, so the same headless recorder) the teardown
+/// still restores the terminal's modes.
+///
+/// The PTY the agent runs on may turn its `\n` into `\r\n`; that is the
+/// agent's terminal, not Agent Harbor adding to the answer, so line endings
+/// are compared after folding `\r\n` back.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_launch_on_a_pipe_writes_only_the_agents_bytes() {
+    /// The restore the headless teardown writes on a terminal.
+    const RESTORE: &str = "\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
+    // (what the row is, the stand-in's body, what it writes to its stdout)
+    let rows: [(&str, &str, &str); 3] = [
+        ("plain answer", "printf 'hi\\n'\n", "hi\n"),
+        (
+            "redrawn frames",
+            "printf '\\033[Hworking\\n'\nprintf '\\033[Hhi\\n'\n",
+            "\x1b[Hworking\n\x1b[Hhi\n",
+        ),
+        (
+            "alternate screen",
+            "printf '\\033[?1049h\\033[Hbusy\\033[?1049l'\nprintf 'hi\\n'\n",
+            "\x1b[?1049h\x1b[Hbusy\x1b[?1049lhi\n",
+        ),
+    ];
+    let stand_ins: Vec<SilenceRow> =
+        rows.iter().map(|(_, body, _)| SilenceRow::new("claude", body)).collect();
+    let labels: Vec<String> = (0..rows.len()).map(|i| format!("one-shot-pipe-bytes-{i}")).collect();
+    let outcomes = futures::future::join_all(stand_ins.iter().zip(&labels).map(|(row, label)| {
+        let (args, env) = quiet_shim(row.one_shot_launch());
+        async move { run_without_terminal(&row.world, &args, env, LAUNCH_TIMEOUT, label).await }
+    }))
+    .await;
+
+    let mut failures = Vec::new();
+    for ((what, _, expected), outcome) in rows.iter().zip(&outcomes) {
+        let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+        if outcome.success != Some(true) {
+            failures.push(format!(
+                "{what}: the launch succeeds (got {:?}); log={}",
+                outcome.success,
+                outcome.log_path.display()
+            ));
+        }
+        if stdout != *expected {
+            failures.push(format!(
+                "{what}: stdout is the agent's bytes and nothing else\n  expected {expected:?}\n  \
+                 got      {stdout:?}\n  log={}",
+                outcome.log_path.display()
+            ));
+        }
+    }
+
+    let terminal_row = SilenceRow::new("claude", "printf 'hi\\n'\n");
+    let (mut args, env) = quiet_shim(terminal_row.one_shot_launch());
+    args.insert(1, "--no-viewer".to_string());
+    let on_terminal = tokio::task::block_in_place(|| {
+        run_on_terminal(
+            &terminal_row.world,
+            &args,
+            env,
+            LAUNCH_TIMEOUT,
+            "one-shot-terminal-restore",
+        )
+    });
+    let answer_at = on_terminal.output.find("hi");
+    let restore_at = on_terminal.output.rfind(RESTORE);
+    if on_terminal.success != Some(true)
+        || answer_at.is_none()
+        || restore_at.is_none()
+        || restore_at < answer_at
+    {
+        failures.push(format!(
+            "on a terminal the launch succeeds and restores the terminal after the answer \
+             (success {:?}, answer at {answer_at:?}, restore at {restore_at:?}); log={}",
+            on_terminal.success,
+            on_terminal.log_path.display()
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `launch` with the command-trace shim's and stackable-hooks' debug logs off.
+/// The test runner exports `STACKABLE_HOOKS_LOG=1`, and a debug shim then logs
+/// to the agent's stdout, which [`one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`]
+/// compares byte for byte.
+fn quiet_shim((args, mut env): (Vec<String>, LaunchEnv)) -> (Vec<String>, LaunchEnv) {
+    for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+        env.0.push((key.to_string(), "0".to_string()));
+    }
+    (args, env)
+}
+
 /// One launch of [`one_shot_silence_stops_only_an_agent_that_streams_its_output`]:
 /// a stand-in `launcher` that answers `--version` and otherwise runs `body`.
 struct SilenceRow {
@@ -2230,6 +2349,14 @@ impl SilenceRow {
     }
 
     async fn run(&self, bound: Duration, label: &str) -> (Outcome, Duration) {
+        let (args, env) = self.one_shot_launch();
+        let started = Instant::now();
+        let outcome = run_without_terminal(&self.world, &args, env, bound, label).await;
+        (outcome, started.elapsed())
+    }
+
+    /// The one-shot launch of the stand-in: `ah`'s arguments and environment.
+    fn one_shot_launch(&self) -> (Vec<String>, LaunchEnv) {
         let binary_env = AGENTS
             .iter()
             .find(|agent| agent.launcher == self.launcher)
@@ -2248,8 +2375,6 @@ impl SilenceRow {
         let mut args = self.world.launch_args(self.launcher, None);
         args.push("--".to_string());
         args.extend(print_args.iter().map(|arg| (*arg).to_string()));
-        let started = Instant::now();
-        let outcome = run_without_terminal(&self.world, &args, env, bound, label).await;
-        (outcome, started.elapsed())
+        (args, env)
     }
 }

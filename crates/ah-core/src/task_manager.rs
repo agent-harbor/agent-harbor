@@ -993,6 +993,15 @@ pub trait TaskManager: Send + Sync {
     /// where the task should start from (repository branch, commit, or snapshot).
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult;
 
+    /// The Fleet choices a launch may name ([`crate::fleet_target`],
+    /// Self-Hosted-Fleet M14): the workstation, then each connected server of
+    /// the daemon and each of its executors. Only the daemon's task manager
+    /// (over the control socket) knows any servers; every other one offers
+    /// the workstation alone.
+    async fn fleet_target_choices(&self) -> Vec<String> {
+        vec![crate::fleet_target::LOCAL_FLEET_CHOICE.to_string()]
+    }
+
     /// Prepare a session without spawning the agent process.
     ///
     /// This is the M13c "prepare/register" split: the daemon's headless

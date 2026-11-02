@@ -1063,6 +1063,17 @@ BEHAVIOR:
 - Lists all available filesystem snapshots for the session
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
+- A session with no snapshot is not an empty, successful stdout: without
+  `--json` the command says so on stderr and exits 0 — `no snapshots:
+filesystem snapshots are disabled for this session` when the session runs
+  with snapshots disabled (`--fs-snapshots disable`), otherwise `no snapshots
+recorded yet` (`no branchable snapshots recorded yet` under `--branchable
+true`). The reason is the server's `snapshotsDisabled`
+  (REST-Service/API.md, `GET /api/v1/sessions/{id}/fs-snapshots`); the CLI
+  does not guess it. `--json` prints the server's document unchanged.
+- Through a server, a session that runs on another machine (a direct session)
+  has its snapshots asked of that machine, as its logs are; while it cannot be
+  reached the command fails with `origin_unreachable`.
 
 ### ah session import
 
@@ -1325,7 +1336,21 @@ The server authorizes the claimed identity against the caller's credential (a
 capability grant or the caller's own identity); it is the CLI form of the REST
 `from` field. Omitting it attributes the message to the caller, unchanged.
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
-agents) via `GET /api/v1/sessions/{id}/participants`.
+agents) via `GET /api/v1/sessions/{id}/participants`. It prints one line per
+roster participant (`<participant_id>\t<kind>\t<state>\t<display name>`); the
+Owner is always among them. Then one line per live **attachment** to the
+session's terminal (`attachment\t<attachment_id>\t<viewer|driver>\t<where>\tsince
+<time>`), where `<where>` is `launch-terminal` for the terminal the session was
+launched from, `through-server` for an attachment relayed by a server the
+session's machine is connected to, and `local` otherwise. An attachment is
+listed while it is connected and is never a roster participant: attaching
+announces nothing to the agent ([Session-Sharing.md § Roster, presence, and
+authority](../Session-Sharing.md#roster-presence-and-authority)). With no
+attachment the command says `no terminal is attached to this session` on
+stderr and exits 0. `--json` prints the server's document. Through a server, a
+direct session's participants are asked of the machine running it, which
+serves every attachment, relayed ones included; while it cannot be reached the
+command fails with `origin_unreachable`.
 
 ### ah session share
 
@@ -1489,6 +1514,16 @@ exactly as a local one, a session on an offline server fails with that server's
 connection state, and everything else takes the path described here
 ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
+**Direct sessions through a server.** A session launched directly on a machine
+and registered with a server by that machine's daemon has its workspace, and
+its Git launch baseline, on that machine only. The server asks the machine for
+all three commands' answers over the daemon's reverse stream
+([Auto-Daemonization.md § Daemon as local proxy](../Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+item 6), so `ah session files|file|diff <id> --server <name>` from another
+machine print what the same command prints on the session's machine, filters
+included. While that machine's daemon is not connected they fail with `503
+origin_unreachable`.
+
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
 created during the session contribute all their files as additions. A terminal
@@ -1496,6 +1531,39 @@ session without a finalized manifest returns an explicit inspection error. An
 unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
 Live responses may reuse a capture for up to two seconds, with capture locks scoped
 to the workspace and session.
+
+**Answering while a capture runs.** The first capture of a large working copy
+can take longer than any client should wait (a 40,000-file working copy took
+over 30 s), so a request never waits for a capture beyond the **answer
+deadline**: 10 s by default, set by `AH_INSPECTION_ANSWER_DEADLINE_MS` on the
+machine that holds the workspace and capped at 20 s, so the answer always
+reaches a server relaying it for a direct session within that server's 30 s
+wait. Every request that needs the live capture (`files`, one file's metadata
+or content, the session diff and a per-file diff) starts the capture if none is
+running for the session, or joins the one that is, and then answers with the
+result if the capture finishes within the deadline. Otherwise it answers at
+once `503 Service Unavailable` with a `Retry-After` header and the problem
+document `{"type": "…/errors/inspection-in-progress", "code":
+"inspection_in_progress", "detail": "the session's changes are still being
+captured; retry shortly", "retryAfterSeconds": N}`. A wait on a host cache lock
+that runs out answers the same way, never as an internal error. The capture
+keeps running in the background after the refusal. When it finishes with no
+request still waiting for it, the first request that comes back is answered from
+it if it finished within the last minute, even when it is older than the
+two-second reuse window, and every later request follows that window again. A
+capture that fails is reported, as before, to the requests that were waiting
+for it; the next request starts a new one. Through a server the
+origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
+included, so the answer is the same through the server as on the host and is
+never `origin_no_answer` while the machine is still capturing.
+
+`ah session files`, `file` and `diff` do not retry on their own: the answer
+deadline already bounds how long one invocation waits, and a caller that wants
+to wait longer reruns the command. They print the server's sentence, for
+example `Error: the session's changes are still being captured; retry shortly`,
+and exit non-zero. `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` holds every live
+capture for at least that many milliseconds; it is a test seam for the
+behaviour above, honoured only by a debug build, and has no other use.
 
 Inspection runs outside the agent sandbox and must never execute repository-selected
 clean or process filters. It hashes ordinary worktree bytes without filters and

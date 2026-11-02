@@ -313,6 +313,19 @@ pub struct CommonAgentFlags {
     #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
     pub requires: Vec<String>,
 
+    /// Start the session on this server instead of on this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (`specs/Self-Hosted-Fleet.md` §3.5) — exactly as
+    /// `ah agent start --server`. With `--executor` or `--requires` the
+    /// server places the session on one of its enrolled executors (§3.4).
+    /// The launch is then a thin REST client of the server: nothing is
+    /// recorded, detached or provisioned here. `--api-base-url` wins when
+    /// both are given.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
@@ -822,7 +835,33 @@ impl CommonAgentFlags {
         PassthroughRoute {
             acp: self.acp,
             cloud: self.cloud,
-            remote: rest_base_url_is_configured(),
+            remote: self.server_target().is_some(),
+        }
+    }
+
+    /// The server this launch creates its session on, if any: the Direct API
+    /// base URL (`--api-base-url` / `AH_API_BASE_URL`, which wins, as for
+    /// `ah agent start`), else `--server` (Self-Hosted-Fleet M14). `None`:
+    /// the session runs on this machine.
+    #[must_use]
+    pub fn server_target(&self) -> Option<String> {
+        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| {
+                self.server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|server| !server.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    /// The REST target of this launch's server-side reads (the executor
+    /// gate's inventory): `--server` when given, else the ambient one.
+    #[must_use]
+    pub fn rest_target(&self) -> crate::rest_cli::RestTargetArgs {
+        crate::rest_cli::RestTargetArgs {
+            server: self.server.clone().filter(|server| !server.trim().is_empty()),
+            ..crate::rest_cli::RestTargetArgs::default()
         }
     }
 
@@ -901,7 +940,7 @@ impl CommonAgentFlags {
             branch: self.branch,
             executor: self.executor,
             requires: self.requires,
-            server: None,
+            server: self.server,
             attach: false,
             attach_split: None,
             role: self.role,
@@ -2342,6 +2381,7 @@ mod tests {
             muse_model: None,
             executor: None,
             requires: Vec::new(),
+            server: None,
             cloud: false,
             acp: false,
             no_sandbox: false,

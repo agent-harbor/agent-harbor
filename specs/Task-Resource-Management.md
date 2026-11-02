@@ -434,10 +434,22 @@ it. Method names are illustrative.
 - `destroy(handle_or_token)` — idempotent; safe to call on an already-gone
   resource; destroys children before parents.
 - `creation_time(resource)` / age — for the reaper's age guard.
-- `health() -> Ok | Degraded(reason)` and, where the control plane can wedge,
-  `recover()` — a **gated** escalation that repairs the substrate without
-  destroying live branches (e.g. resetting a stuck control-plane daemon). See
-  the FSKit provider's `reset-fskitd` for a worked example.
+- `health() -> Ok | Degraded(reason) | Unavailable(reason)` and, where the
+  control plane can wedge, `recover()` — a **gated** escalation that repairs
+  the substrate without destroying live branches (e.g. resetting a stuck
+  control-plane daemon). See the FSKit provider's `reset-fskitd` for a worked
+  example. `Degraded` means the control plane is installed but impaired;
+  `Unavailable` means it is not installed on this host at all (for ZFS, no
+  `zfs` executable on `PATH`). The reaper skips an `Unavailable` provider
+  quietly — no warning, no `recover()`, no inventory — while the ledger holds
+  no active intent for it: a host without ZFS has nothing for the ZFS provider
+  to reconcile, the inventory needs the same missing executable so skipping
+  it hides nothing a pass could have found, and a warning every pass would
+  only bury real ones (issue
+  [2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+  With one or more active intents it is handled exactly as `Degraded`: the
+  ledger says resources live on a substrate the host can no longer reach, so
+  the reaper warns, escalates to `recover()` and destroys nothing that pass.
 
 Providers today: **Cloud VM adapters** (per
 [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) /

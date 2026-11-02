@@ -28,6 +28,9 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ah-hang-diag-fixtures = { workspace = true }
+# The catalogue tests read no environment, and say so explicitly: this
+# repository marks every test with the parallelism it needs.
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

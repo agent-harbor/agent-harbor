@@ -3295,6 +3295,11 @@ pub struct AppState {
     /// (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;
     /// `GET /api/v1/daemon-channel`).
     pub daemon_channels: Arc<crate::daemon_channel::DaemonChannels>,
+
+    /// The terminals attached to the sessions this server serves, listed by
+    /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
+    /// § Roster, presence, and authority).
+    pub session_presence: Arc<crate::session_presence::SessionPresence>,
 }
 
 /// Default branch-maintenance service used when no database is available.

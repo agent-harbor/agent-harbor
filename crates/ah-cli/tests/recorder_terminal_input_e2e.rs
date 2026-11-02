@@ -28,6 +28,15 @@
 //!   after it (neither ends the session nor shows a prompt of the
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
 //!   multi-line paste; F10 ends the session and is not written to the agent.
+//! * `recorder_live_view_switches_to_agent_activity_and_back`: the live
+//!   viewer's status row offers " F4 Switch to AH TUI "; F4 flips to the
+//!   Agent Activity view (" F4 Switch to Claude TUI ") and back to the
+//!   agent's terminal, which kept everything the agent printed meanwhile
+//!   (`specs/ah-agent-record.md` §6.0.2).
+//! * `headless_mirror_leaves_no_alternate_screen_banner_in_the_pane`: with
+//!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
+//!   a stand-in's leave from the alternate screen redraws the main screen
+//!   there (HL19), so its sign-in interstitial is not left on the pane.
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -77,7 +86,9 @@ mod private_tmux;
 
 use private_tmux::{PrivateTmux, tmux_available};
 
-const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a screen may take to appear. A debug `ah <agent>` launch starts its
+/// daemon first, which took over a minute on a heavily loaded host.
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Longer than the recorder's double-ESC confirmation window (1 s), so an
 /// Esc typed after another one is a single press again.
 const AFTER_ESC: Duration = Duration::from_millis(1600);
@@ -301,8 +312,15 @@ impl World {
              CLAUDE_CONFIG_DIR AH_REQUEST_CAPTURE AH_REQUEST_CAPTURE_ACTIVE \
              AH_NOTIFICATION_SOCKET LLM_API_PROXY STACKABLE_HOOKS_LOG RUST_LOG\n",
         );
-        script
-            .push_str("for v in $(compgen -e | grep -E '^CLAUDE_CODE_'); do unset \"$v\"; done\n");
+        // Neither are the caller's own Agent Harbor session variables (its
+        // session id, recorder and notification sockets, log file under the
+        // real data directory) when the tests run inside an `ah` session.
+        // `env` rather than `compgen -e`, which a bash built without
+        // programmable completion lacks.
+        script.push_str(
+            "for v in $(env | sed -n 's/^\\(\\(AH\\|CLAUDE_CODE\\)_[A-Za-z0-9_]*\\)=.*/\\1/p'); \
+             do unset \"$v\"; done\n",
+        );
         for (key, value) in &vars {
             script.push_str(&format!("export {key}={}\n", quote(value)));
         }
@@ -478,6 +496,261 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         "F10 is the recorder's, never the agent's; log: {}",
         log.path.display()
     );
+}
+
+/// A stand-in agent for the live runtime UI switch: prints a marker, then
+/// prints a second marker each time the file `$SWITCH_TRIGGER` appears
+/// (removing it), so the test can make the agent produce output while the
+/// Agent Activity view hides the native terminal. Every byte it receives on
+/// its terminal is reported as `GOT-KEY[<byte>]`, so the test sees which keys
+/// reached the agent.
+const SWITCH_AGENT: &str = r#"#!/usr/bin/env bash
+stty -echo -icanon
+echo "LIVE-SWITCH-START"
+while true; do
+  if [ -e "$SWITCH_TRIGGER" ]; then
+    rm -f "$SWITCH_TRIGGER"
+    echo "PRINTED-WHILE-ACTIVITY-SHOWN"
+  fi
+  if IFS= read -r -s -t 0.2 -n 1 key; then
+    printf 'GOT-KEY[%q]\n' "$key"
+  fi
+done
+"#;
+
+/// The live recorder offers the runtime switch to the Agent Activity view
+/// (`specs/ah-agent-record.md` §6.0.2): the native view's status row shows
+/// " F4 Switch to AH TUI " (the key resolved from
+/// `keys:toggle-agent-activity-ui`), F4 flips to the Agent Activity view,
+/// whose status row names the recorded agent (" F4 Switch to Claude TUI "),
+/// and F4 again flips back to the agent's terminal with nothing lost: the
+/// marker printed before the switch and the output the agent produced while
+/// the Activity view was shown are both on the screen. F10 still closes the
+/// session afterwards. Neither F4 press reaches the agent, while a key typed
+/// on its terminal does. Before the fix the live viewer showed no affordance
+/// and F4 did nothing.
+///
+/// Stand-in, and why: the switch is the recorder's, independent of the
+/// agent; a script that prints on demand makes "output produced while the
+/// other view was shown" deterministic. The launch is the fleet's `ah claude
+/// --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host` composition, so the recorded agent is Claude.
+#[test]
+fn recorder_live_view_switches_to_agent_activity_and_back() {
+    let name = "recorder_live_view_switches_to_agent_activity_and_back";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("switch-agent");
+    std::fs::write(&agent, SWITCH_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let trigger = world.root.path().join("switch-trigger");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("SWITCH_TRIGGER", trigger.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "uiswitch", &script);
+    tmux.wait_for(&mut log, "the stand-in printed its marker", |screen| {
+        screen.contains("LIVE-SWITCH-START") || screen.contains("AH-EXITED")
+    });
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "ah ended before the switch; log: {}",
+        log.path.display()
+    );
+
+    // The native view advertises the switch with the resolved key.
+    let screen = tmux.wait_for(
+        &mut log,
+        "the native status row offers the switch",
+        |screen| screen.contains("F4 Switch to AH TUI"),
+    );
+    assert!(
+        screen.contains("F10 Close session"),
+        "the status row still names the close key; screen:\n{screen}"
+    );
+
+    // F4 flips to the Agent Activity view, whose affordance names the agent.
+    tmux.press_until(
+        &mut log,
+        "F4 shows the Agent Activity view",
+        "F4",
+        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains("Switch to AH TUI"),
+    );
+
+    // The agent keeps running and printing while its terminal is hidden.
+    std::fs::write(&trigger, "").expect("write trigger");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while trigger.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in never consumed its trigger; log: {}",
+            log.path.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = tmux.screen();
+    log.line(format!(
+        "== Activity view after the hidden output\n{screen}"
+    ));
+    assert!(
+        screen.contains("Switch to Claude TUI") && !screen.contains("AH-EXITED"),
+        "the Activity view stays while the agent prints; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+
+    // F4 flips back: the native terminal shows what it showed before and what
+    // the agent printed meanwhile.
+    tmux.press_until(
+        &mut log,
+        "F4 returns to the agent's terminal",
+        "F4",
+        |screen| {
+            screen.contains("F4 Switch to AH TUI")
+                && screen.contains("LIVE-SWITCH-START")
+                && screen.contains("PRINTED-WHILE-ACTIVITY-SHOWN")
+        },
+    );
+
+    // Typing on the agent's terminal still reaches the agent, and neither F4
+    // press did: the toggle key is the recorder's, never the agent's.
+    let screen = tmux.press_until(&mut log, "x reaches the agent", "x", |screen| {
+        screen.contains("GOT-KEY[x]")
+    });
+    assert_eq!(
+        screen.matches("GOT-KEY[").count(),
+        screen.matches("GOT-KEY[x]").count(),
+        "only the typed x reached the agent, not the F4 presses; screen:\n{screen}"
+    );
+
+    tmux.keys(&["F10"]);
+    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent with agy's alternate-screen shape (HL19,
+/// `specs/ah-agent-record.md` § 7.2): a line on the main screen, then the
+/// sign-in interstitial on the alternate screen, then the leave and the
+/// session drawn from the cursor the leave restores, clearing only from
+/// there down. It then runs until the file `$HL19_DONE` exists, so the pane
+/// can be read while it runs.
+const ALT_SCREEN_AGENT: &str = r#"#!/usr/bin/env bash
+printf 'HL19 MAIN LINE\r\n'
+printf '\033[?1049h\033[H\033[2J'
+printf 'Welcome to the Antigravity CLI. You are currently not signed in.\r\nSigning in...\r\n'
+sleep 1
+printf '\033[?1049l'
+printf 'HL19 SESSION READY >\033[J'
+while [ ! -e "$HL19_DONE" ]; do sleep 0.2; done
+"#;
+
+/// The headless mirror (`--no-viewer`) emulates an agent's alternate-screen
+/// leave on the pane, as the session viewer does (HL19): the pane shows the
+/// main screen's line and the session under it, never the interstitial,
+/// and tmux was never put on its alternate screen (`#{alternate_on}` stays
+/// 0, so the pane keeps its scrollback for copy-mode). The interstitial's
+/// last frame is in the pane's history (tmux's `scroll-on-clear`). Fails
+/// with the leave ignored, as before HL19.
+///
+/// Stand-in, and why: the exact byte shape (a leave, then a clear from the
+/// cursor down only) is what leaves the banner; the real agy, which needs a
+/// login, is checked by `held_login_remote_launch_e2e`.
+#[test]
+fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
+    let name = "headless_mirror_leaves_no_alternate_screen_banner";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("alt-screen-agent");
+    std::fs::write(&agent, ALT_SCREEN_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let done = world.root.path().join("hl19-done");
+    let script = world.launch_script(
+        "claude",
+        &["--home-isolation", "host", "--no-viewer"],
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("HL19_DONE", done.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "hl19", &script);
+    // A headless launch shows nothing until the agent draws, and on a busy
+    // host its startup took over a minute; wait longer than SCREEN_TIMEOUT.
+    let screen = tmux
+        .wait_until(
+            Duration::from_secs(240),
+            |_| {},
+            |screen| screen.contains("HL19 SESSION READY") || screen.contains("AH-EXITED"),
+        )
+        .unwrap_or_else(|screen| {
+            log.line(format!("== the stand-in's session: TIMEOUT\n{screen}"));
+            panic!(
+                "timed out waiting for the stand-in's session; screen:\n{screen}\nstderr: {}",
+                std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+            )
+        });
+    assert!(
+        !screen.contains("AH-EXITED"),
+        "ah ended before the session; screen:\n{screen}\nstderr: {}",
+        std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default()
+    );
+    // Let any late output land before the pane is judged.
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = tmux.screen();
+    log.line(format!("== the pane\n{screen}"));
+    assert!(
+        !screen.contains("not signed in") && !screen.contains("Signing in"),
+        "the interstitial is not on the pane; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    let main = screen.lines().position(|line| line.contains("HL19 MAIN LINE"));
+    let session = screen.lines().position(|line| line.contains("HL19 SESSION READY"));
+    assert!(
+        matches!((main, session), (Some(main), Some(session)) if session == main + 1),
+        "the main screen's line is back, the session right under it; screen:\n{screen}"
+    );
+    let alternate_on = tmux
+        .command()
+        .args(["display-message", "-p", "-t", "t", "#{alternate_on}"])
+        .output()
+        .expect("tmux display-message");
+    assert_eq!(
+        String::from_utf8_lossy(&alternate_on.stdout).trim(),
+        "0",
+        "the pane stays on tmux's main screen"
+    );
+    let history = tmux
+        .command()
+        .args(["capture-pane", "-p", "-t", "t", "-S", "-", "-E", "-1"])
+        .output()
+        .expect("tmux capture-pane history");
+    let history = String::from_utf8_lossy(&history.stdout);
+    log.line(format!("== the pane's history\n{history}"));
+    assert!(
+        history.contains("not signed in"),
+        "the interstitial's last frame is in the pane's history; history:\n{history}"
+    );
+    // End the stand-in, so the recorder ends on its own.
+    std::fs::write(&done, "").expect("signal the stand-in");
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
+        screen.contains("AH-EXITED")
+    });
 }
 
 /// Claude Code's own record of a user who has run it before: onboarding done,

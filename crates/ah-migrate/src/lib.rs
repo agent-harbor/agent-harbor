@@ -610,7 +610,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   windows and their history;
 /// * `account_credential_facts`: per-device credential expiry facts;
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
-///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
+///   `account_limit_sync_devices`: refresh and synchronization bookkeeping;
+/// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
+///   keeps of each device's registry and collector state (migration
+///   `20261031000100_account_limit_hub_view`, milestone AL39).
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -639,7 +642,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 20] = [
+const UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -657,6 +660,8 @@ const UNSERVED_TENANT_TABLES: [&str; 20] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
     "cache_gap_samples",
     "session_prompt_snapshots",
     "direct_sessions",

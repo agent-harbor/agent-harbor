@@ -246,6 +246,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

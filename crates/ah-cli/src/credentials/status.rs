@@ -47,7 +47,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
@@ -56,10 +56,11 @@ use ah_credentials::CredentialsConfig;
 use ah_credentials::account_health::{AccountHealthRecord, HealthState};
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
-    ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
-    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
-    AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
+    ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_VIEW_EVENT,
+    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor, AccountCredentialFacts,
+    AccountCredentialSummary, AccountCredentialsUpdated, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished, AccountLimitsRefreshPushed,
     AccountLimitsRefreshRefused, AccountLimitsSort, AccountResetCredits,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -80,6 +81,9 @@ const OFFLINE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 /// Timeout of one non-streaming REST request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a running daemon's control socket may take to accept a
+/// connection before the local copy is read from the database instead.
+const RUNNING_DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `--sort`: the order of the accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -91,16 +95,52 @@ pub enum StatusSort {
     Provider,
 }
 
-impl From<StatusSort> for AccountLimitsSort {
+impl From<StatusSort> for LimitsSort {
     fn from(sort: StatusSort) -> Self {
         match sort {
-            StatusSort::Availability => AccountLimitsSort::Availability,
-            StatusSort::Provider => AccountLimitsSort::Provider,
+            StatusSort::Availability => LimitsSort::Availability,
+            StatusSort::Provider => LimitsSort::Provider,
         }
     }
 }
 
-/// What `ah credentials status` was asked for.
+/// `ah account-limits --sort`: the WebUI dashboard's orders (milestone AL42;
+/// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
+/// score", "The other orders"). `availability` and `provider` are the
+/// server's (AL5, the `sort` query); the others are evaluated here, at the
+/// command's clock, as the WebUI evaluates them at its render time
+/// ([`super::dense_table::sort_accounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum LimitsSort {
+    /// The 5-hour underutilization score: the most slowly used first, then
+    /// accounts with no 5-hour reading, then depleted ones (the default).
+    #[default]
+    Underutilization,
+    /// The nearest reset of any window first; none ahead last.
+    NearestReset,
+    /// By account id.
+    Alphabetical,
+    /// The oldest registry account first; unknown age last.
+    Age,
+    /// Soonest availability first (spec § Availability).
+    Availability,
+    /// By limit provider, then account id.
+    Provider,
+}
+
+impl LimitsSort {
+    /// The server's order for this sort, when the server sorts it; `None`
+    /// for an order evaluated here.
+    fn server_sort(self) -> Option<AccountLimitsSort> {
+        match self {
+            LimitsSort::Availability => Some(AccountLimitsSort::Availability),
+            LimitsSort::Provider => Some(AccountLimitsSort::Provider),
+            _ => None,
+        }
+    }
+}
+
+/// What `ah credentials status` (and `ah account-limits`) was asked for.
 #[derive(Debug, Clone)]
 pub struct StatusOptions {
     /// One account: `<agent>:<name>`, a registry name or an alias.
@@ -110,7 +150,15 @@ pub struct StatusOptions {
     /// Only accounts of this agent.
     pub agent: Option<String>,
     /// The order.
-    pub sort: StatusSort,
+    pub sort: LimitsSort,
+    /// The hub and the local copy (milestone AL42): `--hub`, `--local`,
+    /// `--no-fallback`, `--hub-timeout`.
+    pub hub: super::hub_view::HubArgs,
+    /// `ah account-limits`'s form (milestone AL42): the WebUI dense table's
+    /// columns and the view line above it, and the row detail's pace for
+    /// an ACCOUNT. `ah credentials status` keeps its own table (Open
+    /// Question 22).
+    pub dense: bool,
     /// Print JSON (with `watch`, NDJSON).
     pub json: bool,
     /// Keep the view live.
@@ -218,18 +266,52 @@ impl StatusOptions {
         AccountLimitsQuery {
             provider: self.provider.clone(),
             agent: self.agent.clone(),
-            sort: Some(self.sort.into()),
+            sort: self.sort.server_sort(),
             changed_since: None,
         }
     }
 }
 
-/// Run `ah credentials status`.
+/// Run `ah credentials status` (and `ah account-limits`, which maps its
+/// arguments onto the same options).
+///
+/// Milestone AL42 (spec § CLI, "Transport from AL42"): with a hub (the
+/// `sync-server`, or `--hub`) every read goes through the hub-view reader
+/// ([`super::hub_view`]), directly, with this process's own catalog
+/// credential, and falls back to the device's local copy, marked; without
+/// one the local daemon is the source, as before AL42 (it is found or
+/// started, and the database is read when none can be).
+///
+/// An outcome other than success is a [`LimitsExit`] error carrying the exit
+/// status: 2 for a hub the catalog does not name, 3 after printing the local
+/// copy in the hub's place, 4 when nothing could be printed.
 pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions) -> Result<()> {
     let selection = match options.account.as_deref() {
         Some(account) => Some(AccountSelection::resolve(credentials, account).await?),
         None => None,
     };
+    match super::hub_view::HubPlan::resolve(credentials, &options.hub)? {
+        super::hub_view::HubPlan::NotConfigured => {
+            if options.hub.no_fallback {
+                // The local copy is all there is, and it was refused.
+                eprintln!("{NO_HUB_NO_FALLBACK}");
+                return Err(LimitsExit::new(EXIT_NOTHING_PRINTED).into());
+            }
+            run_daemon_view(credentials, options, selection).await
+        }
+        super::hub_view::HubPlan::Reader(hub) => {
+            run_hub_view(credentials, options, selection, *hub).await
+        }
+    }
+}
+
+/// The view from the local daemon, as before AL42: no hub is configured, so
+/// the daemon's store is the whole view (`view.origin` `local_only`).
+async fn run_daemon_view(
+    credentials: &CredentialsConfig,
+    options: StatusOptions,
+    selection: Option<AccountSelection>,
+) -> Result<()> {
     if let Some(history) = &options.history {
         return run_history(credentials, &options, history).await;
     }
@@ -237,6 +319,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
     // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
     let held = HeldCells::load(credentials).await;
+    let printer = Printer::new(&options, held, selection.is_some(), None);
     let mut interrupt = Interrupt::install()?;
     let mut out = std::io::stdout();
 
@@ -247,7 +330,11 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
     match connection {
         Ok(connection) => {
             if options.refresh {
-                let list = select_accounts(connection.list(&query).await?, selection.as_ref())?;
+                // This device's accounts: the daemon's scheduler refreshes
+                // its own registry, and the hub's view (milestone AL40) also
+                // lists other devices' accounts, which it cannot refresh.
+                let list =
+                    select_accounts(connection.list_local(&query).await?, selection.as_ref())?;
                 let outcomes = tokio::select! {
                     outcomes = refresh_accounts(&connection, &list, options.refresh_timeout) => outcomes?,
                     () = interrupt.recv() => return Ok(()),
@@ -263,46 +350,173 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
                     connection,
                     &query,
                     selection.as_ref(),
-                    &held,
-                    options.json,
+                    printer,
                     &mut interrupt,
                 )
                 .await
             } else {
                 let list = connection.list(&query).await?;
                 let list = select_accounts(list, selection.as_ref())?;
-                print_list(&mut out, &list, &held, options.json, selection.is_some())
+                printer.print(&mut out, list)
             }
         }
         Err(ConnectError::Unreachable(reason)) => {
             tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
             eprintln!("{OFFLINE_NOTE}");
-            let store = OfflineStore::open(credentials).await?;
+            let store = OfflineStore::open(credentials).await.map_err(no_local_copy)?;
             if options.refresh {
                 // A refresh is the daemon's scheduler's: show what is stored,
                 // and fail, so a script does not take it for a refresh.
                 let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
-                print_list(&mut out, &list, &held, options.json, selection.is_some())?;
+                printer.print(&mut out, list)?;
                 bail!("{NO_REFRESH_OFFLINE}");
             }
             if options.watch {
-                watch_offline(
-                    &store,
-                    &query,
-                    selection.as_ref(),
-                    &held,
-                    options.json,
-                    &mut interrupt,
-                )
-                .await
+                watch_offline(&store, &query, selection.as_ref(), printer, &mut interrupt).await
             } else {
                 let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
-                print_list(&mut out, &list, &held, options.json, selection.is_some())
+                printer.print(&mut out, list)
             }
         }
         Err(ConnectError::Refused(error)) => Err(error),
     }
 }
+
+/// The view through the hub-view reader (milestone AL42): the hub's, or the
+/// local copy, marked, when the hub cannot be read; `--local` reads the copy
+/// on purpose. A plain read never starts the daemon; `--refresh` asks it
+/// (starting it), waits for each refresh to reach the hub, then reads.
+async fn run_hub_view(
+    credentials: &CredentialsConfig,
+    options: StatusOptions,
+    selection: Option<AccountSelection>,
+    hub: super::hub_view::CliHub,
+) -> Result<()> {
+    if let Some(history) = &options.history {
+        return run_hub_history(credentials, &options, history, &hub).await;
+    }
+    let query = options.query();
+    let held = HeldCells::load(credentials).await;
+    let printer = Printer::new(
+        &options,
+        held,
+        selection.is_some(),
+        Some(hub.settings.fallback_max_age),
+    );
+    let mut interrupt = Interrupt::install()?;
+    let mut refresh_failed = false;
+    if options.refresh {
+        let connection = tokio::select! {
+            connection = DaemonConnection::connect() => connection,
+            () = interrupt.recv() => return Ok(()),
+        };
+        match connection {
+            Ok(connection) => {
+                // This device's accounts, which its scheduler refreshes; the
+                // command waits for each one's `refresh_pushed` (the daemon
+                // relays the hub), so the hub read below holds the reading.
+                let list =
+                    select_accounts(connection.list_local(&query).await?, selection.as_ref())?;
+                let outcomes = tokio::select! {
+                    outcomes = refresh_accounts(&connection, &list, options.refresh_timeout) => outcomes?,
+                    () = interrupt.recv() => return Ok(()),
+                };
+                eprint!(
+                    "{}",
+                    render_refresh_report(&list, &outcomes, chrono::Utc::now().timestamp_millis())
+                );
+            }
+            Err(ConnectError::Unreachable(reason)) => {
+                tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
+                refresh_failed = true;
+            }
+            Err(ConnectError::Refused(error)) => return Err(error),
+        }
+    }
+    if options.watch {
+        return watch_hub(&hub, &query, selection.as_ref(), printer, &mut interrupt).await;
+    }
+    let list = tokio::select! {
+        list = hub.reader.list(&query, hub.mode) => list,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let list = match list {
+        Ok(list) => list.into_inner(),
+        Err(error) => return Err(hub.read_failure(error)),
+    };
+    let list = select_accounts(list, selection.as_ref())?;
+    let status = exit_status_of(list.view.as_ref());
+    printer.print(&mut std::io::stdout(), list)?;
+    if refresh_failed {
+        // The view was printed; the refresh the command was asked for was
+        // not made, which a script must not take for success.
+        bail!("{NO_REFRESH_OFFLINE}");
+    }
+    finish(status)
+}
+
+/// `Ok` for exit status 0, else the [`LimitsExit`] that carries it.
+fn finish(status: i32) -> Result<()> {
+    // `main` ends the process with the status at once: what was printed
+    // must be out first.
+    let _ = std::io::stdout().flush();
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(LimitsExit::new(status).into())
+    }
+}
+
+/// The exit status of printing an answer with `view` (spec
+/// `CLI/account-limits.md` § Exit status): 3 for the local copy printed in
+/// the hub's place, else 0.
+fn exit_status_of(view: Option<&ah_rest_api_contract::AccountLimitsView>) -> i32 {
+    match view {
+        Some(view) if view.origin == ah_rest_api_contract::view_origin::LOCAL_FALLBACK => {
+            EXIT_FALLBACK
+        }
+        _ => 0,
+    }
+}
+
+/// Exit status 2: a usage error (a URL or an unknown catalog name for
+/// `--hub`).
+pub const EXIT_USAGE: i32 = 2;
+/// Exit status 3: the hub could not be read and the local copy was printed
+/// in its place, marked.
+pub const EXIT_FALLBACK: i32 = 3;
+/// Exit status 4: nothing could be printed (the hub could not be read and
+/// `--no-fallback` was given, or no local copy exists).
+pub const EXIT_NOTHING_PRINTED: i32 = 4;
+
+/// The line of `--no-fallback` when no hub is configured: the local copy is
+/// all there is, and the option refuses it.
+pub const NO_HUB_NO_FALLBACK: &str = "No hub is configured (credentials.account-limits.sync-server, or --hub), and \
+     --no-fallback refuses this device's local copy: nothing printed";
+
+/// An exit status other than 0 or 1 (spec `CLI/account-limits.md` § Exit
+/// status). `main` exits with `code` and prints nothing more: the command
+/// has said why on stderr already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitsExit {
+    /// The exit status.
+    pub code: i32,
+}
+
+impl LimitsExit {
+    /// An exit with `code`.
+    pub fn new(code: i32) -> Self {
+        Self { code }
+    }
+}
+
+impl std::fmt::Display for LimitsExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "account limits: exit status {}", self.code)
+    }
+}
+
+impl std::error::Error for LimitsExit {}
 
 // ---------------------------------------------------------------------------
 // Account selection
@@ -380,7 +594,7 @@ impl std::fmt::Debug for UiToken {
 }
 
 /// Why no connection to the daemon was made.
-enum ConnectError {
+pub(super) enum ConnectError {
     /// No daemon could be reached or started: the offline fallback applies.
     Unreachable(anyhow::Error),
     /// A daemon answered and refused, or could not be used: an error.
@@ -388,7 +602,7 @@ enum ConnectError {
 }
 
 /// An authenticated connection to the local daemon's REST API.
-struct DaemonConnection {
+pub(super) struct DaemonConnection {
     http: reqwest::Client,
     /// `http://host:port`, without a trailing slash.
     base_url: String,
@@ -396,8 +610,11 @@ struct DaemonConnection {
     /// The control-socket connection the token was minted on. The token is
     /// connection-bound: the daemon revokes it when this closes, which
     /// happens however the command ends (drop, error, Ctrl-C, a kill), so no
-    /// run leaves a live token behind. Held, never used again.
-    _control: ah_ipc::BoxedIpcStream,
+    /// run leaves a live token behind. Held, never used again: the `Mutex`
+    /// only makes the connection `Sync` (the stream is `Send` alone), so the
+    /// hub-view reader's local copy can share it across tasks. It is never
+    /// locked, so it cannot block an async task or deadlock.
+    _control: std::sync::Mutex<ah_ipc::BoxedIpcStream>,
 }
 
 impl std::fmt::Debug for DaemonConnection {
@@ -411,13 +628,39 @@ impl std::fmt::Debug for DaemonConnection {
 
 impl DaemonConnection {
     /// Find or start the daemon and mint a GUI token on its control socket.
-    async fn connect() -> std::result::Result<Self, ConnectError> {
+    pub(super) async fn connect() -> std::result::Result<Self, ConnectError> {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(ConnectError::Unreachable)?;
-        let mut stream = ah_server::ensure_daemon_running(options)
+        let stream = ah_server::ensure_daemon_running(options)
             .await
             .context("finding or starting the local daemon")
             .map_err(ConnectError::Unreachable)?;
+        Self::on_control_stream(stream).await
+    }
+
+    /// The daemon if it runs, never starting one (milestone AL42: a read of
+    /// the local copy needs no daemon, and must not start one): its control
+    /// socket answers within [`RUNNING_DAEMON_CONNECT_TIMEOUT`], or it is
+    /// [`ConnectError::Unreachable`].
+    pub(super) async fn connect_running() -> std::result::Result<Self, ConnectError> {
+        let options = crate::rest_cli::observer_local_daemon_ensure_options()
+            .map_err(ConnectError::Unreachable)?;
+        let stream = tokio::time::timeout(
+            RUNNING_DAEMON_CONNECT_TIMEOUT,
+            ah_ipc::connect_trusted(&options.control_sock_path),
+        )
+        .await
+        .map_err(|_| ConnectError::Unreachable(anyhow!("the daemon's control socket is silent")))?
+        .context("connecting to a running local daemon")
+        .map_err(ConnectError::Unreachable)?;
+        Self::on_control_stream(stream).await
+    }
+
+    /// Mint the GUI token on the daemon's control `stream` and address its
+    /// REST API.
+    async fn on_control_stream(
+        mut stream: ah_ipc::BoxedIpcStream,
+    ) -> std::result::Result<Self, ConnectError> {
         // The spawned daemon writes `server.pid`; resolve again now that it
         // runs (as `ah webui` does).
         let pid_file = crate::daemon::resolve_active_pid_file_path();
@@ -449,7 +692,7 @@ impl DaemonConnection {
             http,
             base_url,
             token: UiToken(token),
-            _control: stream,
+            _control: std::sync::Mutex::new(stream),
         })
     }
 
@@ -490,10 +733,25 @@ impl DaemonConnection {
     }
 
     /// `GET /api/v1/account-limits`.
-    async fn list(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
+    pub(super) async fn list(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
+        self.list_from(self.url("", query)?).await
+    }
+
+    /// `GET /api/v1/account-limits?view=local` (milestone AL40): the daemon's
+    /// own copy rather than the hub's view it relays, so the accounts are this
+    /// device's, the ones its scheduler can refresh. A daemon older than AL40
+    /// ignores the parameter and answers its own store, which is the same.
+    pub(super) async fn list_local(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
+        let mut url = self.url("", query)?;
+        url.query_pairs_mut()
+            .append_pair("view", ah_rest_api_contract::ACCOUNT_LIMITS_VIEW_LOCAL);
+        self.list_from(url).await
+    }
+
+    async fn list_from(&self, url: reqwest::Url) -> Result<AccountLimitsList> {
         let response = self
             .http
-            .get(self.url("", query)?)
+            .get(url)
             .header(reqwest::header::AUTHORIZATION, self.authorization())
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -503,11 +761,13 @@ impl DaemonConnection {
         response.json().await.context("decoding the account limits list")
     }
 
-    /// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18).
-    async fn history(
+    /// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18);
+    /// with `local`, `?view=local`: the daemon's own copy (milestone AL42).
+    pub(super) async fn history(
         &self,
         account_id: &str,
         query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+        local: bool,
     ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
         let mut url = self.url(
             &format!("/{}/history", percent_encode_segment(account_id)),
@@ -532,6 +792,9 @@ impl DaemonConnection {
             }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
+            }
+            if local {
+                pairs.append_pair("view", ah_rest_api_contract::ACCOUNT_LIMITS_VIEW_LOCAL);
             }
         }
         let response = self
@@ -584,37 +847,12 @@ struct OfflineStore<'a> {
 
 impl<'a> OfflineStore<'a> {
     async fn open(credentials: &'a CredentialsConfig) -> Result<Self> {
-        let path = ah_server::recorder::default_daemon_db_path();
-        let pool =
-            ah_local_db::connection::open_sqlite_read_only(&path).await.with_context(|| {
-                format!(
-                    "no daemon is running and its database {} could not be read",
-                    path.display()
-                )
-            })?;
-        // The reader never migrates: a database the daemon last opened before
-        // the account limits store existed has none of its tables, and a raw
-        // "no such table" from the first query would not say why.
-        let (tables,) = sqlx::query_as::<_, (i64,)>(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN \
-             ('account_limit_windows', 'account_credential_facts', \
-             'account_limit_collector_state')",
-        )
-        .fetch_one(&pool)
-        .await
-        .with_context(|| format!("reading the schema of {}", path.display()))?;
-        if tables < 3 {
-            bail!(
-                "no daemon is running, and its database {} has no account limits store yet \
-                 (a daemon of this version creates it when it starts)",
-                path.display()
-            );
-        }
+        let pool = open_daemon_database_read_only().await?;
         Ok(Self { pool, credentials })
     }
 
     async fn list(&self, query: &AccountLimitsQuery) -> Result<AccountLimitsList> {
-        ah_rest_server::handlers::account_limits::read_account_limits_list(
+        let mut list = ah_rest_server::handlers::account_limits::read_account_limits_list(
             &self.pool,
             Some(self.credentials),
             ah_local_db::DEFAULT_TENANT_ID,
@@ -622,8 +860,53 @@ impl<'a> OfflineStore<'a> {
             chrono::Utc::now().timestamp_millis(),
         )
         .await
-        .map_err(|error| anyhow!("reading the stored account limits: {error}"))
+        .map_err(|error| anyhow!("reading the stored account limits: {error}"))?;
+        // The daemon's store with no hub configured (milestone AL42): marked
+        // as the daemon marks it, so `--json` always carries `view`.
+        list.view = Some(super::hub_view::local_only_view());
+        Ok(list)
     }
+}
+
+/// No hub is configured, no daemon answers, and the daemon database cannot
+/// be read (none, unreadable, or one without the account limits store): the
+/// local copy, all there is, does not exist, so nothing is printed (spec
+/// `CLI/account-limits.md` § Exit status, 4). The reason goes to stderr
+/// first, since `main` adds nothing to a [`LimitsExit`].
+fn no_local_copy(error: anyhow::Error) -> anyhow::Error {
+    eprintln!("{error:#}");
+    LimitsExit::new(EXIT_NOTHING_PRINTED).into()
+}
+
+/// The daemon database, opened read-only, once it is known to hold the
+/// account limits store. It is never migrated or written.
+pub(super) async fn open_daemon_database_read_only() -> Result<ah_local_db::AnyPool> {
+    let path = ah_server::recorder::default_daemon_db_path();
+    let pool = ah_local_db::connection::open_sqlite_read_only(&path).await.with_context(|| {
+        format!(
+            "no daemon is running and its database {} could not be read",
+            path.display()
+        )
+    })?;
+    // The reader never migrates: a database the daemon last opened before
+    // the account limits store existed has none of its tables, and a raw
+    // "no such table" from the first query would not say why.
+    let (tables,) = sqlx::query_as::<_, (i64,)>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN \
+             ('account_limit_windows', 'account_credential_facts', \
+             'account_limit_collector_state')",
+    )
+    .fetch_one(&pool)
+    .await
+    .with_context(|| format!("reading the schema of {}", path.display()))?;
+    if tables < 3 {
+        bail!(
+            "no daemon is running, and its database {} has no account limits store yet \
+                 (a daemon of this version creates it when it starts)",
+            path.display()
+        );
+    }
+    Ok(pool)
 }
 
 impl OfflineStore<'_> {
@@ -672,12 +955,67 @@ async fn run_history(
     options: &StatusOptions,
     history: &HistoryRequest,
 ) -> Result<()> {
+    let account_id = history_account(credentials, options).await?;
+    let query = history.query();
+    let mut interrupt = Interrupt::install()?;
+    let connection = tokio::select! {
+        connection = DaemonConnection::connect() => connection,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let answer = match connection {
+        Ok(connection) => connection.history(&account_id, &query, false).await?,
+        Err(ConnectError::Unreachable(reason)) => {
+            tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
+            eprintln!("{OFFLINE_NOTE}");
+            let mut answer = OfflineStore::open(credentials)
+                .await
+                .map_err(no_local_copy)?
+                .history(&account_id, &query)
+                .await?;
+            answer.view = Some(super::hub_view::local_only_view());
+            answer
+        }
+        Err(ConnectError::Refused(error)) => return Err(error),
+    };
+    print_history(&answer, options.json, None)
+}
+
+/// `--history` through the hub-view reader (milestone AL42): the hub's
+/// history route, which holds every device's readings, or the local copy's,
+/// marked, when the hub cannot be read.
+async fn run_hub_history(
+    credentials: &CredentialsConfig,
+    options: &StatusOptions,
+    history: &HistoryRequest,
+    hub: &super::hub_view::CliHub,
+) -> Result<()> {
+    let account_id = history_account(credentials, options).await?;
+    let query = history.query();
+    let mut interrupt = Interrupt::install()?;
+    let answer = tokio::select! {
+        answer = hub.reader.history(&account_id, &query, hub.mode) => answer,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let answer = match answer {
+        Ok(answer) => answer.into_inner(),
+        Err(error) => return Err(hub.read_failure(error)),
+    };
+    let status = exit_status_of(answer.view.as_ref());
+    print_history(&answer, options.json, Some(hub.settings.fallback_max_age))?;
+    finish(status)
+}
+
+/// The one account `--history` reads: ACCOUNT must name exactly one.
+async fn history_account(
+    credentials: &CredentialsConfig,
+    options: &StatusOptions,
+) -> Result<String> {
     let argument = options
         .account
         .as_deref()
         .ok_or_else(|| anyhow!("--history needs an ACCOUNT"))?;
     let selection = AccountSelection::resolve(credentials, argument).await?;
-    let account_id = match selection.ids.iter().collect::<Vec<_>>().as_slice() {
+    Ok(match selection.ids.iter().collect::<Vec<_>>().as_slice() {
         [one] => (*one).clone(),
         [] => bail!(
             "no account matches {argument:?} (name it as <agent>:<name>, a registry name or an \
@@ -688,31 +1026,38 @@ async fn run_history(
             several.len(),
             several.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
         ),
-    };
-    let query = history.query();
-    let mut interrupt = Interrupt::install()?;
-    let connection = tokio::select! {
-        connection = DaemonConnection::connect() => connection,
-        () = interrupt.recv() => return Ok(()),
-    };
-    let answer = match connection {
-        Ok(connection) => connection.history(&account_id, &query).await?,
-        Err(ConnectError::Unreachable(reason)) => {
-            tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
-            eprintln!("{OFFLINE_NOTE}");
-            OfflineStore::open(credentials).await?.history(&account_id, &query).await?
+    })
+}
+
+/// Print a history answer: its view line on stderr (unless it is the hub's
+/// own), then the JSON or the table on stdout. `fallback_max_age` is the
+/// bound the own-device fallback line names.
+fn print_history(
+    answer: &ah_rest_api_contract::AccountLimitHistory,
+    json: bool,
+    fallback_max_age: Option<Duration>,
+) -> Result<()> {
+    if let Some(view) = &answer.view {
+        if view.origin != ah_rest_api_contract::view_origin::HUB {
+            for line in super::hub_view::view_lines(
+                Some(view),
+                answer.now_ms,
+                fallback_max_age,
+                super::hub_view::Subject::History,
+            ) {
+                eprintln!("{line}");
+            }
         }
-        Err(ConnectError::Refused(error)) => return Err(error),
-    };
+    }
     let mut out = std::io::stdout();
-    if options.json {
-        let text = serde_json::to_string_pretty(&answer).context("encoding the history")?;
+    if json {
+        let text = serde_json::to_string_pretty(answer).context("encoding the history")?;
         writeln!(out, "{text}").context("writing to stdout")?;
     } else {
         write!(
             out,
             "{}",
-            render_history(&answer, std::io::stdout().is_terminal())
+            render_history(answer, std::io::stdout().is_terminal())
         )
         .context("writing to stdout")?;
     }
@@ -828,32 +1173,36 @@ impl Interrupt {
 
 /// Where a watch writes: NDJSON lines, or a redrawn table.
 struct WatchOutput {
-    json: bool,
-    /// The CREDENTIAL cells of held logins.
-    held: HeldCells,
+    /// The verb's form, its order and this host's cells.
+    printer: Printer,
     /// Clear the screen before each redraw (stdout is a terminal).
     terminal: bool,
     selection: Option<AccountSelection>,
 }
 
 impl WatchOutput {
-    fn new(json: bool, selection: Option<&AccountSelection>, held: &HeldCells) -> Self {
+    fn new(printer: Printer, selection: Option<&AccountSelection>) -> Self {
         Self {
-            json,
-            held: held.clone(),
+            printer,
             terminal: std::io::stdout().is_terminal(),
             selection: selection.cloned(),
         }
+    }
+
+    fn json(&self) -> bool {
+        self.printer.json
     }
 
     fn selects_id(&self, account_id: &str) -> bool {
         self.selection.as_ref().is_none_or(|selection| selection.selects_id(account_id))
     }
 
+    /// `list` narrowed to the selection, in the chosen order.
     fn narrow(&self, mut list: AccountLimitsList) -> AccountLimitsList {
         if let Some(selection) = &self.selection {
             list.accounts.retain(|account| selection.selects(account));
         }
+        self.printer.order(&mut list, chrono::Utc::now().timestamp_millis());
         list
     }
 
@@ -876,15 +1225,14 @@ impl WatchOutput {
         if let Some(note) = note {
             writeln!(out, "{note}").context("writing to stdout")?;
         }
-        if let Some(note) = sync_note(list) {
-            writeln!(out, "{note}").context("writing to stdout")?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // Where the view comes from, every origin's line, on the screen: a
+        // watch's stderr lines would scroll away under the redraws.
+        for line in self.printer.view_lines(list, now_ms) {
+            writeln!(out, "{line}").context("writing to stdout")?;
         }
-        write!(
-            out,
-            "{}",
-            render_view(list, self.terminal, &self.held, self.selection.is_some())
-        )
-        .context("writing to stdout")?;
+        write!(out, "{}", self.printer.render(list, self.terminal, now_ms))
+            .context("writing to stdout")?;
         let updated = chrono::Local::now().format("%H:%M:%S");
         writeln!(out, "updated {updated}; Ctrl-C to quit").context("writing to stdout")?;
         out.flush().context("writing to stdout")
@@ -896,11 +1244,10 @@ async fn watch_daemon(
     mut connection: DaemonConnection,
     query: &AccountLimitsQuery,
     selection: Option<&AccountSelection>,
-    held: &HeldCells,
-    json: bool,
+    printer: Printer,
     interrupt: &mut Interrupt,
 ) -> Result<()> {
-    let output = WatchOutput::new(json, selection, held);
+    let output = WatchOutput::new(printer, selection);
     let mut backoff = Duration::from_secs(1);
     loop {
         let ended = tokio::select! {
@@ -975,7 +1322,7 @@ async fn stream_events(
     loop {
         let chunk = tokio::select! {
             chunk = response.chunk() => chunk,
-            _ = refresh.tick(), if !output.json => {
+            _ = refresh.tick(), if !output.json() => {
                 // Re-read so countdowns and staleness move; the stream keeps
                 // the order of events.
                 match connection.list(query).await {
@@ -1027,7 +1374,7 @@ async fn handle_frame(
             let list: AccountLimitsList =
                 serde_json::from_str(&frame.data).context("decoding the snapshot event")?;
             let list = output.narrow(list);
-            if output.json {
+            if output.json() {
                 output.emit(ACCOUNT_LIMITS_SNAPSHOT_EVENT, &list)?;
             } else {
                 output.redraw(&list, None)?;
@@ -1040,7 +1387,7 @@ async fn handle_frame(
             if !output.selects_id(&update.account_id) {
                 return Ok(());
             }
-            if output.json {
+            if output.json() {
                 return output.emit(ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, &update);
             }
             let known = state.as_mut().is_some_and(|list| apply_window_update(list, &update));
@@ -1052,7 +1399,7 @@ async fn handle_frame(
             if !output.selects_id(&update.account_id) {
                 return Ok(());
             }
-            if output.json {
+            if output.json() {
                 return output.emit(ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, &update);
             }
             let known = state.as_mut().is_some_and(|list| apply_credentials_update(list, &update));
@@ -1061,7 +1408,7 @@ async fn handle_frame(
         ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT => {
             let status: ah_rest_api_contract::AccountLimitsSyncStatus =
                 serde_json::from_str(&frame.data).context("decoding a sync_status event")?;
-            if output.json {
+            if output.json() {
                 return output.emit(
                     ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
                     &status,
@@ -1076,7 +1423,7 @@ async fn handle_frame(
         // Events later milestones add (refresh_started, …):
         // passed through as they are in JSON, and ignored by the table.
         other => {
-            if output.json && !other.is_empty() {
+            if output.json() && !other.is_empty() {
                 let data: serde_json::Value = serde_json::from_str(&frame.data)
                     .unwrap_or_else(|_| serde_json::Value::String(frame.data.clone()));
                 output.emit(other, &data)?;
@@ -1149,17 +1496,16 @@ async fn watch_offline(
     store: &OfflineStore<'_>,
     query: &AccountLimitsQuery,
     selection: Option<&AccountSelection>,
-    held: &HeldCells,
-    json: bool,
+    printer: Printer,
     interrupt: &mut Interrupt,
 ) -> Result<()> {
-    let output = WatchOutput::new(json, selection, held);
+    let output = WatchOutput::new(printer, selection);
     let mut shown: Option<Vec<AccountLimits>> = None;
     let mut last_redraw = tokio::time::Instant::now();
     loop {
         let list = output.narrow(store.list(query).await?);
         let changed = shown.as_ref() != Some(&list.accounts);
-        if json {
+        if output.json() {
             if changed {
                 output.emit(ACCOUNT_LIMITS_SNAPSHOT_EVENT, &list)?;
             }
@@ -1172,6 +1518,134 @@ async fn watch_offline(
             () = tokio::time::sleep(OFFLINE_POLL_INTERVAL) => {}
             () = interrupt.recv() => return Ok(()),
         }
+    }
+}
+
+/// How often a watch of the hub is redrawn without an event, so that
+/// countdowns, the pacing order and the ideal-burn words move with the clock
+/// (spec `CLI/account-limits.md`: "redrawn on every event and every second").
+const HUB_WATCH_REDRAW_INTERVAL: Duration = Duration::from_secs(1);
+
+/// `--watch` through the hub-view reader (milestone AL42): the reader's
+/// stream, which follows the hub and turns to the marked local copy during
+/// an outage (a `view` event, then a `snapshot`), and back. With `--json`
+/// every frame is one NDJSON line, starting with the `snapshot`; the table
+/// is redrawn on every frame and every second. Ctrl-C ends it with status 0,
+/// whatever the origin was meanwhile.
+async fn watch_hub(
+    hub: &super::hub_view::CliHub,
+    query: &AccountLimitsQuery,
+    selection: Option<&AccountSelection>,
+    printer: Printer,
+    interrupt: &mut Interrupt,
+) -> Result<()> {
+    use futures_util::StreamExt as _;
+    let output = WatchOutput::new(printer, selection);
+    let mut frames = hub.reader.events(query.clone(), hub.mode);
+    let mut state: Option<AccountLimitsList> = None;
+    let mut tick = tokio::time::interval(HUB_WATCH_REDRAW_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `--no-fallback` serves no copy: an outage is said once, on stderr.
+    let mut outage_said = false;
+    loop {
+        let frame = tokio::select! {
+            frame = frames.next() => frame,
+            _ = tick.tick() => {
+                if hub.no_fallback {
+                    let outage = hub.reader.outage();
+                    if outage.is_some() && !outage_said {
+                        eprintln!("{}", hub.no_fallback_line());
+                    }
+                    outage_said = outage.is_some();
+                }
+                if !output.json() {
+                    if let Some(list) = state.as_mut() {
+                        output.printer.order(list, chrono::Utc::now().timestamp_millis());
+                        output.redraw(list, None)?;
+                    }
+                }
+                continue;
+            }
+            () = interrupt.recv() => return Ok(()),
+        };
+        // The reader's stream never ends by itself.
+        let Some(frame) = frame else { return Ok(()) };
+        match frame {
+            ah_account_limits_hub::StreamFrame::View(view) => {
+                if output.json() {
+                    output.emit(ACCOUNT_LIMITS_VIEW_EVENT, &view)?;
+                }
+                // A `snapshot` follows, which the table is redrawn from.
+            }
+            ah_account_limits_hub::StreamFrame::Snapshot(list) => {
+                let list = output.narrow(list.into_inner());
+                if output.json() {
+                    output.emit(ACCOUNT_LIMITS_SNAPSHOT_EVENT, &list)?;
+                } else {
+                    output.redraw(&list, None)?;
+                }
+                state = Some(list);
+            }
+            ah_account_limits_hub::StreamFrame::WindowUpdated(update) => {
+                if !output.selects_id(&update.account_id) {
+                    continue;
+                }
+                if output.json() {
+                    output.emit(ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, &update)?;
+                    continue;
+                }
+                let known = state.as_mut().is_some_and(|list| apply_window_update(list, &update));
+                redraw_from_hub(hub, query, &output, &mut state, known).await?;
+            }
+            ah_account_limits_hub::StreamFrame::CredentialsUpdated(update) => {
+                if !output.selects_id(&update.account_id) {
+                    continue;
+                }
+                if output.json() {
+                    output.emit(ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, &update)?;
+                    continue;
+                }
+                let known =
+                    state.as_mut().is_some_and(|list| apply_credentials_update(list, &update));
+                redraw_from_hub(hub, query, &output, &mut state, known).await?;
+            }
+            ah_account_limits_hub::StreamFrame::DeviceStatusUpdated(update) => {
+                if output.json() {
+                    output.emit(
+                        ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_STATUS_UPDATED_EVENT,
+                        &update,
+                    )?;
+                    continue;
+                }
+                // A device's collector state or refreshes changed: the event
+                // names the accounts only, so the table is read again.
+                redraw_from_hub(hub, query, &output, &mut state, false).await?;
+            }
+        }
+    }
+}
+
+/// Redraw a watched table after an update; an account it did not have (or a
+/// change only a re-read shows) is read from the reader again. A failed
+/// re-read keeps the table as it is: the stream's next frame says why.
+async fn redraw_from_hub(
+    hub: &super::hub_view::CliHub,
+    query: &AccountLimitsQuery,
+    output: &WatchOutput,
+    state: &mut Option<AccountLimitsList>,
+    known: bool,
+) -> Result<()> {
+    if !known {
+        if let Ok(list) = hub.reader.list(query, hub.mode).await {
+            *state = Some(output.narrow(list.into_inner()));
+        }
+    }
+    match state.as_mut() {
+        Some(list) => {
+            output.printer.order(list, chrono::Utc::now().timestamp_millis());
+            output.redraw(list, None)
+        }
+        None => Ok(()),
     }
 }
 
@@ -1189,6 +1663,15 @@ pub const NO_REFRESH_OFFLINE: &str =
 /// never longer than `--timeout-seconds`, so a daemon that never installs a
 /// scheduler costs it once, not once per account.
 const SCHEDULER_STARTUP_GRACE: Duration = Duration::from_secs(20);
+
+/// How long `--refresh` waits, after an account's `refresh_finished`, for its
+/// `refresh_pushed` while the daemon relays the hub's view (milestone AL40):
+/// a push to a hub that answers takes well under a second, and one that does
+/// not answer is reported (`acked: false`) as soon as it fails. The bound
+/// covers a daemon that sends no `refresh_pushed` at all (one whose sync
+/// worker could not start); the command then reads the hub as it is. Never
+/// longer than `--timeout-seconds`.
+const REFRESH_PUSH_WAIT: Duration = Duration::from_secs(15);
 
 /// How one account's manual refresh ended, as the command saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1321,8 +1804,24 @@ async fn refresh_accounts(
         }
     }
     let mut parser = SseParser::default();
-    while !waiting.is_empty() {
-        let chunk = match tokio::time::timeout_at(deadline, events.chunk()).await {
+    // Milestone AL40: while the daemon relays the hub's view, the list printed
+    // next is the hub's, which holds a refresh's reading only once the
+    // daemon's push reached it. So after its `refresh_finished` each refresh
+    // also waits for its `refresh_pushed` (by refresh id, until when), at
+    // most [`REFRESH_PUSH_WAIT`]; not when the stream serves a local copy,
+    // which holds the reading already.
+    let mut relays_hub = false;
+    let mut awaiting_push: BTreeMap<String, tokio::time::Instant> = BTreeMap::new();
+    let mut pushed: BTreeSet<String> = BTreeSet::new();
+    while !waiting.is_empty() || !awaiting_push.is_empty() {
+        let wake_at = awaiting_push.values().min().map_or(deadline, |at| (*at).min(deadline));
+        let chunk = match tokio::time::timeout_at(wake_at, events.chunk()).await {
+            Err(_elapsed) if wake_at < deadline => {
+                // A push wait ran out: read the hub as it is.
+                let now = tokio::time::Instant::now();
+                awaiting_push.retain(|_, until| *until > now);
+                continue;
+            }
             Err(_elapsed) => break,
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
@@ -1332,8 +1831,33 @@ async fn refresh_accounts(
             }
         };
         for frame in parser.push(&chunk) {
-            if frame.event != ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT {
-                continue;
+            match frame.event.as_str() {
+                ACCOUNT_LIMITS_SNAPSHOT_EVENT | ACCOUNT_LIMITS_VIEW_EVENT => {
+                    // The snapshot carries the view; a `view` event is one.
+                    let value =
+                        serde_json::from_str::<serde_json::Value>(&frame.data).unwrap_or_default();
+                    let view = if frame.event == ACCOUNT_LIMITS_VIEW_EVENT {
+                        &value
+                    } else {
+                        &value["view"]
+                    };
+                    relays_hub = view["origin"] == ah_rest_api_contract::view_origin::HUB;
+                    if !relays_hub {
+                        awaiting_push.clear();
+                    }
+                    continue;
+                }
+                ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT => {
+                    if let Ok(event) =
+                        serde_json::from_str::<AccountLimitsRefreshPushed>(&frame.data)
+                    {
+                        awaiting_push.remove(&event.refresh_id);
+                        pushed.insert(event.refresh_id);
+                    }
+                    continue;
+                }
+                ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT => {}
+                _ => continue,
             }
             let Ok(finished) = serde_json::from_str::<AccountLimitsRefreshFinished>(&frame.data)
             else {
@@ -1341,6 +1865,12 @@ async fn refresh_accounts(
             };
             let key = (finished.refresh_id.clone(), finished.account_id.clone());
             if waiting.remove(&key) {
+                if relays_hub && !pushed.contains(&finished.refresh_id) {
+                    awaiting_push.insert(
+                        finished.refresh_id.clone(),
+                        tokio::time::Instant::now() + REFRESH_PUSH_WAIT,
+                    );
+                }
                 results.push((
                     finished.account_id,
                     RefreshResult::Ended {
@@ -1646,34 +2176,134 @@ impl SseParser {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn print_list(
-    out: &mut impl std::io::Write,
-    list: &AccountLimitsList,
-    held: &HeldCells,
+/// How a list is printed: the verb's form (`ah credentials status`'s table,
+/// or `ah account-limits`'s dense table), the order, and this host's cells.
+#[derive(Debug, Clone)]
+pub(super) struct Printer {
+    /// The CREDENTIAL cells and health records of this host's registry.
+    held: HeldCells,
+    /// Print JSON (with a watch, NDJSON).
     json: bool,
+    /// An ACCOUNT was named: the single-account view instead of the table.
     single_account: bool,
-) -> Result<()> {
-    if json {
-        // The REST list shape, each account with the proxy's health record
-        // when this host's store has one (decision Q95).
-        let mut value = serde_json::to_value(list).context("encoding the list")?;
-        held.add_health_json(&mut value, list.now_ms);
-        let text = serde_json::to_string_pretty(&value).context("encoding the list")?;
-        writeln!(out, "{text}").context("writing to stdout")?;
-    } else {
-        // Where the merged state comes from (AL16), on stderr like the
-        // offline note, so the table on stdout stays the table.
-        if let Some(note) = sync_note(list) {
-            eprintln!("{note}");
+    /// `ah account-limits`'s form (milestone AL42).
+    dense: bool,
+    /// The order, applied here for the orders the server does not sort.
+    sort: LimitsSort,
+    /// `fallback-max-age`, which the own-device fallback line names; `None`
+    /// without a hub.
+    fallback_max_age: Option<Duration>,
+}
+
+impl Printer {
+    fn new(
+        options: &StatusOptions,
+        held: HeldCells,
+        single_account: bool,
+        fallback_max_age: Option<Duration>,
+    ) -> Self {
+        Self {
+            held,
+            json: options.json,
+            single_account,
+            dense: options.dense,
+            sort: options.sort,
+            fallback_max_age,
         }
-        write!(
-            out,
-            "{}",
-            render_view(list, std::io::stdout().is_terminal(), held, single_account)
-        )
-        .context("writing to stdout")?;
     }
-    Ok(())
+
+    /// Put `list` in the chosen order at `now_ms` (the server's order is
+    /// kept for the orders it sorts).
+    fn order(&self, list: &mut AccountLimitsList, now_ms: i64) {
+        super::dense_table::sort_accounts(list, self.sort, now_ms);
+    }
+
+    /// The lines that say where `list` comes from (spec § "The local
+    /// fallback copy", "How it is marked"): the view line, or before AL40 the
+    /// AL16 sync line.
+    fn view_lines(&self, list: &AccountLimitsList, now_ms: i64) -> Vec<String> {
+        match &list.view {
+            Some(view) => {
+                let mut lines = super::hub_view::view_lines(
+                    Some(view),
+                    now_ms,
+                    self.fallback_max_age,
+                    super::hub_view::Subject::Copy,
+                );
+                if self.dense && !self.single_account {
+                    // The dense table's title counts the accounts.
+                    if let Some(first) = lines.first_mut() {
+                        first.push_str(&format!(" · {}", accounts_count(list.accounts.len())));
+                    }
+                }
+                lines
+            }
+            None => sync_note(list).into_iter().collect(),
+        }
+    }
+
+    /// The table or the single-account view, at `now_ms`.
+    fn render(&self, list: &AccountLimitsList, terminal: bool, now_ms: i64) -> String {
+        if self.single_account && !list.accounts.is_empty() {
+            render_details(list, &self.held, self.dense)
+        } else if self.dense {
+            let width = terminal.then(|| usize::from(crate::table_utils::get_terminal_width()));
+            super::dense_table::render(list, now_ms, width)
+        } else {
+            render_table_with(list, terminal, &self.held)
+        }
+    }
+
+    /// Print `list` once: JSON, or the view line and the table. The line goes
+    /// to stderr so the table and the JSON on stdout stay what they are,
+    /// except the dense table's title for the hub's own view, which is part
+    /// of the table (spec `CLI/account-limits.md` § The table).
+    fn print(&self, out: &mut impl std::io::Write, mut list: AccountLimitsList) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.order(&mut list, now_ms);
+        let lines = self.view_lines(&list, now_ms);
+        let hub = list
+            .view
+            .as_ref()
+            .is_some_and(|view| view.origin == ah_rest_api_contract::view_origin::HUB);
+        if self.json {
+            if !hub {
+                for line in &lines {
+                    eprintln!("{line}");
+                }
+            }
+            // The REST list shape, each account with the proxy's health record
+            // when this host's store has one (decision Q95).
+            let mut value = serde_json::to_value(&list).context("encoding the list")?;
+            self.held.add_health_json(&mut value, list.now_ms);
+            let text = serde_json::to_string_pretty(&value).context("encoding the list")?;
+            writeln!(out, "{text}").context("writing to stdout")?;
+            return Ok(());
+        }
+        let terminal = std::io::stdout().is_terminal();
+        if hub && self.dense && !self.single_account {
+            for line in &lines {
+                writeln!(out, "{line}").context("writing to stdout")?;
+            }
+        } else {
+            for line in &lines {
+                eprintln!("{line}");
+            }
+        }
+        // `ah credentials status`'s relative times are the list's own.
+        let now_ms = if self.dense { now_ms } else { list.now_ms };
+        write!(out, "{}", self.render(&list, terminal, now_ms)).context("writing to stdout")?;
+        Ok(())
+    }
+}
+
+/// `1 account`, `6 accounts`.
+fn accounts_count(count: usize) -> String {
+    if count == 1 {
+        "1 account".to_string()
+    } else {
+        format!("{count} accounts")
+    }
 }
 
 /// The CREDENTIAL cells of the logins this host holds for the remote LLM
@@ -1860,14 +2490,10 @@ pub fn credentials_summary(
     Some(format!("{} {noun} · {here} here · ok", active.len()))
 }
 
-/// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
-/// that has a readable limit source but no observation yet (AL4b). It is not
-/// `-`, which means "this account has no such window", nor "unknown", which
-/// is reserved for accounts with no limit source.
-pub const NO_DATA_CELL: &str = "—";
-
-/// The AVAILABLE cell of an account with no observation yet.
-pub const NO_DATA_AVAILABLE: &str = "no data yet";
+/// The placeholder of a cell of an account with a readable limit source and
+/// no observation yet (AL4b), and the AVAILABLE cell of such an account: the
+/// dense table rules every terminal surface shares (milestone AL43).
+pub use ah_account_limits_hub::dense::{NO_DATA_AVAILABLE, NO_DATA_CELL};
 
 /// The footer printed under a table that has an account with no observation
 /// yet, so that empty cells do not read as a bug (AL4b; operator note 1).
@@ -1884,7 +2510,7 @@ pub fn render_view(
     single_account: bool,
 ) -> String {
     if single_account && !list.accounts.is_empty() {
-        render_details(list, held)
+        render_details(list, held, false)
     } else {
         render_table_with(list, terminal, held)
     }
@@ -2107,9 +2733,7 @@ fn newest_facts(account: &AccountLimits) -> Option<&AccountCredentialFacts> {
 /// Whether the account has a readable limit source but no observation yet:
 /// "no data yet", which is not "unknown". `no_limit_source` is the server's
 /// `!LimitProvider::has_limit_source()`, the one rule every surface uses.
-fn awaits_first_observation(account: &AccountLimits) -> bool {
-    !account.no_limit_source && account.windows.is_empty()
-}
+pub(super) use ah_account_limits_hub::dense::awaits_first_observation;
 
 /// `<agent>:<name>`, with the limit provider appended in parentheses when it
 /// is not the one the agent implies (an API key of a subscription agent,
@@ -2274,37 +2898,20 @@ fn banked_count_cell(window: &AccountLimitWindow) -> String {
 /// The account's bankable resets (milestone AL27): the server's, or (from a
 /// server that predates the field, and after a `window_updated` event) the
 /// same rule applied to the windows here.
-fn banked_resets(account: &AccountLimits) -> Option<AccountResetCredits> {
-    account
-        .reset_credits
-        .clone()
-        .or_else(|| AccountResetCredits::of(&account.limit_provider, &account.windows))
-}
+pub(super) use ah_account_limits_hub::dense::banked_resets;
 
 /// The bankable resets in words, by the provider's model (spec § "Banked
 /// resets"): Codex banks a count (`3 banked`, `0 banked`); Claude has a
 /// reset usable now (`1 available`) or the time the next one becomes
 /// available (`next: 18:00`, or `next: 18:00 (passed; not observed since)`
 /// once that time has gone by unobserved); `0 available` when it names none.
-fn reset_phrase(banked: &AccountResetCredits, limit_provider: &str, now_ms: i64) -> String {
-    let noun = if limit_provider == "openai-chatgpt" {
-        "banked"
-    } else {
-        "available"
-    };
-    match banked.next_available_at_ms {
-        Some(next) if banked.available_count == 0 => {
-            if banked.freshness == "rolled_over" || next <= now_ms {
-                format!(
-                    "next: {} (passed; not observed since)",
-                    local_clock(next, now_ms)
-                )
-            } else {
-                format!("next: {}", local_clock(next, now_ms))
-            }
-        }
-        _ => format!("{} {noun}", banked.available_count),
-    }
+/// In this command's local clock times ([`ah_account_limits_hub::dense::reset_phrase`]).
+pub(super) fn reset_phrase(
+    banked: &AccountResetCredits,
+    limit_provider: &str,
+    now_ms: i64,
+) -> String {
+    ah_account_limits_hub::dense::reset_phrase(banked, limit_provider, now_ms, &local_clock)
 }
 
 /// The OTHER column's note of the bankable resets: `resets: 3 banked`,
@@ -2492,7 +3099,7 @@ fn age_cell(account: &AccountLimits, now_ms: i64) -> String {
 }
 
 /// The mark of an account whose refresh is in flight.
-const REFRESHING: &str = "refreshing…";
+pub(super) use ah_account_limits_hub::dense::REFRESHING;
 
 /// The single-account view's `Refreshing` line (milestone AL25): how long
 /// the refresh has run, its trigger and its collector.
@@ -2531,16 +3138,7 @@ fn stored_age_cell(account: &AccountLimits, now_ms: i64) -> String {
 }
 
 /// A window source's short name.
-fn source_name(source: &str) -> &str {
-    match source {
-        "proxy_header" | "proxy_body" => "proxy",
-        "provider_api" => "api",
-        "browser_page" => "browser",
-        "agent_output" => "agent",
-        "legacy_accounts_toml" => "legacy",
-        other => other,
-    }
-}
+pub(super) use ah_account_limits_hub::dense::source_name;
 
 // ---------------------------------------------------------------------------
 // The single-account view
@@ -2670,13 +3268,16 @@ fn detail_line(text: &mut String, indent: usize, key: &str, value: &str) {
 /// The single-account view (spec § CLI, AL4b): for each selected account,
 /// the limit state and the full credential breakdown the table's badges
 /// summarize.
-fn render_details(list: &AccountLimitsList, held: &HeldCells) -> String {
+///
+/// With `pace` (`ah account-limits`, milestone AL42) each account also
+/// shows its 5-hour pace, as the WebUI's row detail does.
+fn render_details(list: &AccountLimitsList, held: &HeldCells, pace: bool) -> String {
     let mut text = String::new();
     for (index, account) in list.accounts.iter().enumerate() {
         if index > 0 {
             text.push('\n');
         }
-        render_account_details(&mut text, account, list.now_ms, held);
+        render_account_details(&mut text, account, list.now_ms, held, pace);
     }
     text
 }
@@ -2686,6 +3287,7 @@ fn render_account_details(
     account: &AccountLimits,
     now_ms: i64,
     held: &HeldCells,
+    pace: bool,
 ) {
     let summary = credential_summary(account);
     let newest = newest_facts(account);
@@ -2711,6 +3313,11 @@ fn render_account_details(
     );
     if let Some(record) = held.health(&account.account_id) {
         render_health(text, record, now_ms);
+    }
+    if pace {
+        if let Some(phrase) = super::dense_table::pace_phrase(account, now_ms) {
+            detail_line(text, 2, "5h pace", &phrase);
+        }
     }
     if let Some(refreshing) = &account.refreshing {
         detail_line(text, 2, "Refreshing", &refreshing_line(refreshing, now_ms));
@@ -2940,21 +3547,7 @@ fn render_account_details(
 
 /// A duration as its two largest units, truncated: `3d4h`, `1h12m`, `22m`;
 /// `<1m` under a minute.
-fn short_duration(ms: i64) -> String {
-    const MINUTE: i64 = 60_000;
-    if ms < MINUTE {
-        return "<1m".to_string();
-    }
-    let minutes = ms / MINUTE;
-    let (days, hours, minutes) = (minutes / (24 * 60), (minutes / 60) % 24, minutes % 60);
-    match (days, hours, minutes) {
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, 0) => format!("{hours}h"),
-        (0, hours, minutes) => format!("{hours}h{minutes}m"),
-        (days, 0, _) => format!("{days}d"),
-        (days, hours, _) => format!("{days}d{hours}h"),
-    }
-}
+pub(super) use ah_account_limits_hub::dense::short_duration;
 
 /// A duration as its largest unit only, rounded down: `355d`, `6h`, `45m`;
 /// `<1m` under a minute. The credential badges use it (operator note 1: one
@@ -2990,7 +3583,7 @@ fn implausible_expiry(role: &str, at_ms: i64, now_ms: i64) -> bool {
 
 /// `at` as a local wall-clock time: `14:05` on the day of `now_ms`, else
 /// `Oct 19 14:05`.
-fn local_clock(at_ms: i64, now_ms: i64) -> String {
+pub(super) fn local_clock(at_ms: i64, now_ms: i64) -> String {
     use chrono::TimeZone as _;
     let (Some(at), Some(now)) = (
         chrono::Local.timestamp_millis_opt(at_ms).single(),
@@ -3061,8 +3654,10 @@ mod tests {
             last_fallback: None,
             reset_credits: None,
             pacing: None,
+            limit_eta: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
+            view: None,
         }
     }
 
@@ -3250,6 +3845,7 @@ mod tests {
             started_at_ms: NOW - 12_000,
             collector: Some("anthropic.oauth_usage".into()),
             trigger: "stale".into(),
+            device_id: None,
         };
         let mut stale = account(vec![window("rolling_5h", "", "stale")]);
         let plain = age_cell(&stale, NOW);
@@ -3266,8 +3862,9 @@ mod tests {
             now_ms: NOW,
             accounts: vec![stale],
             sync_status: None,
+            view: None,
         };
-        let view = render_details(&list, &HeldCells::default());
+        let view = render_details(&list, &HeldCells::default(), false);
         assert!(
             view.contains("Refreshing")
                 && view.contains("since 12s (stale, anthropic.oauth_usage)"),
@@ -3586,8 +4183,10 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![claude(usable)],
                 sync_status: None,
+                view: None,
             },
             &HeldCells::default(),
+            false,
         );
         assert!(
             details.contains("1 available  (proxy") && details.contains(", unconfirmed)"),
@@ -3603,6 +4202,7 @@ mod tests {
                     now_ms: NOW,
                     accounts: vec![plain],
                     sync_status: None,
+                    view: None,
                 },
                 false
             )
@@ -3613,9 +4213,10 @@ mod tests {
             now_ms: NOW,
             accounts: vec![both.clone()],
             sync_status: None,
+            view: None,
         };
         assert!(render_table(&list, false).contains("resets: 3 banked"));
-        let details = render_details(&list, &HeldCells::default());
+        let details = render_details(&list, &HeldCells::default(), false);
         assert!(
             details.contains("banked resets") && details.contains("3 banked  (proxy"),
             "{details}"
@@ -3781,6 +4382,7 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![waiting.clone()],
                 sync_status: None,
+                view: None,
             },
             false,
         );
@@ -3805,6 +4407,7 @@ mod tests {
                 now_ms: NOW,
                 accounts: vec![sourceless],
                 sync_status: None,
+                view: None,
             },
             false,
         );
@@ -3861,6 +4464,7 @@ mod tests {
                     now_ms: NOW,
                     accounts,
                     sync_status: None,
+                    view: None,
                 },
                 false,
             );
@@ -3981,6 +4585,7 @@ mod tests {
             now_ms: NOW,
             accounts: vec![work_a, fresh, ci, team, grok, amp],
             sync_status: None,
+            view: None,
         }
     }
 
@@ -4041,6 +4646,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let table = render_table(&list, false);
         assert!(
@@ -4068,6 +4674,7 @@ amp:main                       -     -           -          no limit source  unk
                     now_ms: NOW,
                     accounts: Vec::new(),
                     sync_status: None,
+                    view: None,
                 },
                 false
             ),
@@ -4094,6 +4701,7 @@ amp:main                       -     -           -          no limit source  unk
                 last_exercise_outcome: None,
                 last_exercise_at_ms: None,
                 disagrees_with: None,
+                device_id: None,
             }
         };
         let mut one = account(Vec::new());
@@ -4106,6 +4714,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![one],
             sync_status: None,
+            view: None,
         };
         let view = render_view(&list, false, &HeldCells::default(), true);
         for line in [
@@ -4128,6 +4737,7 @@ amp:main                       -     -           -          no limit source  unk
             now_ms: NOW,
             accounts: vec![list.accounts[0].clone()],
             sync_status: None,
+            view: None,
         };
         let view = render_view(&one, false, &HeldCells::default(), true);
         let expected = "\
@@ -4164,6 +4774,7 @@ claude:work-a
                 now_ms: NOW,
                 accounts: vec![fresh],
                 sync_status: None,
+                view: None,
             },
             false,
             &HeldCells::default(),
@@ -4210,6 +4821,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let id = list.accounts[0].account_id.clone();
         let mut held = HeldCells::default();
@@ -4249,6 +4861,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let mut session = facts(Some("browser-session"));
         session.session_expires_at_ms = Some(NOW + 2 * DAY);
@@ -4316,6 +4929,7 @@ claude:work-a
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
             sync_status: None,
+            view: None,
         };
         let mut changed = window("rolling_5h", "", "fresh");
         changed.used_percent = Some(90.0);
@@ -4392,7 +5006,7 @@ claude:work-a
             http: reqwest::Client::new(),
             base_url: format!("http://{address}"),
             token: UiToken("invented-ui-token".to_string()),
-            _control: Box::new(control),
+            _control: std::sync::Mutex::new(Box::new(control)),
         };
         let list = AccountLimitsList {
             accounts: ["work-a", "work-b", "work-c"]
@@ -4422,6 +5036,155 @@ claude:work-a
             posts.load(Ordering::SeqCst) >= 1,
             "the POST was retried on 503"
         );
+        server.abort();
+    }
+
+    /// A daemon for the `refresh_pushed` wait (milestone AL40): its stream's
+    /// snapshot carries a view of `origin`; a refresh POST answers `202`, and
+    /// the stream then sends `refresh_finished`, and, 1.5 s later, after
+    /// marking `pushed`, `refresh_pushed` (when `sends_pushed`).
+    ///
+    /// Mock justification: an axum listener stands in for the daemon because
+    /// the property is the order of two events and a read: the hub holds the
+    /// reading only after `refresh_pushed`, and a real daemon's push races the
+    /// command's read too closely to show a read made too early
+    /// deterministically. The real daemon's events are covered by
+    /// `ah-cli/tests/account_limits_hub_view.rs`
+    /// (`e2e_al40_refresh_pushed_follows_the_hubs_acknowledgement`); the
+    /// client code under test (`refresh_accounts`) is the production code.
+    async fn push_waiting_daemon(
+        origin: &'static str,
+        sends_pushed: bool,
+    ) -> (
+        DaemonConnection,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let posted = Arc::new(tokio::sync::Notify::new());
+        let pushed = Arc::new(AtomicBool::new(false));
+        let (stream_posted, stream_pushed) = (posted.clone(), pushed.clone());
+        let app =
+            axum::Router::new()
+                .route(
+                    "/api/v1/account-limits/events",
+                    axum::routing::get(move || {
+                        let (posted, pushed) = (stream_posted.clone(), stream_pushed.clone());
+                        async move {
+                            let event = |name: &str, data: serde_json::Value| {
+                                Ok::<_, std::convert::Infallible>(
+                                    axum::response::sse::Event::default()
+                                        .event(name)
+                                        .data(data.to_string()),
+                                )
+                            };
+                            let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+                            tokio::spawn(async move {
+                                let _ = frames.send(event(
+                                    "snapshot",
+                                    serde_json::json!({
+                                        "now_ms": NOW, "accounts": [],
+                                        "view": {"origin": origin, "as_of_ms": NOW}
+                                    }),
+                                ));
+                                posted.notified().await;
+                                let _ = frames.send(event("refresh_finished", serde_json::json!({
+                                "refresh_id": "al40-refresh-1", "account_id": "claude:work-a",
+                                "outcome": "ok", "windows": 2, "now_ms": NOW
+                            })));
+                                if sends_pushed {
+                                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                    pushed.store(true, Ordering::SeqCst);
+                                    let _ = frames.send(event("refresh_pushed", serde_json::json!({
+                                    "refresh_id": "al40-refresh-1", "account_id": "claude:work-a",
+                                    "acked": true, "now_ms": NOW
+                                })));
+                                }
+                                // The stream stays open, as a daemon's does.
+                                std::future::pending::<()>().await;
+                            });
+                            axum::response::sse::Sse::new(
+                                tokio_stream::wrappers::UnboundedReceiverStream::new(received),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/account-limits/:account_id/refresh",
+                    axum::routing::post(move || {
+                        let posted = posted.clone();
+                        async move {
+                            posted.notify_one();
+                            (
+                                axum::http::StatusCode::ACCEPTED,
+                                axum::Json(serde_json::json!({
+                                    "refresh_id": "al40-refresh-1",
+                                    "accounts": ["claude:work-a"]
+                                })),
+                            )
+                        }
+                    }),
+                );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (control, _peer) = tokio::io::duplex(64);
+        let connection = DaemonConnection {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{address}"),
+            token: UiToken("invented-ui-token".to_string()),
+            _control: std::sync::Mutex::new(Box::new(control)),
+        };
+        (connection, pushed, server)
+    }
+
+    /// Milestone AL40: while the daemon relays the hub's view, `--refresh`
+    /// returns (and the command reads the hub) only after the refresh's
+    /// `refresh_pushed`, so the printed view holds the refreshed reading;
+    /// while it serves a local copy it does not wait for one.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn refresh_waits_for_the_push_while_the_daemon_relays_the_hub() {
+        use std::sync::atomic::Ordering;
+        let list = AccountLimitsList {
+            accounts: vec![bare("claude", "work-a", "anthropic")],
+            ..sample_list()
+        };
+
+        let (connection, pushed, server) = push_waiting_daemon("hub", true).await;
+        let results = tokio::time::timeout(
+            Duration::from_secs(20),
+            refresh_accounts(&connection, &list, Duration::from_secs(30)),
+        )
+        .await
+        .expect("the refresh ends")
+        .expect("a report");
+        assert!(
+            pushed.load(Ordering::SeqCst),
+            "the refresh returned before refresh_pushed: the hub would be read without the reading"
+        );
+        assert!(
+            matches!(&results[..], [(_, RefreshResult::Ended { outcome, .. })] if outcome == "ok"),
+            "{results:?}"
+        );
+        server.abort();
+
+        let (connection, pushed, server) = push_waiting_daemon("local_fallback", false).await;
+        let started = std::time::Instant::now();
+        let results = refresh_accounts(&connection, &list, Duration::from_secs(30))
+            .await
+            .expect("a report");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a local copy holds the reading: no wait ({:?})",
+            started.elapsed()
+        );
+        assert!(!pushed.load(Ordering::SeqCst));
+        assert_eq!(results.len(), 1, "{results:?}");
         server.abort();
     }
 }

@@ -1801,6 +1801,7 @@ by the request so a replay refreshes the same entry rather than adding one.
 #### Logs and Events
 
 - `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
+- `GET /api/v1/sessions/{id}/participants` → the live roster and presence ([Session-Sharing.md § Roster, presence, and authority](../Session-Sharing.md#roster-presence-and-authority)): `{"session_id", "participants": [<RosterEntry>], "attachments": [{"attachment_id", "role": "viewer" | "driver", "relayed", "launch_terminal", "connected_at"}]}`. `participants` is folded from the recorded participant events and always holds the Owner (an active `owner` entry when none was recorded). `attachments` lists the terminals attached to the session right now — read-only ones as `viewer`, read-write ones as `driver`; `launch_terminal` marks the terminal a foreground launch runs in, `relayed` one a server relays from the session's machine — and is never recorded. A direct session's answer is its origin's, asked over the daemon reverse stream (`participants` request), `503 origin_unreachable` while it cannot be reached.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
@@ -2115,16 +2116,24 @@ them identically:
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
   - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
   - `logs`: `{"id", "kind": "logs", "sessionId", "query": {"tail"?, "level"?, "since"?}}` — the session's logs, as `GET /api/v1/sessions/{id}/logs` with that query would answer them on that machine (its terminal output among them). The server asks for them on each logs request; they are not uploaded.
+  - `participants`: `{"id", "kind": "participants", "sessionId"}` — the session's roster and live attachments, as `GET /api/v1/sessions/{id}/participants` would answer them on that machine, which serves every attachment, the ones this server relays included.
+  - `fsSnapshots`: `{"id", "kind": "fsSnapshots", "sessionId", "query": {"branchable"?, "limit"?}}` — the session's filesystem snapshots, as `GET /api/v1/sessions/{id}/fs-snapshots` with that query would answer them on that machine (`snapshotsDisabled` included).
+  - `files`: `{"id", "kind": "files", "sessionId", "query": {"status"?, "path"?, "snapshotId"?, "page"?, "perPage"?}}` — the session's changed files, as `GET /api/v1/sessions/{id}/files` with that query would answer them on that machine (measured, for an in-place session, from the Git launch baseline only that machine records). The query is the client's, unchanged: filters and pagination are applied by the origin.
+  - `fileMetadata`: `{"id", "kind": "fileMetadata", "sessionId", "path", "query": {"snapshotId"?}}` — one file's metadata, as `GET /api/v1/sessions/{id}/files/{path}` would answer it there.
+  - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
+  - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
 
-  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
+  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff` and `logs`: `application/json` `{"status": <http status>, "body": <the diff or logs response, or the error body>}`.
+  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent` and `fileDiff`: `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`, and so does `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent); `ah session list` and `show` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 30 s), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
+
+  `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
 - `POST /api/v1/sessions/import`
 
@@ -3423,6 +3432,30 @@ Endpoints for querying registered executor hosts and fleet availability.
   - `status`: Filter by status (`available`, `busy`, `offline`)
 
 - `GET /api/v1/executors/summary` → Per-OS executor counts for dashboard display.
+  Wherever BYO executors are enabled (a hosted deployment, a single-user
+  `ah server start` hub) it also counts each live enrolled executor (an active
+  gateway lease) not already in the host registry, as available, under the OS
+  its `os.*` feature advertises (`unknown` without one) — the executors
+  `GET /api/v1/executors` lists (Self-Hosted-Fleet M14).
+
+- `GET /api/v1/fleet/servers` → The local daemon's connected servers
+  (Self-Hosted-Fleet M14): `{"servers": [{"name", "url", "state"}]}`, `state`
+  one of `connecting`, `online`, `offline`. Empty on a server connected to no
+  other.
+
+- `GET /api/v1/fleet/servers/{name}/executors` → The connected server
+  `name`'s `GET /api/v1/executors` response, read by the daemon over its
+  connection with the catalog entry's credential. `404` for an unknown name,
+  `503` while the server is not reachable, otherwise the server's own error.
+
+  A task created with the label `agentHarbor.server: <name>`
+  (`POST /api/v1/tasks`) is created on that connected server instead of here:
+  the label is removed, the rest of the request (including
+  `agentHarbor.executorId` and `requires`) is sent as is, and the server's
+  answer is returned with `origins: [{"sessionId", "server", "executorId"}]`.
+  A server holding no connections refuses such a task with `400`. A task that
+  names no repository, no `workspace_path` and no starting point runs in a
+  scratch workspace created for it.
 
   Response `200 OK`:
 
@@ -3886,8 +3919,13 @@ successful empty diff. Files and diff requests return HTTP 500 with problem type
 `https://docs.example.com/errors/session-inspection-incomplete` when the ending
 manifest is not finalized or a repository capture failed. The public detail names
 the missing ending snapshot or reports `repository <path>: capture failed at end`;
-Git stderr remains in server diagnostics. Capture and retention rules are specified
-in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
+Git stderr remains in server diagnostics. A live session's capture that has not
+finished within the answer deadline (10 s by default) is answered `503` with a
+`Retry-After` header and problem type
+`https://docs.example.com/errors/inspection-in-progress`, extended with `code:
+"inspection_in_progress"` and `retryAfterSeconds`; the capture continues and a
+retry is answered from it. Capture and retention rules, and the answer deadline,
+are specified in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 
@@ -4263,9 +4301,12 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "usedInBranches": ["01HVZ6K9T1N8S6M3V3Q3F0X5B8"]
       }
     ],
-    "total": 1
+    "total": 1,
+    "snapshotsDisabled": false
   }
   ```
+
+  `snapshotsDisabled` is `true` when the session runs with filesystem snapshots disabled (`--fs-snapshots disable`, recorded as `fs_snapshots` in its `session_metadata` event), so an empty list can say why it is empty; a client must not infer it. A direct session's snapshots are answered by its origin over the daemon reverse stream (`fsSnapshots` request, § Daemon channel), `503 origin_unreachable` while it cannot be reached.
 
   Query parameters:
   - `branchable`: Filter for snapshots that can be used for branching (default: true)
@@ -5688,18 +5729,32 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
-☐ Planned (milestones AL39 and AL40, operator decision of 2026-10-30;
-[Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
+Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
+([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
-the **hub**, and every display surface reads the fleet view from it. The
-reads below gain an optional `view` object (`origin` `hub`,
-`local_fallback`, `local` or `local_only`, the hub's catalog name, the
-copy's time and a reason), and the stream a `view` event; a device daemon
-with a hub answers the four reads from the hub as a read-through relay and
-accepts `view=local` for its local copy. The batch route gains the optional
-`facts`, `roster` and `device_status` members, the hub's list then names
-every device's credential facts, collector state and refreshes (with
-`device_id`), and its stream adds `device_status_updated`.
+the **hub**, and every display surface reads the fleet view from it. ✓ AL40:
+the list, the one-account answer, the history answer and the SSE `snapshot`
+carry an optional `view` object (`AccountLimitsView`: `origin` `hub`,
+`local_fallback`, `local` or `local_only`; `hub`, the hub's catalog name;
+`as_of_ms`, the hub's time or the local copy's last merge, `null` when it
+never merged; `hub_unreachable_since_ms`; `reason` from a fixed vocabulary;
+`scope` `fleet` or `own_device`), and the stream sends `view` (the object;
+a fresh `snapshot` follows) whenever it changes. A server that relays to no
+hub marks its own answers `{origin: hub, as_of_ms}`. A device daemon answers
+the four reads through its relay to the hub, with its own catalog credential
+(never the caller's), the route's query validated and re-encoded, the hub's
+answer decoded and refused above 8 MiB; when the hub cannot be read, its
+local copy marked `local_fallback`; without a hub, its store marked
+`local_only`. `?view=local` asks a daemon for its local copy (marked
+`local`, never forwarded); any other `view` is `400`. An account id that is empty, `.` or `..` is `404`, and a request whose path would exceed 4 KiB is `400`, without asking the hub, so no caller can make it fail. The daemon keeps at most 32 distinct upstream streams (one per distinct query); a stream with yet another query is `429`. After a manual refresh,
+a daemon with a hub sends `refresh_pushed` (`AccountLimitsRefreshPushed`:
+`{refresh_id, account_id, acked, now_ms}`) once the hub acknowledged the
+refresh's rows (`acked: true`) or the push failed (`false`). Details:
+[Account-Limits-Dashboard.md § As implemented (AL40)](../Account-Limits-Dashboard.md#as-implemented-al40). ✓ AL39: the batch route takes the
+optional `facts`, `roster` and `device_status` members (below), the hub's list
+then names every device's credential facts, collector state and refreshes
+(with `device_id`) and lists the union of the devices' rosters, and its stream
+adds `device_status_updated` (`{device_id, accounts, now_ms}`).
 
 - `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
   → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
@@ -5726,7 +5781,16 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   Both are optional on the wire (a server before AL28 omits them) and are in
   the list, the one-account route and the SSE `snapshot`
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). Freshness (`held`,
+  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). From milestone
+  AL44 every account also carries `limit_eta {rolling_5h?: {state, at_ms},
+weekly?: {state, at_ms}}`: when each account-wide window runs out at the
+  current burn rate (`state` is `exhausts_at`, `not_before_reset`, `limited`,
+  `idle` or `unknown`; `at_ms` is the projected exhaustion of `exhausts_at`
+  and the reset of `limited`, else `null`; a window the account does not
+  report is left out), computed beside `pacing` from the same inputs and
+  optional on the wire in the same way
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  "The ETA to a limit"). Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the
@@ -5734,7 +5798,9 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   query fields are ignored. An unreadable registry is `503`.
 - `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;
   `account_id` is percent-encoded (`claude%3Awork-a`). `404` when neither the
-  registry nor the store knows it.
+  registry nor the store knows it (on a relaying daemon, the hub's `404`, with
+  the `detail` `no such account`, is passed on rather than replaced by the
+  local copy).
 - `GET /api/v1/account-limits/events[?provider=…][&agent=…][&sort=…]` → SSE. The
   first event is `snapshot` (the list), then `window_updated`
   (`{account_id, availability, window, now_ms}`) for each window that changed or
@@ -5772,6 +5838,22 @@ used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
   is `403` `device_identity_required` until a REST credential names an
   enrolled device (AL16); a write for an account outside the ledger is `403`
   and stores nothing of the batch.
+
+  From milestone AL39 the body may also carry `facts` (at most 500
+  `AccountCredentialFactsUpload` rows: the credential facts fields without
+  `device_id`, with `account_id` and `observation_id`), `roster`
+  (`{accounts: [{account_id, agent, name, created_at_ms?}]}`, at most 2000)
+  and `device_status` (`{collectors, refreshing, last_refresh}`, each entry
+  naming its `account_id`), and the answer gains `accepted`, the members
+  stored (omitted for a batch that carried none). They are stored under the
+  credential's device in the batch's transaction: facts by the facts' merge
+  key (a replay is a no-op), the roster and the status each replacing the
+  device's previous one. Only a credential bound to a device (a named key with
+  its `X-AH-Device-Id`) pushes them; a proxy service token's or a session
+  token's batch carrying any is `403` and stores nothing, its windows
+  neither. An enrolled executor's QUIC report may carry `facts` (stored under
+  `executor:<executor id>`) but neither a roster nor a status (`bad_request`).
+
 - `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
   manual refresh of one account on the daemon's account limits refresh
   scheduler, whether or not `credentials.account-limits.refresh-enabled` is
@@ -5799,7 +5881,12 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   (Account-Limits-Dashboard.md § "The fallback chain of an active refresh").
 - `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
   account, under the same pacing: always `202` `{ "refresh_id", "accounts",
-"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+"skipped": [{account_id, reason, until_ms?, detail?}] }`. From AL44 an
+  accepted account that the per-host cap defers at run time waits for a slot
+  (up to two waits of at most a minute each) instead of ending `host_cap` at
+  once, so every account the `202` lists is refreshed unless its own
+  refresh fails
+  ([Account-Limits-Dashboard.md § Refresh scheduler](../Account-Limits-Dashboard.md#refresh-scheduler)).
 
   Both refresh routes are data endpoints of the `account-limits` source. The
   WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`

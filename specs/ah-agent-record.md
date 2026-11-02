@@ -360,6 +360,28 @@ events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
 [`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
 catch-up path the WebUI uses.
 
+**The live recorder offers the switch too.** The viewer `ah agent record`
+shows while it records (and so every `ah <agent>` launch that records the same
+way, e.g. `ah claude`) co-owns both views exactly like the post-record viewer,
+through the same switchable session and compositor (§6.0.4): it starts on the
+native view, whose footer shows "`<key> Switch to AH TUI`", and its Agent
+Activity view names the recorded agent from `--agent-software` (concise form,
+e.g. `F4 Switch to Claude TUI`). The Agent Activity model is built when the
+recording starts and is fed every structured `SessionEvent` the recorder emits
+(the stream it forwards to the daemon), buffered from the first event, so it is
+caught up whenever it is opened and follows live afterwards; the native
+`TerminalState` keeps ingesting PTY output while the Activity view is shown.
+While the native view is active, keys keep their live meaning (see "Keys in the
+live recorder" below); only the toggle key is taken from the agent. While the
+Activity view is active, keys drive that view and are not written to the agent;
+its dismiss (`Esc`) and `keys:focus-dashboard` return to the native view rather
+than leaving the recorder, and `keys:close-session-to-dashboard` still closes
+the session from either view. The live Activity view has no task-entry
+composer: input to the agent is typed in its own TUI. The live recorder keeps the primary screen and
+leaves the mouse to the terminal in **both** views, so a switch changes no
+terminal mode. The headless overlay (`--no-viewer` with the overlay key) is a
+separate, read-only native view and does not offer the switch.
+
 **Presence of the switch depends on there being a native view.** The switch
 affordance and toggle exist **only when the session has a native third-party
 TUI** to flip to — i.e. the record/replay path (`ah agent record`, `.ahr`
@@ -655,9 +677,50 @@ on the main screen after leaving it, clearing only from the cursor down: agy
 signed in." and "Signing in..." (and its sign-in menu when signing in takes a
 while, as through the remote LLM proxy) on the alternate screen until its
 login is loaded. When the leave was ignored, that interstitial stayed above
-agy's signed-in session in the viewer (Host-Home Launch Composition HL19). The headless mirror (`--no-viewer`) strips the switches
-from what it writes to the pane and does not redraw the main screen yet
-(open).
+agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Alternate screen in the headless mirror.** With `--no-viewer` the
+recorder mirrors the agent's output to its own terminal (normally a tmux
+pane) and strips the switches from it too, together with the mouse-tracking
+modes (`9`, `1000`–`1016`). The reason is the pane's, and it holds there: a
+pane that tmux keeps on its main screen keeps its history, so copy-mode has
+the agent's earlier frames to show, and `#{alternate_on}` stays 0, so a
+wheel scroll enters copy-mode (even in a dead pane) rather than being sent to
+the application as cursor keys. Passing the switches through would give up
+both for every full-screen agent, so the mirror emulates them instead, as
+TerminalState does:
+
+- It keeps its own model of the pane: a parser fed exactly the bytes it
+  writes, resized with the agent's PTY. On a switch to the alternate screen
+  it saves the model's main screen; a second switch before a leave keeps the
+  first.
+- On the leave it writes, in the leave's place in the stream, the bytes that
+  redraw the saved screen (its contents, cursor position and attributes;
+  the cursor's visibility stays as the agent last set it), so what the agent
+  drew on the alternate screen is no longer on the pane and its next output
+  lands where it expects. The redraw starts by homing the cursor and erasing
+  the screen (`CSI H CSI J`), which tmux, with its default `scroll-on-clear`,
+  first scrolls into the pane's history: the alternate screen's last frame
+  stays reachable in copy-mode, as the viewer keeps it in its frame
+  scrollback. A leave without a switch writes nothing.
+
+The model starts as a blank screen when the recorder starts, as the pane the
+launch opens does. In a terminal that already showed something, the redraw
+replaces that with the agent's own main screen (under tmux the earlier
+content is in the pane's history).
+
+When the agent has ended, the recorder leaves the pane fit for a dead pane:
+it leaves the alternate screen (in case the agent was killed on it), turns
+mouse tracking off, resets the scrolling region, and, when the agent drew
+full-screen frames, writes the captured frames again so the pane's main
+screen has them to scroll.
+
+All of this is for a terminal. When the recorder's stdout is not one (a pipe
+or a file, such as a one-shot launch's caller reads), there is no pane: the
+mirror writes the agent's bytes unchanged, switches included, and nothing is
+written after the agent has ended
+([CLI/direct-launchers.md](CLI/direct-launchers.md) § "One-shot launches end
+after the answer").
 
 ### 7.3 Key Methods
 

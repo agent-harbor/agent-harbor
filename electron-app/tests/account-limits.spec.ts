@@ -18,13 +18,24 @@
  * app: its main process, its menu, its token injection
  * (`daemon-ui-token.ts`) and the WebUI bundle.
  *
+ * AL41 (§ Electron app, "On the hub view"): the main process's notifications
+ * follow the daemon's stream, which relays the hub's fleet view. The mock
+ * server's stream is scripted (`POST /__mock__/account-limits/events`) with
+ * what the daemon's relay sends across a hub outage: a `view` event and a
+ * fresh `snapshot` of the local copy, then the hub's again, and another
+ * device's `window_updated`. The app's own feed, notifier, settings store and
+ * `showNotification` run; only Electron's `Notification.show` is replaced in
+ * the main process by a recorder, because a desktop notification is drawn by
+ * the operating system, where a test cannot read it (and under Xvfb no
+ * notification server may exist).
+ *
  * Run with:
  *   yarn workspace agent-harbor-gui run test --project=electron tests/account-limits.spec.ts
  */
 
 import { test, expect, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from 'playwright';
-import { chmod, mkdtemp, rm, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -199,5 +210,227 @@ test.describe('Account limits menu entry', () => {
     expect(byProbe('gui-window')[0]?.authorization).toBe(EXPECTED_AUTHORIZATION);
     expect(byProbe('automation-window')).toHaveLength(1);
     expect(byProbe('automation-window')[0]?.authorization).toBeNull();
+  });
+});
+
+/** The invented pinned account of the AL41 test. */
+const PINNED_ACCOUNT = 'claude:al41-pinned';
+
+/** Send one scripted event to every open account limits stream of `server`. */
+async function scriptEvent(server: MockServer, event: string, data: unknown): Promise<number> {
+  const response = await fetch(`${server.url}/__mock__/account-limits/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event, data }),
+  });
+  expect(response.status, `scripting ${event}`).toBe(200);
+  return ((await response.json()) as { delivered: number }).delivered;
+}
+
+/** An invented account as the stream describes it: availability and one 5-hour window. */
+function pinnedAccount(available: boolean, usedPercent: number, deviceId: string): unknown {
+  const now = Date.now();
+  return {
+    account_id: PINNED_ACCOUNT,
+    agent: 'claude',
+    name: 'al41-pinned',
+    limit_provider: 'anthropic',
+    plan_tier: null,
+    signed_in: 'signed_in',
+    availability: available
+      ? { state: 'now', available_at_ms: null, reason: null, stale: false }
+      : { state: 'at', available_at_ms: now + 3_600_000, reason: null, stale: false },
+    windows: [fiveHourWindow(usedPercent, deviceId)],
+    credentials: [],
+    collectors: [],
+    no_limit_source: false,
+  };
+}
+
+function fiveHourWindow(usedPercent: number, deviceId: string): unknown {
+  const now = Date.now();
+  return {
+    window_kind: 'rolling_5h',
+    scope: '',
+    label: null,
+    used_percent: usedPercent,
+    used: null,
+    limit_value: null,
+    unit: null,
+    status: usedPercent >= 100 ? 'limited' : 'ok',
+    reset_at_ms: now + 3_600_000,
+    window_seconds: 18_000,
+    observed_at_ms: now - 60_000,
+    freshness: 'fresh',
+    source: 'proxy_header',
+    source_detail: null,
+    device_id: deviceId,
+  };
+}
+
+test.describe('Account limits notifications on the hub view (AL41)', () => {
+  test.skip(process.platform === 'win32', 'the fixture `ah` is a shell script');
+
+  let server: MockServer | null = null;
+  let app: ElectronApplication | undefined;
+  let scratch: string | null = null;
+
+  test.afterEach(async () => {
+    await closeElectronApp(app);
+    app = undefined;
+    server?.kill();
+    server = null;
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+    scratch = null;
+  });
+
+  test('account limits notifications ignore an origin switch', async () => {
+    server = await spawnMockServer();
+    scratch = await mkdtemp(join(tmpdir(), 'ah-al41-electron-'));
+    const fakeAh = await writeFakeAh(scratch, server.url);
+    // The `gui` section of the app's settings store (electron-store's
+    // `config.json` in the user-data directory): notifications on, one
+    // account pinned, as the operator sets them.
+    const userData = join(scratch, 'user-data');
+    await mkdir(userData, { recursive: true });
+    await writeFile(
+      join(userData, 'config.json'),
+      JSON.stringify({
+        gui: { accountLimitsNotifications: true, pinnedAccounts: [PINNED_ACCOUNT] },
+      }),
+    );
+
+    app = await electron.launch({
+      executablePath: resolveElectronExecutable(),
+      args: [
+        ...ciChromiumArgs,
+        join(__dirname, '../dist-electron/index.js'),
+        `--user-data-dir=${userData}`,
+      ],
+      timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        WEBUI_URL: server.url,
+        AH_BINARY: fakeAh,
+        AH_GUI_TOKEN_WITH_WEBUI_URL: '1',
+      },
+    });
+    // Record what the main process shows instead of drawing it (module docs).
+    await app.evaluate(({ Notification }) => {
+      const shown: Array<{ title: string; body: string }> = [];
+      (globalThis as unknown as { __al41Shown: typeof shown }).__al41Shown = shown;
+      try {
+        Notification.isSupported = () => true;
+      } catch {
+        // Read-only on this build: the platform's own answer stands.
+      }
+      Notification.prototype.show = function show(this: Electron.Notification) {
+        shown.push({ title: this.title, body: this.body });
+      };
+    });
+    const shown = () =>
+      app!.evaluate(
+        () =>
+          (globalThis as unknown as { __al41Shown: Array<{ title: string; body: string }> })
+            .__al41Shown,
+      );
+
+    // The main process reads the stream with the GUI token once it holds it
+    // (no renderer page opens it here). Wait until it is open.
+    await expect
+      .poll(
+        async () =>
+          (await recordedRequests(server!)).filter(
+            request =>
+              request.path === '/api/v1/account-limits/events' &&
+              request.authorization === EXPECTED_AUTHORIZATION,
+          ).length,
+        { timeout: 60_000 },
+      )
+      .toBeGreaterThan(0);
+    await expect
+      .poll(() => scriptEvent(server!, 'sync_status', { state: 'local' }))
+      .toBeGreaterThan(0);
+
+    const hub = { origin: 'hub', hub: 'al41-hub-invented', as_of_ms: Date.now() };
+    const fallback = {
+      origin: 'local_fallback',
+      hub: 'al41-hub-invented',
+      as_of_ms: Date.now() - 600_000,
+      hub_unreachable_since_ms: Date.now() - 60_000,
+      reason: 'unreachable',
+      scope: 'fleet',
+    };
+    const OWN = 'al41-workstation-invented';
+    const EXECUTOR = 'al41-executor-invented';
+
+    // The hub's view: the pinned account is limited.
+    await scriptEvent(server, 'snapshot', {
+      now_ms: Date.now(),
+      accounts: [pinnedAccount(false, 50, EXECUTOR)],
+      view: hub,
+    });
+    // The hub is lost: the local copy, which lags the hub, has it available.
+    await scriptEvent(server, 'view', fallback);
+    await scriptEvent(server, 'snapshot', {
+      now_ms: Date.now(),
+      accounts: [pinnedAccount(true, 50, OWN)],
+      view: fallback,
+    });
+    // The hub is back, and says available too.
+    await scriptEvent(server, 'view', hub);
+    await scriptEvent(server, 'snapshot', {
+      now_ms: Date.now(),
+      accounts: [pinnedAccount(true, 50, EXECUTOR)],
+      view: hub,
+    });
+    // Another device's reading crosses 90 %, then stays above it.
+    for (const percent of [95, 97]) {
+      await scriptEvent(server, 'window_updated', {
+        account_id: PINNED_ACCOUNT,
+        availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+        window: fiveHourWindow(percent, EXECUTOR),
+        now_ms: Date.now(),
+      });
+    }
+    // A last real transition marks the end: once it is shown, every event
+    // before it has been decided.
+    await scriptEvent(server, 'credentials_updated', {
+      account_id: PINNED_ACCOUNT,
+      signed_in: 'signed_in',
+      plan_tier: null,
+      availability: {
+        state: 'at',
+        available_at_ms: Date.now() + 60_000,
+        reason: null,
+        stale: false,
+      },
+      credentials: [],
+      now_ms: Date.now(),
+    });
+    await scriptEvent(server, 'credentials_updated', {
+      account_id: PINNED_ACCOUNT,
+      signed_in: 'signed_in',
+      plan_tier: null,
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      credentials: [],
+      now_ms: Date.now(),
+    });
+
+    await expect.poll(async () => (await shown()).length, { timeout: 15_000 }).toBe(2);
+    // The origin switches notified nothing; the other device's crossing once.
+    expect(await shown()).toEqual([
+      {
+        title: 'Account near its limit: al41-pinned',
+        body: '5-hour window of al41-pinned is above 90 %.',
+      },
+      { title: 'Account available: al41-pinned', body: 'al41-pinned can be used again.' },
+    ]);
+    // No device id, hub name or percentage reached a notification.
+    const text = JSON.stringify(await shown());
+    for (const leaked of [EXECUTOR, OWN, 'al41-hub-invented', '95', '97']) {
+      expect(text).not.toContain(leaked);
+    }
   });
 });

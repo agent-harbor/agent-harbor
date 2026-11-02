@@ -3,14 +3,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * AccountLimitsDashboard (Account-Limits-Dashboard AL5; the dense table of
- * AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE).
+ * AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE; the AL44 polish).
  *
  * Draws the account limits page from the view model's `DashboardModel`: the
  * sort control and filters, then a dense table with one compact row per
  * account (one table per limit provider in the "By provider" order). A row
- * shows what matters at a glance: the account with its provider and plan, the
- * 5-hour and weekly limit bars with their ideal-burn marker, the compact time
- * to each reset, the bankable resets, and how fresh the reading is. Everything
+ * shows what matters at a glance: the account with its provider icon, agent
+ * and plan, the 5-hour and weekly limit bars with their ideal-burn marker and
+ * their ETA to the limit (AL44; no printed percentage), the compact time to
+ * each reset, the Resets count (the bankable resets, renamed by AL44), and how
+ * fresh the reading is, with the row's word on a manual refresh. Everything
  * else (every window's meter with its absolute reset and status, the pacing,
  * the refresh record and fallback, the collector notes, the banked-reset
  * details, the per-account Refresh button and the credential expiry) is in the
@@ -31,10 +33,17 @@
  *
  * **Responsive collapse** (least important first): the liveness column's
  * source text goes first (below `lg`), then the liveness column itself, whose
- * dot moves into the account cell (below `md`), then the provider and plan
- * line (below `sm`). The bars, the reset times and the bankable count are
+ * dot moves into the account cell (below `md`), then the agent and plan line
+ * (below `sm`). The bars, the reset times and the Resets count are
  * never hidden; on the narrowest screens the table scrolls sideways inside
  * its frame rather than squeezing them.
+ *
+ * Where the data comes from (AL41): above the table, one `role="status"`
+ * region says it, "Fleet view from hub hub-a · live" as a quiet line, or, for
+ * a local copy (the hub could not be read, or the copy was asked for), a
+ * warning banner naming the hub and the copy's time. A `view` event changes
+ * the same element, so a switch is announced. The AL16 sync line stays below
+ * it only while this device's own readings are not reaching the hub.
  *
  * Manual refresh (AL11b): each row with a limit source has a Refresh button in
  * its detail, and the toolbar a "Refresh all". A button that cannot be used
@@ -51,13 +60,16 @@ import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'sol
 import type {
   AccountCardModel,
   AccountLimitsFilters,
+  AccountLimitsLiveMode,
   AccountLimitsSortMode,
   AccountStateFilter,
   CredentialDeviceModel,
   DashboardModel,
   LimitBarModel,
+  LimitEtaState,
   LimitTone,
   PaceTone,
+  ProviderMarkModel,
   RefreshAllModel,
   RefreshButtonModel,
   RefreshTone,
@@ -73,7 +85,7 @@ import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
 // =============================================================================
 
 /** How the page currently receives updates. */
-export type LiveMode = 'connecting' | 'live' | 'polling';
+export type LiveMode = AccountLimitsLiveMode;
 
 export interface AccountLimitsDashboardProps {
   model: DashboardModel;
@@ -129,6 +141,15 @@ const PACE_FILL: Record<PaceTone, string> = {
   over: 'bg-status-warning',
   depleted: 'bg-status-error',
   unknown: 'bg-status-neutral',
+};
+
+/** The ETA phrase under a bar (AL44): amber when the limit comes before the reset. */
+const ETA_TEXT: Record<LimitEtaState, string> = {
+  exhausts_at: 'font-medium text-status-warning',
+  not_before_reset: 'text-muted',
+  limited: 'font-medium text-status-error',
+  idle: 'text-muted',
+  unknown: 'text-muted',
 };
 
 const TONE_BADGE: Record<LimitTone, string> = {
@@ -213,8 +234,37 @@ function KeyedFor<T>(props: {
 // =============================================================================
 
 /**
- * A 5-hour or weekly limit bar: the used share, the ideal-burn marker at the
- * elapsed share of the window, and the percentage. A dash without the window.
+ * The provider's icon (AL44): a rounded monogram badge in the provider's hue,
+ * never a logo. Its accessible name and hover text are the provider's label;
+ * a provider without a mark gets a neutral grey badge. The hue is set inline
+ * (an HSL value of the view model's, not a design token), at a lightness that
+ * keeps white text legible on light and dark themes alike.
+ */
+function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
+  return (
+    <span
+      role="img"
+      aria-label={props.mark.label}
+      title={props.mark.label}
+      class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[9px] leading-none font-bold tracking-tight text-white"
+      classList={{ 'bg-status-neutral': props.mark.hue === null }}
+      style={
+        props.mark.hue === null ? {} : { 'background-color': `hsl(${props.mark.hue} 55% 40%)` }
+      }
+      data-testid={props.testId}
+      data-known={props.mark.hue === null ? 'false' : 'true'}
+    >
+      <span aria-hidden="true">{props.mark.monogram}</span>
+    </span>
+  );
+}
+
+/**
+ * A 5-hour or weekly limit bar: the used share and the ideal-burn marker at
+ * the elapsed share of the window, with the window's ETA to its limit under
+ * it (AL44). No percentage is printed (the bar shows the consumption); the
+ * share is the meter's `aria-valuenow`, value text and hover text, and the
+ * row detail prints it. A dash without the window.
  */
 function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
   return (
@@ -228,7 +278,7 @@ function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
     >
       {bar => (
         <div
-          class="flex min-w-24 items-center gap-1.5"
+          class="flex w-28 flex-col gap-1"
           data-testid={props.testId}
           data-pace={bar().pace}
           title={bar().description}
@@ -240,7 +290,8 @@ function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
             aria-valuemax={100}
             aria-valuenow={bar().percent ?? undefined}
             aria-valuetext={bar().description}
-            class="relative h-2 min-w-14 flex-1 overflow-hidden rounded-full bg-bdr"
+            class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
+            data-testid={`${props.testId}-meter`}
           >
             <Show when={bar().percent !== null}>
               <div
@@ -252,17 +303,19 @@ function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
             <Show when={bar().expectedPercent !== null}>
               <div
                 aria-hidden="true"
-                class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-text-heading"
+                class="absolute inset-y-0 w-px -translate-x-1/2 bg-text-heading"
                 data-testid={`${props.testId}-marker`}
                 style={{ left: `${bar().expectedPercent ?? 0}%` }}
               />
             </Show>
           </div>
           <span
-            class="w-10 shrink-0 text-right font-mono text-[11px] text-primary tabular-nums"
-            data-testid={`${props.testId}-percent`}
+            class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta.state]}`}
+            title={bar().eta.title ?? undefined}
+            data-testid={`${props.testId}-eta`}
+            data-state={bar().eta.state}
           >
-            {bar().percentLabel}
+            {bar().eta.label ?? ''}
           </span>
         </div>
       )}
@@ -313,10 +366,11 @@ function ResetTimes(props: { card: AccountCardModel; testId: string }) {
 }
 
 /**
- * The bankable resets (AL27): the count (`3 banked`, `0 banked`, `1
- * available`, `next: 18:00`), marked when stale or unconfirmed; a greyed dash
- * for a provider without the feature, and a plain dash for an account whose
- * provider has it but whose count was not observed yet.
+ * The "Resets" column (the bankable resets of AL27, renamed by AL44): the
+ * count (`3 banked`, `0 banked`, `1 available`, `next: 18:00`), marked when
+ * stale or unconfirmed; a greyed dash for a provider without the feature, and
+ * a plain dash for an account whose provider has it but whose count was not
+ * observed yet. The test ids keep the AL27 word.
  */
 function BankableCell(props: { card: AccountCardModel; testId: string }) {
   return (
@@ -328,7 +382,7 @@ function BankableCell(props: { card: AccountCardModel; testId: string }) {
           fallback={
             <span
               class="text-muted opacity-60"
-              title="This provider reports no bankable resets"
+              title="This provider reports no reset count"
               data-testid={props.testId}
               data-supported="false"
             >
@@ -395,27 +449,64 @@ function LivenessDot(props: { card: AccountCardModel }) {
   );
 }
 
+/** The freshness word's color: a stale reading stands out, a fresh one does not. */
+const FRESHNESS_TEXT: Record<WindowFreshness, string> = {
+  fresh: 'text-muted',
+  held: 'text-status-error',
+  stale: 'font-medium text-status-warning',
+  rolled_over: 'text-muted',
+};
+
+/**
+ * The row's Data cell: how fresh the newest reading is (the word colored for
+ * a stale one), its age and source, "Refreshing…" while a refresh runs, and
+ * under it the row's word on a manual refresh (AL44: `queued`, or why the
+ * account was not refreshed, the full sentence on hover).
+ */
 function LivenessCell(props: { card: AccountCardModel; testId: string }) {
   return (
     <div
-      class="flex items-center gap-1.5 text-[11px] text-muted"
+      class="flex flex-col gap-0.5 text-[11px] text-muted"
       data-testid={`account-limits-liveness-${props.testId}`}
       data-freshness={props.card.provenance?.freshness ?? undefined}
       data-refreshing={props.card.refreshing !== null ? 'true' : undefined}
     >
-      <LivenessDot card={props.card} />
-      <Show
-        when={props.card.refreshing === null}
-        fallback={<span class="text-secondary">Refreshing…</span>}
-      >
-        <Show when={props.card.provenance} fallback={<span>no data</span>}>
-          {provenance => (
-            <span class="whitespace-nowrap">
-              {provenance().freshnessLabel} · {provenance().age}
-              <span class="hidden lg:inline"> · {provenance().source}</span>
-            </span>
-          )}
+      <span class="flex items-center gap-1.5">
+        <LivenessDot card={props.card} />
+        <Show
+          when={props.card.refreshing === null}
+          fallback={<span class="text-secondary">Refreshing…</span>}
+        >
+          <Show when={props.card.provenance} fallback={<span>no data</span>}>
+            {provenance => (
+              <span
+                class="whitespace-nowrap"
+                title={`Newest reading ${provenance().observedAt} via ${provenance().source}`}
+              >
+                <span class={FRESHNESS_TEXT[provenance().freshness]}>
+                  {provenance().freshnessLabel}
+                </span>{' '}
+                · {provenance().age}
+                <span class="hidden lg:inline"> · {provenance().source}</span>
+              </span>
+            )}
+          </Show>
         </Show>
+      </span>
+      <Show when={props.card.rowRefreshNote}>
+        {note => (
+          <span
+            class={`truncate pl-3 ${REFRESH_TONE_TEXT[note().tone]}`}
+            title={note().title}
+            data-testid={`account-limits-row-refresh-${props.testId}`}
+            data-tone={note().tone}
+          >
+            <Show when={note().text !== 'queued'}>
+              <span class="sr-only">Not refreshed: </span>
+            </Show>
+            {note().text}
+          </span>
+        )}
       </Show>
     </div>
   );
@@ -470,7 +561,7 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
           aria-valuemax={100}
           aria-valuenow={props.meter.barPercent ?? undefined}
           aria-valuetext={props.meter.percentLabel}
-          class={`h-1.5 w-full overflow-hidden rounded-full bg-bdr ${
+          class={`h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle ${
             props.meter.freshness === 'rolled_over'
               ? 'border border-dashed border-bdr-interactive'
               : ''
@@ -530,6 +621,7 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
                 <dt class="text-muted">{row().label}</dt>
                 <dd
                   class={SEVERITY_TEXT[row().severity]}
+                  title={row().at ?? undefined}
                   data-testid={`expiry-${props.accountTestId}-${row().kind}`}
                   data-severity={row().severity}
                 >
@@ -608,7 +700,7 @@ function AccountDetail(props: {
 }) {
   const testId = () => props.testId;
   return (
-    <div class="grid grid-cols-1 gap-4 p-3 md:grid-cols-2">
+    <div class="grid grid-cols-1 gap-x-8 gap-y-4 px-4 py-3 md:grid-cols-2">
       <div class="space-y-3">
         <p class="flex items-center gap-2 text-xs">
           <span
@@ -684,7 +776,7 @@ function AccountDetail(props: {
               class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted"
               data-testid={`account-limits-provenance-${testId()}`}
             >
-              <span>
+              <span title={provenance().observedAt}>
                 From {provenance().source}, {provenance().age}
               </span>
               <span
@@ -961,7 +1053,7 @@ function AccountRow(props: {
       aria-labelledby={`account-limits-title-${testId()}`}
     >
       <tr
-        class={`align-middle hover:bg-surface-hover ${
+        class={`align-middle transition-colors hover:bg-surface-hover ${
           props.focused
             ? 'border-l-2 border-brand-primary bg-brand-primary/10'
             : props.open
@@ -970,10 +1062,10 @@ function AccountRow(props: {
         }`}
         data-testid={`account-limits-row-${testId()}`}
       >
-        <th scope="row" class="px-2 py-1.5 text-left font-normal">
+        <th scope="row" class="px-3 py-2 text-left font-normal">
           <button
             type="button"
-            class="flex w-full min-w-0 items-center gap-1.5 text-left"
+            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:outline-none"
             aria-expanded={props.open ? 'true' : 'false'}
             aria-controls={detailId()}
             data-testid={`account-limits-toggle-${testId()}`}
@@ -995,10 +1087,15 @@ function AccountRow(props: {
           >
             <span
               aria-hidden="true"
-              class={`text-[10px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
+              class={`w-2 shrink-0 text-[9px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
             >
               ▶
             </span>
+            {/* AL44: the provider's icon replaces its label to save width. */}
+            <ProviderIcon
+              mark={props.card.providerMark}
+              testId={`account-limits-provider-icon-${testId()}`}
+            />
             <span class="min-w-0">
               <span
                 id={`account-limits-title-${testId()}`}
@@ -1006,19 +1103,18 @@ function AccountRow(props: {
               >
                 {props.card.name}
               </span>
-              <span class="hidden truncate text-[11px] text-muted sm:block">
+              <span class="mt-0.5 hidden truncate text-[11px] text-muted sm:block">
                 <span
-                  class="mr-1 rounded border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
+                  class="mr-1 rounded-sm border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
                   data-testid={`account-limits-provider-${testId()}`}
                 >
                   {props.card.agent}
                 </span>
-                {props.card.providerLabel}
                 {/* AL31: the plan as the subscription model reads it (an
                     unknown tier verbatim and marked), else the raw plan. */}
                 <Show
                   when={props.card.subscription}
-                  fallback={<Show when={props.card.planTier}> · {props.card.planTier}</Show>}
+                  fallback={<Show when={props.card.planTier}>{props.card.planTier}</Show>}
                 >
                   {subscription => (
                     <span
@@ -1030,8 +1126,7 @@ function AccountRow(props: {
                           : undefined
                       }
                     >
-                      {' '}
-                      · {subscription().label}
+                      {subscription().label}
                     </span>
                   )}
                 </Show>
@@ -1042,19 +1137,19 @@ function AccountRow(props: {
             </span>
           </button>
         </th>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <LimitBar bar={props.card.fiveHour} testId={`account-limits-5h-${testId()}`} />
         </td>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <LimitBar bar={props.card.weekly} testId={`account-limits-weekly-${testId()}`} />
         </td>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <ResetTimes card={props.card} testId={`account-limits-reset-${testId()}`} />
         </td>
-        <td class="px-2 py-1.5">
+        <td class="px-3 py-2">
           <BankableCell card={props.card} testId={`account-limits-bankable-${testId()}`} />
         </td>
-        <td class="hidden px-2 py-1.5 md:table-cell">
+        <td class="hidden px-3 py-2 md:table-cell">
           <LivenessCell card={props.card} testId={testId()} />
         </td>
       </tr>
@@ -1080,16 +1175,21 @@ function SortHeader(props: {
   return (
     <th
       scope="col"
-      class={`px-2 py-1.5 text-left font-medium ${props.class ?? ''}`}
+      class={`px-3 py-2 text-left font-semibold ${props.class ?? ''}`}
       aria-sort={active() ? 'ascending' : 'none'}
     >
       <button
         type="button"
-        class={`hover:text-heading ${active() ? 'text-heading underline' : ''}`}
+        class={`inline-flex items-center gap-1 uppercase hover:text-heading ${
+          active() ? 'text-heading' : ''
+        }`}
         data-testid={`account-limits-sort-column-${props.sort}`}
         onClick={() => props.onSortChange(props.sort)}
       >
         {props.label}
+        <span aria-hidden="true" class={active() ? 'text-brand-primary' : 'invisible'}>
+          ▾
+        </span>
       </button>
     </th>
   );
@@ -1210,7 +1310,34 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         </span>
       </div>
 
-      {/* AL16: where the merged state comes from. */}
+      {/*
+        AL41: where the accounts come from. One status region, updated in
+        place on a `view` event so a switch is announced: a quiet line for
+        the hub's view and for a device without a hub, a warning banner (its
+        border, background, glyph and words) for a local copy, which must
+        never be mistaken for the hub's view.
+      */}
+      <div
+        role="status"
+        data-testid="account-limits-view"
+        data-origin={props.model.viewLine.origin}
+        data-tone={props.model.viewLine.tone}
+        data-banner={props.model.viewLine.banner ? 'true' : 'false'}
+        class={
+          props.model.viewLine.banner
+            ? 'flex items-start gap-2 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-sm font-medium text-status-warning'
+            : 'text-xs text-secondary'
+        }
+      >
+        <Show when={props.model.viewLine.banner}>
+          <span aria-hidden="true" class="shrink-0">
+            ⚠
+          </span>
+        </Show>
+        <span data-testid="account-limits-view-text">{props.model.viewLine.text}</span>
+      </div>
+
+      {/* AL16, narrowed by AL41: this device's own readings are not reaching the hub. */}
       <Show when={props.model.syncLine}>
         {line => (
           <p
@@ -1267,7 +1394,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                     class="w-full border-collapse text-xs"
                     data-testid={`account-limits-table-${testIdOf(group().provider)}`}
                   >
-                    <thead class="border-b border-bdr text-[11px] text-secondary">
+                    <thead class="border-b border-bdr bg-surface-inset text-[10px] tracking-wide text-muted">
                       <tr>
                         <SortHeader
                           label="Account"
@@ -1281,7 +1408,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                           current={props.sort}
                           onSortChange={props.onSortChange}
                         />
-                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
+                        <th scope="col" class="px-3 py-2 text-left font-semibold uppercase">
                           Weekly limit
                         </th>
                         <SortHeader
@@ -1290,12 +1417,17 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                           current={props.sort}
                           onSortChange={props.onSortChange}
                         />
-                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
-                          Bankable
+                        <th
+                          scope="col"
+                          class="px-3 py-2 text-left font-semibold uppercase"
+                          title="Rate-limit resets the provider lets you bank and spend"
+                          data-testid="account-limits-resets-header"
+                        >
+                          Resets
                         </th>
                         <th
                           scope="col"
-                          class="hidden px-2 py-1.5 text-left font-medium md:table-cell"
+                          class="hidden px-3 py-2 text-left font-semibold uppercase md:table-cell"
                         >
                           Data
                         </th>

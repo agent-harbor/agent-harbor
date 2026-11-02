@@ -38,6 +38,22 @@
 //!    to the session's credential shim channel ([`super::shim_link`]),
 //!    attached to the session's switch coordinator until it closes.
 //!
+//! # The admin surface
+//!
+//! `GET /.well-known/agent-harbor/health` is public, like the CA: the status
+//! and the CA's public fingerprint and expiry. `GET
+//! /.well-known/agent-harbor/status` (the inner state as JSON) and `GET
+//! /.well-known/agent-harbor/metrics` (Prometheus) are decided by the
+//! [`AdminAuth`] alone, before and instead of the device-token check: the
+//! device verifier is never asked about them, so a device token is refused
+//! there (`401`) and a disabled surface answers `404`. The other way round,
+//! a request to any device endpoint that carries an admin token is refused
+//! `403` before the device verifier sees it ([`crate::admin`]). With
+//! [`RemoteProxyConfig::admin_listen`] the same routes (and their short
+//! spellings `/health`, `/status`, `/metrics`) are also served over plain
+//! HTTP on a separate socket, for a local collector; that socket serves
+//! nothing else.
+//!
 //! # Credential injection
 //!
 //! A `CONNECT` tunnel or base-URL request to a routed host is served only
@@ -46,9 +62,11 @@
 //! session's account selection is resolved through the
 //! [`UpstreamCredentialSource`] **before** the `200` / the upstream dial; a
 //! resolution failure, or a credential that does not belong to the requested
-//! host, is answered `502` with the [`InjectionError`] code (`503` with
-//! `Retry-After` for a held login that cannot be refreshed now) and nothing
-//! is dialed. Every request then goes upstream through
+//! host, is answered with the [`InjectionError`] code and nothing is dialed:
+//! `403` for a refusal the proxy decides from its own registry (final;
+//! decision Q111), `503` with `Retry-After` for a held login that cannot be
+//! refreshed now, `502` for a provider's verdict on the account's credential
+//! ([`InjectionError::http_status`]). Every request then goes upstream through
 //! [`super::injection`]'s rewrite (agent credentials dropped, the account's
 //! headers added; a held login's current access token is looked up for each
 //! request) and is appended to the session's log. Refusals carry a JSON body
@@ -140,12 +158,15 @@ use super::injection::{
     ConnectionInjection, InjectionError, RemoteAccounts, UpstreamCredentialSource,
     has_injection_rule,
 };
+use super::observability::{RemoteStatus, StatusSources};
 use super::server_verifier::CaChangeSink;
 use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
+use crate::admin::{AdminAuth, AdminRefusal, AdminRoute, PROMETHEUS_CONTENT_TYPE};
 use crate::mitm::{
-    ConnectDecision, ConnectPolicy, MitmInterceptor, MitmRoute, RawHttpRequest, TlsMitmConfig,
-    connect_authority_host, decide_connect, first_pem_cert_der, issue_server_certificate,
-    read_http11_body, read_http11_head, tunnel_unconfigured_connect, write_error_response,
+    ConnectDecision, ConnectPolicy, Http11RequestHead, MitmInterceptor, MitmRoute, RawHttpRequest,
+    TlsMitmConfig, connect_authority_host, decide_connect, first_pem_cert_der,
+    issue_server_certificate, read_http11_body, read_http11_head, tunnel_unconfigured_connect,
+    write_error_response,
 };
 
 /// Error code of a `CONNECT` to a host this proxy does not route (its JSON
@@ -239,6 +260,12 @@ pub struct RemoteProxyConfig {
     /// revoked token stops carrying requests inside tunnels opened before
     /// the revocation (`None`: never).
     pub token_revalidate_interval: Option<Duration>,
+    /// Who may read the admin surface (module documentation, "The admin
+    /// surface"); [`AdminAuth::disabled`] answers `404` there.
+    pub admin: Arc<AdminAuth>,
+    /// A separate plain-HTTP socket serving only the admin surface (a
+    /// local collector scrapes it). Needs an enabled [`Self::admin`].
+    pub admin_listen: Option<SocketAddr>,
 }
 
 /// Errors starting a remote proxy.
@@ -270,6 +297,12 @@ pub enum RemoteProxyError {
     /// The listener's TLS material or interceptor cannot be built.
     #[error("build listener TLS: {0:#}")]
     Tls(anyhow::Error),
+    /// `--admin-listen` without an admin authentication mode.
+    #[error(
+        "--admin-listen needs --admin-auth (token-file:<PATH>, token-hashes:<PATH> or none): \
+         the admin surface is disabled"
+    )]
+    AdminListenWithoutAuth,
     /// The address cannot be bound.
     #[error("bind {addr}: {source}")]
     Bind {
@@ -449,6 +482,8 @@ struct Shared {
     /// The device tokens of the connections open now (see
     /// [`LiveTokens`]).
     live_tokens: Arc<LiveTokens>,
+    /// Who may read the admin surface.
+    admin: Arc<AdminAuth>,
 }
 
 /// The device tokens of open connections, by SHA-256, with how many
@@ -472,6 +507,15 @@ impl LiveTokens {
             live: self.clone(),
             digest,
         }
+    }
+
+    /// (distinct tokens, connections holding them).
+    fn counts(&self) -> (usize, usize) {
+        let tokens = self.lock();
+        (
+            tokens.len(),
+            tokens.values().map(|(_, connections)| connections).sum(),
+        )
     }
 
     fn snapshot(&self) -> Vec<(String, DeviceToken)> {
@@ -501,6 +545,20 @@ impl Drop for LiveTokenGuard {
 }
 
 impl Shared {
+    /// The admin surface's status document, for the CA of `generation`.
+    async fn status(&self, generation: &Generation) -> RemoteStatus {
+        RemoteStatus::collect(
+            &StatusSources {
+                ca: &generation.ca,
+                permitted_optional_hosts: &generation.permitted_optional_hosts,
+                accounts: &self.accounts,
+                live_tokens: self.live_tokens.counts(),
+            },
+            chrono::Utc::now(),
+        )
+        .await
+    }
+
     fn current(&self) -> Arc<Generation> {
         self.current.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
@@ -574,6 +632,8 @@ fn report_key_source(state: &CaStateDir, ca: &crate::remote::ProxyCa) {
 /// A bound remote proxy listener.
 pub struct RemoteProxyServer {
     listener: TcpListener,
+    /// The plain-HTTP admin socket ([`RemoteProxyConfig::admin_listen`]).
+    admin_listener: Option<TcpListener>,
     shared: Arc<Shared>,
     generated_ca: bool,
     ca_watch_interval: Option<Duration>,
@@ -585,6 +645,9 @@ impl RemoteProxyServer {
     pub async fn bind(config: RemoteProxyConfig) -> Result<Self, RemoteProxyError> {
         if config.public_names.is_empty() {
             return Err(RemoteProxyError::NoPublicNames);
+        }
+        if config.admin_listen.is_some() && !config.admin.is_enabled() {
+            return Err(RemoteProxyError::AdminListenWithoutAuth);
         }
         // The auth hosts' `--route` overrides point the proxy's discovery
         // fetches at simulated issuers too; nothing else goes to them.
@@ -630,6 +693,7 @@ impl RemoteProxyServer {
             sessions: capture_sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
+            traffic: Default::default(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -644,8 +708,23 @@ impl RemoteProxyServer {
                 source,
             }
         })?;
+        let admin_listener = match config.admin_listen {
+            Some(addr) => Some(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| RemoteProxyError::Bind { addr, source })?,
+            ),
+            None => None,
+        };
+        if config.admin.is_enabled() {
+            crate::admin::warn_if_exposed(&config.admin, "serve-remote", &config.listen_addr);
+        }
+        if let Some(addr) = config.admin_listen {
+            crate::admin::warn_if_exposed(&config.admin, "serve-remote --admin-listen", &addr);
+        }
         Ok(Self {
             listener,
+            admin_listener,
             shared: Arc::new(Shared {
                 state,
                 settings,
@@ -656,6 +735,7 @@ impl RemoteProxyServer {
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 live_tokens: Arc::default(),
+                admin: config.admin,
             }),
             generated_ca,
             ca_watch_interval: config.ca_watch_interval,
@@ -666,6 +746,19 @@ impl RemoteProxyServer {
     /// The bound address (useful after binding port 0).
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// The bound admin socket's address, with
+    /// [`RemoteProxyConfig::admin_listen`].
+    pub fn admin_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
+        self.admin_listener.as_ref().map(TcpListener::local_addr)
+    }
+
+    /// The admin surface's status document now (what `GET
+    /// /.well-known/agent-harbor/status` answers).
+    pub async fn status(&self) -> RemoteStatus {
+        let generation = self.shared.current();
+        self.shared.status(&generation).await
     }
 
     /// Metadata of the CA currently in use.
@@ -734,6 +827,27 @@ impl RemoteProxyServer {
     /// Accept and serve connections until the task is cancelled.
     pub async fn run(self) -> anyhow::Result<()> {
         // Background tasks end with the listener (the handles abort on drop).
+        let _admin = self.admin_listener.map(|listener| {
+            let shared = self.shared.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            tracing::warn!(%error, "admin accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_admin_connection(shared, stream, peer).await {
+                            tracing::debug!(%peer, error = %format!("{error:#}"), "admin connection ended with an error");
+                        }
+                    });
+                }
+            }))
+        });
         let _ca_watch = self.ca_watch_interval.map(|interval| {
             let shared = self.shared.clone();
             AbortOnDrop(tokio::spawn(async move {
@@ -814,6 +928,12 @@ async fn handle_connection(
     let read = tokio::time::timeout_at(read_deadline, read_http11_head(&mut tls)).await;
     let head = request_read_step(&mut tls, read).await?;
 
+    // The admin surface: decided by the admin authentication alone, never
+    // by the device verifier (module documentation, "The admin surface").
+    if let Some(route) = AdminRoute::of_well_known_target(&head.target) {
+        return serve_admin_route(&shared, &generation, &mut tls, &head, route, peer).await;
+    }
+
     // Public, token-free: the CA certificate and its metadata. Never the key.
     if head.method.eq_ignore_ascii_case("GET") {
         if head.target == WELL_KNOWN_CA_PEM {
@@ -837,6 +957,17 @@ async fn handle_connection(
             )
             .await;
         }
+    }
+
+    // An admin token never launches or carries a session, even when an
+    // operator listed the same value as a device token; it is refused before
+    // the device verifier (or the server's introspection) ever sees it.
+    if shared.admin.headers_carry_admin_token(
+        head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+    ) {
+        tracing::warn!(%peer, "refused an admin token presented to a device endpoint");
+        return respond_admin_refusal(&mut tls, &AdminRefusal::admin_token_on_session_endpoint())
+            .await;
     }
 
     // Everything else is authenticated before its body is read and before
@@ -864,6 +995,9 @@ async fn handle_connection(
     let _live = proxy_credentials(&head.headers)
         .ok()
         .map(|credentials| shared.live_tokens.register(credentials.token));
+    // Counted as in flight until the request (an open tunnel: the tunnel)
+    // ends.
+    let _in_flight = shared.accounts.traffic.in_flight();
     tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
 
     let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
@@ -877,6 +1011,122 @@ async fn handle_connection(
     } else {
         serve_base_url(&shared, &generation, tls, request, &device).await
     }
+}
+
+/// Serve one plain-HTTP connection of the admin socket: its admin routes in
+/// either spelling, `404` for anything else.
+async fn handle_admin_connection(
+    shared: Arc<Shared>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+) -> anyhow::Result<()> {
+    let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http11_head(&mut stream)).await;
+    let head = request_read_step(&mut stream, read).await?;
+    let generation = shared.generation();
+    match AdminRoute::of_target(&head.target) {
+        Some(route) => {
+            serve_admin_route(&shared, &generation, &mut stream, &head, route, peer).await
+        }
+        None => {
+            respond(
+                &mut stream,
+                404,
+                "Not Found",
+                &[],
+                b"the admin socket serves /health, /status and /metrics only",
+            )
+            .await
+        }
+    }
+}
+
+/// Answer an admin route: liveness for anyone, the status and the metrics
+/// only for what the admin authentication grants. The request body is never
+/// read.
+async fn serve_admin_route<S>(
+    shared: &Shared,
+    generation: &Generation,
+    stream: &mut S,
+    head: &Http11RequestHead,
+    route: AdminRoute,
+    peer: SocketAddr,
+) -> anyhow::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if !head.method.eq_ignore_ascii_case("GET") {
+        return respond(
+            stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "GET")],
+            b"the admin surface answers GET only",
+        )
+        .await;
+    }
+    if route == AdminRoute::Health {
+        let body = super::observability::health_body(generation.ca.metadata());
+        return respond(
+            stream,
+            200,
+            "OK",
+            &[("content-type", "application/json")],
+            &body,
+        )
+        .await;
+    }
+    let access = shared
+        .admin
+        .check(head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+    if let Some(refusal) = access.refusal() {
+        tracing::info!(%peer, code = refusal.code, ?route, "refused an admin request");
+        return respond_admin_refusal(stream, &refusal).await;
+    }
+    tracing::debug!(%peer, ?route, ?access, "serving an admin request");
+    let status = shared.status(generation).await;
+    match route {
+        AdminRoute::Metrics => {
+            let body = super::observability::render_metrics(&status);
+            respond(
+                stream,
+                200,
+                "OK",
+                &[("content-type", PROMETHEUS_CONTENT_TYPE)],
+                body.as_bytes(),
+            )
+            .await
+        }
+        _ => {
+            let body = serde_json::to_vec_pretty(&status).context("serialise the status")?;
+            respond(
+                stream,
+                200,
+                "OK",
+                &[("content-type", "application/json")],
+                &body,
+            )
+            .await
+        }
+    }
+}
+
+/// Write an admin refusal (its JSON body, and its challenge on a `401`).
+async fn respond_admin_refusal<W>(writer: &mut W, refusal: &AdminRefusal) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut headers = vec![("content-type", "application/json")];
+    if let Some(challenge) = &refusal.www_authenticate {
+        headers.push(("www-authenticate", challenge.as_str()));
+    }
+    respond(
+        writer,
+        refusal.status,
+        refusal.reason,
+        &headers,
+        &refusal.body(),
+    )
+    .await
 }
 
 /// Why a token's capture sessions are closed.

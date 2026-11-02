@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod login_mailboxes;
@@ -50,6 +51,7 @@ pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
+pub use fleet_servers::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
@@ -165,6 +167,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RosterEntry,
             SessionRoster,
             SessionParticipantsResponse,
+            AttachmentRole,
+            SessionAttachment,
             DowngradeParticipantRequest,
             SessionParticipantEvent,
             ContextInjectionTag,
@@ -191,6 +195,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
             SessionProxySilenceEvent,
+            SessionInvestigationVerdictEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,
@@ -663,7 +668,20 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountVaultCredentialState,
             account_limits::AccountLimitsRefreshRecorded,
             account_limits::AccountResetCredits,
-            account_limits::AccountPacing
+            account_limits::AccountPacing,
+            account_limits::AccountLimitEtas,
+            account_limits::AccountLimitEta,
+            account_limits::AccountCredentialFactsUpload,
+            account_limits::AccountLimitsRoster,
+            account_limits::AccountLimitsRosterAccount,
+            account_limits::AccountLimitsDeviceStatus,
+            account_limits::AccountLimitsDeviceCollector,
+            account_limits::AccountLimitsDeviceRefreshing,
+            account_limits::AccountLimitsDeviceRefreshRecord,
+            account_limits::AccountLimitsDeviceStatusUpdated,
+            account_limits::AccountLimitsView,
+            account_limits::AccountLimitsViewQuery,
+            account_limits::AccountLimitsRefreshPushed
         ))
     )]
     struct ApiDoc;

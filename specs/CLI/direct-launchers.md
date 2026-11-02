@@ -117,6 +117,21 @@ COMMON OPTIONS
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
+  --server <NAME|URL>     Start the session on this server instead of on this
+                           machine: a `[servers.<name>]` catalog name or a URL,
+                           resolved and authenticated exactly as for
+                           `ah agent start --server` (stored `ah login`
+                           session, else the catalog entry's API key). With
+                           `--executor <ID>` or `--requires <FEATURE>` the
+                           server places it on an enrolled executor
+                           (Self-Hosted-Fleet.md §3.4). The launch is one REST
+                           call: nothing is recorded, detached or provisioned
+                           here, and arguments after `--` are refused.
+                           `--api-base-url` wins when both are given. `ah
+                           session new` takes the same flag.
+  --executor <ID>         Run on this executor (as `ah executor list` names it)
+  --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
+                           repeatable; needs a server
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is
@@ -324,10 +339,10 @@ and `ah code` follow the same rule.
   environment convention belongs only to `ah agent start --agent-flags`, which
   is unchanged.
 - **Model.** When these arguments already choose the model, Agent Harbor adds no
-  model argument of its own: neither the policy default
-  ([Configuration.md](../Configuration.md) §"Quality-first model defaults")
-  nor an explicit `--model`, which would put two conflicting model arguments on
-  one argv (a warning is logged). An argument chooses the model when, before
+  model argument of its own, neither a default nor an explicit `--model`, which
+  would put two conflicting model arguments on one argv (a warning is logged).
+  With no model requested at all, Agent Harbor adds none and the agent chooses
+  ([Model-Selection.md](../Model-Selection.md)). An argument chooses the model when, before
   any inner `--`, it is the agent's model option — `--model <m>` or
   `--model=<m>`; also `-m <m>`, `-m=<m>` or `-m<m>` for Codex, Gemini CLI, Qwen
   Code, Grok and OpenCode, whose CLIs define `-m` — or, for Codex, a
@@ -570,6 +585,17 @@ caller's result:
   injection of queued events.
 - The notification hook stays: it adds context to a tool call of the running
   turn and starts nothing.
+- No terminal handling on a stdout that is not a terminal. What the headless
+  recorder does to its copy of the agent's output is for a terminal,
+  normally a tmux pane ([ah-agent-record.md § 7.2](../ah-agent-record.md),
+  "Alternate screen in the headless mirror"): the emulated alternate-screen
+  switches, and, once the agent has ended, the restore of the terminal's
+  modes (leave the alternate screen, mouse tracking off, full scrolling
+  region) and the re-dump of a full-screen agent's frames. On a pipe or a
+  file these would be bytes in and after the answer, so there the caller
+  gets the agent's bytes unchanged and nothing after them. Verified by
+  `one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`
+  (`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
 
 The live Anti-Halting Monitor still supervises the commands the agent runs;
 its conclusions reach a one-shot launch only through the hook. This applies

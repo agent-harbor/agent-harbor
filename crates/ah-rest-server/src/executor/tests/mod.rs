@@ -9870,6 +9870,7 @@ impl M64FakeRemoteRestTaskDispatcher {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             }),
             requests: tokio::sync::Mutex::new(Vec::new()),
             status_defaults: tokio::sync::Mutex::new(HashMap::new()),

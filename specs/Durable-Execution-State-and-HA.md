@@ -164,12 +164,23 @@ default. An operator must pass `--apply`; the command still requires the local
 deployment owner, all five locally-set valid ZFS properties, expired lease,
 valid creation evidence, and the configured age gate. An
 `ephemeral-workspace` candidate additionally requires an exact clone/origin pair
-with complete matching closure identity. A `retained-snapshot` is instead a
+with complete matching closure identity, with one exception: an
+`ephemeral-workspace` **orphaned origin**, a snapshot whose clone is gone (a
+teardown that destroyed the clone and then failed, a crash between the two
+destroys), is a standalone candidate. Nothing names it in the inventory as an
+origin, and it must carry both names AH plans for a branch's private origin
+before creating it: the snapshot name `<dataset>@ah_snapshot_<ah:branch>` and
+the lease id `zfs-workspace:<ah:branch>`. A snapshot with AH properties under
+any other name, a starting point for example, stays protected. Its native ZFS
+`clones` property must be empty both when it is reported and again just before
+its destroy. That is ZFS's own record, independent of a `--dataset-prefix`
+that narrowed the inventory, so a clone created from it in between stops the
+destroy. A `retained-snapshot` is instead a
 standalone manual-GC candidate: it requires `--include-session-snapshots` but no
 clone/origin pair. That flag does not bypass the exact owner, lease, creation, or
 age gates. Pair deletion is exact and non-recursive, clone before snapshot, and
-preserves the origin when clone deletion fails; standalone retained deletion is
-one exact non-recursive snapshot destroy.
+preserves the origin when clone deletion fails; standalone retained and
+orphaned-origin deletion is one exact non-recursive snapshot destroy.
 
 Historical untagged resources are never adopted or deleted by production name
 matching. `scripts/cleanup-test-filesystems.sh` has a pair-level name-based
@@ -427,6 +438,30 @@ A control loop — running on each replica **for the team shards it owns**
     transient over-commit; it MUST NOT count a protected lease as free.
 - **Periodic pass.** On an interval, and on adapter-protocol exit `47`
   ("state unknown — reconcile via `list`").
+
+**Only configured orchestrators are inventoried.** Orchestrators without
+configured credentials are simply not inventoried. One orchestrator resolves
+with no configuration at all: `nomad-job` falls back to the local agent's
+default address `http://127.0.0.1:4646` when `NOMAD_ADDR` is unset or empty
+(as the Nomad CLI does), so a launch on a host with a local agent needs no
+setup. The periodic pass inventories an orchestrator that resolved only
+because of such a built-in default endpoint **only once the lease store holds
+a lease for it, in any state**, decided afresh each pass: a lease a launch
+writes after startup brings it in on the next pass, and it stays in from then
+on. Until then the reconciler skips it quietly instead of polling an endpoint
+nobody configured and warning every pass on a host that runs no Nomad (issue
+[2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+Terminal leases count because a terminal lease does not prove its resource is
+gone: a `creating` lease past its TTL is marked `failed` while a slow create
+can still bring the job up, and only the inventory finds it. What the gate
+accepts is that a deployment whose lease store has never named `nomad-job`
+does not look for unknown jobs on a local agent it never configured; resources
+on it are found once any launch has used it, or once `NOMAD_ADDR` is set,
+which makes the endpoint configured and its inventory unconditional. The
+DB-restore runbook below does **not** apply the gate: a restored database
+lacks exactly the post-horizon leases the gate would consult, and the runbook
+must inventory every provider account, so an unreachable default endpoint
+there defers and blocks completion like any other un-inventoried account.
 
 **Inventory once per provider account/region**, not per team shard —
 running a full `list` per owned shard duplicates calls and hits provider

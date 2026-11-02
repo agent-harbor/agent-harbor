@@ -43,12 +43,29 @@
  * - Order (AL28): the page opens in the saved sort, or the 5h
  *   underutilization order when none is saved, and saves a new choice in
  *   `localStorage` (`SORT_STORAGE_KEY`), as the theme is kept.
+ * - The hub's view (AL41; spec § WebUI dashboard, "The view line"): from
+ *   AL40 the daemon's answers are the hub's fleet view, relayed, or its
+ *   local copy, and say which in `view`. The page's requests do not change.
+ *   The view line follows the list's and the snapshot's `view` and the
+ *   stream's `view` event (a fresh `snapshot` follows it).
+ *   `device_status_updated` (another device's collector state or refreshes
+ *   changed) re-reads the accounts it names and applies their refresh marks
+ *   and records in place, one re-read at a time (the events that arrive
+ *   meanwhile are re-read together after it, so a burst costs two rounds);
+ *   it re-reads the list when it names an account the page does not hold,
+ *   or many. While the page shows a named hub's view, a manual refresh's
+ *   outcome line waits for the daemon's `refresh_pushed` before it says the
+ *   hub has the reading.
  */
 
 import { Title } from '@solidjs/meta';
 import { useLocation } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
-import type { AccountLimitsEvent } from '@agent-harbor/rest-client';
+import type {
+  AccountLimits,
+  AccountLimitsDeviceStatusUpdated,
+  AccountLimitsEvent,
+} from '@agent-harbor/rest-client';
 
 import { AccountLimitsDashboard, type LiveMode } from '~/components/portal';
 import { apiClient } from '~/lib/api';
@@ -60,12 +77,15 @@ import {
   SORT_STORAGE_KEY,
   accountIdFromHash,
   applyCredentialsUpdated,
+  applyDeviceStatus,
   applyRefreshActivityFinished,
   applyRefreshActivityStarted,
   applyRefreshFinished,
+  applyRefreshPushed,
   applyRefreshRecorded,
   applyRefreshStarted,
   applySyncStatus,
+  applyView,
   parseSortPreference,
   applyWindowUpdated,
   refreshAccepted,
@@ -85,6 +105,12 @@ import {
 } from '~/viewmodel/account-limits-vm';
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
+
+/**
+ * The most accounts one `device_status_updated` re-reads one by one (AL41);
+ * an event naming more re-reads the list in one request instead.
+ */
+const DEVICE_STATUS_REREAD_LIMIT = 8;
 
 /** The saved sort, or the default when none is saved or storage cannot be read. */
 function readSortPreference(): AccountLimitsSortMode {
@@ -210,7 +236,15 @@ export default function PortalAccountLimitsPage() {
       return;
     }
     if (event.type === 'refresh_finished') {
-      setRefreshStates(states => applyRefreshFinished(states, event.data));
+      // AL41: under the hub's view the reading is in once the hub has it
+      // (`refresh_pushed`), not when the refresh ends on this device. Only a
+      // daemon relaying a named hub pushes: a hub marks its own answers
+      // without a name, and sends no `refresh_pushed` (its readings are in).
+      const awaitPush =
+        current?.view?.origin === 'hub' &&
+        typeof current.view.hub === 'string' &&
+        current.view.hub !== '';
+      setRefreshStates(states => applyRefreshFinished(states, event.data, { awaitPush }));
       if (current !== null) {
         const result = applyRefreshActivityFinished(current, event.data);
         if (result.applied) setData(result.state);
@@ -230,6 +264,24 @@ export default function PortalAccountLimitsPage() {
       if (current !== null) setData(applySyncStatus(current, event.data));
       return;
     }
+    // AL40/AL41: the data now comes from another origin (the hub was lost,
+    // or is back). The view line changes at once; the fresh `snapshot` that
+    // follows replaces the accounts.
+    if (event.type === 'view') {
+      if (current !== null) setData(applyView(current, event.data));
+      return;
+    }
+    // AL41: the hub acknowledged a manual refresh's rows, or not.
+    if (event.type === 'refresh_pushed') {
+      setRefreshStates(states => applyRefreshPushed(states, event.data));
+      return;
+    }
+    // AL39/AL41: a device's collector state or refreshes changed on the hub;
+    // the event names the accounts only, so they are re-read.
+    if (event.type === 'device_status_updated') {
+      queueDeviceStatus(event.data, receivedAt);
+      return;
+    }
     if (current === null) {
       void reload();
       return;
@@ -240,6 +292,90 @@ export default function PortalAccountLimitsPage() {
         : applyCredentialsUpdated(current, event.data, receivedAt);
     if (result.applied) setData(result.state);
     else void reload();
+  };
+
+  /**
+   * The `device_status_updated` events not yet re-read: the union of the
+   * accounts they name, with the latest event's time. A hub sends one per
+   * accepted push of every device (each device pushes on every local write,
+   * debounced 250 ms), so a fleet's busy minute is a burst of them.
+   */
+  let deviceStatusPending: {
+    deviceId: string;
+    accounts: Set<string>;
+    nowMs: number;
+    receivedAt: number;
+  } | null = null;
+  /** A re-read is in flight; events meanwhile wait in {@link deviceStatusPending}. */
+  let deviceStatusRunning = false;
+
+  /**
+   * Queue a `device_status_updated` and drain the queue: at most one re-read
+   * (of at most {@link DEVICE_STATUS_REREAD_LIMIT} accounts, or the list) is
+   * in flight at a time, and the events that arrive meanwhile are re-read
+   * together once it ends, so a burst costs two rounds, not one per event,
+   * and an older answer never lands after a newer one.
+   */
+  const queueDeviceStatus = (event: AccountLimitsDeviceStatusUpdated, receivedAt: number) => {
+    const pending = deviceStatusPending ?? {
+      deviceId: event.device_id,
+      accounts: new Set<string>(),
+      nowMs: event.now_ms,
+      receivedAt,
+    };
+    for (const accountId of event.accounts) pending.accounts.add(accountId);
+    pending.deviceId = event.device_id;
+    pending.nowMs = event.now_ms;
+    pending.receivedAt = receivedAt;
+    deviceStatusPending = pending;
+    if (deviceStatusRunning) return;
+    deviceStatusRunning = true;
+    void (async () => {
+      try {
+        while (deviceStatusPending !== null && !disposed) {
+          const batch = deviceStatusPending;
+          deviceStatusPending = null;
+          await applyDeviceStatusEvent(
+            { device_id: batch.deviceId, accounts: [...batch.accounts], now_ms: batch.nowMs },
+            batch.receivedAt,
+          );
+        }
+      } finally {
+        deviceStatusRunning = false;
+      }
+    })();
+  };
+
+  /**
+   * `device_status_updated`: re-read the accounts it names (the hub's view,
+   * through the daemon) and apply their refresh marks and records. The list
+   * is re-read instead when the event names many accounts, when a re-read
+   * fails, or when an account is not on the page.
+   */
+  const applyDeviceStatusEvent = async (
+    event: AccountLimitsDeviceStatusUpdated,
+    receivedAt: number,
+  ): Promise<void> => {
+    if (data() === null || event.accounts.length > DEVICE_STATUS_REREAD_LIMIT) {
+      await reload();
+      return;
+    }
+    let reread: AccountLimits[];
+    try {
+      reread = await Promise.all(
+        event.accounts.map(accountId => apiClient.getAccountLimits(accountId)),
+      );
+    } catch {
+      if (!disposed) await reload();
+      return;
+    }
+    if (disposed) return;
+    // The state as it is now: other events may have arrived meanwhile.
+    const latest = data();
+    if (latest === null) return;
+    const result = applyDeviceStatus(latest, event, reread, receivedAt);
+    if (result.applied) setData(result.state);
+    else await reload();
   };
 
   const subscribe = () => {
@@ -333,6 +469,8 @@ export default function PortalAccountLimitsPage() {
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
       ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
+      ...(state.view ? { view: state.view } : {}),
+      live: live(),
     });
   });
 

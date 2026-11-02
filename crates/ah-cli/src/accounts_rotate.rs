@@ -50,8 +50,9 @@ use serde_json::{Value, json};
 
 use ah_credentials::AgentSoftware;
 use ah_credentials::claude_rotation::{
-    ClaudeLoginStore, RotationPick, claude_login_store, claude_oauth_identity, claude_oauth_of,
-    overriding_env_vars, pick_claude_account, with_claude_oauth,
+    ClaudeCredentialForm, ClaudeLoginStore, RotationPick, claude_credential_form,
+    claude_login_store, claude_oauth_identity, claude_oauth_of, overriding_env_vars,
+    pick_claude_account, with_claude_oauth,
 };
 
 use crate::config::ConfigResult;
@@ -91,6 +92,10 @@ enum WriteTarget {
     File,
     /// `--dry-run`: nothing was written.
     None,
+    /// The account holds a `claude setup-token`, which is delivered in the
+    /// launch environment and is not of the store's OAuth shape, so the
+    /// directory's login was deliberately left alone.
+    Environment,
 }
 
 impl WriteTarget {
@@ -99,6 +104,7 @@ impl WriteTarget {
             WriteTarget::Keychain => "keychain",
             WriteTarget::File => "file",
             WriteTarget::None => "none",
+            WriteTarget::Environment => "environment",
         }
     }
 }
@@ -294,31 +300,49 @@ impl RotateArgs {
                     chosen.name
                 )
             })?;
-        let oauth = claude_oauth_of(&payload).cloned().with_context(|| {
-            format!(
-                "'{}' stores no claude.ai login (`claudeAiOauth`); only an account signed in to \
-                 claude.ai can be rotated into a configuration directory",
+        // Which credential the account holds decides how it reaches an
+        // instance, and whether the directory's store is the right place at
+        // all (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § Store).
+        let form = claude_credential_form(&payload);
+        let (oauth, fresh_identity, unchanged, target) = match form {
+            ClaudeCredentialForm::ClaudeAiOauth => {
+                let oauth = claude_oauth_of(&payload)
+                    .cloned()
+                    .expect("the form says this payload holds a login");
+                let identity = claude_oauth_identity(&oauth);
+                let unchanged = existing
+                    .as_ref()
+                    .and_then(claude_oauth_of)
+                    .is_some_and(|current| current == &oauth);
+                let target = if self.dry_run || unchanged {
+                    WriteTarget::None
+                } else {
+                    write_login(&store, existing.as_ref(), &oauth).await?
+                };
+                (Some(oauth), identity, unchanged, target)
+            }
+            // A setup token is delivered as `CLAUDE_CODE_OAUTH_TOKEN` in the
+            // launch environment, not as the directory's `claudeAiOauth`
+            // (whose OAuth shape it does not have), and `ah agent start`
+            // already refuses to write the bare token there. It also
+            // outranks whatever the store holds (§ Precedence), so writing
+            // the store for such an account would be both malformed and
+            // pointless. The command selects it and says how it is used.
+            ClaudeCredentialForm::SetupToken => (None, None, false, WriteTarget::Environment),
+            ClaudeCredentialForm::Neither => bail!(
+                "'{}' holds neither a claude.ai login (`claudeAiOauth`) nor a setup token \
+                 (`CLAUDE_CODE_OAUTH_TOKEN`); an API key is presented by the proxy, not by a \
+                 configuration directory's login, so there is nothing to rotate to",
                 chosen.name
-            )
-        })?;
-        let fresh_identity = claude_oauth_identity(&oauth);
-
-        // Already active: say so and write nothing.
-        let unchanged = existing
-            .as_ref()
-            .and_then(claude_oauth_of)
-            .is_some_and(|current| current == &oauth);
-
-        let target = if self.dry_run || unchanged {
-            WriteTarget::None
-        } else {
-            write_login(&store, existing.as_ref(), &oauth).await?
+            ),
         };
+        let _ = &oauth;
 
         let overrides = overriding_env_vars(|name| std::env::var(name).ok());
         self.report(
             &store,
             &selection,
+            form,
             prior.as_deref(),
             fresh_identity.as_deref(),
             target,
@@ -348,6 +372,7 @@ impl RotateArgs {
         &self,
         store: &ClaudeLoginStore,
         selection: &Selection,
+        form: ClaudeCredentialForm,
         prior: Option<&str>,
         chosen_identity: Option<&str>,
         target: WriteTarget,
@@ -383,8 +408,17 @@ impl RotateArgs {
                 "runnersUp": pick.runners_up.iter().map(readings).collect::<Vec<_>>(),
                 "excluded": pick.excluded,
                 "selectionWarnings": selection.warnings,
+                "credentialForm": match form {
+                    ClaudeCredentialForm::ClaudeAiOauth => "claude-ai-oauth",
+                    ClaudeCredentialForm::SetupToken => "setup-token",
+                    ClaudeCredentialForm::Neither => "neither",
+                },
+                "deliveredBy": match form {
+                    ClaudeCredentialForm::SetupToken => "CLAUDE_CODE_OAUTH_TOKEN",
+                    _ => "store",
+                },
                 "wroteTo": target.as_str(),
-                "changed": target != WriteTarget::None,
+                "changed": matches!(target, WriteTarget::Keychain | WriteTarget::File),
                 "alreadyActive": unchanged,
                 "overridingEnvVars": overrides,
                 "limitsNote": limits_note,
@@ -421,7 +455,26 @@ impl RotateArgs {
         if let Some(identity) = chosen_identity {
             writeln!(out, "  now: {identity}")?;
         }
-        if unchanged {
+        if target == WriteTarget::Environment {
+            // Not a failure, and not a silent no-op either: the account is
+            // usable, by a different mechanism than this directory's store.
+            writeln!(
+                out,
+                "  this is a `claude setup-token` account. It is not of the store's OAuth shape, \
+                 so the directory's login was left unchanged; a setup token is delivered in the \
+                 environment instead, where it also outranks the stored login:"
+            )?;
+            writeln!(
+                out,
+                "    CLAUDE_CODE_OAUTH_TOKEN=<the token of '{}'>  (ah credentials status names it)",
+                pick.chosen.account_name
+            )?;
+            writeln!(
+                out,
+                "  an already-running instance does not pick that up: the variable is read at \
+                 start, so start the instance with it set"
+            )?;
+        } else if unchanged {
             writeln!(
                 out,
                 "  '{}' was already active; nothing written",
@@ -833,6 +886,44 @@ mod tests {
         let said: String = selection.warnings.join(" | ");
         assert!(said.contains("out of quota"), "{said}");
         assert!(said.contains("--account was given"), "{said}");
+    }
+
+    /// A setup-token account is selectable: the command must not refuse it,
+    /// because it is a usable Claude account — it simply reaches an instance
+    /// through `CLAUDE_CODE_OAUTH_TOKEN` rather than the directory's store,
+    /// which is not of its shape. The form detection is what the command
+    /// branches on, so the branch is pinned here.
+    #[test]
+    fn a_setup_token_account_is_a_recognised_form_not_a_refusal() {
+        let setup = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-AL38",
+            "token_kind": "setup-token",
+        });
+        assert_eq!(
+            ah_credentials::claude_rotation::claude_credential_form(&setup),
+            ClaudeCredentialForm::SetupToken
+        );
+        // Which the command renders as the environment outcome, written
+        // nowhere and reported as changed: false.
+        assert_eq!(WriteTarget::Environment.as_str(), "environment");
+        assert!(!matches!(
+            WriteTarget::Environment,
+            WriteTarget::Keychain | WriteTarget::File
+        ));
+
+        // A login is still the store's form, and an API key is neither.
+        assert_eq!(
+            ah_credentials::claude_rotation::claude_credential_form(
+                &serde_json::json!({"claudeAiOauth": {"accessToken": "t"}})
+            ),
+            ClaudeCredentialForm::ClaudeAiOauth
+        );
+        assert_eq!(
+            ah_credentials::claude_rotation::claude_credential_form(
+                &serde_json::json!({"ANTHROPIC_API_KEY": "sk-ant-api03-x"})
+            ),
+            ClaudeCredentialForm::Neither
+        );
     }
 
     /// A directory that does not exist is refused before anything is read,

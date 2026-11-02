@@ -2152,8 +2152,7 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
 /// its model (llm-api-proxy routing). Every requested model — a pinned
 /// dated ID, an older generation, or a family alias — must reach its
 /// provider unchanged: a mapping that names a target model would replace an
-/// explicit choice, which specs/Configuration.md § Quality-first model
-/// defaults ranks above the policy.
+/// explicit choice (specs/Model-Selection.md).
 #[test]
 #[serial_test::parallel(env)]
 fn proxy_model_mappings_pass_an_explicit_model_through() {
@@ -4062,12 +4061,13 @@ async fn native_codex_configuration_wins_unless_ah_model_is_explicit() {
     }
 }
 
-/// Every native launch without an explicit model uses the shared policy.
+/// A native launch without an explicit model adds no model: the agent keeps
+/// its own default (specs/Model-Selection.md).
 #[tokio::test]
 #[serial_test::serial(env, custom_llm_api_env)]
-async fn agent_start_uses_shared_quality_model_defaults() {
+async fn agent_start_without_a_requested_model_selects_none() {
     let _env = crate::test_env::EnvSnapshot::take();
-    let _log = create_test_log("agent-start-quality-model-defaults");
+    let _log = create_test_log("agent-start-no-default-model");
     let home = tempfile::tempdir().unwrap();
     let _home = EnvVarGuard::set_path("HOME", home.path());
     let _codex_home = EnvVarGuard::set_path("CODEX_HOME", home.path());
@@ -4105,86 +4105,11 @@ async fn agent_start_uses_shared_quality_model_defaults() {
             .expect("config builds");
 
         assert!(
-            config.model == ah_domain_types::model_defaults::agent_model(software),
-            "AH must select the shared default model for {agent_arg}"
+            config.model.is_none(),
+            "AH must not choose a model for {agent_arg}: {:?}",
+            config.model
         );
     }
-}
-
-/// Real native configuration must take precedence over the shared policy.
-#[test]
-#[serial_test::serial(env, custom_llm_api_env)]
-fn native_model_policy_preserves_configured_provider_and_model() {
-    let _env = crate::test_env::EnvSnapshot::take();
-    let _log = create_test_log("native-model-precedence");
-    let home = tempfile::tempdir().unwrap();
-    let _codex_home = EnvVarGuard::remove("CODEX_HOME");
-    let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
-    let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
-    let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
-    let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
-    let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
-    // OpenCode's policy model needs a credential for its provider (HL8,
-    // `opencode_policy_model_requires_matching_credential`).
-    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
-    let config = AgentLaunchConfig::new(home.path())
-        .working_dir(home.path())
-        .copy_credentials(false);
-    assert_eq!(
-        ah_agents::native_policy_model(AgentSoftware::Codex, &config),
-        ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
-    );
-    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
-    for content in [
-        "model = 'user-selected'",
-        "model_provider = 'ollama'",
-        "profile = 'custom'",
-    ] {
-        std::fs::write(home.path().join(".codex/config.toml"), content).unwrap();
-        assert_eq!(
-            ah_agents::native_policy_model(AgentSoftware::Codex, &config),
-            None
-        );
-    }
-    assert!(ah_agents::native_policy_model(AgentSoftware::Opencode, &config).is_some());
-    for (relative, content) in [
-        (
-            ".local/state/opencode/model.json",
-            r#"{"recent":[{"providerID":"anthropic","modelID":"account-choice"}]}"#,
-        ),
-        (
-            ".opencode/opencode.jsonc",
-            r#"{"model":"anthropic/account-choice"}"#,
-        ),
-    ] {
-        let path = home.path().join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, content).unwrap();
-        assert_eq!(
-            ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
-            None,
-            "{relative}"
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-    let auth = home.path().join(".local/share/opencode/auth.json");
-    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-    std::fs::write(
-        &auth,
-        r#"{"anthropic":{"type":"oauth","access":"test-only"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
-        Some(format!(
-            "anthropic/{}",
-            ah_domain_types::model_defaults::provider_model("anthropic")
-        ))
-    );
-    assert_eq!(
-        ah_agents::native_policy_model(AgentSoftware::Goose, &config),
-        None
-    );
 }
 
 /// Verifies custom LLM API launches do not depend on ambient stored credentials.
@@ -7891,12 +7816,6 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
         for custom_endpoint in [false, true] {
             let isolated = tempfile::TempDir::new().unwrap();
             let _ah_home = EnvVarGuard::set_path("AH_HOME", isolated.path());
-            // `native_policy_model` reads `CODEX_MODEL` from the process
-            // environment as a NATIVE model choice, which would make the model
-            // assertion below depend on the developer's shell. This test is
-            // about credential propagation, so ambient Codex configuration is
-            // noise it has to exclude.
-            let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
             let mut args = Wrapper::parse_from([
                 "cmd",
                 "--agent",
@@ -7929,25 +7848,10 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
             );
             assert!(!config.api_key_is_placeholder);
             assert!(!config.copy_credentials);
-            // The intent is that projecting a stored account does not influence
-            // the model choice -- not that no model is chosen. Since
-            // `2013cea4d5`/`4be77410ce` wired the quality-first policy into
-            // `build_agent_config`, a launch whose AH and native configuration
-            // both omit a model gets the policy default, which
-            // `specs/Configuration.md` §"Quality-first model defaults"
-            // requires: "When both AH and native agent configuration omit a
-            // model/provider choice, Agent Harbor selects the quality-first
-            // model". This test was written before that, so asserting `None`
-            // asserted the absence of a spec'd behaviour.
-            //
-            // Comparing against the central default keeps the real property: a
-            // model that came from the account, or from ambient Codex
-            // configuration, would not be this value. The constant is the one
-            // `default_model_ids_have_one_source_of_truth` keeps central, so
-            // this does not pin a literal.
+            // Projecting a stored account must not choose a model: no model
+            // was requested, so none is set (specs/Model-Selection.md).
             assert_eq!(
-                config.model.as_deref(),
-                ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex).as_deref(),
+                config.model, None,
                 "credential propagation must not choose a model; \
                  case={name} custom_endpoint={custom_endpoint}"
             );
@@ -11850,6 +11754,14 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     let mut named_vm = vm_orch_test_args("local", "auto", "auto");
     named_vm.vm_name = Some("review-vm".to_string());
     cases.push(named_vm);
+    // Self-Hosted-Fleet M14 review: a launcher with `--server` drops its
+    // implicit local sandbox, so these must be refused on their own.
+    let mut read_only = vm_orch_test_args("local", "auto", "auto");
+    read_only.read_only_workspace = true;
+    cases.push(read_only);
+    let mut static_mode = vm_orch_test_args("local", "auto", "auto");
+    static_mode.sandbox_mode = crate::sandbox::SandboxModeArg::Static;
+    cases.push(static_mode);
 
     let mut rejected = 0;
     for args in cases {
@@ -11872,7 +11784,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
         0,
         "no task may be created after dropping isolation policy"
     );
-    assert_eq!(rejected, 8);
+    assert_eq!(rejected, 10);
 }
 
 /// Omitting this field lets the remote executor default to in-place writes
@@ -15897,15 +15809,36 @@ async fn host_home_account_projection_never_writes_real_home() {
                 "{context}: {name} is the projection home's agent directory"
             );
             if case.agent == AgentSoftware::Codex {
-                let entries: Vec<_> = std::fs::read_dir(&dir)
-                    .expect("read CODEX_HOME")
-                    .flatten()
-                    .map(|entry| entry.file_name())
-                    .collect();
+                // Decision Q109: the account's `auth.json` is the projection's
+                // own file, and every other entry links the caller's entry of
+                // the same name (`config.toml` here, and whatever else an
+                // earlier launch left in the caller's `~/.codex`). Off Unix
+                // nothing is linked (`link_host_codex_config`).
+                assert!(
+                    !std::fs::symlink_metadata(dir.join("auth.json"))
+                        .expect("projected auth.json")
+                        .is_symlink(),
+                    "{context}: the projected login is never a link"
+                );
+                let caller_codex = fixture.home.path().join(".codex");
+                let mut linked = Vec::new();
+                for entry in std::fs::read_dir(&dir).expect("read CODEX_HOME").flatten() {
+                    let name = entry.file_name();
+                    if name == "auth.json" {
+                        continue;
+                    }
+                    assert_eq!(
+                        std::fs::read_link(entry.path()).ok(),
+                        Some(caller_codex.join(&name)),
+                        "{context}: {} links the caller's",
+                        entry.path().display()
+                    );
+                    linked.push(name);
+                }
                 assert_eq!(
-                    entries,
-                    vec![std::ffi::OsString::from("auth.json")],
-                    "{context}: the projected CODEX_HOME holds only auth.json"
+                    linked.contains(&std::ffi::OsString::from("config.toml")),
+                    cfg!(unix),
+                    "{context}: the caller's config.toml is linked: {linked:?}"
                 );
             }
         }
@@ -16049,7 +15982,7 @@ const HL6_HOST_FILES: &[(&str, &str)] = &[
 ///   `auth.json` content (OpenCode 1.19 `Auth.all` reads it instead of the
 ///   file), from a native-shaped and from a provider-key account; the key
 ///   variable of the account's provider is blanked against an exported one;
-///   the policy model follows the account's provider, not the HOME's login.
+///   no model is named: OpenCode chooses from the account's provider itself.
 /// - amp: `AMP_API_KEY` is the account's token, over an exported one.
 /// - The same accounts in an isolated launch land where the agent reads them
 ///   in the managed home: OpenCode's `.local/share/opencode/auth.json` (its
@@ -16106,14 +16039,10 @@ async fn host_home_account_projection_covers_agy_opencode_amp() {
             None,
             "{context}: the exported {provider_var} is blanked beside the account"
         );
-        assert!(
-            config
-                .model
-                .as_deref()
-                .is_some_and(|model| model.starts_with(&format!("{provider}/"))),
-            "{context}: the policy model follows the account's provider, not the HOME's \
-             login: {:?}",
-            config.model
+        assert_eq!(
+            config.model, None,
+            "{context}: Agent Harbor names no model for an account launch; OpenCode \
+             chooses from the account's provider itself (specs/Model-Selection.md)"
         );
         let homes = fixture.projection_homes();
         assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");

@@ -1,0 +1,123 @@
+#+TITLE: The REST executor keeps the cleanup token of a provisioned Git worktree only in memory, so after a daemon or server restart a stop or cancel releases nothing and the worktree stays in =~/.cache/ah/git-worktrees=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
+  :area: crates/ah-rest-server/src/executor.rs (provisioned_workspace_cleanups, start_task_inner, provision_workspace, cleanup_provisioned_workspace), crates/ah-rest-server/src/resume_machinery.rs
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
+  :END:
+
+  This is one of the production leak paths found by the HL16 audit. The
+  others are recorded separately:
+  =2026-10-31-ah-sandbox-leaves-its-git-worktree-on-an-early-error-and-after-every-macos-run.org=,
+  =2026-10-31-a-stop-signal-before-the-agent-spawns-or-in-a-delegated-scope-leaves-the-launchs-git-worktree.org=,
+  =2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree.org=.
+
+* Expected
+
+  specs/REST-Service/API.md, on stop and cancel:
+
+  #+begin_quote
+  one stopped or cancelled after the executor claimed it — while it is
+  =provisioning=, or once it reads =running= but before its agent process is
+  started — ends =stopped= or =cancelled=, its provisioned workspace is
+  released, and its agent is never started.
+  #+end_quote
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md, "Why =cleanup_token=?": a
+  single token lets "the orchestrator record one stable handle in the
+  session state and later perform idempotent teardown even if the original
+  process crashed". specs/Task-Resource-Management.md: the reconciler runs
+  "on startup — every server replica, and every local daemon, reconciles
+  as it starts, so durable state is re-established after a crash, upgrade,
+  or reboot". specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup":
+  "Remove worktrees created by the session".
+
+  Keeping a /completed/ session's workspace until a stop or cancel is
+  deliberate (the doc comment of =cleanup_provisioned_workspace=:
+  "Completed sessions retain their workspace until that lifecycle action
+  so clients can inspect results"). The defect is that the handle does not
+  survive a restart. A restart is not a lifecycle action the spec lets
+  forget the workspace.
+
+* Observed
+
+  =crates/ah-rest-server/src/executor.rs=:
+
+  #+begin_src rust
+  /// Cleanup ownership returned by local workspace provisioning, retained
+  /// until an explicit stop/cancel releases the task's isolated workspace.
+  provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
+  #+end_src
+
+  - =provision_workspace= creates the Git worktree (=git_worktree= maps to
+    the =git= provider) through =ah branch create= with
+    =AH_BRANCH_EPHEMERAL_OWNER=1=. =start_task_inner= inserts the returned
+    token into the map. Workspaces requested by a sub-session are not
+    inserted.
+  - =cleanup_provisioned_workspace= removes the entry and runs
+    =ah agent workspace cleanup=, re-inserting it on failure. It is called
+    only from =abandon_withdrawn_launch=, =start_task=, =stop_task= and
+    =cancel_task=:
+
+    #+begin_src rust
+    async fn cleanup_provisioned_workspace(&self, session_id: &str) -> Result<bool> {
+        let Some(cleanup) = self.provisioned_workspace_cleanups.lock().await.remove(session_id)
+        else {
+            return Ok(false);
+        };
+    #+end_src
+
+  The map starts empty on every start of the executor. After a daemon
+  restart (a hot upgrade, a crash, a reboot), a stop or cancel of a session
+  provisioned before it finds nothing and returns =Ok(false)=, and the
+  worktree stays. The persisted cleanup in =resume_machinery.rs=
+  (=cleanup_workspace_exact=) covers the ZFS path only. Because of
+  =AH_BRANCH_EPHEMERAL_OWNER=, the worktree is not in the branch catalog,
+  so =ah branch rm= cannot reclaim it either (=reclaim_local_branch= in
+  =crates/ah-cli/src/rest_branch_cmd.rs= fails with "unknown local
+  branch").
+
+* Reproduction
+
+  Host: Linux with the dev shell. Use a scratch =HOME=, =XDG_*=,
+  =AH_HOME=, =AH_CACHE_HOME= and a scratch database. Run a test daemon or
+  =ah-rest-server= on a private port and socket, never the operator's.
+
+  1. Start a session through the REST API (=POST /api/v1/sessions=, or
+     =ah task= against the scratch server) in a scratch repository with
+     =workingCopy= =git_worktree= and a stand-in agent that exits at once.
+     Wait for =completed=. The worktree is registered in the scratch
+     repository, as designed.
+  2. Restart the scratch daemon or server.
+  3. =POST /api/v1/sessions/{id}/stop= (or =DELETE= to cancel).
+  4. Observed: the call succeeds, and =git worktree list= and
+     =ls $AH_CACHE_HOME/ah/git-worktrees= still show the entry. Without
+     step 2 it is removed. Expected: removed in both cases.
+
+* Suggested test
+
+  =rest_session_releases_its_git_workspace_after_a_restart= (in
+  =crates/ah-rest-server/tests/= or an =ah-cli= daemon e2e test): steps
+  1-4, asserting that the cache is empty and only the main worktree is
+  registered after the stop. Include a control case without the restart
+  (which passes today), so the test pins the restart as the cause.
+
+* Suggested direction
+
+  Persist =ProvisionedWorkspaceCleanup= (the provider's cleanup token) with
+  the session row when it is inserted, and delete it when the cleanup
+  succeeds. On startup, load the tokens of sessions that still hold a
+  workspace, and finish cleanups of sessions already stopped or cancelled
+  in the startup reconciliation pass of specs/Task-Resource-Management.md.
+  The ZFS path's =resume_machinery.rs= is a model. Trade-off: one more
+  persisted column and migration, against an unbounded leak per restart.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16
+    (WTLEAK), Outstanding Tasks (first item).
+  - issues/2026-09-30-rest-dormant-session-resume-rejects-git-provider.org
+    (another REST executor Git-provider gap).

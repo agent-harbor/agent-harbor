@@ -87,7 +87,13 @@ leftovers() {
     fi
     kill -0 "$owner" 2>/dev/null && continue
     printf '%s %s\n' "$pid" "$args"
-  done < <(ps -o pid=,args= -U "$(id -u)" 2>/dev/null || true)
+  done < <(
+    # Only tmux rows reach the Bash loop. This user's ~2 000 processes and
+    # their ~10 MB of argv cost 0.75-1.2s per call in Bash on hms at load
+    # ~120 (2026-10-31), twice per wrapper run.
+    ps -o pid=,args= -U "$(id -u)" 2>/dev/null |
+      grep -E '^ *[0-9]+ ([^ ]*/)?tmux( |$)' || true
+  )
 }
 
 mapfile -t found < <(leftovers)

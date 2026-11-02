@@ -201,6 +201,7 @@ impl Fixture {
             .expect("wait for ah");
         let run = Run {
             success: output.status.success(),
+            code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         };
@@ -490,6 +491,8 @@ fn work_a_readings_replace_the_seeded_row_at_any_time_of_day() {
 /// One finished run of the command.
 struct Run {
     success: bool,
+    /// The exit status; `None` when a signal ended the command.
+    code: Option<i32>,
     stdout: String,
     stderr: String,
 }
@@ -820,6 +823,16 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     command.env("AH_DAEMON_DB_PATH", &old);
     let refused = fixture.run_command(command, &["(old schema)"], &mut log).await;
     assert!(!refused.success, "an old schema is an error");
+    // With no hub configured the local store is the whole view: none to
+    // read is "no local copy exists", exit status 4 (milestone AL42;
+    // `specs/CLI/account-limits.md` § Exit status), not a generic error.
+    assert_eq!(
+        refused.code,
+        Some(4),
+        "nothing printed: exit status 4; {}",
+        refused.stderr
+    );
+    assert!(refused.stdout.is_empty(), "{}", refused.stdout);
     assert!(
         refused.stderr.contains("has no account limits store yet"),
         "the error says why: {}",
@@ -1228,13 +1241,24 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
             .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
             .collect();
         extra.sort_unstable();
+        // AL31 adds the plan read by the subscription model, for an account
+        // whose limit provider has a modelled subscription family
+        // (`ah_subscriptions::account_plan`; here only the Grok account's
+        // `xai`) and for no other.
+        assert_eq!(
+            object.contains_key("subscription"),
+            account["limit_provider"] == "xai",
+            "subscription in {account}"
+        );
+        extra.retain(|key| key.as_str() != "subscription");
         // AL28 adds the pacing (the dashboard's default order) and the
-        // registry account's creation time.
+        // registry account's creation time; AL44 the ETA to each limit.
         assert_eq!(
             extra,
             [
                 "created_at_ms",
                 "credential_summary",
+                "limit_eta",
                 "pacing",
                 "vault_credentials"
             ],

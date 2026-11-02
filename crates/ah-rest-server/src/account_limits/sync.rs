@@ -30,6 +30,31 @@
 //!    less [`PULL_OVERLAP_MS`]: a row the server stamped before its read and
 //!    committed after it is served again, and merging it twice is a no-op.
 //!
+//! Between the push and the pull (milestone AL39; spec § "Push: every
+//! collection point to the hub"), the round sends what the hub's view needs
+//! beside the windows, as the batch's optional members:
+//!
+//! * **`facts`**: this device's own credential facts the hub has not
+//!   acknowledged (an executor sends these and nothing else);
+//! * **`roster`**: the daemon's registry accounts, when they changed since the
+//!   hub acknowledged them and at least every [`ROSTER_RESEND_PERIOD_MS`];
+//! * **`device_status`**: its collector rows, in-flight refreshes and refresh
+//!   records, when they changed, and every [`REFRESHING_RESTATE_PERIOD_MS`]
+//!   while a refresh runs (the hub stops serving one not restated).
+//!
+//! The acknowledgement names the members the hub stored (`accepted`). A hub
+//! that predates AL39 names none: the windows still synchronize, the state
+//! says `connected` with the reason `hub_partial`, and the members are offered
+//! again only after [`ROSTER_RESEND_PERIOD_MS`].
+//!
+//! **Push on write.** Besides the rounds, the worker is woken by every write
+//! to the account-limit tables of its database (the store's change
+//! notification, which also sees another process's writes within a second),
+//! debounced by [`WRITE_DEBOUNCE`]. A wake-up pushes (windows, refreshed rows
+//! and members) without pulling, so a reading recorded on this device reaches
+//! the hub in about one round trip; the rounds stay the floor that retries
+//! and pulls.
+//!
 //! A device that lost its database, or restored an older copy, numbers its
 //! observations again from where that copy stopped, under numbers the server
 //! already stores with other observations. The server refuses such a batch
@@ -63,12 +88,17 @@ use ah_account_limits::{
 };
 use ah_local_db::{AccountLimitStore, LimitObservationRow, SyncCursorRow};
 use ah_rest_api_contract::{
-    ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH, AccountLimitObservationUpload,
-    AccountLimitObservationsAck, AccountLimitObservationsBatch, AccountLimitSyncWindow,
-    AccountLimitsSyncStatus, AccountLimitsSyncWindows,
+    ACCOUNT_LIMIT_FACTS_MAX_BATCH, ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH, AccountCredentialFactor,
+    AccountCredentialFactsUpload, AccountLimitObservationUpload, AccountLimitObservationsAck,
+    AccountLimitObservationsBatch, AccountLimitSyncWindow, AccountLimitsDeviceCollector,
+    AccountLimitsDeviceRefreshRecord, AccountLimitsDeviceRefreshing, AccountLimitsDeviceStatus,
+    AccountLimitsRoster, AccountLimitsRosterAccount, AccountLimitsSyncStatus,
+    AccountLimitsSyncWindows,
 };
 use async_trait::async_trait;
-use tokio::sync::{broadcast, watch};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 
 /// The pause between two rounds while the server answers. A pull every few
 /// seconds keeps another device's reading on this dashboard within a round,
@@ -90,6 +120,34 @@ pub const PULL_OVERLAP_MS: i64 = 60_000;
 /// stream, so a client's "last sync N s ago" stays near the truth without a
 /// re-read.
 pub const STATUS_ANNOUNCE_PERIOD_MS: i64 = 30_000;
+
+/// The longest a hub goes without this device's roster (milestone AL39:
+/// "at least every 10 minutes"), and how long a device waits before offering
+/// its members again to a hub that did not store them (`hub_partial`).
+pub const ROSTER_RESEND_PERIOD_MS: i64 = 10 * 60_000;
+
+/// How often a device restates its status while a refresh runs (milestone
+/// AL39): well within the two minutes after which a hub stops serving an
+/// in-flight refresh that was not restated
+/// (`ah_local_db::REFRESHING_RESTATE_MS`).
+pub const REFRESHING_RESTATE_PERIOD_MS: i64 = 30_000;
+
+/// How long the worker waits after a write wakes it before it pushes
+/// (milestone AL39), so a burst of writes (a refresh's several windows) is
+/// pushed together.
+pub const WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// [`AccountLimitsSyncStatus::reason`] of a connected device whose hub stores
+/// its windows but none of its facts, roster or status (milestone AL39).
+pub const HUB_PARTIAL_REASON: &str = "hub_partial";
+
+/// The pause between two rounds: [`ROUND_PERIOD`], or in a `test-support`
+/// build the period the test chose
+/// (`ah_account_limits::sync_test_support::ROUND_PERIOD_OVERRIDE_ENV`).
+pub fn round_period() -> Duration {
+    ah_account_limits::sync_test_support::round_period_override_ms()
+        .map_or(ROUND_PERIOD, Duration::from_millis)
+}
 
 /// The state values of [`AccountLimitsSyncStatus::state`].
 pub mod state {
@@ -233,6 +291,25 @@ struct StatusInner {
     /// When `connected` was last announced (see [`STATUS_ANNOUNCE_PERIOD_MS`]).
     announced_at_ms: RwLock<Option<i64>>,
     events: broadcast::Sender<AccountLimitsSyncStatus>,
+    /// Milestone AL40: the pushes asked for ([`SyncStatusHandle::push_now`])
+    /// that the worker has not started yet, and its wake-up.
+    push_requests: std::sync::Mutex<Vec<oneshot::Sender<PushOutcome>>>,
+    push_wake: Notify,
+    /// Whether a worker runs ([`spawn_sync_worker`]); without one a push
+    /// request is answered [`PushOutcome::NoHub`] at once.
+    worker_running: AtomicBool,
+}
+
+/// What a push asked for with [`SyncStatusHandle::push_now`] came to
+/// (milestone AL40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The hub acknowledged everything this device had to push.
+    Acked,
+    /// The push failed.
+    Failed,
+    /// No hub is configured, or no worker runs.
+    NoHub,
 }
 
 /// The daemon's synchronization state, shared by the worker and the REST
@@ -252,6 +329,9 @@ impl Default for SyncStatusHandle {
                 status: RwLock::new(None),
                 announced_at_ms: RwLock::new(None),
                 events,
+                push_requests: std::sync::Mutex::new(Vec::new()),
+                push_wake: Notify::new(),
+                worker_running: AtomicBool::new(false),
             }),
         }
     }
@@ -307,6 +387,43 @@ impl SyncStatusHandle {
     pub fn clear(&self) {
         *self.inner.status.write().unwrap_or_else(|poison| poison.into_inner()) = None;
     }
+
+    /// Ask the worker to push everything pending now, and wait for the push
+    /// (milestone AL40: a manual refresh's rows, before `refresh_pushed`).
+    /// Everything recorded before the call is in that push: a push that
+    /// finds nothing pending is [`PushOutcome::Acked`], because what it
+    /// would have sent is acknowledged already. Without a running worker,
+    /// or with no hub configured, [`PushOutcome::NoHub`]. The caller bounds
+    /// the wait.
+    pub async fn push_now(&self) -> PushOutcome {
+        if !self.inner.worker_running.load(Ordering::SeqCst) {
+            return PushOutcome::NoHub;
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .push_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(sender);
+        self.inner.push_wake.notify_one();
+        // A worker stopped meanwhile drops the request.
+        receiver.await.unwrap_or(PushOutcome::NoHub)
+    }
+
+    /// The push requests waiting now (the worker, before it pushes).
+    fn take_push_requests(&self) -> Vec<oneshot::Sender<PushOutcome>> {
+        std::mem::take(
+            &mut *self.inner.push_requests.lock().unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    fn set_worker_running(&self, running: bool) {
+        self.inner.worker_running.store(running, Ordering::SeqCst);
+        if !running {
+            // Dropping the senders answers every waiting request `NoHub`.
+            drop(self.take_push_requests());
+        }
+    }
 }
 
 /// What the worker needs.
@@ -323,6 +440,100 @@ pub struct SyncWorkerDeps {
     pub clock: SyncClock,
     /// Where the state is published.
     pub status: SyncStatusHandle,
+    /// Where a device daemon's roster and refreshes come from (milestone
+    /// AL39). `None` for an enrolled executor, which holds no registry and
+    /// runs no scheduler: it pushes its windows and its credential facts
+    /// only.
+    pub members: Option<Arc<dyn DeviceMembersSource>>,
+}
+
+/// What a device daemon pushes beside its windows and facts (milestone AL39):
+/// its registry's accounts and its scheduler's in-flight refreshes and refresh
+/// records. The collector rows come from the database.
+#[async_trait]
+pub trait DeviceMembersSource: Send + Sync {
+    /// The registry's accounts, or `None` when the registry cannot be read
+    /// now (the round then sends no roster rather than an empty one, which
+    /// would drop every account from the hub's list).
+    async fn roster(&self) -> Option<AccountLimitsRoster>;
+
+    /// The scheduler's refreshes in flight and refresh records, by account.
+    fn refreshes(
+        &self,
+    ) -> (
+        Vec<AccountLimitsDeviceRefreshing>,
+        Vec<AccountLimitsDeviceRefreshRecord>,
+    );
+}
+
+/// The device daemon's [`DeviceMembersSource`]: its credential registry (the
+/// account names and agents only, never a stored credential) and its manual
+/// refresh handle, which knows the scheduler's runs and records.
+pub struct DaemonMembers {
+    /// The daemon's registry; `None` sends no roster (an empty one would
+    /// drop this device's accounts from the hub's list).
+    pub registry: Option<ah_credentials::CredentialsConfig>,
+    /// The daemon's refresh scheduler handle.
+    pub refresh: super::manual::ManualRefresh,
+}
+
+#[async_trait]
+impl DeviceMembersSource for DaemonMembers {
+    async fn roster(&self) -> Option<AccountLimitsRoster> {
+        let Some(config) = &self.registry else {
+            return None;
+        };
+        // Never log the error: a TOML diagnostic can quote a line of
+        // `accounts.toml`, which can hold a secret.
+        let Ok(registry) = ah_credentials::storage::load_registry(config).await else {
+            tracing::warn!("account limits sync: the credential registry could not be loaded");
+            return None;
+        };
+        let mut accounts: Vec<AccountLimitsRosterAccount> = registry
+            .accounts
+            .iter()
+            .map(|account| AccountLimitsRosterAccount {
+                account_id: ah_account_limits::account_id(account.agent, &account.name),
+                agent: account.agent.cli_arg().to_string(),
+                name: account.name.clone(),
+                created_at_ms: Some(account.created.timestamp_millis()),
+            })
+            .collect();
+        accounts.sort();
+        Some(AccountLimitsRoster { accounts })
+    }
+
+    fn refreshes(
+        &self,
+    ) -> (
+        Vec<AccountLimitsDeviceRefreshing>,
+        Vec<AccountLimitsDeviceRefreshRecord>,
+    ) {
+        let mut refreshing: Vec<AccountLimitsDeviceRefreshing> = self
+            .refresh
+            .refreshing()
+            .into_iter()
+            .map(|(account_id, refreshing)| AccountLimitsDeviceRefreshing {
+                account_id,
+                refreshing,
+            })
+            .collect();
+        refreshing.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        let mut records: Vec<AccountLimitsDeviceRefreshRecord> = self
+            .refresh
+            .refresh_records()
+            .into_iter()
+            .map(
+                |(account_id, (last_refresh, last_fallback))| AccountLimitsDeviceRefreshRecord {
+                    account_id,
+                    last_refresh,
+                    last_fallback,
+                },
+            )
+            .collect();
+        records.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        (refreshing, records)
+    }
 }
 
 /// What one successful round did.
@@ -336,11 +547,43 @@ pub struct RoundReport {
     pub pulled: usize,
     /// This device's refreshed latest rows pushed (`refreshed`).
     pub refreshed: usize,
+    /// Credential facts rows the hub acknowledged (milestone AL39).
+    pub facts: usize,
+    /// Whether the hub acknowledged a roster (milestone AL39).
+    pub roster: bool,
+    /// Whether the hub acknowledged a device status (milestone AL39).
+    pub device_status: bool,
+    /// The hub stored the windows but not every member offered: it predates
+    /// AL39 (`hub_partial`).
+    pub hub_partial: bool,
+}
+
+impl RoundReport {
+    /// Whether the round sent anything.
+    fn sent_anything(&self) -> bool {
+        self.batches > 0
+    }
 }
 
 /// Which refreshed latest row of each window a server has acknowledged:
 /// `(server, account, window kind, scope)` to the observation id.
 type RefreshesSent = std::collections::HashMap<(String, String, String, String), String>;
+
+/// What a hub has acknowledged of this device's optional members (milestone
+/// AL39), so a round sends only what changed. In memory: after a restart
+/// each is sent once more, and the hub stores a replay once.
+#[derive(Default)]
+struct MembersSent {
+    /// `(server, account)` to the facts upload the hub acknowledged.
+    facts: std::collections::HashMap<(String, String), AccountCredentialFactsUpload>,
+    /// The server, the roster it acknowledged and when.
+    roster: Option<(String, AccountLimitsRoster, i64)>,
+    /// The server, the status it acknowledged and when.
+    status: Option<(String, AccountLimitsDeviceStatus, i64)>,
+    /// The server that did not store the members it was offered, and when
+    /// (`hub_partial`).
+    partial: Option<(String, i64)>,
+}
 
 /// One device's synchronization with its server (module docs).
 pub struct SyncWorker {
@@ -349,6 +592,8 @@ pub struct SyncWorker {
     /// round sends only those that changed. In memory: after a restart each
     /// is sent once more, and the server recognizes it by its id.
     refreshes_sent: std::sync::Mutex<RefreshesSent>,
+    /// The members already acknowledged (milestone AL39).
+    members_sent: std::sync::Mutex<MembersSent>,
 }
 
 impl SyncWorker {
@@ -357,6 +602,7 @@ impl SyncWorker {
         Self {
             deps,
             refreshes_sent: std::sync::Mutex::new(RefreshesSent::new()),
+            members_sent: std::sync::Mutex::new(MembersSent::default()),
         }
     }
 
@@ -372,6 +618,18 @@ impl SyncWorker {
     /// Run one round against the configured server and publish the outcome.
     /// `Ok(None)` when no server is configured.
     pub async fn run_once(&self) -> Result<Option<RoundReport>, SyncError> {
+        self.run(true).await
+    }
+
+    /// Push what is pending to the configured server without pulling
+    /// (milestone AL39: a local write woke the worker), and publish the
+    /// outcome when it sent something or failed. `Ok(None)` when no server
+    /// is configured.
+    pub async fn push_now(&self) -> Result<Option<RoundReport>, SyncError> {
+        self.run(false).await
+    }
+
+    async fn run(&self, pull: bool) -> Result<Option<RoundReport>, SyncError> {
         match (self.deps.targets)() {
             TargetResolution::Off => {
                 self.publish(AccountLimitsSyncStatus {
@@ -402,15 +660,20 @@ impl SyncWorker {
                         reason: None,
                     });
                 }
-                match self.round(&target).await {
+                match self.round_with(&target, pull).await {
                     Ok(report) => {
-                        self.publish(AccountLimitsSyncStatus {
-                            state: state::CONNECTED.to_string(),
-                            server: Some(target.server_id.clone()),
-                            last_sync_at_ms: Some(self.now()),
-                            unreachable_since_ms: None,
-                            reason: None,
-                        });
+                        // A push that sent nothing is no exchange to report.
+                        if pull || report.sent_anything() {
+                            self.publish(AccountLimitsSyncStatus {
+                                state: state::CONNECTED.to_string(),
+                                server: Some(target.server_id.clone()),
+                                last_sync_at_ms: Some(self.now()),
+                                unreachable_since_ms: None,
+                                reason: self
+                                    .hub_is_partial(&target.server_id)
+                                    .then(|| HUB_PARTIAL_REASON.to_string()),
+                            });
+                        }
                         Ok(Some(report))
                     }
                     Err(error) => {
@@ -446,8 +709,26 @@ impl SyncWorker {
         });
     }
 
-    /// Push, apply the acknowledged skew, then pull (module docs).
+    /// Whether `server_id` is the hub that last did not store the members it
+    /// was offered (milestone AL39, `hub_partial`).
+    fn hub_is_partial(&self, server_id: &str) -> bool {
+        self.members_sent
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .partial
+            .as_ref()
+            .is_some_and(|(server, _)| server == server_id)
+    }
+
+    /// Push, apply the acknowledged skew, push the members, then pull
+    /// (module docs).
     pub async fn round(&self, target: &SyncTarget) -> Result<RoundReport, SyncError> {
+        self.round_with(target, true).await
+    }
+
+    /// [`Self::round`], pulling only when `pull` (a write wake-up pushes
+    /// only, milestone AL39).
+    async fn round_with(&self, target: &SyncTarget, pull: bool) -> Result<RoundReport, SyncError> {
         let deps = &self.deps;
         let store = AccountLimitStore::for_database(&deps.database);
         let mut cursor =
@@ -481,6 +762,9 @@ impl SyncWorker {
                 sent_at_ms: self.now(),
                 observations: rows.iter().map(upload_of).collect(),
                 refreshed: Vec::new(),
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             let ack = match target.transport.post_batch(&deps.device_id, &batch).await {
                 // This device numbers from where an older copy of its
@@ -572,6 +856,9 @@ impl SyncWorker {
                 sent_at_ms: self.now(),
                 observations: Vec::new(),
                 refreshed: chunk.iter().map(refreshed_upload_of).collect(),
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             // No `local_seq` is acknowledged, and the skew of a batch without
             // observations is not the server's estimate: the answer is only
@@ -588,7 +875,11 @@ impl SyncWorker {
             report.batches += 1;
         }
 
-        if !target.transport.pulls() {
+        // Milestone AL39: the credential facts, the roster and the device
+        // status, after the windows they describe.
+        self.push_members(target, &store, &mut report).await?;
+
+        if !pull || !target.transport.pulls() {
             return Ok(report);
         }
         let since = cursor.last_pulled_cursor.as_deref().and_then(|text| text.parse::<i64>().ok());
@@ -616,6 +907,192 @@ impl SyncWorker {
         cursor.last_contact_at_ms = Some(now);
         store.write_sync_cursor(&deps.org_id, &cursor, now).await?;
         Ok(report)
+    }
+}
+
+impl SyncWorker {
+    /// Push this device's credential facts, roster and status that the hub
+    /// has not acknowledged (milestone AL39; module docs), in batches of at
+    /// most [`ACCOUNT_LIMIT_FACTS_MAX_BATCH`] facts rows, the roster and the
+    /// status riding the first. A hub that stores the windows but names a
+    /// carried member as not accepted predates AL39: nothing is recorded as
+    /// acknowledged, the report says `hub_partial`, and the members are
+    /// offered again after [`ROSTER_RESEND_PERIOD_MS`].
+    async fn push_members(
+        &self,
+        target: &SyncTarget,
+        store: &AccountLimitStore<'_>,
+        report: &mut RoundReport,
+    ) -> Result<(), SyncError> {
+        let deps = &self.deps;
+        let server = target.server_id.as_str();
+        let now = self.now();
+        if let Some((_, since)) = self
+            .members_sent
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .partial
+            .as_ref()
+            .filter(|(partial_server, _)| partial_server == server)
+        {
+            if now.saturating_sub(*since) < ROSTER_RESEND_PERIOD_MS {
+                report.hub_partial = true;
+                return Ok(());
+            }
+        }
+
+        // What this device holds now.
+        let own_facts: Vec<AccountCredentialFactsUpload> = store
+            .credential_facts(&deps.org_id, None)
+            .await?
+            .iter()
+            .filter(|facts| facts.device_id == deps.device_id)
+            .map(facts_upload_of)
+            .collect();
+        let (roster, status) = match &deps.members {
+            Some(members) => {
+                let collectors = store
+                    .collector_states(&deps.org_id)
+                    .await?
+                    .iter()
+                    .map(|row| AccountLimitsDeviceCollector {
+                        account_id: row.account_id.clone(),
+                        collector: crate::handlers::account_limits::collector_view(row),
+                    })
+                    .collect::<Vec<_>>();
+                let (refreshing, last_refresh) = members.refreshes();
+                let mut collectors = collectors;
+                collectors.sort_by(|a, b| {
+                    (&a.account_id, &a.collector.collector)
+                        .cmp(&(&b.account_id, &b.collector.collector))
+                });
+                (
+                    members.roster().await,
+                    Some(AccountLimitsDeviceStatus {
+                        collectors,
+                        refreshing,
+                        last_refresh,
+                    }),
+                )
+            }
+            None => (None, None),
+        };
+
+        // What the hub has not acknowledged.
+        let (facts, roster, status) = {
+            let sent = self.members_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            let facts: Vec<AccountCredentialFactsUpload> = own_facts
+                .into_iter()
+                .filter(|upload| {
+                    sent.facts.get(&(server.to_string(), upload.account_id.clone())) != Some(upload)
+                })
+                .collect();
+            let roster = roster.filter(|roster| {
+                sent.roster.as_ref().is_none_or(|(sent_server, sent_roster, at)| {
+                    sent_server != server
+                        || sent_roster != roster
+                        || now.saturating_sub(*at) >= ROSTER_RESEND_PERIOD_MS
+                })
+            });
+            let status = status.filter(|status| {
+                sent.status.as_ref().is_none_or(|(sent_server, sent_status, at)| {
+                    sent_server != server
+                        || sent_status != status
+                        || (!status.refreshing.is_empty()
+                            && now.saturating_sub(*at) >= REFRESHING_RESTATE_PERIOD_MS)
+                })
+            });
+            (facts, roster, status)
+        };
+        if facts.is_empty() && roster.is_none() && status.is_none() {
+            return Ok(());
+        }
+
+        let mut chunks: Vec<Vec<AccountCredentialFactsUpload>> = facts
+            .chunks(ACCOUNT_LIMIT_FACTS_MAX_BATCH)
+            .map(<[AccountCredentialFactsUpload]>::to_vec)
+            .collect();
+        if chunks.is_empty() {
+            chunks.push(Vec::new());
+        }
+        let mut roster = roster;
+        let mut status = status;
+        for chunk in chunks {
+            let batch = AccountLimitObservationsBatch {
+                sent_at_ms: self.now(),
+                observations: Vec::new(),
+                refreshed: Vec::new(),
+                facts: chunk,
+                roster: roster.take(),
+                device_status: status.take(),
+            };
+            let carried = batch.carried_members();
+            // No `local_seq` is acknowledged and the skew is not the hub's
+            // estimate: only `accepted` is read.
+            let ack = target.transport.post_batch(&deps.device_id, &batch).await?;
+            report.batches += 1;
+            if carried.iter().any(|member| !ack.accepted.iter().any(|stored| stored == member)) {
+                tracing::info!(
+                    server = %server,
+                    "account limits sync: the server stores this device's windows but not its \
+                     credential facts, roster or status (it predates them); offering them again \
+                     later"
+                );
+                self.members_sent.lock().unwrap_or_else(|poison| poison.into_inner()).partial =
+                    Some((server.to_string(), now));
+                report.hub_partial = true;
+                return Ok(());
+            }
+            let mut sent = self.members_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            sent.partial = None;
+            for upload in &batch.facts {
+                sent.facts.insert(
+                    (server.to_string(), upload.account_id.clone()),
+                    upload.clone(),
+                );
+            }
+            report.facts += batch.facts.len();
+            if let Some(roster) = batch.roster {
+                sent.roster = Some((server.to_string(), roster, now));
+                report.roster = true;
+            }
+            if let Some(status) = batch.device_status {
+                sent.status = Some((server.to_string(), status, now));
+                report.device_status = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The upload of a stored credential-facts row of this device (milestone
+/// AL39): its fields without the device, which the hub takes from the
+/// credential.
+pub fn facts_upload_of(facts: &ah_account_limits::CredentialFacts) -> AccountCredentialFactsUpload {
+    AccountCredentialFactsUpload {
+        account_id: facts.account_id.clone(),
+        observation_id: facts.observation_id.as_str().to_string(),
+        signed_in: facts.signed_in.as_str().to_string(),
+        credential_kind: facts.credential_kind.map(|kind| kind.as_str().to_string()),
+        access_expires_at_ms: facts.access_expires_at_ms,
+        refresh_expires_at_ms: facts.refresh_expires_at_ms,
+        issued_token_expires_at_ms: facts.issued_token_expires_at_ms,
+        session_expires_at_ms: facts.session_expires_at_ms,
+        plan_tier: facts.plan_tier.clone(),
+        last_verified_at_ms: facts.last_verified_at_ms,
+        last_verify_result: facts.last_verify_result.map(|result| result.as_str().to_string()),
+        refresh_urgency: facts.refresh_urgency.map(|urgency| urgency.as_str().to_string()),
+        factors: facts
+            .factors
+            .iter()
+            .map(|factor| AccountCredentialFactor {
+                kind: factor.kind.clone(),
+                label: factor.label.clone(),
+                enrolled_at: factor.enrolled_at,
+            })
+            .collect(),
+        observed_at_ms: facts.observed_at_ms,
+        source: facts.source.as_str().to_string(),
     }
 }
 
@@ -719,6 +1196,8 @@ pub fn values_of(window: &AccountLimitSyncWindow) -> Option<WindowValues> {
 pub struct SyncWorkerHandle {
     cancel: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Milestone AL40: the refresh hand-over ([`Self::with_refresh_hand_over`]).
+    hand_over: Option<tokio::task::JoinHandle<()>>,
     status: SyncStatusHandle,
 }
 
@@ -727,19 +1206,124 @@ impl SyncWorkerHandle {
     /// the last acknowledgement put them), and clear the published state.
     pub async fn shutdown(mut self) {
         let _ = self.cancel.send(true);
+        if let Some(hand_over) = self.hand_over.take() {
+            hand_over.abort();
+        }
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        self.status.set_worker_running(false);
         self.status.clear();
+    }
+
+    /// Hand each manual refresh of `hand_over` over to the hub (milestone
+    /// AL40; spec § "Real-time updates", "A refresh's result"): when a manual
+    /// refresh of an account ends, wake this worker to push, and, when a hub
+    /// is configured, send `refresh_pushed` on the account limits stream once
+    /// the hub acknowledged the push (`acked: true`) or it failed, or after
+    /// [`REFRESH_HAND_OVER_TIMEOUT`] (`false`). `clock` stamps the event.
+    ///
+    /// `hand_over` was subscribed before the worker was set up
+    /// ([`RefreshHandOver::subscribe`]), so a refresh that ends meanwhile, or
+    /// before the worker's first exchange, is handed over too.
+    #[must_use]
+    pub fn with_refresh_hand_over(
+        mut self,
+        hand_over: Option<RefreshHandOver>,
+        clock: SyncClock,
+    ) -> Self {
+        if let Some(previous) = self.hand_over.take() {
+            previous.abort();
+        }
+        self.hand_over = hand_over
+            .map(|hand_over| spawn_refresh_hand_over(hand_over, self.status.clone(), clock));
+        self
     }
 }
 
 impl Drop for SyncWorkerHandle {
     fn drop(&mut self) {
+        if let Some(hand_over) = self.hand_over.take() {
+            hand_over.abort();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
+            self.status.set_worker_running(false);
         }
     }
+}
+
+/// The longest a manual refresh waits for its push before `refresh_pushed`
+/// says `acked: false` (milestone AL40): two of the transport's request
+/// timeouts.
+pub const REFRESH_HAND_OVER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The manual refreshes a sync worker hands over to the hub
+/// ([`SyncWorkerHandle::with_refresh_hand_over`]), subscribed to before the
+/// worker exists.
+pub struct RefreshHandOver {
+    refresh: super::manual::ManualRefresh,
+    events: broadcast::Receiver<super::manual::RefreshEvent>,
+}
+
+impl RefreshHandOver {
+    /// Subscribe to `refresh`'s events now; `None` when it has no event
+    /// channel. The daemon subscribes before it sets its sync worker up, so
+    /// that a refresh ending meanwhile is not missed.
+    pub fn subscribe(refresh: &super::manual::ManualRefresh) -> Option<Self> {
+        Some(Self {
+            refresh: refresh.clone(),
+            events: refresh.subscribe()?,
+        })
+    }
+}
+
+/// The refresh hand-over task ([`SyncWorkerHandle::with_refresh_hand_over`]).
+fn spawn_refresh_hand_over(
+    hand_over: RefreshHandOver,
+    sync: SyncStatusHandle,
+    clock: SyncClock,
+) -> tokio::task::JoinHandle<()> {
+    use super::manual::RefreshEvent;
+    let RefreshHandOver {
+        refresh,
+        mut events,
+    } = hand_over;
+    tokio::spawn(async move {
+        loop {
+            let finished = match events.recv().await {
+                // A manual refresh's own event (an unattended one names its
+                // trigger): its rows are in the store now.
+                Ok(RefreshEvent::Finished(finished)) if finished.trigger.is_none() => finished,
+                Ok(_) => continue,
+                // A lagged hand-over missed refreshes; their rows still reach
+                // the hub with the next push.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            // Whether a hub is configured is the push's to say (`NoHub`), not
+            // the published status's: before the worker's first exchange
+            // there is none, and a refresh made then (the one a command that
+            // starts the daemon asks for) would get no `refresh_pushed`.
+            let (refresh, sync, clock) = (refresh.clone(), sync.clone(), clock.clone());
+            tokio::spawn(async move {
+                let acked =
+                    match tokio::time::timeout(REFRESH_HAND_OVER_TIMEOUT, sync.push_now()).await {
+                        Ok(PushOutcome::Acked) => true,
+                        // Only a daemon with a hub tells the stream about the
+                        // push.
+                        Ok(PushOutcome::NoHub) => return,
+                        Ok(PushOutcome::Failed) | Err(_) => false,
+                    };
+                refresh.emit_pushed(ah_rest_api_contract::AccountLimitsRefreshPushed {
+                    refresh_id: finished.refresh_id,
+                    account_id: finished.account_id,
+                    acked,
+                    now_ms: clock(),
+                });
+            });
+        }
+    })
 }
 
 /// The wait after a round: [`ROUND_PERIOD`] after a success or with no
@@ -747,23 +1331,90 @@ impl Drop for SyncWorkerHandle {
 /// … up to [`MAX_BACKOFF`]).
 pub fn wait_after(failures: u32) -> Duration {
     if failures == 0 {
-        return ROUND_PERIOD;
+        return round_period();
     }
     let factor = 1u32.checked_shl(failures.saturating_sub(1)).unwrap_or(u32::MAX);
     INITIAL_BACKOFF.saturating_mul(factor).min(MAX_BACKOFF)
 }
 
-/// Run `worker` until the handle is shut down or dropped.
+/// What woke the worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// The round is due: push and pull.
+    Round,
+    /// A local write (milestone AL39): push.
+    Write,
+    /// A push was asked for (milestone AL40): push, and answer the requests.
+    Requested,
+}
+
+/// Run `worker` until the handle is shut down or dropped: a round after each
+/// [`wait_after`], and a push (no pull) [`WRITE_DEBOUNCE`] after a write to
+/// the account-limit tables of its database wakes it (milestone AL39). A
+/// wake-up while the server is failing waits for the backoff instead. A push
+/// asked for with [`SyncStatusHandle::push_now`] (milestone AL40) runs at
+/// once, during a backoff too, and its requests are answered with its
+/// outcome.
 pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
     let (cancel, mut cancelled) = watch::channel(false);
     let status = worker.status().clone();
+    status.set_worker_running(true);
+    // Subscribed before the first round, so a write during it is seen.
+    let mut writes = worker.deps.database.watch_account_limit_changes();
+    let task_status = status.clone();
     let task = tokio::spawn(async move {
+        let status = task_status;
         let mut failures: u32 = 0;
+        let mut next_round = tokio::time::Instant::now();
+        let mut writes_open = true;
         loop {
-            match worker.run_once().await {
-                Ok(_) => failures = 0,
+            let wake = tokio::select! {
+                _ = tokio::time::sleep_until(next_round) => Wake::Round,
+                _ = status.inner.push_wake.notified() => Wake::Requested,
+                change = writes.recv(), if failures == 0 && writes_open => {
+                    if matches!(change, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        // The database is gone; only the rounds remain, and
+                        // they will report it.
+                        writes_open = false;
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(WRITE_DEBOUNCE) => {}
+                        _ = cancelled.changed() => return,
+                    }
+                    // Coalesce the burst into this one push.
+                    while writes.try_recv().is_ok() {}
+                    Wake::Write
+                }
+                _ = cancelled.changed() => return,
+            };
+            // Every request made before this push started is answered by it:
+            // what it pushes was recorded before the request.
+            let requests = status.take_push_requests();
+            let outcome = if wake == Wake::Round {
+                worker.run_once().await
+            } else {
+                worker.push_now().await
+            };
+            let answer = match &outcome {
+                Ok(Some(_)) => PushOutcome::Acked,
+                Ok(None) => PushOutcome::NoHub,
+                Err(_) => PushOutcome::Failed,
+            };
+            for request in requests {
+                // A requester that gave up is no error.
+                let _ = request.send(answer);
+            }
+            match outcome {
+                Ok(_) => {
+                    if wake == Wake::Round || failures != 0 {
+                        failures = 0;
+                        next_round = tokio::time::Instant::now() + wait_after(0);
+                    }
+                }
                 Err(error) => {
                     failures = failures.saturating_add(1);
+                    next_round = tokio::time::Instant::now() + wait_after(failures);
                     // Only a code and a status: never response text.
                     tracing::info!(
                         error = %error,
@@ -772,15 +1423,12 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
                     );
                 }
             }
-            tokio::select! {
-                _ = tokio::time::sleep(wait_after(failures)) => {}
-                _ = cancelled.changed() => return,
-            }
         }
     });
     SyncWorkerHandle {
         cancel,
         task: Some(task),
+        hand_over: None,
         status,
     }
 }
@@ -788,6 +1436,481 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Milestone AL39: the members and the push on write.
+    //
+    // Mocks: `CountingTransport` stands in for the hub. These tests are about
+    // what the worker decides to send and how often it wakes, and a real hub
+    // cannot say how many requests reached it, which is the property under
+    // test (no request on a pass with nothing to send, no busy loop). The
+    // database, the store, its change notification and the worker are real.
+    // The hub side is covered against real processes in
+    // `ah-cli/tests/account_limits_hub_view.rs`.
+    // -----------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    const DEVICE: &str = "a39d0000000000000000000000000004";
+
+    /// A hub that counts and keeps every batch, and names the members as
+    /// stored unless `older` (a hub that predates AL39).
+    #[derive(Default)]
+    struct CountingTransport {
+        posts: AtomicUsize,
+        pulls: AtomicUsize,
+        older: AtomicBool,
+        batches: std::sync::Mutex<Vec<AccountLimitObservationsBatch>>,
+    }
+
+    #[async_trait]
+    impl SyncTransport for CountingTransport {
+        async fn post_batch(
+            &self,
+            _device_id: &str,
+            batch: &AccountLimitObservationsBatch,
+        ) -> Result<AccountLimitObservationsAck, SyncError> {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            self.batches.lock().expect("batches").push(batch.clone());
+            Ok(AccountLimitObservationsAck {
+                acked_through_seq: batch.observations.last().map_or(0, |upload| upload.local_seq),
+                clock_skew_ms: 0,
+                accepted: if self.older.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    batch.carried_members().into_iter().map(str::to_string).collect()
+                },
+            })
+        }
+
+        async fn pull(
+            &self,
+            _changed_since: Option<i64>,
+        ) -> Result<AccountLimitsSyncWindows, SyncError> {
+            self.pulls.fetch_add(1, Ordering::SeqCst);
+            Ok(AccountLimitsSyncWindows {
+                now_ms: 1_000,
+                windows: Vec::new(),
+            })
+        }
+    }
+
+    /// A daemon's registry and scheduler, as values the test sets.
+    struct FixedMembers {
+        roster: std::sync::Mutex<AccountLimitsRoster>,
+    }
+
+    #[async_trait]
+    impl DeviceMembersSource for FixedMembers {
+        async fn roster(&self) -> Option<AccountLimitsRoster> {
+            Some(self.roster.lock().expect("roster").clone())
+        }
+
+        fn refreshes(
+            &self,
+        ) -> (
+            Vec<AccountLimitsDeviceRefreshing>,
+            Vec<AccountLimitsDeviceRefreshRecord>,
+        ) {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    fn roster_of(names: &[&str]) -> AccountLimitsRoster {
+        AccountLimitsRoster {
+            accounts: names
+                .iter()
+                .map(|name| AccountLimitsRosterAccount {
+                    account_id: format!("claude:{name}"),
+                    agent: "claude".to_string(),
+                    name: (*name).to_string(),
+                    created_at_ms: Some(1_000),
+                })
+                .collect(),
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        database: Arc<ah_local_db::Database>,
+        transport: Arc<CountingTransport>,
+        members: Arc<FixedMembers>,
+        clock: Arc<AtomicI64>,
+        target_calls: Arc<AtomicUsize>,
+        status: SyncStatusHandle,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let database = Arc::new(
+                ah_local_db::Database::open_sqlite_path(
+                    &dir.path().join("daemon.sqlite"),
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .expect("open the database"),
+            );
+            Self {
+                _dir: dir,
+                database,
+                transport: Arc::new(CountingTransport::default()),
+                members: Arc::new(FixedMembers {
+                    roster: std::sync::Mutex::new(roster_of(&["work-a"])),
+                }),
+                clock: Arc::new(AtomicI64::new(1_800_000_000_000)),
+                target_calls: Arc::new(AtomicUsize::new(0)),
+                status: SyncStatusHandle::default(),
+            }
+        }
+
+        fn worker(&self) -> SyncWorker {
+            let transport: Arc<dyn SyncTransport> = self.transport.clone();
+            let target_calls = self.target_calls.clone();
+            let clock = self.clock.clone();
+            let members: Arc<dyn DeviceMembersSource> = self.members.clone();
+            SyncWorker::new(SyncWorkerDeps {
+                database: self.database.clone(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                device_id: DEVICE.to_string(),
+                targets: Arc::new(move || {
+                    target_calls.fetch_add(1, Ordering::SeqCst);
+                    TargetResolution::Target(SyncTarget {
+                        server_id: "hub".to_string(),
+                        transport: transport.clone(),
+                    })
+                }),
+                clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+                status: self.status.clone(),
+                members: Some(members),
+            })
+        }
+
+        /// Store facts of `account_id` on this device.
+        async fn record_facts(&self, account_id: &str, observed_at_ms: i64) {
+            let facts = ah_account_limits::CredentialFacts {
+                account_id: account_id.to_string(),
+                device_id: DEVICE.to_string(),
+                signed_in: ah_account_limits::SignedInState::SignedIn,
+                credential_kind: None,
+                access_expires_at_ms: Some(observed_at_ms + 3_600_000),
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("max".to_string()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms,
+                source: LimitSource::CredentialMetadata,
+                observation_id: ObservationId::generate(observed_at_ms),
+            };
+            AccountLimitStore::for_database(&self.database)
+                .merge_credential_facts(
+                    ah_local_db::DEFAULT_TENANT_ID,
+                    account_id,
+                    DEVICE,
+                    observed_at_ms,
+                    |_| Some(facts.clone()),
+                )
+                .await
+                .expect("store the facts");
+        }
+
+        fn posts(&self) -> usize {
+            self.transport.posts.load(Ordering::SeqCst)
+        }
+
+        fn last_batch(&self) -> AccountLimitObservationsBatch {
+            self.transport
+                .batches
+                .lock()
+                .expect("batches")
+                .last()
+                .cloned()
+                .expect("a batch")
+        }
+
+        fn reason(&self) -> Option<String> {
+            self.status.status().and_then(|status| status.reason)
+        }
+    }
+
+    /// AL39 (spec § "Push: every collection point to the hub", "As
+    /// implemented", "The sender"): the first push carries the facts, the
+    /// roster and the status; a pass with nothing new makes no request at all
+    /// (so the worker's own writes, which wake it, cost no network); a
+    /// changed roster is sent alone, and an unchanged one every ten minutes.
+    #[tokio::test]
+    async fn a_push_with_nothing_new_sends_no_request() {
+        let fixture = Fixture::new().await;
+        let now = fixture.clock.load(Ordering::SeqCst);
+        fixture.record_facts("claude:work-a", now).await;
+        let worker = fixture.worker();
+
+        worker.push_now().await.expect("the first push");
+        assert_eq!(fixture.posts(), 1, "one batch carries every member");
+        let batch = fixture.last_batch();
+        assert_eq!(batch.facts.len(), 1);
+        assert_eq!(batch.roster, Some(roster_of(&["work-a"])));
+        assert!(batch.device_status.is_some());
+        let status = fixture.status.status().expect("a published state");
+        assert_eq!(status.state, state::CONNECTED);
+        assert_eq!(status.reason, None);
+
+        for _ in 0..3 {
+            worker.push_now().await.expect("a quiet push");
+        }
+        assert_eq!(fixture.posts(), 1, "nothing new, no request");
+        worker.run_once().await.expect("a round");
+        assert_eq!(fixture.posts(), 1, "a round with nothing new posts nothing");
+        assert_eq!(
+            fixture.transport.pulls.load(Ordering::SeqCst),
+            1,
+            "a round pulls"
+        );
+
+        *fixture.members.roster.lock().expect("roster") = roster_of(&["work-a", "fresh-b"]);
+        worker.push_now().await.expect("a push of the new roster");
+        assert_eq!(fixture.posts(), 2);
+        let batch = fixture.last_batch();
+        assert!(batch.facts.is_empty(), "acknowledged facts are not resent");
+        assert!(
+            batch.device_status.is_none(),
+            "an unchanged status is not resent"
+        );
+        assert_eq!(batch.roster, Some(roster_of(&["work-a", "fresh-b"])));
+
+        fixture.clock.fetch_add(ROSTER_RESEND_PERIOD_MS, Ordering::SeqCst);
+        worker.push_now().await.expect("the periodic roster");
+        assert_eq!(
+            fixture.posts(),
+            3,
+            "the roster is restated after ten minutes"
+        );
+        assert!(fixture.last_batch().roster.is_some());
+    }
+
+    /// AL39 (spec § "As implemented", "The sender"): the daemon's roster is
+    /// its registry's names and agents; a registry that cannot be read sends
+    /// no roster (an empty one would drop this device's accounts from the
+    /// hub), and a device with no registry file yet sends an empty one.
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_sends_no_roster() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(dir.path().join("credentials")),
+            ..Default::default()
+        };
+        let members = |config: &ah_credentials::CredentialsConfig| DaemonMembers {
+            registry: Some(config.clone()),
+            refresh: super::super::manual::ManualRefresh::default(),
+        };
+        let none_yet = members(&config).roster().await.expect("no registry file is no account");
+        assert!(none_yet.accounts.is_empty());
+
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        let account = ah_credentials::Account::new(
+            "work-a".to_string(),
+            ah_credentials::AgentSoftware::Claude,
+        );
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&config, &registry)
+            .await
+            .expect("write the registry");
+        let roster = members(&config).roster().await.expect("a readable registry");
+        assert_eq!(
+            roster.accounts,
+            [AccountLimitsRosterAccount {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                name: "work-a".to_string(),
+                created_at_ms: Some(account.created.timestamp_millis()),
+            }]
+        );
+
+        std::fs::write(
+            config.accounts_file().expect("the registry path"),
+            "[[accounts]\nname = ",
+        )
+        .expect("damage the registry");
+        assert_eq!(
+            members(&config).roster().await,
+            None,
+            "an unreadable registry sends no roster"
+        );
+        assert_eq!(
+            DaemonMembers {
+                registry: None,
+                refresh: super::super::manual::ManualRefresh::default(),
+            }
+            .roster()
+            .await,
+            None,
+            "no registry configured sends no roster"
+        );
+    }
+    /// AL39, `hub_partial`: a hub that stores the windows but names none of
+    /// the members is told apart, offered nothing more for ten minutes (no
+    /// request per pass), and offered the members again after that.
+    #[tokio::test]
+    async fn an_older_hub_is_offered_the_members_again_only_after_ten_minutes() {
+        let fixture = Fixture::new().await;
+        let now = fixture.clock.load(Ordering::SeqCst);
+        fixture.record_facts("claude:work-a", now).await;
+        fixture.transport.older.store(true, Ordering::SeqCst);
+        let worker = fixture.worker();
+
+        worker.push_now().await.expect("the first push");
+        assert_eq!(fixture.posts(), 1);
+        let status = fixture.status.status().expect("a published state");
+        assert_eq!(status.state, state::CONNECTED);
+        assert_eq!(status.reason.as_deref(), Some(HUB_PARTIAL_REASON));
+
+        worker.push_now().await.expect("a quiet push");
+        worker.run_once().await.expect("a round");
+        assert_eq!(fixture.posts(), 1, "not offered again within ten minutes");
+        assert_eq!(
+            fixture.reason().as_deref(),
+            Some(HUB_PARTIAL_REASON),
+            "a round keeps saying so"
+        );
+
+        fixture.clock.fetch_add(ROSTER_RESEND_PERIOD_MS, Ordering::SeqCst);
+        fixture.transport.older.store(false, Ordering::SeqCst);
+        worker.push_now().await.expect("the members offered again");
+        assert_eq!(fixture.posts(), 2);
+        let batch = fixture.last_batch();
+        assert_eq!(batch.facts.len(), 1);
+        assert!(batch.roster.is_some() && batch.device_status.is_some());
+        assert_eq!(fixture.reason(), None, "an upgraded hub clears hub_partial");
+    }
+
+    /// AL39, push on write: the running worker's own writes (its cursor after
+    /// every round) wake it, and that wake-up finds nothing to send, so it
+    /// neither posts nor loops; a reading recorded on the device is pushed
+    /// well before the next 5 s round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_workers_own_writes_wake_it_without_a_request_or_a_loop() {
+        let fixture = Fixture::new().await;
+        let handle = spawn_sync_worker(fixture.worker());
+        // The first round posts the members and pulls, then writes its
+        // cursor, which the database's watcher sees within a second.
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(fixture.posts(), 1, "only the first round's members");
+        assert_eq!(fixture.transport.pulls.load(Ordering::SeqCst), 1);
+        let passes = fixture.target_calls.load(Ordering::SeqCst);
+        assert!(
+            passes >= 2,
+            "the round's cursor write woke the worker ({passes} passes)"
+        );
+        assert!(passes <= 4, "the wake-ups settle ({passes} passes)");
+
+        let now = fixture.clock.load(Ordering::SeqCst);
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(42.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(now + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: now,
+                source: LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: DEVICE.to_string(),
+                observation_id: ObservationId::generate(now),
+            },
+            observed_at_raw_ms: now,
+            reset_basis: ResetBasis::Absolute,
+        };
+        AccountLimitStore::for_database(&fixture.database)
+            .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now)
+            .await
+            .expect("record a reading");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+        while fixture.posts() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(fixture.posts(), 2, "the reading is pushed on its write");
+        assert_eq!(fixture.last_batch().observations.len(), 1);
+        // The push's own cursor write wakes the worker once more, to no
+        // request.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(fixture.posts(), 2, "no request follows the push");
+        handle.shutdown().await;
+    }
+
+    /// AL40, the refresh hand-over (spec § "Real-time updates", "A refresh's
+    /// result"): a manual refresh that ends while the daemon is still setting
+    /// its sync worker up, before any exchange with the hub, gets its
+    /// `refresh_pushed` once the worker's first push is acknowledged; an
+    /// unattended refresh gets none. A command that starts the daemon and
+    /// refreshes at once makes exactly that refresh, and waits for the event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_ended_before_the_first_exchange_is_handed_over() {
+        use super::super::manual::{ManualRefresh, RefreshEvent};
+        let fixture = Fixture::new().await;
+        let refresh = ManualRefresh::default();
+        let mut stream = refresh.subscribe().expect("the refresh events");
+        let hand_over = RefreshHandOver::subscribe(&refresh);
+        let finished = |refresh_id: &str, trigger: Option<&str>| {
+            RefreshEvent::Finished(ah_rest_api_contract::AccountLimitsRefreshFinished {
+                refresh_id: refresh_id.to_string(),
+                account_id: "claude:work-a".to_string(),
+                outcome: "ok".to_string(),
+                collector: Some("provider_api".to_string()),
+                windows: 1,
+                until_ms: None,
+                detail: None,
+                now_ms: 1_000,
+                trigger: trigger.map(str::to_string),
+            })
+        };
+        // Both refreshes end before the worker exists.
+        refresh.emit(finished("al40-unattended", Some("stale")));
+        refresh.emit(finished("al40-manual", None));
+        assert!(fixture.status.status().is_none(), "no exchange yet");
+
+        let handle =
+            spawn_sync_worker(fixture.worker()).with_refresh_hand_over(hand_over, Arc::new(|| 7));
+        let pushed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match stream.recv().await {
+                    Ok(RefreshEvent::Pushed(pushed)) => return pushed,
+                    Ok(_) => {}
+                    Err(error) => panic!("the refresh events ended: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("refresh_pushed for the refresh made before the first exchange");
+        assert_eq!(pushed.refresh_id, "al40-manual", "{pushed:?}");
+        assert!(pushed.acked, "{pushed:?}");
+        assert_eq!(pushed.now_ms, 7);
+        assert!(fixture.posts() >= 1, "the hub acknowledged a push");
+        let another = tokio::time::timeout(Duration::from_millis(1_500), async {
+            loop {
+                if let Ok(RefreshEvent::Pushed(pushed)) = stream.recv().await {
+                    return pushed;
+                }
+            }
+        })
+        .await;
+        assert!(
+            another.is_err(),
+            "an unattended refresh gets no refresh_pushed: {another:?}"
+        );
+        handle.shutdown().await;
+    }
 
     /// Spec § Secrets: what a device sends its server is window observations
     /// only. Every field of a batch, an observation and a refreshed row is
@@ -837,6 +1960,9 @@ mod tests {
             sent_at_ms: 1_000,
             observations: vec![upload_of(&row)],
             refreshed: vec![refreshed_upload_of(&refreshed)],
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
         };
         let json = serde_json::to_value(&batch).expect("encode");
         let keys = |value: &serde_json::Value| -> Vec<String> {

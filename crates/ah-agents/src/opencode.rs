@@ -870,7 +870,7 @@ impl AgentExecutor for OpenCode {
         // `config.model` in that case, but the custom-endpoint branch above
         // synthesizes `local/local-default` even without one, and a second
         // `--model` would displace the operator's choice
-        // (`specs/Configuration.md` §"Quality-first model defaults").
+        // (`specs/Model-Selection.md`).
         if let Some(model) = &effective_model {
             if !config.passthrough_selects_model(ah_domain_types::AgentSoftware::Opencode) {
                 cmd.arg("--model");

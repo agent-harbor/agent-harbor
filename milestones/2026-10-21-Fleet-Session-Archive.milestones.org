@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on high-mem-server (HMS)                |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -82,11 +82,14 @@ Rules for every milestone:
     =home-switch= on the fleet hosts;
   - importing into a test server that the session starts itself.
 - *Needs the operator first:*
-  - restarting or upgrading the HMS hub. It runs
+  - restarting or upgrading the fleet hub. Since 2026-11-01 it runs on
+    macbook-2012 (dotfiles =b081661=: ah config entry
+    =[servers.macbook-2012]=, with =[servers.hms]= kept as a disabled alias;
+    the URL-keyed state is unchanged). Until then it ran
     =~/.local/share/agent-harbor-oss-demo/start.sh= in the window
-    =high-mem-server:ai:ah-hub@pf-coord=, owned by another manager, and it
-    serves the fleet's credentials;
-  - the first import into the HMS hub;
+    =high-mem-server:ai:ah-hub@pf-coord=. It is owned by another manager,
+    and it serves the fleet's credentials;
+  - the first import into the fleet hub;
   - importing home-pc's history.
 
   For any of these, print =FSA<ID> NEEDS-OPERATOR: <what>= and wait.
@@ -5646,7 +5649,7 @@ the archived resume).
   through =home-switch.ps1=). A periodic import is added: a home-manager
   systemd user timer / launchd agent (hourly), and a Windows scheduled task
   in =home-switch.ps1=. Committed to the dotfiles' =main=.
-- [ ] HMS hub upgraded to the same revision. This is a =NEEDS-OPERATOR=
+- [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
 - [ ] Backfill: =ah session import --upload --all= on every host except
@@ -5731,13 +5734,14 @@ simulates and which dumps no core, and the test asserts that signal.
 (=github:agent-harbor/agent-harbor/agents=, package =ah-release=, used by
 every home-manager host) is pinned at =52c70a86ab0= (dotfiles =9a3e3eb=,
 lock hash corrected in =5ceb36f=, main at =41e4d17=). New in the dotfiles:
-=config/session-import.json= (the switch: =enable= false, =server= =hms=,
+=config/session-import.json= (the switch: =enable= false, =server= =hms=, now
+=macbook-2012=,
 =excludeHosts= home-pc), =lib/session-import.nix=,
 =modules/home-manager/services/agent-harbor-session-import.nix= (hourly
 systemd user timer / launchd agent at low priority), and an hourly
 =\AgentHarbor\SessionImport= task in =bin/home-switch.ps1= (registered
 disabled while gated). The periodic command is =ah session import --upload
---server hms=, never =--all=. While gated the runner never starts =ah=; the
+--server <server>=, never =--all=. While gated the runner never starts =ah=; the
 flake check =checks.<system>.session-import= fails on every host if it
 does. Enabling the switch *is* the backfill: a host's first run has no
 earlier completed run, so it imports the whole history
@@ -5754,7 +5758,16 @@ so no =ah.exe= at the pin), gpu-server-001 (its dotfiles checkout is on the
 unpushed branch =ai-restore-sessions-safe-sync= with local commits that
 conflict with main), eli-wsl (dotfiles 737 commits behind, with uncommitted
 changes), vm-m4-nixos (not running), m1-mini (unreachable), and home-pc
-(its history needs the operator). The HMS hub still runs its old revision.
+(its history needs the operator). The fleet hub still runs its old revision.
+
+*Hub move (2026-11-01).* The fleet hub moved from high-mem-server to
+macbook-2012 with its state (dotfiles =b081661=). The ah config entry is
+now =[servers.macbook-2012]= (=[servers.hms]= remains as a disabled alias
+with the same URL), and =config/session-import.json= says =server=
+=macbook-2012=. Session-import state and locks are keyed by the server
+URL, so nothing recorded above changes. The remaining operator steps, the
+hub upgrade and the first import, now concern the macbook-2012 hub. The
+dry runs above used =--server hms= against the old host.
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:
@@ -5778,6 +5791,6 @@ changes), vm-m4-nixos (not running), m1-mini (unreachable), and home-pc
 - [ ] Fleet-Session-Archive.md Implementation Status updated.
 
 *** Verification
-- test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server hms
+- test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server macbook-2012
   description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
   status: pending

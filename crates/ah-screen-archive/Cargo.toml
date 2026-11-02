@@ -40,8 +40,13 @@ tokio = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+# The recorded agent action stream (`ObservedEventTimeline`/`ObservedEvent`) the
+# SDS18 linkage test builds a real `ActionTimeline` from, so the test links to
+# the production action-record shape rather than an invented one.
+ah-core = { workspace = true }
 # A scripted `SnapshotSource` drives the real `capture_focused` building block
-# in the exclusions-before-sealing test (the contract types are constructible).
+# in the exclusions-before-sealing and agent-session tests (the contract types
+# are constructible).
 ah-desktop-guiassert = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

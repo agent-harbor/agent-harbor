@@ -22,6 +22,8 @@
 //!   `credentials.account-limits.sync-server`. Each has its own device id
 //!   (`AH_ACCOUNT_LIMITS_TEST_DEVICE_ID`): two daemons on one host would
 //!   otherwise derive the same one.
+//!   The processes are started by `common/account_limits_fleet.rs`, which the
+//!   hub-view tests (milestone AL39) share.
 //!
 //! Provider data is recorded directly through the real `AccountLimitStore`
 //! into a daemon's database from the test's own connection, as the proxy's
@@ -45,34 +47,24 @@
 
 #![cfg(unix)]
 
+#[path = "common/account_limits_fleet.rs"]
+mod account_limits_fleet;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-use ah_account_limits::{
-    LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation,
-    WindowStatus, WindowValues,
+use account_limits_fleet::{
+    Hub, Node, claude_accounts, listed, now_ms, reading, record, start_workstation, wait_until,
 };
-use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
+use ah_account_limits::{ResetBasis, WindowKind, WindowObservation};
+use ah_credentials::{Account, AgentSoftware, CredentialsConfig};
 use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig, WindowKey};
 use ah_rest_api_contract::{AccountLimitsList, AccountLimitsSyncStatus};
-use private_daemon::PrivateDaemon;
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-
-/// A process's first start opens and migrates its database and binds its
-/// sockets; under a loaded test host that has taken tens of seconds.
-const READY_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the three may take to agree: a round every five seconds, and a
-/// backoff of up to thirty after an outage.
-const CONVERGE_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long one `ah credentials status` may take.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// The invented per-workstation API keys.
 const KEY_A: &str = "al16-invented-key-workstation-a-6c1d";
@@ -80,206 +72,33 @@ const KEY_B: &str = "al16-invented-key-workstation-b-0f4e";
 /// The invented device ids.
 const DEVICE_A: &str = "a16a0000000000000000000000000001";
 const DEVICE_B: &str = "a16b0000000000000000000000000002";
-
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-// ---------------------------------------------------------------------------
-// Processes
-// ---------------------------------------------------------------------------
-
-/// One `ah` process in a namespace of its own.
-struct Node {
-    daemon: PrivateDaemon,
-    child: Option<Child>,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    starts: usize,
-    _root: tempfile::TempDir,
-}
-
-impl Node {
-    async fn new(prefix: &str, user_config: &str) -> Self {
-        // Short, under /tmp: the control socket path must fit `SUN_LEN`.
-        let root = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in("/tmp")
-            .expect("create the namespace directory");
-        let home = root.path().to_path_buf();
-        for dir in ["h", "xdg-config", "xdg-state", "xdg-data", "xdg-cache"] {
-            std::fs::create_dir_all(home.join(dir)).expect("create a home directory");
-        }
-        // The user configuration (`$AH_HOME/config.toml`), as `ah config
-        // --user` writes it.
-        std::fs::write(home.join("config.toml"), user_config).expect("write the user config");
-        seed_registry(&home).await;
-        // Create and migrate the database before the process starts, so the
-        // test's connection and the process agree on its schema.
-        drop(
-            Database::open_sqlite_path(&home.join("daemon.sqlite"), &PoolConfig::default())
-                .await
-                .expect("create the database"),
-        );
-        Self {
-            daemon: PrivateDaemon::new(&home),
-            child: None,
-            args: Vec::new(),
-            env: Vec::new(),
-            starts: 0,
-            _root: root,
-        }
-    }
-
-    fn home(&self) -> &Path {
-        self.daemon.home()
-    }
-
-    fn base_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-        self.daemon.configure(&mut command);
-        let home = self.home();
-        for variable in ah_account_limits::api_collectors::BASE_URL_OVERRIDE_ENVS {
-            command.env_remove(variable);
-        }
-        command
-            .env("HOME", home.join("h"))
-            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-            .env("XDG_STATE_HOME", home.join("xdg-state"))
-            .env("XDG_DATA_HOME", home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-            .env_remove("AH_API_KEY")
-            .env_remove("AH_API_KEY_FILE")
-            .env_remove("AH_API_KEYS_DIR")
-            .env_remove("AH_JWT_SECRET")
-            .env_remove(ah_account_limits::sync_test_support::DEVICE_ID_OVERRIDE_ENV)
-            .env_remove(ah_account_limits::sync_test_support::CLOCK_OFFSET_ENV)
-            .env_remove("AH_PLATFORM_BOT_TOKEN")
-            .env_remove("AH_PLATFORM_BOT_TOKEN_FILE");
-        for (key, value) in &self.env {
-            command.env(key, value);
-        }
-        command
-    }
-
-    /// Start `ah <args>` (again, after [`Node::stop`]) and wait for its REST
-    /// endpoint.
-    async fn start(&mut self, args: &[&str], env: &[(&str, &str)]) {
-        self.args = args.iter().map(|arg| arg.to_string()).collect();
-        self.env = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        self.spawn().await;
-    }
-
-    async fn spawn(&mut self) {
-        // A dead process's pid file would read as ready.
-        let _ = std::fs::remove_file(self.daemon.pid_file());
-        self.starts += 1;
-        let log_name = format!("ah-{}.log", self.starts);
-        let log = std::fs::File::create(self.home().join(&log_name)).expect("create the log");
-        let mut command = self.base_command();
-        command
-            .env("RUST_LOG", "info,ah_rest_server::account_limits=debug")
-            .args(&self.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log);
-        self.child = Some(command.spawn().expect("spawn ah"));
-        let deadline = Instant::now() + READY_TIMEOUT;
-        loop {
-            if let Ok(raw) = std::fs::read_to_string(self.daemon.pid_file()) {
-                if let Ok(parsed) = serde_json::from_str::<ah_cli::daemon::DaemonPidFile>(&raw) {
-                    if parsed.rest.is_some() {
-                        return;
-                    }
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{:?} did not start\n{}",
-                self.args,
-                self.logs()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Kill the process outright (an outage, not a shutdown).
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.daemon.stop();
-    }
-
-    fn logs(&self) -> String {
-        (1..=self.starts)
-            .map(|start| {
-                std::fs::read_to_string(self.home().join(format!("ah-{start}.log")))
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .join("\n--- restart ---\n")
-    }
-
-    async fn database(&self) -> Database {
-        Database::open_sqlite_path(&self.home().join("daemon.sqlite"), &PoolConfig::default())
-            .await
-            .expect("open the database")
-    }
-
-    /// `ah credentials status <args>` in this namespace.
-    async fn status(&self, args: &[&str]) -> (String, String) {
-        let mut command = self.base_command();
-        command
-            .env_remove("RUST_LOG")
-            .args(["credentials", "status"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true);
-        let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
-            .await
-            .expect("`ah credentials status` finished")
-            .expect("run ah credentials status");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(
-            output.status.success(),
-            "ah credentials status {args:?} failed\n{stdout}\n{stderr}\n{}",
-            self.logs()
-        );
-        (stdout, stderr)
-    }
-
-    /// The daemon's list, as `ah credentials status --json` prints it.
-    async fn list(&self) -> AccountLimitsList {
-        let (stdout, _) = self.status(&["--json"]).await;
-        serde_json::from_str(&stdout).expect("the JSON list")
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 /// The registry every node holds: the operator's two invented accounts,
 /// without credentials (nothing is refreshed).
-async fn seed_registry(home: &Path) {
-    let credentials = CredentialsConfig {
-        ah_home_override: Some(home.to_path_buf()),
-        ..CredentialsConfig::default()
-    };
-    let mut registry = AccountRegistry::new();
-    registry.add_account(Account::new("work-a".to_string(), AgentSoftware::Claude));
-    registry.add_account(Account::new("work-b".to_string(), AgentSoftware::Claude));
-    ah_credentials::storage::save_registry(&credentials, &registry)
-        .await
-        .expect("write the fixture registry");
+const ACCOUNTS: [&str; 2] = ["work-a", "work-b"];
+
+/// The hub of these tests: both workstations' keys, the shared registry.
+async fn start_hub() -> Hub {
+    Hub::start(
+        &[("workstation-a", KEY_A), ("workstation-b", KEY_B)],
+        claude_accounts(&ACCOUNTS),
+        &[],
+    )
+    .await
+}
+
+/// A workstation daemon syncing with `hub` under `key`, as `device`, with
+/// its clock `offset` ms off.
+async fn workstation(prefix: &str, hub: &Hub, key: &str, device: &str, offset: i64) -> Node {
+    start_workstation(
+        prefix,
+        &hub.url(),
+        key,
+        device,
+        offset,
+        claude_accounts(&ACCOUNTS),
+        &[],
+    )
+    .await
 }
 
 /// Invented "secrets" a workstation's credential files hold; none may reach
@@ -331,159 +150,6 @@ fn assert_no_secret_in_database(home: &Path) {
     }
 }
 
-/// A free loopback port, so the server keeps its URL across a restart.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind a free port")
-        .local_addr()
-        .expect("its address")
-        .port()
-}
-
-/// The server, its port and its key directory.
-struct Hub {
-    node: Node,
-    port: u16,
-    keys: PathBuf,
-}
-
-impl Hub {
-    async fn start() -> Self {
-        let node = Node::new("al16-s-", "").await;
-        let keys = node.home().join("api-keys");
-        std::fs::create_dir_all(&keys).expect("create the key directory");
-        std::fs::write(keys.join("workstation-a"), KEY_A).expect("write a key");
-        std::fs::write(keys.join("workstation-b"), KEY_B).expect("write a key");
-        let port = free_port();
-        let mut hub = Self { node, port, keys };
-        hub.spawn().await;
-        hub
-    }
-
-    async fn spawn(&mut self) {
-        let acp = self.node.home().join("acp.sock").display().to_string();
-        let port = self.port.to_string();
-        let keys = self.keys.display().to_string();
-        self.node
-            .start(
-                &[
-                    "server",
-                    "start",
-                    "--rest-port",
-                    &port,
-                    "--fleet-listen",
-                    "127.0.0.1:0",
-                    "--acp-standard-agents=false",
-                    "--acp-agent-cmd",
-                    "/bin/echo",
-                    "--acp-uds",
-                    &acp,
-                ],
-                &[("AH_API_KEYS_DIR", &keys), ("AH_REST_PORT", &port)],
-            )
-            .await;
-    }
-
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
-
-    /// `GET /api/v1/account-limits` with a workstation's key.
-    async fn list(&self) -> AccountLimitsList {
-        let response = reqwest::Client::new()
-            .get(format!("{}/api/v1/account-limits", self.url()))
-            .header("Authorization", format!("ApiKey {KEY_A}"))
-            .send()
-            .await
-            .expect("reach the server");
-        assert!(
-            response.status().is_success(),
-            "the server list: {}",
-            response.status()
-        );
-        response.json().await.expect("the server's list")
-    }
-}
-
-/// A workstation daemon syncing with `hub` under `key`, as `device`, with
-/// its clock `clock_offset_ms` off.
-async fn workstation(prefix: &str, hub: &Hub, key: &str, device: &str, offset: i64) -> Node {
-    let config = format!(
-        "[servers.hub]\nurl = \"{}\"\nauth_mode = \"api_key\"\napi_key = \"{key}\"\n\n\
-         [credentials.account-limits]\nsync-server = \"hub\"\n",
-        hub.url()
-    );
-    let mut node = Node::new(prefix, &config).await;
-    let offset = offset.to_string();
-    node.start(
-        &["server", "start", "--no-access-point-loop"],
-        &[
-            (
-                ah_account_limits::sync_test_support::DEVICE_ID_OVERRIDE_ENV,
-                device,
-            ),
-            (
-                ah_account_limits::sync_test_support::CLOCK_OFFSET_ENV,
-                &offset,
-            ),
-        ],
-    )
-    .await;
-    node
-}
-
-// ---------------------------------------------------------------------------
-// Observations
-// ---------------------------------------------------------------------------
-
-/// One reading, as a proxy on `device` records it.
-#[allow(clippy::too_many_arguments)]
-fn reading(
-    device: &str,
-    account: &str,
-    kind: WindowKind,
-    used_percent: f64,
-    observed_raw_ms: i64,
-    reset_at_ms: i64,
-    reset_basis: ResetBasis,
-    seed: &str,
-) -> WindowObservation {
-    WindowObservation {
-        values: WindowValues {
-            account_id: account.to_string(),
-            agent: "claude".to_string(),
-            limit_provider: LimitProvider::Anthropic,
-            window_kind: kind,
-            scope: String::new(),
-            label: None,
-            used_percent: Some(used_percent),
-            used: None,
-            limit_value: None,
-            unit: None,
-            status: WindowStatus::Ok,
-            reset_at_ms: Some(reset_at_ms),
-            window_seconds: None,
-            observed_at_ms: observed_raw_ms,
-            source: LimitSource::ProxyHeader,
-            source_detail: Some("anthropic-ratelimit-unified".to_string()),
-            device_id: device.to_string(),
-            observation_id: ObservationId::derived(observed_raw_ms, seed.as_bytes()),
-        },
-        observed_at_raw_ms: observed_raw_ms,
-        reset_basis,
-    }
-}
-
-/// Record `observation` into `node`'s database as its own, at `now_ms` on its
-/// clock.
-async fn record(node: &Node, observation: &WindowObservation, now_ms: i64) {
-    let database = node.database().await;
-    AccountLimitStore::new(database.pool())
-        .record_observation(DEFAULT_TENANT_ID, observation, None, now_ms)
-        .await
-        .expect("record an observation");
-}
-
 /// What identifies a latest window across the three databases.
 type Latest = BTreeMap<(String, String, String), (String, String, i64, Option<i64>, String)>;
 
@@ -515,53 +181,6 @@ async fn stored_latest(database: &Database) -> Latest {
         .collect()
 }
 
-/// Per listed window: its device, observation time, reset and used share.
-type Listed = BTreeMap<(String, String, String), (String, i64, Option<i64>, String)>;
-
-/// The listed windows of a REST list, as [`stored_latest`] keys them
-/// (without the observation, which the list does not carry).
-fn listed(list: &AccountLimitsList) -> Listed {
-    list.accounts
-        .iter()
-        .flat_map(|account| {
-            account.windows.iter().map(move |window| {
-                (
-                    (
-                        account.account_id.clone(),
-                        window.window_kind.clone(),
-                        window.scope.clone(),
-                    ),
-                    (
-                        window.device_id.clone(),
-                        window.observed_at_ms,
-                        window.reset_at_ms,
-                        format!("{:?}", window.used_percent),
-                    ),
-                )
-            })
-        })
-        .collect()
-}
-
-/// Wait until `check` holds, or fail with `what` and the logs.
-async fn wait_until<F, Fut>(what: &str, logs: &[&Node], mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
-    while !check().await {
-        if Instant::now() >= deadline {
-            let logs: Vec<String> = logs.iter().map(|node| node.logs()).collect();
-            panic!(
-                "timed out waiting until {what}\n{}",
-                logs.join("\n=== next ===\n")
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
 fn status_of(list: &AccountLimitsList) -> &AccountLimitsSyncStatus {
     list.sync_status.as_ref().expect("a daemon's list carries its sync status")
 }
@@ -574,7 +193,7 @@ fn status_of(list: &AccountLimitsList) -> &AccountLimitsSyncStatus {
 /// other daemon, and all three list identical latest windows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_two_daemons_and_server_converge_on_latest_windows() {
-    let hub = Hub::start().await;
+    let hub = start_hub().await;
     let a = workstation("al16-a-", &hub, KEY_A, DEVICE_A, 0).await;
     let b = workstation("al16-b-", &hub, KEY_B, DEVICE_B, 0).await;
     for node in [&a, &b] {
@@ -674,7 +293,7 @@ async fn e2e_two_daemons_and_server_converge_on_latest_windows() {
     assert_eq!(latest[&key("claude:work-b", "rolling_5h")].0, DEVICE_B);
 
     // The lists: both daemons (through the CLI) and the server (REST).
-    let (list_a, list_b, list_s) = (a.list().await, b.list().await, hub.list().await);
+    let (list_a, list_b, list_s) = (a.list().await, b.list().await, hub.list(KEY_A).await);
     assert_eq!(
         listed(&list_a),
         listed(&list_s),
@@ -717,7 +336,7 @@ async fn e2e_two_daemons_and_server_converge_on_latest_windows() {
 /// restarted: every observation arrives exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_sync_survives_server_outage_without_loss_or_duplication() {
-    let mut hub = Hub::start().await;
+    let mut hub = start_hub().await;
     let a = workstation("al16-o-", &hub, KEY_A, DEVICE_A, 0).await;
     let start = now_ms() - 30 * MINUTE_MS;
     let reset = start + 4 * HOUR_MS;
@@ -843,7 +462,7 @@ async fn e2e_sync_survives_server_outage_without_loss_or_duplication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_sync_applies_clock_skew_on_both_sides_and_rejects_stale_window_instance() {
     const OFFSET: i64 = 10 * MINUTE_MS;
-    let hub = Hub::start().await;
+    let hub = start_hub().await;
     let a = workstation("al16-k-", &hub, KEY_A, DEVICE_A, OFFSET).await;
     let device_now = now_ms() + OFFSET;
     // A relative reset ("in 2 h") converted on the fast clock.
@@ -935,7 +554,7 @@ async fn e2e_sync_applies_clock_skew_on_both_sides_and_rejects_stale_window_inst
             "not promoted"
         );
     }
-    let (list_a, list_s) = (a.list().await, hub.list().await);
+    let (list_a, list_s) = (a.list().await, hub.list(KEY_A).await);
     assert_eq!(
         listed(&list_a),
         listed(&list_s),
@@ -994,7 +613,7 @@ async fn e2e_sync_applies_clock_skew_on_both_sides_and_rejects_stale_window_inst
 /// is unreachable since the outage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_daemon_shows_local_and_last_pulled_state_offline() {
-    let mut hub = Hub::start().await;
+    let mut hub = start_hub().await;
     let a = workstation("al16-f-", &hub, KEY_A, DEVICE_A, 0).await;
     let b = workstation("al16-g-", &hub, KEY_B, DEVICE_B, 0).await;
     let now = now_ms();
@@ -1072,12 +691,16 @@ async fn e2e_daemon_shows_local_and_last_pulled_state_offline() {
         status.last_sync_at_ms.is_some_and(|at| at < outage + 1_000),
         "{status:?}"
     );
-    // The CLI says so.
-    let (table, note) = a.status(&[]).await;
+    // The CLI says so. From milestone AL42 it reads the hub itself, so the
+    // outage is its own: it prints this device's local copy, which holds the
+    // pulled row, with the fallback line, and exits 3.
+    let ran = a.run(&["credentials", "status"]).await;
+    let (table, note) = (ran.stdout, ran.stderr);
+    assert_eq!(ran.code, Some(3), "{table}\n{note}");
     assert!(table.contains("claude:work-b"), "{table}");
     assert!(
-        note.contains("Server hub unreachable since")
-            && note.contains("showing this device's data"),
+        note.contains("Hub hub unreachable since")
+            && note.contains("showing this device's local copy as of"),
         "{note}"
     );
 }
@@ -1091,7 +714,7 @@ async fn e2e_daemon_shows_local_and_last_pulled_state_offline() {
 /// server's unique `(device, local_seq)` and failed, for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_daemon_that_lost_its_database_resumes_above_the_servers_sequence() {
-    let hub = Hub::start().await;
+    let hub = start_hub().await;
     let mut a = workstation("al16-w-", &hub, KEY_A, DEVICE_A, 0).await;
     let start = now_ms() - 20 * MINUTE_MS;
     let observe = |index: i64, seed: &str| {
@@ -1234,7 +857,7 @@ async fn e2e_a_daemon_that_lost_its_database_resumes_above_the_servers_sequence(
 /// the server's row stayed as old as the last appended reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_refreshed_reading_reaches_the_server() {
-    let hub = Hub::start().await;
+    let hub = start_hub().await;
     let a = workstation("al16-r-", &hub, KEY_A, DEVICE_A, 0).await;
     let now = now_ms();
     let reset = now + 3 * HOUR_MS;
@@ -1327,6 +950,6 @@ async fn e2e_a_refreshed_reading_reaches_the_server() {
         1,
         "no history row on the server either"
     );
-    let (list_a, list_s) = (a.list().await, hub.list().await);
+    let (list_a, list_s) = (a.list().await, hub.list(KEY_A).await);
     assert_eq!(listed(&list_a), listed(&list_s));
 }

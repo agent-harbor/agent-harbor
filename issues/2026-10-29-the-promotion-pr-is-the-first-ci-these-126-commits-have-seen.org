@@ -301,13 +301,19 @@
    `agents`, authored by others, and `ccd04b94a8` is the base of more than a
    hundred commits.
 
-   So it is an operator decision, and there are only two honest options.
-   Rewrite the batch's headers, which means rewriting published history that
-   other branches descend from; or relax `header-max-length` to what the
-   repository actually writes, which is a decision about the rule rather than
-   about these commits. Weakening the rule quietly to make a red check green
-   would be the wrong one, and raising the cap to let the check run is what
-   surfaced the question rather than what created it.
+   So it is an operator decision -- and it is now a measured one rather than a
+   dilemma. Over the last 4000 commits, 29 exceed 120 characters: 0.7%, with
+   the longest at 213. The rule is calibrated to what this repository actually
+   writes, so "relax `header-max-length` because the repo does not keep it" is
+   simply false, and that option is out.
+
+   Which leaves rewriting five published subject lines, on history that more
+   than a hundred commits descend from, against leaving one non-required check
+   red for this batch. The recommendation is the second: the rule is right, the
+   violations are historical, `commitlint` is not a required gate, and
+   rewriting the history of a shared branch to repair five subject lines is
+   out of proportion to what it buys. A future batch is held to the rule by
+   the check now actually running, which is the part that was broken.
 
 ** =Editor support benchmarks=: it finishes now, and the smoke profile is still too slow
 
@@ -447,3 +453,208 @@
    measurements in this file are worth more than the conclusions drawn from
    them in the same hour, and where a repository already argues a case in a
    comment, that argument is evidence too.
+
+* 2026-10-30/31: run 41032450004 -- two more gates green, and two fixes that moved a failure forward
+
+  The run of the whole batch. Two required gates went from red to green and
+  `lint` went from six failing hooks to two.
+
+  | gate                             | 40975859051 | 41006370744 | 41032450004 |
+  |----------------------------------+-------------+-------------+-------------|
+  | Commercial platform Postgres     | artifact    | success     | real tests  |
+  | Sandbox isolation \vert x86_64-linux | log lock    | 185m setup  | *success*   |
+  | TypeScript \vert embed-protocol    | success     | ENOENT      | *success*   |
+  | TypeScript \vert milestones-file   | failure     | success     | success     |
+  | TypeScript \vert embed             | failure     | success     | cancelled   |
+  | Editor support benchmarks        | cancelled   | success     | success     |
+  | lint                             | step 21     | 6 hooks     | 2 hooks     |
+
+** =Sandbox isolation= is the one this campaign can claim outright
+
+   `f8cff2cee1` pointed the sandboxed child's `AH_LOG_FILE` inside the
+   workspace, reproduced before and after on home-pc, and the gate is green in
+   CI. The 185-minute `Setup Nix` of the previous run did not recur, which is
+   consistent with that entry's reading: the cap was never the defect, the
+   cold-store fetch was, and this time the cache served it.
+
+** Both lint fixes moved a failure forward rather than away
+
+   Worth recording as a pattern, because it happened twice in one run and both
+   times the second failure was only reachable because the first was fixed.
+
+   clippy no longer fails on `'stdio.h' file not found`. The log now carries
+   `cargo:rerun-if-changed=/nix/store/...glibc-2.42-61-dev/include/stdio.h` --
+   bindgen found the header and registered it -- and the build stops one step
+   later on `failed to execute command: No such file or directory ... is
+   `cmake` not installed?`. It is not: the dev shell declared
+   `llvmPackages.libclang` "for whisper-rs-sys" and not the cmake that
+   `crates/ah-cli/Cargo.toml` names in the same breath ("whisper.cpp via
+   whisper-rs needs CMake + libclang"). Hidden twice over: `cmake` is a normal
+   thing to have in a user profile, so the shell looked complete while the
+   profile was answering, and in CI the bindgen failure came first.
+   `585ec9a579` declares it.
+
+   eslint failed on
+   `@agent-harbor/webui-shared/viewmodel/account-limits-vm` being unresolvable
+   from `electron-app`, while `tray-activity.ts` imported
+   `viewmodel/mockup-disclaimer-vm` from the same package in the same job and
+   passed. Not a code difference: electron-app had no path mapping for that
+   package, so both resolved through its `exports` map into `dist`, and the
+   runner's `webui/shared/dist` predated one file and not the other.
+   `f281b7c13f` adds the mapping that `ide-plugins/vscode` and both
+   `webui/app` tsconfigs already have.
+
+** That makes three gates decided by the age of a leftover build
+
+   | gate                          | artifact whose age decided the verdict |
+   |-------------------------------+----------------------------------------|
+   | TypeScript \vert embed-protocol | the `platform` submodule checkout      |
+   | lint (clippy)                 | `whisper-rs-sys` in CARGO_TARGET_DIR   |
+   | lint (eslint)                 | `webui/shared/dist`                    |
+
+   Each passed or failed on what a previous job happened to leave in a
+   persistent workspace, and in each the fix was to stop depending on the
+   leftover rather than to refresh it. `eslint.config.mjs` had already written
+   the principle down for its own case -- "Keep lint strict without making it
+   depend on a prior build" -- which is the same thing the other two needed.
+
+** What is still open, and whose it is
+
+   | item                                   | why it is not fixed here |
+   |----------------------------------------+--------------------------|
+   | `Rust tests \vert windows-x64` x3        | runner image has no `caches.conf` (2026-10-10 issue) |
+   | `Cache substitution \vert windows-x64`   | same, and it is the check that reports it |
+   | `commitlint`                           | five published commit headers over 120 chars; operator's call |
+   | `ah-proc-contain` stopped leftover     | reproduces only where `/proc` is restricted, i.e. only on runners |
+   | darwin `Extras package tests`, `opencode` stdin, keychain partition | not yet diagnosed |
+   | linux `gosti binding gate`             | not yet diagnosed |
+
+* 2026-11-02: what the Linux gate found once it could finish, and a regression of mine
+
+  `Rust tests | x86_64-linux` reached its test step again on run 41032450004
+  and reported eight failures where the run before had two. Sorting them by
+  whether they reproduce is what made them tractable.
+
+  | failure                                                        | verdict |
+  |----------------------------------------------------------------+---------|
+  | `ah-proc-contain` stopped leftover                             | reproduces on both runs; restricted `/proc`; see the 2026-10-13 issue |
+  | `ah-core effective_local_data_dir_stays_inside_the_isolated_home` | deterministic, caused by `0da9ac5ea4`; fixed |
+  | `ah-logging test_standard_log_path_for_component`              | same cause; fixed |
+  | `ah-domain-types default_model_ids_have_one_source_of_truth`    | a regression of mine; fixed |
+  | `ah-local-db a_store_that_never_answers...`                    | timing, absent from the previous run |
+  | `ah-stall-detector test_planned_wait_pauses_stall_detection`   | timing, absent from the previous run |
+  | `ah-vm lima_import_replace_never_exposes_partial_bytes`        | scheduling, absent from the previous run |
+  | `ah-cli vm::recipe::...rebuilds_changed_layer3...`             | 60s timeout, absent from the previous run |
+
+** Two tests that measured an isolation fix instead of their subject
+
+   `0da9ac5ea4` moved the run's XDG directories off the developer's real ones.
+   `point_ambient_home_env_at` redirected `HOME` and `USERPROFILE` only, so a
+   test that asked for an isolated home still had its data and state
+   directories pointing at the run's shared tree -- every resolver reads XDG
+   first. And `ah-logging` asserted the literal `.local/share`, which is the
+   XDG data dir only when `XDG_DATA_HOME` is unset.
+
+   Same shape as the `AH_LOG_FILE` defect in `Sandbox isolation`, from the
+   other side: the run-wide environment is right, and a test written before it
+   existed is measuring the environment rather than the code.
+
+** The model_defaults timeout was mine
+
+   `586a77cf83` split one tree scan into two passes, and each read every file:
+   4946 `.rs` files, 145 MB, so the second read was pure waste plus a
+   `canonicalize` per file. The test went `SLOW [> 30s]` then out at 60s. The
+   split was necessary, reading twice was not; the first pass now decides which
+   files the second needs. Three tests in 4.965s after, where this one alone
+   was timing out.
+
+   That is the second regression of mine this campaign has caught, and both
+   were caught only because a gate started finishing. A gate that never
+   completes does not hold anyone to anything, including me.
+
+** Four timing failures left alone -- and then measured
+
+   The last four in the table appear on one run and not the other, on the same
+   commit range. `.config/nextest.toml` says what that is worth: "the same
+   linux suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+   run-to-run variance of that size, one before/after pair cannot establish
+   that a timeout change fixed anything." Four tolerances widened on one
+   observation each would be four guesses.
+
+   So a second observation was taken rather than a guess made. Five runs each
+   on home-pc, through the suite runner, at load average 11:
+
+   | test                                                      | local | CI 41006370744 | CI 41032450004 |
+   |-----------------------------------------------------------+-------+----------------+----------------|
+   | `a_store_that_never_answers_does_not_hold_the_cli_runtime` | 5/5   | passed         | failed         |
+   | `test_planned_wait_pauses_stall_detection`                 | 5/5   | passed         | failed         |
+   | `lima_import_replace_never_exposes_partial_bytes_to_readers` | 5/5 | passed         | failed         |
+
+   One failure in seven or more observations each, and the one failure is on
+   the run where `Rust tests | x86_64-linux` was also carrying eight others.
+   They are load-sensitive, not broken, and the honest record is that rate --
+   not a widened tolerance derived from the single run that failed.
+
+   What this does NOT establish is that they pass under CI's load: home-pc at
+   load 11 is not a runner executing twenty thousand tests beside three other
+   jobs. If one of them starts failing on most runs rather than one in seven,
+   the thing to measure then is the specific assertion's margin, with the runs
+   to back it.
+
+** Operational note: prek stashes, so joint fixes need one commit
+
+   Two dead-code gates were needed before any `.rs` commit could be made from
+   a Mac at all (`cleanup` in `ah-cli`'s lib, dead off Linux and Windows;
+   `EnvSnapshot` in `tests/common`, dead in the binaries that do not use it --
+   the third and fourth instances of that shape after `InSandbox`).
+   Committing either alone failed: prek stashes unstaged changes before running
+   hooks, so the hook saw the other one's dead code every time. They had to
+   land together.
+
+* 2026-11-02: the darwin gate is down to two, and one of them is a question not a fix
+
+  Run 41362274436: `20016 tests run: 20014 passed, 2 failed`. The earlier
+  `opencode non_interactive_run_gets_a_closed_stdin` and `Run complete Extras
+  package tests` failures are gone, and the `devshell` tests now report
+  `SLOW [>120.000s]` rather than `>240s` -- one eval deadline instead of two,
+  which is `d3b9dcf8d1` doing what it was for.
+
+** =the_mcp_tools_are_the_four_history_operations=: a stale guard, fixed
+
+   `73eb183b63` (SDS17, grant-gated screen-activity delivery) added a fifth
+   MCP tool, `screen_activity_search`, and updated `mcp.rs`'s module
+   documentation to say so -- "five tools: ... and (SDS17)
+   `screen_activity_search`" -- without updating the guard that asserts the
+   list. So the test reported the real surface as the wrong one. Updated to
+   five and renamed; the list stays exhaustive and ordered, because catching a
+   SIXTH tool appearing without a decision is what it is for.
+
+** =a_binary_on_the_access_list_is_refused_outside_the_items_partition=: not mine to weaken
+
+   This one has failed on every darwin run on record -- 41006370744,
+   41032450004, 41362274436 -- always the same way:
+
+   #+begin_example
+   panicked at crates/ah-macos-keychain/src/imp.rs:698:9:
+   Ok(Some(Zeroizing([107])))
+   #+end_example
+
+   The test puts this binary on an item's access list, then asserts that
+   reading it without user interaction is refused, because the binary is
+   outside the item's PARTITION. The runner returned the secret instead. So on
+   that host the partition restriction is not in force.
+
+   The shape is the one `the_login_keychain_is_this_users` had, and that one I
+   fixed by recording a skip when the host has no login keychain. This is not
+   the same decision, and it should not be made the same way. That test is
+   about a credential-holding host refusing a reader it has not authorised; a
+   runner where the refusal does not happen may be a finding about the runner
+   rather than a test to skip. `ah-macos-keychain` also carries no
+   `ci-skip-tracker` dependency and no skip of its own, so there is no local
+   convention to follow either.
+
+   So it is recorded rather than silenced, with what is known: the mechanism
+   (the item has no effective partition restriction on that host), the
+   consistency (three runs, three identical failures), and the question for
+   whoever owns the keychain spec -- is an unenforced item partition on a
+   macOS CI runner acceptable and skippable, or is the test right to fail?

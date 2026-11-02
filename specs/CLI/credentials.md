@@ -636,24 +636,31 @@ Whether `ah credentials status` keeps its limits table once this verb exists is
 open (AL34's manual step); until it is settled both are served, from one
 implementation.
 
-☐ Planned (AL42, operator decision of 2026-10-30): the verb reads the fleet view
-from the hub, with a marked local fallback, gains the hub options, and prints
-the WebUI dashboard's dense table in the WebUI's default order. Its full
-command surface is [account-limits.md](account-limits.md).
+⚠ Since AL42 (operator decision of 2026-10-30; implemented) the verb reads the
+fleet view from the hub, with a marked local fallback, takes the hub options,
+and prints the WebUI dashboard's dense table in the WebUI's default order; the
+block above is AL34's. Its full command surface is
+[account-limits.md](account-limits.md).
 
 ### ah credentials status
 
-> ☐ **Planned (AL42, operator decision of 2026-10-30).** The fleet view has its
+> ⚠ **Implemented (AL42, operator decision of 2026-10-30).** The fleet view has its
 > own read verb, [`ah account-limits`](account-limits.md), with the WebUI
 > dashboard's columns and order. This command stays the credential-centric view
 > (badges, `--refresh`, `--history`), and both read the **hub** first: from
 > AL42 a plain read goes to the hub with the catalog entry's credential, the
-> daemon-or-database path below becomes the marked local fallback (stderr line,
-> exit status 3), and the command gains `--hub <NAME>`, `--local` and
-> `--no-fallback` with the meanings of
+> daemon's `?view=local` routes (when it runs; never started for a read) or its
+> database read-only become the marked local fallback (stderr line, exit status
+> 3), and the command takes `--hub <NAME>`, `--local`, `--no-fallback` and
+> `--hub-timeout <DURATION>` with the meanings of
 > [account-limits.md § Hub selection and the local copy](account-limits.md#hub-selection-and-the-local-copy).
 > `--refresh` still asks the local daemon and reads the hub once the refreshed
 > rows reached it (Account-Limits-Dashboard.md § CLI, "Transport from AL42").
+> With no hub configured the daemon path below is unchanged, marked `local_only`
+> ("This device's data only (no hub configured)"). The exit statuses are those of
+> [account-limits.md § Exit status](account-limits.md#exit-status). The AL16 sync
+> line on stderr becomes the view line ("Fleet view from hub hub-a", or the
+> fallback line).
 
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]
@@ -682,6 +689,16 @@ OPTIONS
   --agent <A>                   Filter by agent (claude, codex, ...)
   --sort <availability|provider>
                                 Order of the accounts (default: provider)
+  --hub <NAME>                  The hub, a [servers.<name>] catalog name
+                                (default: credentials.account-limits.sync-server);
+                                a URL is refused (exit status 2). AL42
+  --local                       Read this device's local copy instead of the hub
+                                (exit status 0). AL42
+  --no-fallback                 Never read the local copy: when the hub cannot be
+                                read, print nothing and exit 4. AL42
+  --hub-timeout <DURATION>      How long to wait for the hub before the fallback
+                                (default: credentials.account-limits.hub-timeout,
+                                3s; 1s to 60s). AL42
   --json                        Machine-readable output: the REST list shape
                                 ({now_ms, accounts}). With --watch, one JSON
                                 object per line (NDJSON): {"event": <name>,

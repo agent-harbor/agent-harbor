@@ -7414,7 +7414,13 @@ impl AgentStartArgs {
         // policy. Omitting explicitly requested controls would run untrusted
         // agent work with the remote host's authority instead. Refuse before
         // creating any task until these settings can be faithfully forwarded.
+        // `--read-only-workspace` and a non-default `--sandbox-mode` are
+        // listed too: a per-agent launcher with a server target drops its
+        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandbox`
+        // alone no longer catches them there.
         if self.sandbox
+            || self.read_only_workspace
+            || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
             || self.allow_containers.is_some()
@@ -8136,8 +8142,8 @@ impl AgentStartArgs {
                 Some(cwd) => cwd.clone(),
                 None => std::env::current_dir().context("Failed to get current directory")?,
             };
-            let cwd_in_entered_branch = crate::branch_context::inherited_branch_view()
-                .is_some_and(|view| {
+            let cwd_in_entered_branch =
+                crate::branch_context::inherited_branch_view().is_some_and(|view| {
                     path_is_inside_entered_branch(&effective_cwd, view.visible_path())
                 });
             if isolated_launch_lacks_its_workspace(
@@ -11328,9 +11334,8 @@ impl AgentStartArgs {
     /// alias from a pinned ID that contains it (`sonnet` is inside
     /// `claude-sonnet-4-5-20250929`). The mappings therefore name no target
     /// model and every request keeps the model it asked for: an explicit model
-    /// outranks the quality-first policy, and the policy is applied when the
-    /// agent is launched, not by the proxy (specs/Configuration.md §
-    /// Quality-first model defaults).
+    /// is never replaced, and any model is chosen when the agent is launched,
+    /// not by the proxy (specs/Model-Selection.md).
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
         use ah_domain_types::model_defaults::identifiers;
         let provider = provider_kind.name();
@@ -12289,26 +12294,28 @@ impl AgentStartArgs {
         }
     }
 
-    /// The model Agent Harbor chooses for `agent` when none was given
-    /// explicitly (`specs/Configuration.md` §"Quality-first model defaults").
+    /// The only model Agent Harbor names without being asked
+    /// (`specs/Model-Selection.md` §"Exception: remote-proxy OpenCode").
     ///
     /// A remote-mode OpenCode whose capture session already carries the
     /// selected account's login runs a model of that login's provider
     /// (decision Q106): the proxy presents the account on that provider's
     /// hosts only, and OpenCode's own default on a fresh configuration is an
-    /// OpenCode Zen model, which the proxy refuses. Every other launch takes
-    /// [`ah_agents::native_policy_model`].
-    fn policy_model(&self, agent: AgentSoftware, config: &AgentLaunchConfig) -> Option<String> {
-        if agent == AgentSoftware::Opencode {
-            if let Some(provider) = self
-                .remote_llm_proxy
-                .as_ref()
-                .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)
-            {
-                return ah_agents::opencode_model_for_provider(config, &provider);
-            }
+    /// OpenCode Zen model, which the proxy refuses. Every other launch gets
+    /// `None`, so the agent chooses its own model.
+    fn remote_proxy_model(
+        &self,
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> Option<String> {
+        if agent != AgentSoftware::Opencode {
+            return None;
         }
-        ah_agents::native_policy_model(agent, config)
+        let provider = self
+            .remote_llm_proxy
+            .as_ref()
+            .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)?;
+        ah_agents::opencode_model_for_provider(config, &provider)
     }
 
     /// Build AgentLaunchConfig from command line arguments
@@ -12868,10 +12875,8 @@ impl AgentStartArgs {
         let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
         if config.passthrough_selects_model(agent_software) {
             // A model chosen after `--` is the operator's word to the agent
-            // itself, so Agent Harbor adds no `--model` of its own: neither the
-            // policy default (`specs/Configuration.md` §"Quality-first model
-            // defaults" — native choices are not displaced) nor an explicit one,
-            // which would put two conflicting model arguments on one argv.
+            // itself, so Agent Harbor adds no `--model` of its own, which would
+            // put two conflicting model arguments on one argv.
             if let Some(explicit) = explicit_model {
                 tracing::warn!(
                     agent = ?agent_software,
@@ -12881,8 +12886,11 @@ impl AgentStartArgs {
                 );
             }
         } else if let Some(model) =
-            explicit_model.or_else(|| self.policy_model(agent_software, &config))
+            explicit_model.or_else(|| self.remote_proxy_model(agent_software, &config))
         {
+            // Without an explicit request no `--model` is added and the agent
+            // chooses its own default (specs/Model-Selection.md); the one
+            // exception is `remote_proxy_model`.
             config = config.model(model);
         }
 
@@ -13081,6 +13089,17 @@ impl AgentStartArgs {
             host_home_projection::mirror_host_home_for_agy(&projected.home, &config.home_dir)
                 .await?;
         }
+        if account.agent == AgentSoftware::Codex && self.host_home_codex_uses_projection_home() {
+            // Codex reads its settings and hooks from the `CODEX_HOME` that
+            // holds its login, so the projection's `.codex` links the
+            // caller's (decision Q109). The caller's own `CODEX_HOME` when it
+            // names one, as a host-home launch without an account would use.
+            let host_codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.home_dir.join(".codex"));
+            host_home_projection::link_host_codex_config(&projected.home, &host_codex_home)?;
+        }
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
@@ -13177,6 +13196,14 @@ impl AgentStartArgs {
         config
     }
 
+    /// Whether a host-home Codex launch with a stored account runs with the
+    /// projection home's `CODEX_HOME`: unless it is routed to a custom
+    /// endpoint (`--llm-api`, `--llm-api-proxy-url`), where the adapter
+    /// keeps an API-key home of its own.
+    fn host_home_codex_uses_projection_home(&self) -> bool {
+        self.llm_api.is_none() && self.llm_api_proxy_url.is_none()
+    }
+
     /// The host-home half of [`Self::apply_projected_account_env`].
     fn apply_host_home_config_dirs(
         &self,
@@ -13213,14 +13240,16 @@ impl AgentStartArgs {
                 );
             }
             AgentSoftware::Codex => {
-                // A `CODEX_HOME` holding only the account's `auth.json` makes
-                // it Codex's sole login, ChatGPT or API key alike. A launch
+                // A `CODEX_HOME` whose only own entry is the account's
+                // `auth.json` (every other entry links the caller's, decision
+                // Q109) makes it Codex's sole login, ChatGPT or API key alike,
+                // under the caller's settings and hooks. A launch
                 // routed to a custom endpoint (`--llm-api`,
                 // `--llm-api-proxy-url`) needs API-key auth against that
                 // endpoint instead, which the Codex adapter arranges in a
                 // home of its own; the account then travels as the key
                 // (above) or through the proxy.
-                if self.llm_api.is_none() && self.llm_api_proxy_url.is_none() {
+                if self.host_home_codex_uses_projection_home() {
                     config = config.env(
                         "CODEX_HOME",
                         home.join(".codex").to_string_lossy().to_string(),
@@ -15343,7 +15372,11 @@ impl AgentStartArgs {
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
         session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
-        session.set_initial_model_is_policy(
+        // Only an explicit request selects a model; otherwise the bridge keeps
+        // the agent's own default (specs/Model-Selection.md). The one model
+        // Agent Harbor pins itself (`remote_proxy_model`) is not a request, so a
+        // bridge without model selection may keep its own.
+        session.set_initial_model_is_pinned(
             [
                 &self.model,
                 &self.claude_model,
@@ -15364,11 +15397,7 @@ impl AgentStartArgs {
             config
                 .model
                 .clone()
-                .filter(|model| !model.trim().is_empty() && model != "default")
-                .or_else(|| {
-                    ah_domain_types::model_defaults::acp_agent(&acp_command)
-                        .and_then(|agent| ah_agents::native_policy_model(agent, &config))
-                }),
+                .filter(|model| !model.trim().is_empty() && model != "default"),
         );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
@@ -17298,9 +17327,12 @@ impl AgentStartArgs {
                 Ok(Box::new(KubeVirtOrchestrator::new(cfg)))
             }
             "nomad-job" => {
+                use crate::agent::cloud_vm_session_launcher::{
+                    NOMAD_DEFAULT_ADDR, configured_nomad_addr,
+                };
                 use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
-                let addr = std::env::var("NOMAD_ADDR")
-                    .unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+                let addr =
+                    configured_nomad_addr().unwrap_or_else(|| NOMAD_DEFAULT_ADDR.to_string());
                 let mut cfg = NomadConfig::new(addr);
                 cfg.token = std::env::var("NOMAD_TOKEN").ok();
                 cfg.datacenter = std::env::var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());

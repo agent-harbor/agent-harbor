@@ -356,6 +356,36 @@ impl AgentSessionProgress {
             .map(SilencePublished::Published)
     }
 
+    /// Update the standing `proxy.silence` entry for the incident with the
+    /// verdict an investigation reached.
+    ///
+    /// Appending a kind that already stands for this correlation **updates**
+    /// that entry ([`crate::agent_event_queue`]), which is what "delivered
+    /// with the incident" means: one line per silent period, now saying what
+    /// the silence was. An incident that was never published — suppressed by
+    /// the attended rule, or linked to an open monitor incident — has no
+    /// entry to update, and the append simply creates the verdict's own, so
+    /// a reader still learns the answer.
+    ///
+    /// Suppressed, like the incident itself, while the subject session is
+    /// waiting out a provider rate limit.
+    pub async fn publish_investigation_verdict(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        verdict: &InvestigationVerdict,
+    ) -> Result<SilencePublished, QueueError> {
+        if self.rate_limit_wait(org_id, subject_session).await.is_some() {
+            return Ok(SilencePublished::SuppressedDuringRateLimitWait);
+        }
+        let event = investigation_verdict_event(self.source(), subject_session, verdict);
+        self.queue()
+            .append(org_id, recipient_session, event)
+            .await
+            .map(SilencePublished::Published)
+    }
+
     /// Retract the standing `proxy.silence` entry for `incident_id`, because
     /// new LLM traffic ended the silent period.
     ///
@@ -846,6 +876,104 @@ pub trait ProxySilenceNotifier: Send + Sync {
     async fn publish_silence(&self, silence: &ProxySilence) -> Result<(), String>;
     /// Retract the standing incident, because new LLM traffic ended it.
     async fn withdraw_silence(&self, incident_id: &str) -> Result<(), String>;
+    /// Deliver an investigation's verdict **with** the incident it answers:
+    /// the same kind and the same correlation id, so the reader's standing
+    /// line is updated rather than joined by a second one.
+    async fn publish_verdict(&self, verdict: &InvestigationVerdict) -> Result<(), String>;
+}
+
+/// One investigation's verdict, as the recorder hands it to the channel
+/// (HD-AREQ3, `specs/Halt-Discovery.md` § "Investigation of silent
+/// sessions" → Verdict).
+///
+/// Every field is a closed vocabulary or is read out of the halt mechanism
+/// catalogue. The investigator's own prose is deliberately absent: the
+/// summary this builds is `trust: substrate`, and an agent's words in such
+/// a field are the mislabelling [`proxy_silence_summary`] already refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvestigationVerdict {
+    /// The silence incident this answers: the correlation key's second
+    /// half, so the verdict lands on the line the incident raised.
+    pub incident_id: String,
+    /// `known`, `novel`, `not_a_stall` or `inconclusive`
+    /// (`ah_rest_api_contract::INVESTIGATION_VERDICTS`).
+    pub verdict: String,
+    /// The catalogued mechanism id (`specs/Halt-Mechanisms.md`), empty
+    /// unless `verdict` is `known`.
+    pub mechanism: String,
+    /// The detector the catalogue names for `mechanism`, empty otherwise.
+    pub detector: String,
+    /// What an `inconclusive` verdict was missing, comma-separated values of
+    /// `ah_rest_api_contract::INVESTIGATION_MISSING_EVIDENCE`.
+    pub missing_evidence: String,
+}
+
+/// Compose the `summary` of the `proxy.silence` line once a verdict has
+/// answered it.
+///
+/// Reads only substrate-computed fields, like [`proxy_silence_summary`]: a
+/// closed-vocabulary verdict, a catalogue id, and the catalogue's own name
+/// for the detector that should have caught it.
+#[must_use]
+pub fn investigation_verdict_summary(
+    subject_session: &str,
+    verdict: &InvestigationVerdict,
+) -> String {
+    let what = match verdict.verdict.as_str() {
+        "known" => format!(
+            "a known halting mechanism, {}, which {} should have caught",
+            verdict.mechanism,
+            match verdict.detector.is_empty() {
+                true => "its detector",
+                false => verdict.detector.as_str(),
+            }
+        ),
+        "novel" => "a halting mechanism no detector covers yet".to_string(),
+        "not_a_stall" => "not a halt: the session was legitimately idle".to_string(),
+        "inconclusive" => match verdict.missing_evidence.is_empty() {
+            true => "undecided: the evidence does not settle it".to_string(),
+            false => format!(
+                "undecided: the evidence does not settle it (missing {})",
+                verdict.missing_evidence
+            ),
+        },
+        // A verdict this build does not know cannot be described, and
+        // describing it wrongly is worse than naming it plainly. The
+        // recorder validates before publishing, so this is unreachable in
+        // production.
+        other => format!("an unrecognised verdict, {other}"),
+    };
+    format!("the investigation of session {subject_session}'s silence found {what}")
+}
+
+/// The event a verdict publishes: the **same** kind and correlation id as
+/// the incident it answers ([`proxy_silence_correlation_id`]), so appending
+/// it updates that standing entry instead of adding a line.
+///
+/// Severity drops to `Info` for `not_a_stall`: the reader was told a session
+/// had halted, and the investigation established that it had not.
+///
+/// [`Trust::Substrate`]: crate::model::Trust::Substrate
+#[must_use]
+pub fn investigation_verdict_event(
+    source: &str,
+    subject_session: &str,
+    verdict: &InvestigationVerdict,
+) -> NewEvent {
+    let severity = match verdict.verdict.as_str() {
+        "not_a_stall" => EventSeverity::Info,
+        _ => EventSeverity::Warning,
+    };
+    NewEvent::substrate(
+        proxy_silence_kind(),
+        severity,
+        source,
+        investigation_verdict_summary(subject_session, verdict),
+    )
+    .with_correlation_id(proxy_silence_correlation_id(
+        subject_session,
+        &verdict.incident_id,
+    ))
 }
 
 /// The production [`ProxySilenceNotifier`]: an [`AgentSessionProgress`] and
@@ -914,6 +1042,46 @@ impl ProxySilenceNotifier for ProductionProxySilenceNotifier {
                     subject_session = %self.subject_session,
                     incident_id = %silence.incident_id,
                     "the session is waiting out a provider rate limit; its silence is not an \
+                     alarm"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn publish_verdict(&self, verdict: &InvestigationVerdict) -> Result<(), String> {
+        match self
+            .progress
+            .publish_investigation_verdict(
+                &self.org_id,
+                &self.recipient_session,
+                &self.subject_session,
+                verdict,
+            )
+            .await
+        {
+            Ok(SilencePublished::Published(event)) => {
+                debug!(
+                    component = "ah-notification-routing",
+                    operation = "investigation_verdict",
+                    event_id = event.id,
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    incident_id = %verdict.incident_id,
+                    verdict = %verdict.verdict,
+                    mechanism = %verdict.mechanism,
+                    "delivered a silence investigation's verdict"
+                );
+                Ok(())
+            }
+            Ok(SilencePublished::SuppressedDuringRateLimitWait) => {
+                debug!(
+                    component = "ah-notification-routing",
+                    operation = "investigation_verdict",
+                    subject_session = %self.subject_session,
+                    incident_id = %verdict.incident_id,
+                    "the session is waiting out a provider rate limit; its verdict is not an \
                      alarm"
                 );
                 Ok(())

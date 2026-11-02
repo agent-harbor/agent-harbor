@@ -661,6 +661,8 @@ export type {
   Participant,
   RosterEntry,
   SessionParticipantsResponse,
+  SessionAttachment,
+  AttachmentRole,
   DowngradeParticipantRequest,
   // EX13 — per-Extra options schema + editor surface
   ExtraOptionType,
@@ -701,6 +703,8 @@ export type {
   AccountLimitsRefreshRecorded,
   AccountResetCredits,
   AccountPacing,
+  AccountLimitEta,
+  AccountLimitEtas,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
@@ -718,6 +722,18 @@ export type {
   AccountLimitsRefreshResult,
   AccountLimitsRefreshStarted,
   AccountLimitsRefreshFinished,
+  AccountLimitObservationsBatch,
+  AccountLimitObservationsAck,
+  AccountCredentialFactsUpload,
+  AccountLimitsRoster,
+  AccountLimitsRosterAccount,
+  AccountLimitsDeviceStatus,
+  AccountLimitsDeviceCollector,
+  AccountLimitsDeviceRefreshing,
+  AccountLimitsDeviceRefreshRecord,
+  AccountLimitsDeviceStatusUpdated,
+  AccountLimitsView,
+  AccountLimitsRefreshPushed,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)
@@ -744,6 +760,17 @@ export type {
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
+
+// Self-Hosted-Fleet M14 — launching on a connected server through the daemon
+export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from './types.js';
+export type {
+  FleetExecutor,
+  FleetExecutorsResponse,
+  FleetServer,
+  FleetServersResponse,
+  RequiredFeatureRequest,
+  SessionOrigin,
+} from './types.js';
 
 // Re-export type guards for session events
 export {

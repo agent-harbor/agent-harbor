@@ -1021,6 +1021,67 @@ pub async fn create_task(
     Ok((status, Json(response)))
 }
 
+/// Give a task that names no repository, no working directory and no
+/// starting point a scratch workspace (Self-Hosted-Fleet M14,
+/// [`ah_core::scratch_workspace`]): `<scratch root>/<task id>`, created now,
+/// run in place (there is nothing to isolate it from). A task that names any
+/// of them is left as it is.
+fn allocate_scratch_workspace(request: &mut CreateTaskRequest, task_id: &str) -> ServerResult<()> {
+    let names_workspace =
+        request.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty());
+    if names_workspace || request.repo.url.is_some() || request.from_snapshot.is_some() {
+        return Ok(());
+    }
+    let root = ah_core::scratch_workspace::scratch_workspaces_root();
+    let path =
+        ah_core::scratch_workspace::create_scratch_workspace(&root, task_id).map_err(|error| {
+            ServerError::Internal(format!(
+                "could not create a scratch workspace for task {task_id} under {}: {error}",
+                root.display()
+            ))
+        })?;
+    tracing::info!(
+        task_id,
+        workspace = %path.display(),
+        "the task names no repository; it runs in a scratch workspace"
+    );
+    request.workspace_path = Some(path.to_string_lossy().into_owned());
+    request.working_copy_mode = Some("in_place".to_string());
+    Ok(())
+}
+
+/// Create `request` on the connected server `server` through the daemon's
+/// connection to it (Self-Hosted-Fleet M14, [`crate::fleet_upstream`]).
+///
+/// The label naming the server is removed first, so the server sees the task
+/// exactly as a client of its own would send it; the executor label and
+/// `requires` stay, and that server places the task (§3.4). A server with no
+/// connections refuses the task instead of running it here while the caller
+/// believes it runs there.
+async fn create_task_on_connected_server(
+    state: &AppState,
+    server: &str,
+    mut request: CreateTaskRequest,
+) -> ServerResult<(StatusCode, CreateTaskResponse)> {
+    let Some(upstream) = state.config.fleet_upstream.get() else {
+        return Err(ServerError::BadRequest(format!(
+            "this task names the connected server '{server}' ({}), but this server holds no \
+             connections to other servers; send the task to the local daemon that has \
+             '{server}' in its catalog, or to that server directly",
+            ah_rest_api_contract::TASK_SERVER_LABEL
+        )));
+    };
+    request.labels.remove(ah_rest_api_contract::TASK_SERVER_LABEL);
+    let response = upstream.create_task(server, &request).await?;
+    tracing::info!(
+        server,
+        task_id = %response.task_id,
+        sessions = ?response.session_ids,
+        "created a task on a connected server"
+    );
+    Ok((StatusCode::CREATED, response))
+}
+
 /// The `Idempotency-Key` header of a launch (`specs/REST-Service/API.md`
 /// § "API Conventions"): a retry with the same key and request returns the
 /// original task, created under the contract it was admitted with.
@@ -1066,6 +1127,7 @@ async fn existing_task_response(
         phase: None,
         executive_summary: None,
         elapsed_ms: None,
+        origins: Vec::new(),
     })
 }
 
@@ -1111,6 +1173,13 @@ pub(crate) async fn create_task_from_body(
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    // Self-Hosted-Fleet M14: a task whose labels name a connected server is
+    // created THERE, through this daemon's connection, before anything is
+    // admitted or prepared here; its placement is that server's decision.
+    if let Some(server) = crate::fleet_upstream::requested_server(&request.labels) {
+        let server = server.to_string();
+        return create_task_on_connected_server(&state, &server, request).await;
+    }
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
 
@@ -1668,6 +1737,16 @@ pub(crate) async fn create_task_from_body(
     let active_team = team_ctx.team().cloned();
     let task_store_db =
         TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(active_team.clone());
+    // Self-Hosted-Fleet M14: a native task this server runs itself that names
+    // no repository, no working directory and no starting point gets a scratch
+    // workspace of its own instead of a placeholder path that does not exist.
+    // A placed task is left alone: its executor creates one on its own disk.
+    if session_execution == crate::hosted_placement::SessionExecution::Local
+        && executor_engine == TaskExecutorEngineConfig::Native
+        && hosted_byo_executor_id.is_none()
+    {
+        allocate_scratch_workspace(&mut request, &task_id)?;
+    }
     let workspace_path = request
         .workspace_path
         .clone()
@@ -2527,6 +2606,7 @@ pub(crate) async fn create_task_from_body(
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
+            origins: Vec::new(),
         },
     ))
 }

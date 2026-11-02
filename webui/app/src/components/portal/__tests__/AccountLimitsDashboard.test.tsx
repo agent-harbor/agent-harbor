@@ -29,13 +29,17 @@ import type {
 import { AccountLimitsDashboard } from '../AccountLimitsDashboard';
 import {
   DEFAULT_FILTERS,
+  applyDeviceStatus,
   applyRefreshFinished,
+  applyView,
   applyWindowUpdated,
+  refreshAccepted,
   refreshRefused,
   refreshRequested,
   stateFromList,
   toDashboardModel,
   toRefreshAllModel,
+  type AccountLimitsState,
   type RefreshStates,
   type AccountLimitsSortMode,
   type DashboardModel,
@@ -44,6 +48,7 @@ import {
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 /** 2026-10-21T12:00:00Z. */
 const NOW = Date.UTC(2026, 9, 21, 12, 0, 0);
 const UTC = { clock: { timeZone: 'UTC', locale: 'en-GB' } };
@@ -465,7 +470,11 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     const fill = screen.getByTestId('account-limits-5h-claude-work-a-fill');
     expect(fill.style.width).toBe('20%');
     expect(fill.className).toContain('bg-status-success');
-    expect(screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent).toBe('20%');
+    // AL44: no percentage is printed beside the bar; the meter carries it.
+    expect(screen.queryByTestId('account-limits-5h-claude-work-a-percent')).toBeNull();
+    expect(
+      screen.getByTestId('account-limits-5h-claude-work-a-meter').getAttribute('aria-valuenow'),
+    ).toBe('20');
     // Two days into the weekly window, 40 % used: over ideal burn, amber.
     expect(
       screen.getByTestId('account-limits-weekly-claude-work-a').getAttribute('data-pace'),
@@ -601,7 +610,7 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     expect(cell('copilot-work-a').getAttribute('data-supported')).toBe('false');
     expect(cell('copilot-work-a').getAttribute('data-observed')).toBeNull();
     expect(cell('copilot-work-a').getAttribute('title')).toBe(
-      'This provider reports no bankable resets',
+      'This provider reports no reset count',
     );
   });
 
@@ -638,7 +647,9 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     );
     expect(rowOrder()).toEqual(['claude:work-b', 'claude:work-a']);
     expect(screen.getByTestId('account-limits-card-claude-work-a')).toBe(rowA);
-    expect(screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent).toBe('90%');
+    expect(
+      screen.getByTestId('account-limits-5h-claude-work-a-meter').getAttribute('aria-valuenow'),
+    ).toBe('90');
     expect(screen.getByTestId('account-limits-5h-claude-work-a').getAttribute('data-pace')).toBe(
       'over',
     );
@@ -786,5 +797,336 @@ describe('AccountLimitsDashboard subscription label (AL31)', () => {
     // Without a subscription view, the raw plan still shows.
     expect(screen.queryByTestId('account-limits-subscription-claude-work')).toBeNull();
     expect(screen.getByTestId('account-limits-row-claude-work').textContent).toContain('max');
+  });
+});
+
+describe('AccountLimitsDashboard polish (AL44)', () => {
+  const fiveHour = (used: number, resetInMs: number) =>
+    window({ used_percent: used, reset_at_ms: NOW + resetInMs });
+
+  it('shows a provider icon with an accessible name instead of the provider label', () => {
+    const accounts = [
+      account('claude:work-a'),
+      account('codex:work-b', { limit_provider: 'openai-chatgpt' }),
+      account('opencode:later', { limit_provider: 'acme-cloud' }),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC),
+      'alphabetical',
+    );
+    const icon = screen.getByTestId('account-limits-provider-icon-claude-work-a');
+    expect(icon.getAttribute('role')).toBe('img');
+    expect(icon.getAttribute('aria-label')).toBe('Claude subscription');
+    expect(icon.getAttribute('title')).toBe('Claude subscription');
+    expect(icon.textContent).toBe('Cl');
+    expect(icon.getAttribute('data-known')).toBe('true');
+    expect(screen.getByRole('img', { name: 'ChatGPT / Codex' }).textContent).toBe('CG');
+    // The label is no longer printed in the row: the icon names it.
+    expect(screen.getByTestId('account-limits-row-claude-work-a').textContent).not.toContain(
+      'Claude subscription',
+    );
+    // A provider without a mark: a neutral badge, still named.
+    const fallback = screen.getByTestId('account-limits-provider-icon-opencode-later');
+    expect(fallback.getAttribute('data-known')).toBe('false');
+    expect(fallback.getAttribute('aria-label')).toBe('acme-cloud');
+    expect(fallback.className).toContain('bg-status-neutral');
+  });
+
+  it('heads the bankable column "Resets" and prints no percentage beside the bars', () => {
+    renderDashboard(
+      toDashboardModel(
+        [
+          account('claude:work-a', {}, [
+            fiveHour(42, 2 * HOUR),
+            window({
+              window_kind: 'weekly',
+              used_percent: 64,
+              reset_at_ms: NOW + 3 * DAY,
+              window_seconds: 604_800,
+            }),
+          ]),
+        ],
+        'underutilization',
+        DEFAULT_FILTERS,
+        NOW,
+        UTC,
+      ),
+      'underutilization',
+    );
+    const header = screen.getByTestId('account-limits-resets-header');
+    expect(header.textContent).toBe('Resets');
+    const headers = [...document.querySelectorAll('thead th')].map(th => th.textContent ?? '');
+    expect(headers.join('|')).not.toMatch(/Bankable/);
+    const row = screen.getByTestId('account-limits-row-claude-work-a');
+    expect(row.textContent).not.toMatch(/\d+%/);
+    for (const [testId, value] of [
+      ['account-limits-5h-claude-work-a-meter', '42'],
+      ['account-limits-weekly-claude-work-a-meter', '64'],
+    ] as const) {
+      const meter = screen.getByTestId(testId);
+      expect(meter.getAttribute('role')).toBe('meter');
+      expect(meter.getAttribute('aria-valuenow')).toBe(value);
+      expect(meter.getAttribute('aria-valuetext')).toContain(`${value}% used`);
+    }
+    // The detail still prints the share.
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    expect(screen.getByTestId('limit-window-claude-work-a-rolling_5h--percent').textContent).toBe(
+      '42%',
+    );
+  });
+
+  it('shows the ETA to each limit under its bar, with the friendly time on hover', () => {
+    renderDashboard(
+      toDashboardModel(
+        [
+          // One hour into the 5-hour window at 50 %: the limit in an hour.
+          account('claude:work-a', {}, [
+            fiveHour(50, 4 * HOUR),
+            window({
+              window_kind: 'weekly',
+              used_percent: 10,
+              reset_at_ms: NOW + 5 * DAY,
+              window_seconds: 604_800,
+            }),
+          ]),
+          account('claude:work-b', {}, [
+            fiveHour(100, HOUR),
+            window({
+              window_kind: 'weekly',
+              used_percent: 0,
+              reset_at_ms: NOW + 5 * DAY,
+              window_seconds: 604_800,
+            }),
+          ]),
+        ],
+        'alphabetical',
+        DEFAULT_FILTERS,
+        NOW,
+        UTC,
+      ),
+      'alphabetical',
+    );
+    const eta = (testId: string) => screen.getByTestId(testId);
+    expect(eta('account-limits-5h-claude-work-a-eta').textContent).toBe('limit in ~1h00m');
+    expect(eta('account-limits-5h-claude-work-a-eta').getAttribute('data-state')).toBe(
+      'exhausts_at',
+    );
+    expect(eta('account-limits-5h-claude-work-a-eta').getAttribute('title')).toBe(
+      'At this rate the 5h limit is reached at 13:00, before it resets at 16:00',
+    );
+    expect(eta('account-limits-5h-claude-work-a-eta').className).toContain('text-status-warning');
+    expect(eta('account-limits-weekly-claude-work-a-eta').textContent).toBe('ok until reset');
+    expect(eta('account-limits-5h-claude-work-b-eta').textContent).toBe('limited');
+    expect(eta('account-limits-weekly-claude-work-b-eta').textContent).toBe('idle');
+  });
+
+  it("shows Refresh all's per-row outcome in the Data cell: queued, and why not refreshed", () => {
+    const accounts = [account('claude:work-a'), account('claude:work-b'), account('claude:work-c')];
+    const states = refreshAccepted(
+      {},
+      {
+        refresh_id: 'all-1',
+        accounts: ['claude:work-a'],
+        skipped: [
+          { account_id: 'claude:work-b', reason: 'no_collector' },
+          { account_id: 'claude:work-c', reason: 'host_cap', until_ms: NOW + MINUTE },
+        ],
+      },
+      NOW,
+    );
+    const setModel = renderDashboard(
+      toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, {
+        ...UTC,
+        refreshStates: states,
+      }),
+      'alphabetical',
+    );
+    const queued = screen.getByTestId('account-limits-row-refresh-claude-work-a');
+    expect(queued.textContent).toBe('queued');
+    const skipped = screen.getByTestId('account-limits-row-refresh-claude-work-b');
+    expect(skipped.textContent).toBe('Not refreshed: no refresh path');
+    expect(skipped.getAttribute('title')).toBe(
+      'Not refreshed: No refresh source yet for this account',
+    );
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-c').textContent).toContain(
+      'rate-capped until 12:01',
+    );
+    // A new reading of work-b clears its note; the wait of work-c ends.
+    const reread = [
+      accounts[0]!,
+      account('claude:work-b', {}, [window({ observed_at_ms: NOW + SECOND })]),
+      accounts[2]!,
+    ];
+    setModel(
+      toDashboardModel(reread, 'alphabetical', DEFAULT_FILTERS, NOW + 2 * MINUTE, {
+        ...UTC,
+        refreshStates: states,
+      }),
+    );
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-b')).toBeNull();
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-c')).toBeNull();
+  });
+
+  it('colors a stale reading in the Data cell, so it stands out', () => {
+    renderDashboard(
+      toDashboardModel(
+        [
+          account('claude:work-a', {}, [
+            window({ freshness: 'stale', observed_at_ms: NOW - 3 * HOUR }),
+          ]),
+        ],
+        'alphabetical',
+        DEFAULT_FILTERS,
+        NOW,
+        UTC,
+      ),
+      'alphabetical',
+    );
+    const liveness = screen.getByTestId('account-limits-liveness-claude-work-a');
+    expect(liveness.getAttribute('data-freshness')).toBe('stale');
+    const word = [...liveness.querySelectorAll('span')].find(span => span.textContent === 'stale');
+    expect(word?.className).toContain('text-status-warning');
+    expect(liveness.querySelector('[title]')?.getAttribute('title')).toBe(
+      'Newest reading 09:00 via proxy',
+    );
+  });
+});
+
+describe('AccountLimitsDashboard view banner (AL41)', () => {
+  /** The model of `state` as the route builds it: its view, live. */
+  const modelOf = (state: AccountLimitsState): DashboardModel =>
+    toDashboardModel(state.accounts, 'alphabetical', DEFAULT_FILTERS, NOW, {
+      ...UTC,
+      ...(state.view ? { view: state.view } : {}),
+      ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
+      live: 'live',
+    });
+
+  it("shows the hub's view as a line, the fallback as a status banner in its place, and the hub again", () => {
+    let state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a'), account('claude:work-b')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+        sync_status: { state: 'connected', server: 'hub-a', last_sync_at_ms: NOW - SECOND },
+      },
+      NOW,
+    );
+    const setModel = renderDashboard(modelOf(state), 'alphabetical');
+    const region = screen.getByTestId('account-limits-view');
+    expect(region.getAttribute('role')).toBe('status');
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.getAttribute('data-origin')).toBe('hub');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+    // A connected device's push says nothing more.
+    expect(screen.queryByTestId('account-limits-sync-status')).toBeNull();
+
+    // The stream's `view`: the hub was lost.
+    state = applyView(state, {
+      origin: 'local_fallback',
+      hub: 'hub-a',
+      as_of_ms: NOW - 2 * HOUR,
+      hub_unreachable_since_ms: NOW - HOUR,
+      reason: 'unreachable',
+      scope: 'fleet',
+    });
+    setModel(modelOf(state));
+    const banner = screen.getByTestId('account-limits-view');
+    // The same status region, replaced in place, so the switch is announced.
+    expect(banner).toBe(region);
+    expect(banner.getAttribute('role')).toBe('status');
+    expect(banner.getAttribute('data-banner')).toBe('true');
+    expect(banner.getAttribute('data-tone')).toBe('warning');
+    expect(screen.getByTestId('account-limits-view-text').textContent).toBe(
+      "Hub hub-a unreachable since 11:00; showing this device's local copy as of 10:00",
+    );
+    expect(banner.textContent).not.toMatch(/fleet view from/i);
+    // A warning glyph beside the words, hidden from assistive technology.
+    expect(banner.querySelector('[aria-hidden="true"]')?.textContent?.trim()).toBe('⚠');
+
+    // And back: the hub answers again.
+    state = applyView(state, { origin: 'hub', hub: 'hub-a', as_of_ms: NOW });
+    setModel(modelOf(state));
+    expect(screen.getByTestId('account-limits-view')).toBe(region);
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+  });
+
+  it("marks another device's refresh from device_status_updated", () => {
+    let state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+      },
+      NOW,
+    );
+    const setModel = renderDashboard(modelOf(state), 'alphabetical');
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBeNull();
+
+    const reread = account('claude:work-a', {
+      refreshing: { started_at_ms: NOW - 12 * SECOND, trigger: 'stale', device_id: 'device-b' },
+      last_refresh: {
+        finished_at_ms: NOW - 2 * MINUTE,
+        trigger: 'scheduled',
+        served_by: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'ok',
+        windows: 2,
+        fell_back: false,
+        attempts: [
+          {
+            collector: 'anthropic.oauth_usage',
+            source: 'provider_api',
+            outcome: 'ok',
+            called: true,
+          },
+        ],
+        device_id: 'device-b',
+      },
+    });
+    const result = applyDeviceStatus(
+      state,
+      { device_id: 'device-b', accounts: ['claude:work-a'], now_ms: NOW },
+      [reread],
+      NOW,
+    );
+    expect(result.applied).toBe(true);
+    state = result.state;
+    setModel(modelOf(state));
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBe('true');
+    expect(screen.getByTestId('account-limits-refreshing-claude-work-a').textContent).toBe(
+      'Refreshing… on device-b (started 12s ago)',
+    );
+    expect(screen.getByTestId('account-limits-last-refresh-claude-work-a').textContent).toBe(
+      'Last refresh 2m ago on device-b via provider API',
+    );
+  });
+
+  it("keeps the AL16 line under the hub's view only while this device's readings do not reach it", () => {
+    const state = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [account('claude:work-a')],
+        view: { origin: 'hub', hub: 'hub-a', as_of_ms: NOW },
+        sync_status: {
+          state: 'unreachable',
+          server: 'hub-a',
+          unreachable_since_ms: NOW - HOUR,
+          reason: 'unreachable',
+        },
+      },
+      NOW,
+    );
+    renderDashboard(modelOf(state), 'alphabetical');
+    expect(screen.getByTestId('account-limits-view').getAttribute('data-banner')).toBe('false');
+    const push = screen.getByTestId('account-limits-sync-status');
+    expect(push.textContent).toBe("This device's readings have not reached hub hub-a since 11:00");
+    expect(push.getAttribute('data-tone')).toBe('warning');
   });
 });
