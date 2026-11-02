@@ -600,12 +600,15 @@ uses.
   macOS `DYLD_INSERT_LIBRARIES` preload path of the recorder is not in play
   here.
 - **An open macOS gap: the recorder-supervised cells time out under the test
-  harness, deterministically.** Where `ah agent record` supervises Codex
-  directly — the `rewriting` and `rewriting_websocket` paths, not the MITM
-  ones, whose direct child is the MITM launcher — running these cells through
-  `just test-rust-package-focused` has failed on every attempt, three for
-  three, always at the tests' own 120s record budget, even though the turn
-  itself takes ~3.4s. The same cells pass every time when the libtest binaries
+  harness on every run — though not on every cell.** Where `ah agent record`
+  supervises Codex directly — the `rewriting` and `rewriting_websocket`
+  paths, not the MITM ones, whose direct child is the MITM launcher —
+  running these cells through `just test-rust-package-focused` has failed on
+  every attempt, three for three, always at the tests' own 120s record
+  budget, even though the turn itself takes ~3.4s. Which `rewriting*` cells
+  fail varies between runs (5 of 7, then 6 of 7, with one cell passing in
+  both), so the per-cell symptom is not deterministic and an earlier
+  revision of this note that called it so was too strong. The same cells pass every time when the libtest binaries
   are run directly: zero of eight direct attempts have failed. **It is not
   load-dependent and not disk-dependent**, and it is not intra-suite
   parallelism either (the profile already runs one test thread): host load,
@@ -621,8 +624,12 @@ uses.
   snapshot-containment limitation of `ah-proc-contain`'s command supervisor,
   and the escapable-group caveat in
   [Agent-Anti-Halting](Agent-Anti-Halting.md#guaranteed-minimum-contract).
-  That shape is a **plausible but unproven** cause; the hung root has not yet
-  been sampled. Tracked as an issue rather than absorbed by a larger timeout,
+  That shape has since been **falsified**: the hung tree was `sample(1)`-ed
+  and the recorder is not waiting on the escapee — it is Codex itself that
+  does not exit, while its own `plugins-curated-repo-sync` thread waits on a
+  `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git`,
+  an outbound call the cells were never meant to make. Tracked as an issue
+  rather than absorbed by a larger timeout,
   because the budget is what made the hang visible at all.
 
 ## Testing
