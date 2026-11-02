@@ -57,6 +57,15 @@ pub const DEVICE_CA_DIR_NAME: &str = "device-ca";
 /// The device CA's common name.
 pub const DEVICE_CA_COMMON_NAME: &str = "Agent Harbor Local LLM Proxy CA";
 
+/// The second, narrowly-scoped CA's directory under the LLM proxy state
+/// directory (decision Q113, "per-host CA selection"): sibling of
+/// [`DEVICE_CA_DIR_NAME`], never inside it, so the two CAs' files (and OS
+/// store entries, keyed by their own distinct fingerprints) never collide.
+pub const SECOND_CA_DIR_NAME: &str = "second-ca";
+
+/// The second CA's common name.
+pub const SECOND_CA_COMMON_NAME: &str = "Agent Harbor Local LLM Proxy Second CA";
+
 /// The prefix of the private directory the key's pipe is created in.
 pub const KEY_FIFO_DIR_PREFIX: &str = ".device-ca-key-";
 
@@ -97,6 +106,24 @@ pub fn device_ca_state(dir: impl Into<PathBuf>, store: Arc<dyn CaKeyStore>) -> C
     CaStateDir::new(dir)
         .with_common_name(DEVICE_CA_COMMON_NAME)
         .with_key_store(store, false)
+}
+
+/// `<llm_proxy_state_dir>/second-ca`.
+pub fn second_ca_dir(llm_proxy_state_dir: &Path) -> PathBuf {
+    llm_proxy_state_dir.join(SECOND_CA_DIR_NAME)
+}
+
+/// The second CA's directory (decision Q113, "per-host CA selection"): the
+/// same custody machinery as [`device_ca_state`] (key store, key-file
+/// fallback, atomic rotation) but scoped to
+/// [`ah_domain_types::remote_proxy_second_ca_hosts`] instead of the fleet's
+/// intercepted hosts, so a leaked second-CA key impersonates nothing the
+/// device CA covers.
+pub fn second_ca_state(dir: impl Into<PathBuf>, store: Arc<dyn CaKeyStore>) -> CaStateDir {
+    CaStateDir::new(dir)
+        .with_common_name(SECOND_CA_COMMON_NAME)
+        .with_key_store(store, false)
+        .with_scoped_hosts(ah_domain_types::remote_proxy_second_ca_hosts().collect::<Vec<_>>())
 }
 
 /// The OS secret store an Agent Harbor binary uses for proxy CA keys: on
@@ -298,6 +325,85 @@ mod tests {
         let reason = load_for_launch_with(&dir, store, &hosts()).expect_err("unusable");
         assert!(reason.contains(FIX_PROXY_TRUST_COMMAND), "{reason}");
         assert!(reason.contains("device CA cannot be used"), "{reason}");
+    }
+
+    /// Decision Q113 ("per-host CA selection"): the second CA fits the exact
+    /// same custody mechanism as the device CA (same [`CaKeyStore`] trait,
+    /// same atomic state-directory files, same rotation), just scoped to
+    /// [`ah_domain_types::REMOTE_PROXY_AGY_UNLEASH_HOST`] instead of the
+    /// fleet's intercepted hosts — and the two CAs' keys live under distinct
+    /// fingerprints in the SAME store without colliding. This exercises the
+    /// real read/rotate path (via the mock `keyring_core` store), not just
+    /// that it compiles.
+    #[test]
+    fn second_ca_shares_the_device_cas_custody_mechanism_without_colliding() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = store();
+
+        let device_dir = device_ca_dir(temp.path());
+        let device_state = device_ca_state(&device_dir, store.clone());
+        let (device, device_generated) = device_state.load_or_generate(&[]).expect("device CA");
+        assert!(device_generated);
+
+        let second_dir = second_ca_dir(temp.path());
+        let second_state = second_ca_state(&second_dir, store.clone());
+        let (second, second_generated) = second_state.load_or_generate(&[]).expect("second CA");
+        assert!(second_generated);
+
+        // Distinct directories, distinct keys, distinct fingerprints, but
+        // the SAME store holds both without a key file ever touching disk.
+        assert_ne!(device_dir, second_dir);
+        assert_ne!(device.metadata().sha256, second.metadata().sha256);
+        assert_ne!(device.key_pem(), second.key_pem());
+        assert!(!device_state.key_path().exists());
+        assert!(!second_state.key_path().exists());
+        assert!(store.contains(&device.metadata().sha256).expect("contains device"));
+        assert!(store.contains(&second.metadata().sha256).expect("contains second"));
+
+        // The second CA is scoped to exactly agy's Unleash host...
+        let inspected = crate::remote::ca::inspect(second.cert_pem()).expect("inspect");
+        crate::remote::ca::require_name_constrained_scoped(
+            &inspected,
+            &ah_domain_types::remote_proxy_second_ca_hosts().collect::<Vec<_>>(),
+            &[],
+        )
+        .expect("second CA passes its own scoped check");
+        // ...and the fleet-scoped check refuses it: a second CA can never be
+        // loaded in place of the device CA.
+        assert!(
+            crate::remote::ca::require_name_constrained(&inspected, &[]).is_err(),
+            "the second CA must not pass the fleet-scoped check"
+        );
+
+        // Re-loading both from the same store (a fresh process restart)
+        // reads back the same keys.
+        let reloaded_device =
+            device_ca_state(&device_dir, store.clone()).load(&[]).expect("reload");
+        assert_eq!(reloaded_device.key_pem(), device.key_pem());
+        let reloaded_second =
+            second_ca_state(&second_dir, store.clone()).load(&[]).expect("reload");
+        assert_eq!(reloaded_second.key_pem(), second.key_pem());
+
+        // Rotating the second CA replaces its key and certificate without
+        // touching the device CA's, through the exact same `rotate` path the
+        // fleet CA uses.
+        let rotated_second = second_state.rotate(&[]).expect("rotate second CA");
+        assert_ne!(rotated_second.metadata().sha256, second.metadata().sha256);
+        assert!(
+            rotated_second.metadata().rotated_at > second.metadata().rotated_at,
+            "rotation timestamp moves forward"
+        );
+        assert!(
+            !store.contains(&second.metadata().sha256).expect("old key gone"),
+            "the replaced second-CA key is removed from the store"
+        );
+        assert!(store.contains(&rotated_second.metadata().sha256).expect("new key present"));
+        let reloaded_device_after = device_ca_state(&device_dir, store).load(&[]).expect("reload");
+        assert_eq!(
+            reloaded_device_after.key_pem(),
+            device.key_pem(),
+            "rotating the second CA must not disturb the device CA"
+        );
     }
 
     #[test]
