@@ -386,6 +386,7 @@ impl SessionStore for MockControlSessionStore {
             }
             return Ok(Some(InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::new(),
                 events: Vec::new(),
@@ -759,6 +760,7 @@ mod tests {
         let now = Utc::now();
         InternalSession {
             extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some(DEFAULT_TENANT_ID.to_string()),

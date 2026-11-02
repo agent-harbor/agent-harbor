@@ -186,6 +186,7 @@ pub(crate) fn hosted_task_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -529,6 +530,7 @@ async fn create_executor_startup_anchor_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),

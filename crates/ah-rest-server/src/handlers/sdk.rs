@@ -1604,8 +1604,9 @@ async fn admit_sub_session(
         codex_workspace: Some(workspace_path),
     };
 
-    let internal = InternalSession {
+    let mut internal = InternalSession {
         extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -1766,6 +1767,15 @@ async fn admit_sub_session(
                 })?,
             _ => false,
         };
+            // The continuation's row is created holding the handle the hand-over
+            // gave it, so a restart between its creation and its launch does not
+            // lose the workspace's release.
+            if handed_over {
+                if let Some(controller) = state.task_controller.as_ref() {
+                    internal.provisioned_workspace_cleanup =
+                        controller.held_workspace_cleanup(&session_id).await;
+                }
+            }
 
             if let Err(err) = state
                 .session_store
@@ -3579,6 +3589,7 @@ async fn record_ask_session(
 
     let internal = InternalSession {
         extras_request: None,
+        provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(

@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress branch ah-worktree-leaks (tests, fix and spec text on the branch; closes on review)
   :recorded: 2026-10-31
-  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
-  :area: crates/ah-rest-server/src/executor.rs (provisioned_workspace_cleanups, start_task_inner, provision_workspace, cleanup_provisioned_workspace), crates/ah-rest-server/src/resume_machinery.rs
+  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); reproduced at a6d697d556b (agents) by the tests below
+  :area: crates/ah-rest-server/src/executor.rs (provisioned_workspace_cleanups, start_task_inner, cleanup_provisioned_workspace, transfer_provisioned_workspace, reconcile_provisioned_workspaces), crates/ah-rest-server/src/models.rs (InternalSession::provisioned_workspace_cleanup), crates/ah-rest-server/src/handlers/sdk.rs (continuation hand-over), specs/REST-Service/API.md
   :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
   :END:
 
@@ -114,6 +114,65 @@
   in the startup reconciliation pass of specs/Task-Resource-Management.md.
   The ZFS path's =resume_machinery.rs= is a model. Trade-off: one more
   persisted column and migration, against an unbounded leak per restart.
+
+* Confirmed
+
+  Reproduced at =a6d697d556b= (agents) with the regression tests of this
+  change, run on the unfixed tree (=just test-rust-package-focused
+  ah-rest-server -E 'test(/git_workspace/)'=; the =ah= and =mock-agent=
+  binaries of this checkout; scratch =HOME=, =AH_HOME=, =AH_CACHE_HOME=,
+  =XDG_CACHE_HOME= and sockets; =TMUX= unset). The four restart cases fail
+  naming the leftover worktree; the two control cases without a restart
+  pass, which pins the restart as the cause:
+
+  #+begin_example
+  FAIL ah-rest-server executor::tests::a_restarted_executor_releases_a_persisted_git_workspace_on_stop
+    a Stop after the executor restarted must release the session's Git worktree: left=["<scratch>/cache/ah/git-worktrees/ah_1282814_1793639266495891011_0_main"] registered_worktrees=2
+  FAIL ah-rest-server executor::tests::a_restarted_executor_releases_a_persisted_git_workspace_on_cancel
+    a Cancel after the executor restarted must release the session's Git worktree: left=["<scratch>/cache/ah/git-worktrees/ah_1282770_1793639265946641662_0_main"] registered_worktrees=2
+  FAIL ah-rest-server::rest_session_releases_git_workspace_after_restart rest_session_releases_its_git_workspace_on_stop_after_a_restart
+    a Stop after the server restarted must release the session's Git worktree: left=["<scratch>/cache/ah/git-worktrees/ah_1283551_1793639280354036484_0_main"] registered_worktrees=2
+  FAIL ah-rest-server::rest_session_releases_git_workspace_after_restart rest_session_releases_its_git_workspace_on_cancel_after_a_restart
+    a Cancel after the server restarted must release the session's Git worktree: left=["<scratch>/cache/ah/git-worktrees/ah_1283068_1793639271328402888_0_main"] registered_worktrees=2
+  PASS executor::tests::the_executor_releases_the_git_workspace_it_provisioned_on_stop
+  PASS rest_session_releases_its_git_workspace_on_stop_without_a_restart
+  Summary [ 29.718s] 7 tests run: 3 passed, 4 failed
+  #+end_example
+
+  The REST cases drive =POST /api/v1/tasks= with =working_copy_mode=
+  =git_worktree= (the standalone =POST /api/v1/sessions= route pins
+  =in_place= and cannot provision a worktree), a =mock-agent= stand-in that
+  exits at once, wait for =completed=, stop the in-process server (its
+  executor loop aborted) and start a new one over the same SQLite file,
+  then =POST /api/v1/sessions/{id}/stop= or =DELETE /api/v1/sessions/{id}=.
+  The unit cases record a real Git-provider worktree on a completed session
+  and release it from a new executor over a new session store on the same
+  database.
+
+  Fix on the branch (direction of "Suggested direction"): the cleanup handle
+  is persisted on the session record (=InternalSession::provisioned_workspace_cleanup=,
+  in the record's runtime JSON; no schema migration) in the same write that
+  records the mount path, moved by a hand-over to a continuation (the
+  continuation's row is created holding it), cleared after a successful
+  cleanup; =cleanup_provisioned_workspace= falls back to the record when the
+  in-memory map has no entry; the executor's start reconciles the records
+  (=reconcile_provisioned_workspaces=): releases the workspaces of sessions
+  already =stopped= or =cancelled=, remembers every other handle in memory
+  (=the_executor_start_finishes_the_workspace_releases_a_restart_interrupted=
+  covers it; =a_provisioned_workspace_cleanup_handle_survives_the_session_record=
+  the persistence). The REST route cannot be =POST /api/v1/sessions=, which
+  pins =in_place=; the tests use =POST /api/v1/tasks=.
+
+  Product decisions left open:
+  - A session the daemon's startup marking moved =running= -> =stopped=
+    (=mark_running_sessions_stopped=, "Dormant: resumable") is treated like
+    an explicitly stopped one: its workspace is released by the next
+    executor start, as an explicit stop releases it today. A parked
+    (=paused=) session keeps its workspace, as before.
+  - =handed_over_workspaces= (the "a workspace is handed over once" guard)
+    stays in memory only: after a restart a second continuation of a
+    predecessor whose workspace was handed over is not refused but told
+    there was nothing to hand over, as before this change.
 
 * Related
 
