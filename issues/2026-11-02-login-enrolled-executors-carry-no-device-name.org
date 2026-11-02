@@ -61,4 +61,4 @@
 
 * Related
 
-  issues/2026-11-02-ah-executor-list-text-reports-unknown-arch-the-json-knows.org
+  issues/2026-11-02-oss-hub-with-db-path-never-places-on-a-connected-executor.org (an executor listed as =linux/unknown= there is a symptom of it)

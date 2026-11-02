@@ -51,6 +51,18 @@
   (=No fleet database supplied; durable fleet state is disabled=). It
   never claims a lease, so placement fails the same way.
 
+  The executor listing shows the same split. Its features, persisted at
+  Hello, also go to =--db-path=, so the REST stack's listing knows no
+  architecture and only the probed sandboxes:
+
+  #+begin_example
+  byo-304700aefe91e7b7-…	linux/unknown	snapshots=none advertised	sandbox=disabled,local	usable	…
+  #+end_example
+
+  With =AH_DAEMON_DB_PATH= set to the same file, the same executor reads
+  =linux/x86_64 … sandbox=devcontainer,disabled,local,vm=, and placement
+  succeeds.
+
   The M4 placement test does not see this because its harness sets
   =AH_DAEMON_DB_PATH= to the same file as =--db-path=
   (=oss_hub_harness.rs=). The deployed hub (metacraft-labs/infra
