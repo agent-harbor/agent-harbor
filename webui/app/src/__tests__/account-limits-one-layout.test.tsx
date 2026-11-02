@@ -338,24 +338,45 @@ function expectOneLayout(expected: Expected): void {
 // The real route, over a faked fetch and EventSource
 // =============================================================================
 
-/** A silent `EventSource`: the list answer is what the page shows. */
+/**
+ * An `EventSource` that stays silent unless a test drives it: the list
+ * answer is what the page shows. `fail` is a dropped stream (the page then
+ * polls), `emit` a server event.
+ */
 class SilentEventSource {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
   static readonly CLOSED = 2;
+  static instances: SilentEventSource[] = [];
   readonly url: string;
   readyState = SilentEventSource.CONNECTING;
   onerror: ((event: Event) => void) | null = null;
+  private readonly listeners = new Map<string, Array<(event: Event) => void>>();
   constructor(url: string) {
     this.url = url;
+    SilentEventSource.instances.push(this);
   }
-  addEventListener(): void {}
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
   close(): void {
     this.readyState = SilentEventSource.CLOSED;
+  }
+  emit(type: string, data: unknown): void {
+    this.readyState = SilentEventSource.OPEN;
+    const event = new MessageEvent(type, { data: JSON.stringify(data) });
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+  fail(): void {
+    const event = new Event('error');
+    this.onerror?.(event);
+    for (const listener of this.listeners.get('error') ?? []) listener(event);
   }
 }
 
 let answer: () => Response | Promise<Response>;
+/** The refresh POSTs the page sent, by path. */
+let refreshPosts: string[] = [];
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -388,6 +409,8 @@ function renderPage(): void {
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  SilentEventSource.instances = [];
+  refreshPosts = [];
   vi.stubGlobal('EventSource', SilentEventSource);
   vi.stubGlobal(
     'fetch',
@@ -397,6 +420,10 @@ beforeEach(() => {
           ? input
           : new Request(new URL(String(input), 'http://localhost'), init);
       const path = new URL(request.url, 'http://localhost').pathname;
+      if (path.endsWith('/refresh') && request.method === 'POST') {
+        refreshPosts.push(path);
+        return json(202, { accounts: [], skipped: [] });
+      }
       if (path !== '/api/v1/account-limits') {
         return json(404, { type: 'about:blank', title: 'not found', status: 404 });
       }
@@ -625,6 +652,34 @@ describe('one adaptive layout: the page in every data state', () => {
     });
     // The same table element: the layout did not change, its body did.
     expect(screen.getByTestId('account-limits-table-all')).toBe(table);
+  });
+});
+
+describe('one adaptive layout: the transitions between states', () => {
+  it('keeps the "could not be read" placeholder under the error while no list has arrived', async () => {
+    answer = () => json(503, { type: 'about:blank', title: 'Service Unavailable', status: 503 });
+    renderPage();
+    await settle();
+    expectOneLayout({
+      rows: 0,
+      placeholder: 'unavailable',
+      origin: 'pending',
+      banner: false,
+      viewText: '',
+    });
+    // The stream delivers an event that carries no list (a view change):
+    // the page still has nothing to show and its error stands, so the
+    // placeholder must not claim it is loading.
+    SilentEventSource.instances[0]!.emit('view', HUB);
+    await settle();
+    expect(screen.getByTestId('account-limits-error')).toBeTruthy();
+    expectOneLayout({
+      rows: 0,
+      placeholder: 'unavailable',
+      origin: 'pending',
+      banner: false,
+      viewText: '',
+    });
   });
 });
 

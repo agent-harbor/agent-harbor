@@ -474,9 +474,12 @@ export default function PortalAccountLimitsPage() {
   const model = createMemo(() => {
     const state = data();
     // No list yet: the same dashboard with the table's loading placeholder,
-    // or, once the first read failed, its "could not be read" one.
+    // or, once the first read failed, its "could not be read" one. Keyed on
+    // the error, not the load status: a stream event that carries no list
+    // (a `view` change) sets the status to `ready` while nothing has been
+    // read, and the placeholder must agree with the error banner above it.
     if (state === null)
-      return toPendingDashboardModel(status() === 'error' ? 'unavailable' : 'loading');
+      return toPendingDashboardModel(error() !== undefined ? 'unavailable' : 'loading');
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
       ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
