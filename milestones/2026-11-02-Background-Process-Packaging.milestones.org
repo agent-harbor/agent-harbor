@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents. BPP-M2a on home-pc: finish independent review and land the verified musl prerequisite, then resume BPP-M2 packaging.
+  :next_steps: BPP-M0 on m4: build and verify the Nix macOS app with the Background Process, then merge fix/background-in-macos-app into agents. BPP-M2a is landed; BPP-M2b on home-pc: finish independent review and land the verified runtime prerequisite, then resume BPP-M2 qualification.
   :last_updated: 2026-11-02
   :current_milestone: BPP-M0
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, but the Nix-built macOS app that home-manager installs never included that bundle, so the installed app shows no tray and no shortcuts. Branch fix/background-in-macos-app (10f743f54, 834cb1666) adds it to nix/macos-app.nix, stages it for the DMG path and re-signs it with its own entitlements in release.yml. None of this has been built yet.
@@ -161,10 +161,80 @@
     - nix/packages.nix - Focused musl build and kernel-execution check.
     - Justfile - Reproducible focused musl test entry point.
 
+** BPP-M2b: Keep Linux Slint D-Bus work inside a live runtime
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The Linux production bootstrap owns a bounded Tokio runtime for the native Slint loop without moving UI work off the main thread or changing non-Linux behavior.
+    - [x] A self-contained real-display/private-D-Bus regression fails on the original binary and observes a viewable native window plus appearance-watcher traffic on the fixed binary, with sustained no-panic operation and complete cleanup.
+    - [x] All ah-background package tests and focused checks pass without skipped or weakened required tests; no microphone, speaker or operator desktop/tmux session is used.
+
+*** Verification
+    - test_name: test_linux_preview_drives_real_dbus_watcher_without_runtime_panic
+      file: crates/ah-background/tests/linux_dbus_runtime.rs
+      description: Execute the actual production --preview coding-empty bootstrap against private Xvfb and a real private D-Bus, require a viewable window and real appearance ReadOne traffic, and verify continued operation and cleanup.
+      status: passing (home-pc, 2026-11-02)
+      negative_control: The unchanged-source valid native helper aborts134 in the real Slint watcher with no entered runtime; the identical fixture passes on the fixed production binary.
+      vacuity_guard: xwininfo must observe a viewable Agent Harbor window, dbus-monitor must observe ReadOne for org.freedesktop.appearance/color-scheme, and the process must remain alive without panic afterwards. Cleanup asserts no owned processes remain.
+      allowed_mocks: No GUI/backend/bus/watcher mocks. Existing preview fixture task content submits no tasks; the optional appearance portal is absent, so the real request receives a normal ServiceUnknown reply.
+    - test_name: just test-rust-package-focused ah-background
+      file: Justfile
+      description: Run all Background Process package tests, including the real Linux bootstrap regression; existing audio tests use fixture capture/command implementations and never open hardware.
+      status: passing (home-pc, 2026-11-02; 160 tests passed, 0 skipped)
+    - test_name: cargo clippy --locked -p ah-background --tests --all-targets --all-features --no-deps -- -D warnings
+      description: The Linux-only bootstrap and independent production-binary regression pass the pinned Clippy toolchain without suppressions.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - The real portable helper exposed a Linux startup panic before tray
+      registration: Slint's =xdg_color_scheme::watch= calls
+      =zbus::Connection::session= on its UI executor, while =ashpd= and
+      =notify-rust= unify zbus 5 onto its Tokio backend. Without an entered
+      runtime, =Task::spawn_blocking= panics with =there is no reactor running=.
+    - Before the fix, the independent private-X11 regression reproduced that
+      same watcher panic using the valid frozen native helper from the BPP-M2
+      build. =crates/ah-background/= and =Cargo.lock= are unchanged between
+      its source revision =17851a55f= and current =f55289d7e=. The baseline
+      aborts before a viewable window or appearance query and cleans up every
+      owned process. This reproduces the failure through the real event loop,
+      not the noninteractive tray-gallery path.
+    - Linux =main= now owns a one-worker Tokio runtime and enters its context
+      while =ah_background::run= drives Slint on the main thread. The enter
+      guard drops before the runtime. Submission and Wayland-portal runtimes
+      retain their existing worker-thread ownership. =run='s public API docs
+      state the ambient-runtime precondition for Linux native GUI callers.
+      Non-Linux code paths and Cargo features are unchanged; the workspace's
+      existing Tokio =full= feature already supplies the required runtime.
+    - Fixed-binary evidence includes a viewable native window and the actual
+      =org.freedesktop.portal.Settings.ReadOne= method with
+      =org.freedesktop.appearance= / =color-scheme= arguments. The fixture
+      requires continued liveness after that asynchronous call. Each run owns
+      its Xvfb, minimal D-Bus, monitor, process groups and tmux socket; retained
+      evidence reports zero remaining owned processes.
+    - The complete package run uses private D-Bus/XDG/tmux state with HOME
+      unchanged, disconnected audio servers and =/dev/snd= hidden. Graphics
+      devices remain available to Xvfb's driver discovery; the actual preview
+      process additionally runs with all physical devices hidden. All 160
+      tests pass, including existing visual capture and fixture-only audio
+      tests, with no ignored or skipped required cases.
+
+*** Key Source Files
+    - crates/ah-background/src/main.rs - Linux-only bounded I/O runtime ownership around the native event loop.
+    - crates/ah-background/src/lib.rs - Explicit Linux runtime precondition for library callers.
+    - crates/ah-background/tests/linux_dbus_runtime.rs - Production-binary integration test.
+    - tests/background_linux_dbus_runtime.py - Independent real Xvfb/D-Bus fixture with isolated state, tmux and audio boundaries.
+    - nix/package-sets/tools.nix - xwininfo for the real viewable-window assertion.
+    - Justfile - Explicit regression entry point for an existing production binary.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: in_progress
-   :depends_on: BPP-M2a
+   :depends_on: BPP-M2a, BPP-M2b
    :complexity: medium
    :requires: linux
    :END:
