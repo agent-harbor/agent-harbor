@@ -191,7 +191,8 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 - `agent-harbor://account-limits` → Open the account limits dashboard
   (`/portal/account-limits`, [Account Limits Dashboard](Account-Limits-Dashboard.md)
   § Electron app). It takes no path, query or fragment; the Tier-1 tray's "Account limits" entry
-  opens the app this way.
+  opens the app this way. Delivered as in
+  [Delivery in the Electron app (AL46)](#delivery-in-the-electron-app-al46).
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
 - `agent-harbor://portal/<page>` and the `surface=app|tui` parameter (☐ proposed) → see
   [Portal pages and target surfaces](#portal-pages-and-target-surfaces-statusproposed).
@@ -202,6 +203,40 @@ All URLs should be purely declarative; don’t embed secrets. Reject unknown hos
 > an opaque, revocable handle the server resolves; it is not a secret credential
 > and never authorizes more than the grant's scope (view/suggest/drive) — drive is
 > never anonymous. The handler passes it through to the viewer route unchanged.
+
+### Delivery in the Electron app (AL46)
+
+✓ Implemented for the Electron app
+([Account-Limits-Dashboard AL46](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)).
+This is the app side of the forms above, for every target the app accepts;
+it adds no form. The proposed design below (`portal/<page>`, `surface`, the
+TUI) is not part of it and builds on it.
+
+- **How a link arrives.** On Windows and Linux, as a command-line argument:
+  of the app's launch when it is not running, or of a second instance, which
+  quits and hands its argv to the running app (`second-instance`). The link
+  is the first argument that starts with `agent-harbor://` (scheme matched
+  without regard to case). On macOS, as `open-url`, also before the app is
+  ready when the link launched it.
+- **Running app.** The main window is restored, shown and focused, and the
+  route is loaded on the origin of the WebUI the app itself loaded (the
+  `ah webui` subprocess, or `WEBUI_URL` in development), never on an origin
+  from the link or from the page the window shows. With no window (macOS,
+  after the last one closed) a window is created first.
+- **App not running.** The route waits: before the app is ready, until the
+  window exists, and until the window's first WebUI page has loaded; it is
+  loaded then. The first page load never replaces it. When several links
+  arrive while waiting, the newest wins.
+- **Unknown or malformed links** (an unknown host, a refused path, query or
+  fragment, a port, credentials, a malformed id) open nothing and are logged;
+  the window comes forward on the view it shows (a launch shows the tasks
+  view), as before. Telling the user why is AUL-AREQ1's (proposed).
+- **Validation.** The host is matched against the fixed set of forms; the
+  route is built only from validated parts (`account-limits` maps to a
+  constant). As a second line, only a route that is one absolute path is
+  loaded: not `//…`, no backslash, whitespace or control character, and no
+  `.` or `..` path segment, plain or percent-encoded (`%2e`), which the
+  browser would resolve to another page.
 
 ## Portal pages and target surfaces `[status:proposed]`
 

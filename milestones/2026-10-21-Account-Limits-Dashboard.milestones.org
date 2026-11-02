@@ -9352,6 +9352,165 @@
     - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
 
+** AL46: The agent-harbor://account-limits deep link reaches the dashboard, and the top bar links it
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL21
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's finding of 2026-11-02: opening =agent-harbor://account-limits=
+    brings the app forward on the tasks view, and the tasks view's top bar
+    (no executors, Analytics, Settings) has no way to the limits page.
+    Spec § Electron app, "The deep link and the top bar (AL46)", and
+    =specs/Handling-AH-URL-Scheme.md= § "Delivery in the Electron app (AL46)":
+    - (a) the link opens =/portal/account-limits= with the app running
+      (focus and navigate) and not running (launch, then navigate), on every
+      delivery path: the launch command line and a second instance's argv
+      (Windows, Linux) and =open-url= (macOS, before and after =ready=);
+    - (b) unknown and malformed links open nothing, as before; only routes
+      built from the parser's fixed forms are loaded, on the app's own WebUI
+      origin;
+    - (c) the tasks view's top bar links the page, as one entry of a
+      data-driven "Portal" group the follow-up (every portal page from the
+      home screen, planned as AL47) extends without rework.
+    Out of scope: the generic =portal/<page>= form, =surface=app|tui=, the
+    primary TUI dashboard and host-window focus, proposed in
+    =specs/Handling-AH-URL-Scheme.md= § "Portal pages and target surfaces"
+    and owned by the credential campaign. AL46 adds no URL form.
+
+*** Status
+    Partially completed (2026-11-02). Every deliverable is implemented and
+    its automated verification passes; the NEEDS-LIVE step is open.
+
+    *Root cause* (evidence: the Electron launch test below, red on
+    =d2bdebb41d= before the fix, the window on =http://localhost:<port>/=).
+    The route was already parsed (AL21). At a launch, =handleDeepLink= ran
+    while the window was loading its first WebUI page; =navigateToRoute=
+    either loaded the route at once (the origin known from =WEBUI_URL=, or
+    from the page being loaded), and the window's own first load of the
+    WebUI root then replaced it, or saw no page yet and queued it. Which
+    one happened depended on timing; the operator saw the first. A link
+    received with the app running but its window closed (macOS) was queued
+    and never loaded. The second-instance listener was not registered in
+    test mode, so no test could deliver a second instance's link.
+
+    *Design decisions* (recorded in the spec):
+    - =DeepLinkNavigator= (=electron-app/src/main/deep-link-navigation.ts=)
+      owns when and where a route loads: before =ready= and before the first
+      WebUI page has loaded it waits, the newest route winning; with no
+      window it creates one; the origin is the one of the WebUI the app
+      itself loaded, never one from the link or the current page. The menu
+      entry, notification and feedback clicks go through it too.
+    - A second line of validation, =isSafeWebuiRoute=: only one absolute
+      path (no =//=, backslash, whitespace or control character, and no =.=
+      or =..= segment, plain or percent-encoded) is loaded.
+    - No =?account== parameter: the AL21 refusal of a query or fragment
+      stands (a notification's =#<account_id>= is produced by the app only).
+    - The =second-instance= listener is registered in test mode as well; the
+      single-instance lock is still taken only outside it.
+    - The top-bar entry is data: =getHomePortalNavItems= in the nav registry
+      selects the =HOME_PORTAL_HREFS= pages from the portal navigation's own
+      items, so names, icons and capability gates cannot drift; the Navbar
+      renders them as a "Portal" group.
+
+    Runs (2026-11-02, inside the repo's direnv environment): Electron
+    =tsc --noEmit= only the 2 pre-existing =chat-history-gemini.test.ts=
+    errors; the Electron unit project 1091 passed, 2 failed (the
+    pre-existing =automation-rpc.test.ts= cookie tests); the Electron spec
+    =tests/account-limits.spec.ts= 5 of 5 under =scripts/xvfb-run-test.sh=
+    after =just electron-build-webui= and =vite build=, and the AL46 tests
+    with =tests/shortcuts-and-protocol.spec.ts=, =--repeat-each=3=, 60 of
+    60; WebUI =tsc -b --noEmit= clean; the WebUI app vitest suite 6884
+    passed, 7 failed (=src/test/ssr-rendering.test.tsx= 6,
+    =src/routes/__tests__/local-mode-shell.test.tsx= 1; the same 7 fail with
+    the Navbar and nav registry at =HEAD=); eslint (=--max-warnings 0=, the
+    Electron coverage contract) and prettier clean on every touched file.
+
+    Falsifying mutations, each run red and restored (=cmp=): the first
+    WebUI load not releasing the waiting route (Electron launch test red;
+    unit: four tests red); the navigator loading
+    before the WebUI loaded (three unit tests red); =isSafeWebuiRoute=
+    accepting =//= (unit red); no window created when none exists (unit
+    red); the parser mapping =account-limits= to =/= (seven navigator tests
+    and the AL21 parser test red);
+    =findDeepLinkInArgv= accepting any argument containing the scheme (unit
+    red); the =second-instance= handler ignoring the link (Electron
+    running-app test red); =HOME_PORTAL_HREFS= empty, and the Navbar entry
+    removed or pointed elsewhere (the Navbar and nav-registry tests red).
+    The Electron top-bar test was red against the bundle built before the
+    entry existed.
+
+    *Review* (2026-11-02). One defect fixed: =isSafeWebuiRoute= let a =.= or
+    =..= path segment through (=/tasks/../portal/settings=,
+    =/tasks/%2e%2e/admin=), which the browser resolves to another page on
+    the same origin; it is refused now (a unit test red before the fix). Two
+    navigator tests added: the newest link wins before =ready= (keeping the
+    oldest survived every test before), and two links with no window create
+    one window. Re-run by the reviewer: the Electron unit project 1093
+    passed, 2 failed (the same =automation-rpc.test.ts= cookie tests); the
+    deep-link and protocol-handler unit tests 5 times each, green; the
+    Electron specs =account-limits=, =shortcuts-and-protocol=,
+    =static-integration=, =basic= and =webui-loading= under
+    =scripts/xvfb-run-test.sh=, 37 passed, 1 skipped; the AL46 Electron tests
+    with =--repeat-each=5=, 15 of 15; the Navbar and nav-registry suites 5
+    times, 20 of 20 each; the WebUI app suite 6884 passed, the same 7
+    failed. Those 7 fail identically on =origin/agents= (=bfbb39a9283=, a
+    scratch worktree) and first fail at =cb9e9b274d9= (Self-Hosted-Fleet
+    M14), not AL46; recorded in
+    =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=.
+
+*** Deliverables
+    - [X] Spec: =specs/Handling-AH-URL-Scheme.md= § "Delivery in the Electron app (AL46)" (append-only; the credential campaign's proposed § "Portal pages and target surfaces" untouched) and a pointer from the =account-limits= URL shape; =specs/Account-Limits-Dashboard.md= § Electron app, "The deep link and the top bar (AL46)" with "As implemented (AL46)", and an Implementation Status row.
+    - [X] Electron routing: =electron-app/src/main/deep-link-navigation.ts= (=DeepLinkNavigator=, =isSafeWebuiRoute=, =findDeepLinkInArgv=); =index.ts= sends the launch argv, =second-instance=, =open-url=, the menu entry and the notification and feedback clicks through it, and releases the waiting route when the first WebUI page has loaded.
+    - [X] Top bar: =getHomePortalNavItems= and =HOME_PORTAL_HREFS= in =webui/app/src/lib/nav-registry.ts=; the "Portal" group in =webui/app/src/components/layout/Navbar.tsx=.
+    - [X] Tests: the unit, WebUI and Electron tests below.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Electron unit tests run in the Playwright =unit= project; the Electron spec under =scripts/xvfb-run-test.sh= with the mock server and the CSR WebUI bundle (=just electron-build-mock-server=, =just electron-build-webui=, then =vite build= in =electron-app=); WebUI tests with the app's vitest. Invented fixtures only.
+
+    - test_name: DeepLinkNavigator (AL46), twelve tests
+      file: electron-app/src/main/__tests__/deep-link-navigation.test.ts
+      description: A recording fake window host (justified in the file header) over the real parser: the running app navigates at once on the loaded origin; a link during the first load waits and loads once; a link before =ready= waits and creates no window; with no window one is created, then navigated; the newest waiting link wins, before =ready= too, and two links with no window create one window; the origin drops the loaded page's path and query; a non-http page sets no origin; unknown links (=nonsense=, the proposed =portal/account-limits=, =create=, an https URL) and seventeen hostile =account-limits= links open nothing and reveal no window; routes that could leave the origin are refused, and so are routes with a =.= or =..= path segment, plain or =%2e=-encoded (dots inside a segment, in the query or in the fragment are not segments).
+      status: passing
+      falsifying_mutation: =webuiLoaded= dropping the waiting route (four red); navigating before the WebUI loaded (three red); =isSafeWebuiRoute= accepting =//= (red); the dot-segment check removed, or made case-sensitive (red); no window created (red); a second window created while the first loads (red); the oldest route kept before =ready= (red); the =account-limits= route mapped to =/= (seven red, and the AL21 parser test).
+    - test_name: findDeepLinkInArgv (AL46), two tests
+      file: electron-app/src/main/__tests__/deep-link-navigation.test.ts
+      description: The link is found in a launch and a second-instance command line (scheme in any case, after =--=); an argument that only contains the scheme (=--open=agent-harbor://…=, =xagent-harbor://…=) is not a link.
+      status: passing
+      falsifying_mutation: matching any argument that contains the scheme: red.
+    - test_name: Navbar Account limits entry (AL46), two tests
+      file: webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx
+      description: The real Navbar in the real =MemoryRouter= (=ExecutorSummary= stubbed, justified in the header): "Account limits" is a named link in the "Portal" group of the primary navigation, to =/portal/account-limits=, test id =nav-portal-account-limits=; clicking it routes there and marks it =aria-current="page"=.
+      status: passing
+      falsifying_mutation: the entry removed, or its =href= changed: both red; =HOME_PORTAL_HREFS= empty: both red.
+    - test_name: getHomePortalNavItems (AL46), two tests
+      file: webui/app/src/lib/__tests__/nav-registry.test.ts
+      description: The home screen links the account limits page under every capability set, and each item is the portal navigation's own item.
+      status: passing
+      falsifying_mutation: =HOME_PORTAL_HREFS= empty: red.
+    - test_name: Account limits deep link (AL46), three tests
+      file: electron-app/tests/account-limits.spec.ts
+      description: The real app over the mock server and the fake =ah= of AL21: launched with =agent-harbor://account-limits= on its command line it shows the dashboard with the seeded accounts and stays there; running, three unknown or hostile links delivered as a second instance's argv leave it on =/=, then the link as a second instance's argv and as =open-url= (emitted on the app's =app= object, justified in the describe's comment) each show the dashboard; the top bar's "Account limits" link opens it.
+      status: passing (2026-11-02, 3 of 3, 9 of 9 with =--repeat-each=3=, and 15 of 15 with =--repeat-each=5= at review)
+      falsifying_mutation: before the fix: the launch test red (the window on =/=); the first WebUI load not releasing the waiting route: the launch test red; the =second-instance= handler ignoring its link: the running-app test red; the top-bar test red against a bundle without the entry.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on a build that carries AL46 and is registered as the =agent-harbor= handler: an installed package, not a development run):
+
+    1. Quit the app. Open the link: =xdg-open agent-harbor://account-limits= on Linux, =open agent-harbor://account-limits= on macOS, =start agent-harbor://account-limits= on Windows. Success: the app starts and shows the account limits page (it may show the tasks view for a moment first), not the tasks view.
+    2. With the app running on the tasks view, minimised or behind another window, open the same link. Success: the window comes to the front on the account limits page.
+    3. macOS only: close the window (the app keeps running), open the link. Success: a window opens on the account limits page.
+    4. Open =agent-harbor://nonsense=. Success: nothing navigates (the app may come forward on the view it shows).
+    5. On the tasks view, the top bar shows "Account limits" beside Analytics and Settings (on a narrow window, its icon, named on hover). Success: clicking it opens the account limits page.
+
+*** Modules to Study & Entry Points
+    - =electron-app/src/main/deep-link-navigation.ts=, =protocol-handler.ts= (=parseAgentHarborUrl=, =getWebuiRoute=), =index.ts= (the =second-instance= and =open-url= listeners, =handleDeepLink=, =navigateToRoute=, =loadWebUI=).
+    - =webui/app/src/lib/nav-registry.ts= (=getHomePortalNavItems=), =webui/app/src/components/layout/Navbar.tsx=.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

@@ -115,6 +115,7 @@ wait-out, which today read the merged snapshot.
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | TUI limits page                                         | ⚠     | AL43 implemented: the page `ah_tui::account_limits` (Model, ViewModel, View) reachable from the "Limits" header button and `keys:open-account-limits` (`F7`), its `AccountLimitsApi` over the hub-view reader `ah account-limits` uses (`HubAccountLimitsApi`, `hub_view::display_reader`), the stream applied in place, the WebUI dense table with the rules shared through `ah_account_limits_hub::dense`, the view line, the sort kept in `tui-state.toml`; [As implemented (AL43)](#as-implemented-al43). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Electron deep link and top-bar entry                    | ⚠     | AL46 implemented: `agent-harbor://account-limits` opens the dashboard whether the app is running or not (a launch link waits for the first WebUI page instead of being replaced by it, `electron-app/src/main/deep-link-navigation.ts`), on the launch command line, a second instance's argv and macOS `open-url`; the tasks view's top bar has a data-driven "Portal" group holding "Account limits". See [As implemented (AL46)](#as-implemented-al46). Its unit and Electron tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Goals `[status:proposed]`
 
@@ -4873,6 +4874,70 @@ back) is followed by a fresh `snapshot`, which is a baseline, like a
 reconnect: switching between the hub's view and the local copy never
 notifies. The token rule is unchanged: the main process holds only the
 daemon's GUI token; the hub's credential stays in the daemon.
+
+⚠ **The deep link and the top bar (AL46).** The operator found on
+2026-11-02 that opening `agent-harbor://account-limits` with the app closed
+brought the app up on the tasks view, and that the tasks view's top bar had
+no way to the page. The route itself is the AL21 one and is specified,
+with its validation, in
+[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md) § "URL shapes" and
+§ "Delivery in the Electron app (AL46)":
+
+- **Running app.** The link (a second instance's argv on Windows and Linux,
+  `open-url` on macOS) restores, shows and focuses the main window and
+  loads `/portal/account-limits` on the app's own WebUI origin. With the app
+  running but its window closed (macOS), the window is created first.
+- **App not running.** The operating system launches the app with the link
+  (on the command line on Windows and Linux, as `open-url` before the app is
+  ready on macOS). The route waits for the window's first WebUI page and
+  then loads, so the app comes up on the dashboard and not on the tasks
+  view.
+- **Unknown or malformed links** open nothing: the window comes forward on
+  the view it shows (the tasks view at a launch), as before AL46. Only
+  `account-limits` with no path, query or fragment is accepted; there is no
+  `?account=` parameter (a notification's click marks an account with
+  `#<account_id>`, which only the app itself produces).
+- **The top bar.** The tasks view's top bar (`Navbar`, the primary
+  navigation) has a "Portal" group of links beside Analytics and Settings,
+  holding "Account limits" (`/portal/account-limits`). Each link has an
+  accessible name that does not depend on its label, which hides on narrow
+  screens. The group is data: the nav registry's `getHomePortalNavItems`
+  picks the listed pages from the portal navigation's own items (name, icon
+  and capability gates), so a further portal page is one more `href` in its
+  list (the follow-up that links every portal page from the home screen
+  extends it). The portal's own side navigation has had the entry since
+  AL5, and the application menu since AL21.
+
+The generic `agent-harbor://portal/<page>` form, the `surface=app|tui`
+parameter and the TUI focus are the proposed design in
+[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md) § "Portal pages and
+target surfaces", owned by the credential campaign; AL46 implements none of
+it, and that design keeps `account-limits` as an alias of
+`portal/account-limits` (its decision L3).
+
+#### As implemented (AL46)
+
+- `electron-app/src/main/deep-link-navigation.ts`: `DeepLinkNavigator`
+  decides when and where a route loads (waits before `ready`, creates a
+  missing window, waits for the first WebUI page, loads on the origin of the
+  WebUI the app loaded, the newest waiting route wins); `isSafeWebuiRoute`
+  refuses a route that is not one absolute path (`//`, a backslash,
+  whitespace, a control character, a `.` or `..` segment, plain or
+  percent-encoded); `findDeepLinkInArgv` takes the first
+  argument that starts with the scheme. `index.ts` sends the launch argv,
+  `second-instance` and `open-url` through it, and the menu entry and
+  notification and feedback clicks too. The `second-instance` listener is
+  registered in test mode as well (the lock is still not taken there), so
+  the Electron test can deliver a second instance's argv.
+- `webui/app/src/lib/nav-registry.ts`: `getHomePortalNavItems` over
+  `HOME_PORTAL_HREFS` (`['/portal/account-limits']`);
+  `webui/app/src/components/layout/Navbar.tsx` renders them as the "Portal"
+  group (`role="group"`, test ids `nav-portal-<page>`).
+- Tests: `electron-app/src/main/__tests__/deep-link-navigation.test.ts`,
+  `webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx`,
+  `webui/app/src/lib/__tests__/nav-registry.test.ts` and the "Account limits deep link (AL46)" tests of
+  `electron-app/tests/account-limits.spec.ts` (before the fix, the launch
+  test landed on `/`).
 
 ### TUI limits page
 
