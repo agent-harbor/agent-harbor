@@ -424,3 +424,434 @@
   =ps -eo pid,ppid,stat,command | grep codex= shows the three-deep tree above.
   The same cells pass, every time, when the libtest binaries are run directly
   through =scripts/rust-test-binary-env.sh= with =--test-threads=1=.
+
+* FIXED (2026-11-02, later the same day): the cells are hermetic, and the harness path now passes 3/3
+
+  Everything below is appended by the implementation round that acted on
+  § "Suggested direction (revised)" item 1. Nothing above it is rewritten.
+
+  Host: =m4= (macOS 25.5.0, arm64), Codex 0.154.0
+  (=/nix/store/klc6x6ql0wvqxy4fy488kzinpb5fd9im-codex-0.154.0=), free disk
+  38 GB at the start and 33 GB at the end (so the 20 GiB
+  =AH_TEST_MIN_FREE_DISK_GB= pre-flight that blocked the previous round was
+  satisfied without lowering it and without faking =AH_TEST_RESOURCE_GUARD=).
+
+** The fix
+
+  =crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs=
+  writes a =config.toml= into each run's already-isolated =CODEX_HOME=:
+
+  #+begin_src toml
+  [features]
+  plugins = false
+  #+end_src
+
+  plus =assert_curated_plugins_sync_never_ran(&codex_home)=, which runs after
+  the recorded turn and fails the cell if =<CODEX_HOME>/.tmp= holds any of
+  =plugins.sync.lock=, =plugins.sha=, =plugins=, =git-*= or =plugins-clone-*=.
+  Nothing else changed: no assertion relaxed, no skip added, no proxy
+  disabled, =RECORD_TIMEOUT= still 120s, and the =Command::output()= wait of
+  item 2 deliberately untouched.
+
+** THE SOURCE, which this round read instead of inferring
+
+  The previous rounds worked from symbol and string inspection of the
+  installed binary. The Codex source is checked out in this workspace at
+  =../third-party/codex= (=6b991972c5b5=), so the mechanism is now read out of
+  the code rather than guessed:
+
+  - =codex-rs/core-plugins/src/startup_sync.rs=:
+    =OPENAI_PLUGINS_GIT_URL = "https://github.com/openai/plugins.git"= is a
+    =const=, confirming that no =marketplaces= entry is consulted and that
+    "delete the =openai= marketplace entry" was indeed a no-op. The sync's git
+    leg is also pinned to a trusted git: =sync_openai_plugins_repo= calls
+    =codex_utils_path::system_executable("git")= and, on macOS, explicitly
+    *filters out* =/usr/bin/git= because it is the =xcrun= shim — which is why
+    the live child was =/Library/Developer/CommandLineTools/usr/bin/git= and
+    why a =PATH= shim can never see it. =git_command= additionally resets
+    =PATH= to =codex_utils_path::system_path()= and strips =GIT_EXEC_PATH= /
+    =GIT_TEMPLATE_DIR= / =DEVELOPER_DIR=, which is the read-from-code version
+    of the previous round's single observation that =url.<x>.insteadOf= does
+    not reach these calls.
+  - The gate is =config.plugins_enabled=:
+    =PluginManager::maybe_start_curated_repo_sync_for_config=
+    (=core-plugins/src/manager.rs:757=) starts the
+    =plugins-curated-repo-sync= thread only =if config.plugins_enabled=, and
+    =Config::plugins_config_input= (=core/src/config/mod.rs:1775=) sets that
+    field from =self.features.enabled(Feature::Plugins)=. =Feature::Plugins=
+    is =key: "plugins"=, =Stage::Stable=, =default_enabled: true=
+    (=features/src/lib.rs:1621=), and =Features::apply_map= honours a =false=
+    for any known key regardless of stage — so =[features] plugins = false= is
+    the documented off switch and the only gate there is.
+
+** Lever results — one worked, two are now measured dead
+
+  Each probe ran a real =codex exec= against a dead endpoint
+  (=http://127.0.0.1:1/v1=) with a per-run =CODEX_HOME=, polling
+  =<CODEX_HOME>/.tmp= every 250ms and =ps= for =ls-remote= /
+  =fetch --depth 1= / =index-pack= children. The turn always fails (that is
+  the point: the curated sync is startup work and runs anyway).
+
+  | Lever                                                      | =.tmp/git-*= | =plugins-clone-*= | Verdict |
+  |------------------------------------------------------------+--------------+-------------------+---------|
+  | baseline: fresh =CODEX_HOME=, no config                     | yes          | yes               | reproduces |
+  | *1. =[features] plugins = false= in =CODEX_HOME/config.toml=* | *no*      | *no*              | *WORKS — no =.tmp= at all* |
+  | 1b. =-c features.plugins=false= on the command line         | no           | no                | also works (not chosen) |
+  | 2. pre-seeded curated snapshot (=.tmp/plugins= + =.sha=)    | *yes*        | no                | *NO* |
+  | 3. =CODEX_SANDBOX_NETWORK_DISABLED=1= + =CODEX_NETWORK_PROXY_ACTIVE=1= | yes | yes             | *NO* |
+
+  The two negatives matter, because lever 2 was the previous round's
+  best-supported candidate:
+
+  - *Lever 2 cannot work, and the code says why.*
+    =sync_openai_plugins_repo_via_git= calls =git_ls_remote_head_sha= FIRST and
+    only then compares the local sha, so the skip
+    (=local_sha == remote_sha && repo_path/.git.is_dir()=) is reached *after*
+    the network call. Measured: with a complete snapshot copied from a
+    successful baseline run, the probe still spawned
+    =git ... ls-remote https://github.com/openai/plugins.git HEAD= — exactly
+    the stage all twelve preserved hangs were stuck at. It does skip the clone
+    and fetch, which is why =plugins-clone-*= is absent, but the hang was
+    never in the fetch. =has_local_curated_plugins_snapshot= turns out to gate
+    only the *export-archive* fallback, not the git leg.
+  - *Lever 3 is not read by the sync.* =CODEX_SANDBOX_NETWORK_DISABLED= is
+    consulted by =codex-rs/lmstudio/src/client.rs= and the sandboxed-command
+    spawn path; =CODEX_NETWORK_PROXY_*= belong to the network-proxy feature
+    for tool commands. Neither appears in =core-plugins=. The probe confirms
+    it: the full =ls-remote= + =fetch= + =index-pack= sequence ran.
+
+  Lever 1b (=-c features.plugins=false=) works identically. The =config.toml=
+  form was chosen so the recorded =codex exec= argv stays exactly what a user
+  would run — these cells record and assert on a Codex session — and so the
+  reason can be carried as a comment inside the file Codex reads.
+
+** Verification
+
+*** Hermeticity, directly observed
+
+  A =ps= watcher polling every 250ms for =openai/plugins.git=,
+  =plugins-clone-*= and =index-pack= ran alongside every verification run
+  below. Across all five runs (2 direct + 3 harness, 80 cells) it logged
+  *zero* sightings, and =assert_curated_plugins_sync_never_ran= — which reads
+  the real =CODEX_HOME= of every cell — never fired.
+
+*** It FAILS CLOSED
+
+  With the single word flipped to =plugins = true= and nothing else changed,
+  one =_rewriting= cell on the direct path is caught by the new assertion:
+
+  #+begin_example
+  panicked at .../codex_proxy_record.rs:288:
+  the recorded Codex ran its curated-plugins sync against github.com despite
+  `features.plugins = false`: ["plugins-clone-AdB8ei", "plugins.sync.lock"] in
+  .../hd-prevented-halt-rewriting-DeiQlT/codex-home/.tmp
+  ...
+  test result: FAILED. 0 passed; 1 failed; ... finished in 7.70s
+  #+end_example
+
+  So the guard is not decorative: it detects the regression, and the 7.70s
+  (against 4.5s with the lever on) is the fetch being paid for again.
+
+*** Direct path (libtest binaries via =scripts/rust-test-binary-env.sh --test-threads=1=)
+
+  | Binary                         | Result                      |
+  |--------------------------------+-----------------------------|
+  | =codex_overload_prevented_halt= | 3 passed, 0 failed, 18.81s |
+  | =llm_traffic_capture_ahr=       | 13 passed, 0 failed, 39.68s |
+
+  This path had never failed (0 for 22), so it proves only that nothing broke.
+
+*** Harness path (=just test-rust-package-focused=, i.e. =run-test-suite.sh= + =cargo nextest=) — THE ONE THAT COUNTS
+
+  #+begin_src sh
+  CARGO_INCREMENTAL=0 just test-rust-package-focused ah-command-trace-e2e-tests \
+    --test llm_traffic_capture_ahr --test codex_overload_prevented_halt
+  #+end_src
+
+  | Run | Result                                  |
+  |-----+-----------------------------------------|
+  |   1 | 16 tests run: 16 passed, 0 skipped, 65.9s |
+  |   2 | 16 tests run: 16 passed, 0 skipped, 64.0s |
+  |   3 | 16 tests run: 16 passed, 0 skipped, 64.3s |
+
+  *Three for three, where this command had previously failed three for three.*
+  Per-cell, by the positions § "Which cells actually failed" established —
+  nextest's order is exactly as predicted there, so the positions are directly
+  comparable (run 1 / run 3 wall clock):
+
+  | Pos | Cell                                                           | Was            | Now           |
+  |-----+----------------------------------------------------------------+----------------+---------------|
+  |   1 | =absorbed_overload…_mitm_http=                                  | passed         | ok 6.09/5.93s |
+  |   2 | =absorbed_overload…_mitm_websocket=                             | passed         | ok 5.69/5.86s |
+  |   3 | =absorbed_overload…_rewriting=                                  | *failed 3/3*   | ok 7.67/7.78s |
+  |   4 | =a_third_party_grant_session_is_refused_the_traffic_capture=     | passed         | ok 0.24/0.24s |
+  |   5 | =bodies_round_trip…_mitm_http=                                  | passed         | ok 3.42/2.87s |
+  |   6 | =bodies_round_trip…_mitm_websocket=                             | passed         | ok 2.84/2.70s |
+  |   7 | =bodies_round_trip…_rewriting=                                  | *failed 2/2*   | ok 4.80/4.52s |
+  |   8 | =bodies_round_trip…_rewriting_websocket=                        | passed 2/2     | ok 4.52/4.52s |
+  |   9 | =planted_credentials…_mitm_http=                                | passed         | ok 3.36/2.71s |
+  |  10 | =planted_credentials…_mitm_websocket=                           | passed         | ok 2.63/2.63s |
+  |  11 | =planted_credentials…_rewriting=                                | *failed 2/2*   | ok 4.72/4.55s |
+  |  12 | =planted_credentials…_rewriting_websocket=                      | failed 1/2     | ok 4.46/4.38s |
+  |  13 | =the_size_cap…_mitm_http=                                       | passed         | ok 2.66/2.53s |
+  |  14 | =the_size_cap…_mitm_websocket=                                  | passed         | ok 2.71/2.65s |
+  |  15 | =the_size_cap…_rewriting=                                       | *failed 2/2*   | ok 4.63/4.86s |
+  |  16 | =the_size_cap…_rewriting_websocket=                             | *failed 2/2*   | ok 4.50/4.56s |
+
+  (The =codex_overload_prevented_halt= cells are the slowest because their
+  scenario makes the proxy absorb six 503s with backoff; that is the behaviour
+  under test, not overhead.)
+
+** Consequences for what § "What this mechanism does NOT explain" left open
+
+  - *Removing the curated fetch is SUFFICIENT TO MAKE THE HARNESS PATH PASS;
+    whether the fetch was the only trigger is not settled.* The review before
+    this one could establish only that the fetch was necessary for the hang.
+    Removing it makes all seven =rewriting*= cells pass in three consecutive
+    harness runs — four, with the reviewer's literal =just test-rust-package=
+    run — against a prior record of 12 of 15 =rewriting*= instances failing,
+    with nothing else about the harness, nextest or the supervisor changed.
+    That is strong, and it is the right claim to make. It is NOT the claim
+    "the fetch was sufficient to cause the hang": the per-cell incidence was
+    never deterministic and the symptom was latency-dependent, so four green
+    runs cannot exclude a rarer second trigger. One candidate second trigger
+    is named in § "Suggested direction (revised)" item 2 and is still open by
+    its own argument, which is exactly why that item is not closed here.
+  - *The rewriting-vs-MITM asymmetry is now moot, and the measurement narrows
+    it.* Both families got about 3.5s faster (MITM ~6.2s → ~2.7s,
+    =rewriting= ~8-9s → ~4.5s), so *both* were paying the same fetch cost —
+    which agrees with the review's =ps= finding that the MITM cells make the
+    same call, and argues against the second candidate it named (that the MITM
+    cells' =OPENAI_BASE_URL= and forwarding proxy made their git children
+    behave differently: they did not behave differently, they cost the same).
+    What is left is the first candidate — that on the =rewriting= paths the
+    recorded root IS =codex=, so the supervisor's retirement and therefore
+    =Command::output()= wait directly on its exit, while on the MITM paths the
+    root is the MITM launcher. That remains a HYPOTHESIS: this round did not
+    measure it, and with the fetch gone there is no longer a hang to measure it
+    on. Cross-path wall-clock is a weak instrument and the comparison above
+    mixes the old direct-path figures with the new harness-path ones.
+  - *Item 2 of § "Suggested direction (revised)" is still open and still
+    worth doing.* The =Command::output()= wait at
+    =codex_proxy_record.rs= really does need both the child's exit AND EOF on
+    both pipes, so any future escapee reproduces this symptom with no
+    diagnostic beyond the bare timeout panic. Reading the Codex source gave a
+    second, concrete reason to expect such an escapee: =run_git_command_with_timeout=
+    (=startup_sync.rs=) kills its =git= child at 30s and then calls
+    =wait_with_output()=, which reads both pipes to EOF — but =git ls-remote='s
+    own =git-remote-https= grandchild inherits those pipes and is NOT killed,
+    so a SIGKILLed =git= can leave Codex blocked on an EOF that never comes.
+    That is a plausible path from "slow github" to the full 116s, and it is
+    inside Codex, not fixable here. Item 3 (make the timeout report the tree it
+    was waiting on) is likewise still open.
+
+* REVIEWED (2026-11-02, same day): the fix is accepted, and three of its supporting claims are now measured rather than argued
+
+  Appended by the review round. It re-ran the fix's own fail-closed
+  demonstration, took the measurement that answers "does this weaken the
+  tests", ran the LITERAL command the milestone's Verification entries name,
+  and corrected one claim the implementation round got wrong. Nothing above
+  this heading is rewritten except the "sufficient, not merely necessary"
+  bullet, whose wording overclaimed and is narrowed in place.
+
+** Does =plugins = false= weaken what the cells assert? NO, and it is measured, not inferred
+
+  The worry is real and worth stating: =plugins = false= turns off a Codex
+  *feature* in order to stop a network call, and these cells assert on
+  captured LLM traffic. Read out of =../third-party/codex= (=6b991972c5b5=),
+  =Feature::Plugins= does reach the request payload in principle — through the
+  MCP server set (=core/src/mcp.rs:219,269,295,354,392=,
+  =ext/mcp/src/plugin.rs:349=), through plugin skills
+  (=PluginManager::plugin_skill_snapshots_for_config=, which returns =None=
+  when the feature is off) and through =tool_suggest_enabled=
+  (=core/src/tools/spec_plan.rs:717=, which is =Apps && ToolSuggest &&
+  Plugins= and, when true, can register the =request_plugin_install= /
+  =list_available_plugins_to_install= tools at =spec_plan.rs:1392=). Two
+  things close all three paths in THESE cells: the =CODEX_HOME= is fresh per
+  run, so no plugin is installed and every =selected_plugins= iteration is
+  empty; and the run authenticates with =OPENAI_API_KEY=, so
+  =turn_context.apps_enabled()= is false (it requires
+  =AuthManager::current_auth_uses_codex_backend=,
+  =core/src/session/turn_context.rs:759=) and
+  =recommended_plugins_mode_for_config= returns =Legacy= before it looks at
+  anything else (=core-plugins/src/manager.rs:1918-1922=, which requires
+  =auth.is_some_and(CodexAuth::uses_codex_backend)=). So the tool-suggest
+  tools cannot be in the payload with the feature ON either.
+
+  That is the argument. Here is the MEASUREMENT, which is what the verdict
+  rests on. The same cell — =bodies_round_trip_through_the_ahr_rewriting= —
+  was run twice on the direct path, once with =plugins = false= and once with
+  =plugins = true=, nothing else changed, and the scenario mock's
+  =--request-log --log-headers --log-body --log-responses= capture was taken
+  from each run's temp dir before it was cleaned up:
+
+  | | =plugins = false= | =plugins = true= |
+  |-----------------------------+-------------------+------------------|
+  | request-log entries         | 3                 | 3                |
+  | request-log bytes           | 119042            | 119042           |
+  | =tools= array               | =create_goal, exec_command, get_goal, multi_agent_v1, request_user_input, update_goal, view_image, web_search, write_stdin= | identical |
+  | body top-level keys         | 12, identical     | 12, identical    |
+  | =usage= of the answered turn | 100 / 50 / 150    | 100 / 50 / 150   |
+
+  Normalised line by line (per-run UUIDs, the temp-dir name, timestamps and
+  the loopback port folded), *1914 of 1915 lines are byte-identical*. The one
+  line that differs is the mock's own SSE body, and it differs only in its
+  =created_at= epoch and its =msg_<hex>= ids. So disabling the feature changes
+  no request payload, no tool or function list, no header, no request count
+  and no token accounting. It removes a =git= subprocess and nothing else.
+
+  Confirmed negative, by reading the diff: no assertion was relaxed, no cell
+  skipped or =#[ignore]=d, no proxy or MITM path disabled,
+  =RECORD_TIMEOUT= still =Duration::from_secs(120)= and the
+  =tokio::time::timeout(RECORD_TIMEOUT, cmd.output())= wait unchanged. The
+  whole change is the =config.toml= write, the constant it writes, and the
+  post-hoc assertion.
+
+** The guard fails closed — re-run independently, and its one real limit named
+
+  Re-run by the reviewer rather than taken on report. Flip the single word to
+  =plugins = true=, rebuild, run one =_rewriting= cell on the direct path:
+
+  #+begin_example
+  thread 'bodies_round_trip_through_the_ahr_rewriting' panicked at
+  crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs:288:5:
+  the recorded Codex ran its curated-plugins sync against github.com despite
+  `features.plugins = false`: ["plugins.sync.lock", "git-6th2qA"] in
+  .../hd-traffic-roundtrip-rewriting-sgEmeV/codex-home/.tmp
+  test result: FAILED. 0 passed; 1 failed; ... finished in 4.40s
+  #+end_example
+
+  Then reverted; the file's md5 is =9f8e5f70725251b7572ff02c001bb67e= and its
+  diff's is =ab212b7a1c9ac071e9b3caa84b02f082=, both equal to the
+  pre-experiment values, so what was verified below is byte-for-byte what is
+  committed.
+
+  Can it pass vacuously? With the feature off, =<CODEX_HOME>/.tmp= *does not
+  exist at all* — checked directly — and =read_dir= on a missing directory
+  yields =Err=, which the =.into_iter().flatten()= swallows into an empty
+  marker list. That is the right behaviour here, because the sync CANNOT run
+  without creating that directory and a durable file in it:
+  =lock_curated_plugins_startup_sync= (=startup_sync.rs:169=) is the FIRST
+  statement of =sync_openai_plugins_repo= (:103), it does
+  =create_dir_all(codex_home.join(".tmp"))= and then creates
+  =.tmp/plugins.sync.lock=, and nothing in =core-plugins= ever removes that
+  lock file. The marker list's other names are weaker by comparison and that
+  is fine: =git-*= is the trusted-=GIT_DIR= scratch repo
+  (=git_policy.rs:73-76=, =prefix("git-")=, =tempdir_in(<CODEX_HOME>/.tmp)=)
+  and is a =TempDir=, so it is deleted when the sync returns — the re-run
+  above caught it only because the sync was still in flight. The lock file is
+  the load-bearing witness, and it is durable.
+
+  THE GUARD'S ONE REAL LIMIT, recorded so it is not a surprise later: it
+  watches Codex's current *path names*. A future Codex that moved the lock out
+  of =<CODEX_HOME>/.tmp=, or renamed it, would make the assertion pass while
+  the sync ran. The feature-key rename case the fix's comment already names is
+  the same shape. Neither is a reason to weaken the guard; it catches the
+  regression that actually happened, and the cell's own 120s budget still
+  catches the consequence.
+
+** The mechanism claims, spot-checked against =../third-party/codex=
+
+  One caveat on the source first, because it bounds how much the citations can
+  carry: the checkout at =6b991972c5b5= is dated 2026-10-15 and declares
+  =version = "0.0.0"= / ="0.0.0-dev"=, so it is NOT pinned to the 0.154.0
+  binary the cells run. The code is therefore CORROBORATING; the behaviour is
+  what was measured on the installed binary. The corroboration is close,
+  though: the real 0.154.0 under test created exactly the two names this source
+  predicts — =.tmp/plugins.sync.lock= from =lock_curated_plugins_startup_sync=
+  and =.tmp/git-6th2qA= from =configure_trusted_git_repository='s
+  =prefix("git-")= — in the fail-closed re-run above.
+
+  All four claims hold, with lines:
+
+  - =OPENAI_PLUGINS_GIT_URL= is =pub(crate) const= at
+    =core-plugins/src/startup_sync.rs:30=. No config reaches it, so "remove
+    the =openai= marketplace entry" was indeed a no-op for the startup sync.
+  - =maybe_start_curated_repo_sync_for_config= (=manager.rs:757=) gates on
+    =config.plugins_enabled= (:762), and =Config::plugins_config_input=
+    (=core/src/config/mod.rs:1771=) sets that field from
+    =self.features.enabled(Feature::Plugins)= (:1776).
+  - =Feature::Plugins= is =key: "plugins"=, =Stage::Stable=,
+    =default_enabled: true= (=features/src/lib.rs:1621-1626=), and
+    =Features::apply_map= (:640) has no stage gate on the path a known key
+    takes: =plugins= falls through to =feature_for_key=, and =*v == false=
+    calls =self.disable(feat)= (:700-706), which is an unconditional
+    =self.enabled.remove(&f)= (:605).
+  - *Lever 2 really cannot work.* =sync_openai_plugins_repo_via_git=
+    (=startup_sync.rs:185=) calls =git_ls_remote_head_sha= on line 191 and
+    only reads the local sha on line 192, so the skip on :194 is reached after
+    the network call. The negative is a code fact, not a measurement artefact.
+
+** The upstream Codex finding is real, and it is upstream
+
+  Verified in source, and worth carrying to OpenAI rather than only to us.
+  =run_git_command_with_timeout= (=startup_sync.rs:683=) polls =try_wait=,
+  and at the 30s =CURATED_PLUGINS_GIT_TIMEOUT= it calls =child.kill()= and
+  then =child.wait_with_output()=. Rust's =wait_with_output= reads stdout and
+  stderr to EOF BEFORE it waits
+  (=library/std/src/process.rs:2344-2366=: =read2(...)= then =self.wait()?=),
+  and =child.kill()= signals only the direct =git= child. =git ls-remote=
+  over HTTPS runs its transport in a =git-remote-https= GRANDCHILD that
+  inherits git's stderr and is not killed, so a SIGKILLed =git= can leave
+  Codex blocked on an EOF that never comes — 30s of timeout followed by an
+  unbounded wait. That is a plausible path from "slow github" to the full
+  116s that was measured, it is INSIDE CODEX and not an Agent Harbor defect,
+  and it is not fixable from this repository. Recorded here as an upstream
+  observation.
+
+** Verified at the LITERAL command, because the substitution argument did not hold
+
+  The implementation round verified with =just test-rust-package-focused= and
+  argued the substitution was safe because =test-rust-package='s extra
+  =build-rust-test-binaries= / =build-loop-driver= dependencies build nothing
+  these two files spawn. *That premise is wrong*: both files spawn =ah= and
+  =llm-api-proxy=, and =scripts/rust-test-binary-env.sh= — which BOTH recipes
+  go through — exports =CARGO_BIN_EXE_ah= and =CARGO_BIN_EXE_llm-api-proxy=
+  pointing into =$CARGO_TARGET_DIR/debug=, which short-circuits the
+  =workspace_binary_path= fallback that would otherwise build them. The
+  focused run was valid only because those two binaries happened to be present
+  and current (nothing in the change touches =ah-cli= or =llm-api-proxy=), not
+  because the recipes are equivalent. =AGENTS.md= says exactly this in its
+  =test-rust-package-focused= note.
+
+  The nextest invocation itself IS identical between the two recipes
+  (=justfile:1097= vs =:1150=; same =run-test-suite.sh= →
+  =with-ephemeral-postgres.sh= → =rust-test-binary-env.sh= → =cargo nextest
+  run -p <pkg> --profile single= chain), so the difference is the pre-build
+  alone. Rather than rely on that, the reviewer ran the literal command:
+
+  #+begin_src sh
+  CARGO_INCREMENTAL=0 just test-rust-package ah-command-trace-e2e-tests \
+    --test llm_traffic_capture_ahr --test codex_overload_prevented_halt
+  #+end_src
+
+  #+begin_example
+  Starting 16 tests across 2 binaries
+  SETUP PASS [ 0.068s] resource-guard: bash scripts/check-test-resource-guard.sh
+  Summary [ 64.944s] 16 tests run: 16 passed, 0 skipped
+  #+end_example
+
+  All 16 named cells =ok=, the three =absorbed_overload…= among them. Taken at
+  38-43 GiB free, =CARGO_INCREMENTAL=0=, without lowering
+  =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD= —
+  the resource guard ran and passed. =build-rust-test-binaries= cost ~3.5
+  minutes and ~5 GiB.
+
+** Why this issue stays =:status: open=
+
+  Items 2 and 3 of § "Suggested direction (revised)" are genuinely untouched
+  by this change and genuinely still worth doing, and they are what keeps the
+  status open:
+
+  - item 2 — the =Command::output()= wait still needs the child's exit AND EOF
+    on both pipes, so the NEXT surviving descendant reproduces this exact
+    symptom with no diagnostic beyond the bare timeout panic. The upstream
+    Codex finding above is a concrete reason to expect such an escapee.
+  - item 3 — =RECORD_TIMEOUT= is still not raised (correctly), and the timeout
+    panic still prints only a log path rather than the tree it was waiting on.
+
+  Item 1 (hermeticity) is DONE. The separating experiment in the milestone's
+  "H5's remainder" step 2 is MOOT rather than done: it existed to separate the
+  wrapper from nextest's launch for a failure that no longer occurs, so the
+  wrapper-vs-nextest question is left unanswered and recorded as unanswered,
+  not closed.

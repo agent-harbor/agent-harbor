@@ -171,9 +171,10 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
   H5).
 - The end-to-end prevented-halt count
   (`crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs`)
-  holds on macOS over all three proxy paths, but — like the capture tests —
-  only when its test binary is invoked directly. Its `rewriting` cell is one
-  of the cells the open macOS gap below affects; see "An open macOS gap" under
+  holds on macOS over all three proxy paths, under the test harness as well as
+  by direct invocation. Its `rewriting` cell was one of the cells the
+  now-closed macOS harness gap affected; see "The macOS harness gap, and what
+  closed it" under
   [LLM traffic capture in AHR](#llm-traffic-capture-in-ahr).
 - **The interposition shim is on the macOS MITM paths and off the Linux ones,
   and that changes the mechanism only.** With no `--node-connect-shim`,
@@ -586,10 +587,10 @@ uses.
   signature, is too short for the entropy heuristic and is not assigned to a
   secret-naming key can survive. That is why the capture is opt-in, trusted
   scopes only, and refused for third-party grants.
-- The capture tests' assertions hold on **Linux and macOS**, over all four
-  paths — but on macOS only when the test binary is invoked directly, which is
-  the open gap in the next note, and the reason this does not yet read "the
-  capture tests run on macOS" without qualification. Measured
+- The capture tests run and pass on **Linux and macOS**, over all four
+  paths, under the test harness as well as by direct invocation. The
+  qualification this note used to carry — macOS only by direct invocation — was
+  lifted on 2026-11-02 by the hermeticity fix in the next note. Measured
   on `m4` (macOS 25.5.0, arm64) at 2026-11-02 with Codex 0.154.0:
   `crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs`,
   13 passed, 0 failed. The two macOS hazards in this path are handled and
@@ -599,38 +600,48 @@ uses.
   overruns it; and the recorder runs without the interposition shim, so the
   macOS `DYLD_INSERT_LIBRARIES` preload path of the recorder is not in play
   here.
-- **An open macOS gap: the recorder-supervised cells time out under the test
-  harness on every run — though not on every cell.** Where `ah agent record`
-  supervises Codex directly — the `rewriting` and `rewriting_websocket`
-  paths, not the MITM ones, whose direct child is the MITM launcher —
-  running these cells through `just test-rust-package-focused` has failed on
-  every attempt, three for three, always at the tests' own 120s record
-  budget, even though the turn itself takes ~3.4s. Which `rewriting*` cells
-  fail varies between runs (5 of 7, then 6 of 7, with one cell passing in
-  both), so the per-cell symptom is not deterministic and an earlier
-  revision of this note that called it so was too strong. The same cells pass every time when the libtest binaries
-  are run directly: zero of eight direct attempts have failed. **It is not
-  load-dependent and not disk-dependent**, and it is not intra-suite
-  parallelism either (the profile already runs one test thread): host load,
-  free disk, the dev shell, the ephemeral PostgreSQL, the harness's export
-  set, `TMPDIR`, stdio and session shape, and nextest's whole invocation shape
-  were each eliminated by measurement. What has not been ruled out is
-  `cargo nextest`'s test-process launch _in combination with_ the harness
-  wrapper; neither alone reproduces it.
-  When it hangs, the proxy has already absorbed the overloads and Codex has
-  already logged `task_complete`; what has not happened is the recorder's wait
-  finishing, and the process tree then shows a `setsid()` Codex descendant
-  that macOS cannot contain in a cgroup the way Linux does — the
+- **The macOS harness gap, and what closed it: the recorded Codex must not
+  reach the network except through the proxy under test.** Where `ah agent
+record` supervises Codex directly — the `rewriting` and
+  `rewriting_websocket` paths, not the MITM ones, whose direct child is the
+  MITM launcher — these cells used to time out at their own 120s record budget
+  on every harness run, three for three, even though the turn itself takes
+  ~3.4s, while passing every time when the libtest binaries were run directly
+  (zero of eight direct attempts failed). Which `rewriting*` cells failed
+  varied between runs (5 of 7, then 6 of 7), so the per-cell symptom was never
+  deterministic. Host load, free disk, the dev shell, the ephemeral
+  PostgreSQL, the harness's export set, `TMPDIR`, stdio and session shape, and
+  nextest's whole invocation shape were each eliminated by measurement, and so
+  was the first shape the tree suggested — a `setsid()` Codex descendant that
+  macOS cannot contain in a cgroup the way Linux does (the
   snapshot-containment limitation of `ah-proc-contain`'s command supervisor,
   and the escapable-group caveat in
-  [Agent-Anti-Halting](Agent-Anti-Halting.md#guaranteed-minimum-contract).
-  That shape has since been **falsified**: the hung tree was `sample(1)`-ed
-  and the recorder is not waiting on the escapee — it is Codex itself that
-  does not exit, while its own `plugins-curated-repo-sync` thread waits on a
-  `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git`,
-  an outbound call the cells were never meant to make. Tracked as an issue
-  rather than absorbed by a larger timeout,
-  because the budget is what made the hang visible at all.
+  [Agent-Anti-Halting](Agent-Anti-Halting.md#guaranteed-minimum-contract)).
+  `sample(1)` of the hung tree named the real blocker: `codex exec` itself did
+  not exit after `task_complete`, because its own `plugins-curated-repo-sync`
+  thread was waiting on a `git ls-remote` of a hard-coded
+  `github.com/openai/plugins.git` — an outbound call these cells were never
+  meant to make, and pure Codex startup work unrelated to the proxy path under
+  test.
+  **The cells are hermetic as of 2026-11-02**, and the harness command passes:
+  `crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs`
+  writes `[features] plugins = false` into each run's already-isolated
+  `CODEX_HOME`, which is Codex's only gate on that thread, and asserts per
+  cell that the sync left no trace. Disabling the feature removes a network
+  call and nothing else: with a fresh `CODEX_HOME` and API-key auth the
+  recorded upstream traffic is identical with it on and off — same request
+  count, same tool list, same headers, same token accounting — so no
+  assertion the cells make is weakened by it. The budget was **not** raised;
+  it is what made the hang visible at all.
+  Two robustness items the episode exposed remain open in the issue file: the
+  test's `Command::output()` wait needs the child's exit _and_ EOF on both
+  pipes, so any future surviving descendant reproduces the same symptom; and
+  inside Codex, `run_git_command_with_timeout` kills its `git` child at 30s and
+  then calls `wait_with_output()`, which reads both pipes to EOF before it
+  waits — while `git ls-remote`'s own `git-remote-https` grandchild inherits
+  those pipes and is not killed. That second one is upstream Codex, not an
+  Agent Harbor defect, and it is a plausible path from a slow github to the
+  full 116s that was observed.
 
 ## Testing
 
