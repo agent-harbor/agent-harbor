@@ -753,6 +753,7 @@ async fn insert_poisoned_task_session_with_branch(
         .insert_session(
             InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),

@@ -9,7 +9,7 @@
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -241,6 +241,9 @@ pub enum Tier1Mode {
     Install { binary_path: Option<PathBuf> },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
+    /// Print [`USAGE`] to stdout and exit successfully, without starting the
+    /// tray or hotkeys and without touching the login item.
+    Help,
 }
 
 type LaunchFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -334,14 +337,128 @@ fn tray_settings_from_env_values(
     Ok(settings)
 }
 
+/// Command-line usage printed by `ah-background --help`.
+///
+/// This text documents [`Tier1Config::from_args_and_env`] and must stay in
+/// sync with it: add, rename or remove an argument there and change it here
+/// in the same commit. `usage_lists_every_accepted_argument` checks that every
+/// flag the parser accepts is mentioned.
+pub const USAGE: &str = "\
+Agent Harbor Background Process: the resident launcher that owns the tray
+icon and the global task-entry and voice shortcuts.
+
+Usage:
+  ah-background [OPTIONS]                  Run the launcher until quit
+  ah-background [OPTIONS] <DIAGNOSTIC>     Run one diagnostic mode instead
+  ah-background install [--binary <PATH>]  Register per-user login autostart
+                                           (default: this executable)
+  ah-background uninstall                  Remove per-user login autostart
+  ah-background -h | --help                Print this help and exit
+
+Shortcut options (global-hotkey syntax, e.g. Cmd+Shift+Space; the three
+shortcuts must be distinct):
+  --coding-hotkey <KEYS>, --hotkey <KEYS>
+      Coding-task launcher. Env: AH_BACKGROUND_CODING_HOTKEY, then
+      AH_BACKGROUND_HOTKEY. Default: Cmd+Shift+Space on macOS,
+      Super+Shift+Space elsewhere.
+  --chat-hotkey <KEYS>
+      Web-chat launcher. Env: AH_BACKGROUND_CHAT_HOTKEY. Default:
+      Cmd+Alt+Shift+Space on macOS, Super+Alt+Shift+Space elsewhere.
+  --hold-to-talk-hotkey <KEYS>
+      Hold-to-talk voice entry. Env: AH_BACKGROUND_HOLD_TO_TALK_HOTKEY.
+      Default: Cmd+Alt+Space on macOS, Super+Alt+Space elsewhere.
+
+Voice options (<BOOL> is true/false, yes/no, on/off or 1/0):
+  --always-on-audio[=<BOOL>]
+      Listen for the leader phrase continuously. Env:
+      AH_BACKGROUND_ALWAYS_ON_AUDIO. Default: off.
+  --voice-leader <WORD>
+      Leader word. Env: AH_BACKGROUND_VOICE_LEADER. Default: Harbor.
+  --voice-leader-suffix <WORD>
+      Word after the leader. Env: AH_BACKGROUND_VOICE_LEADER_SUFFIX.
+      Default: please.
+  --voice-silence-timeout-ms <MS>
+      Silence that ends a capture. Env:
+      AH_BACKGROUND_VOICE_SILENCE_TIMEOUT_MS. Default: 1500.
+  --voice-max-capture-seconds <SECONDS>
+      Longest capture. Env: AH_BACKGROUND_VOICE_MAX_CAPTURE_SECONDS.
+      Default: 120.
+  --voice-microphone-device <DEVICE>
+      default, id:<device-id> or name:<device-name>. Env:
+      AH_BACKGROUND_VOICE_MICROPHONE_DEVICE. Default: default.
+  --voice-save-audio[=<BOOL>], --no-voice-save-audio
+      Keep captured audio. Env: AH_BACKGROUND_VOICE_SAVE_AUDIO. Default: on.
+
+Tray options:
+  --tray-animation=<BOOL>, --no-tray-animation
+      Animate the tray icon. Env: AH_BACKGROUND_TRAY_ANIMATION. Default: on.
+  --tray-target-tokens-per-sec <RATE>
+      Target rate for activity grading; 0 turns grading off. Env:
+      AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC. Default: the daemon's.
+
+The shortcut, voice and tray options, --capture-visuals and install --binary
+also accept --option=<VALUE>. The other diagnostic options take their value
+as the next argument only.
+
+Diagnostic modes (at most one):
+  --verify-hotkey-x11 [--verify-hotkey-x11-timeout-ms <MS>]
+      Synthesize the coding hotkey through X11 XTEST and wait for the
+      launcher to show. Default timeout: 5000 ms.
+  --measure-idle-cpu-seconds <SECONDS>
+      Run the hidden launcher and report its idle CPU usage.
+  --measure-audio-footprint-seconds <SECONDS>
+      Report the memory and CPU cost of the voice-entry wiring.
+  --measure-ttfp [--measure-ttfp-cycles <N>] [--measure-ttfp-timeout-ms <MS>]
+      Measure hotkey-to-first-frame latency. Defaults: 100 cycles, 5000 ms.
+  --capture-visuals <DIR>
+      Render the visual review matrix to PNG files in DIR.
+  --capture-tray-gallery <PNG>
+      Render every tray activity state into one PNG sprite sheet.
+  --preview <SCENARIO>
+      Show the launcher with one visual review scenario applied.
+  --preview-notification <LINK>
+      Post a sample feedback-request notification that opens LINK.
+
+Other environment:
+  AH_BACKGROUND_APP_BIN  The Agent Harbor app executable that the tray's
+                         \"Open Agent Harbor\" starts (set by the app).
+
+-h or --help anywhere on the command line prints this help and exits 0,
+ignoring every other argument.
+";
+
+/// Whether a raw command-line argument asks for [`USAGE`].
+fn is_help_flag(arg: &OsStr) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
 impl Tier1Config {
     /// Build launcher configuration from command-line arguments and the
     /// `AH_BACKGROUND_HOTKEY` environment variable.
+    ///
+    /// `-h`/`--help` anywhere after the program name selects
+    /// [`Tier1Mode::Help`] and wins over everything else on the command line:
+    /// the other arguments are not parsed, so an invalid or conflicting one
+    /// cannot turn a help request into an error, and `install --help` or
+    /// `uninstall --help` prints help instead of changing the login item. The
+    /// environment is not read either, so a malformed `AH_BACKGROUND_*`
+    /// variable cannot break `--help`. The scan does not know which arguments
+    /// are option values, so a value spelled exactly `-h` or `--help` (for
+    /// example `--voice-leader -h`) is also read as a help request; use
+    /// `--option=<VALUE>` for such a value.
     pub fn from_args_and_env<I, S>(args: I) -> anyhow::Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        if args.iter().skip(1).any(|arg| is_help_flag(arg)) {
+            return Ok(Self {
+                mode: Tier1Mode::Help,
+                ..Self::default()
+            });
+        }
+
         let mut config = Self {
             coding_hotkey: env::var(CODING_HOTKEY_ENV_VAR)
                 .ok()
@@ -358,7 +475,7 @@ impl Tier1Config {
             mode: Tier1Mode::Run,
         };
 
-        let mut args = args.into_iter().map(Into::into);
+        let mut args = args.into_iter();
         let _program = args.next();
         while let Some(arg) = args.next() {
             let arg = arg.into_string().map_err(|_| anyhow!("arguments must be valid UTF-8"))?;
@@ -2074,7 +2191,20 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
             install_autostart(binary_path)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
+        Tier1Mode::Help => print_usage(),
     }
+}
+
+/// Write [`USAGE`] to stdout. A write failure (for example a closed pipe) is
+/// returned rather than panicking, as `println!` would.
+fn print_usage() -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(USAGE.as_bytes())
+        .context("failed to write ah-background usage to stdout")?;
+    stdout.flush().context("failed to flush ah-background usage to stdout")
 }
 
 #[cfg(feature = "tray")]
@@ -5671,6 +5801,114 @@ mod tests {
                 output_dir: PathBuf::from("target/captures"),
             }
         );
+    }
+
+    #[test]
+    fn help_flags_select_help_mode() {
+        for flag in ["--help", "-h"] {
+            let config = Tier1Config::from_args_and_env(["ah-background", flag])
+                .unwrap_or_else(|err| panic!("{flag} should parse: {err:#}"));
+
+            assert_eq!(
+                config,
+                Tier1Config {
+                    mode: Tier1Mode::Help,
+                    ..Tier1Config::default()
+                },
+                "{flag}"
+            );
+        }
+    }
+
+    /// Help wins over everything else on the command line (see
+    /// `Tier1Config::from_args_and_env`): invalid values, unknown or
+    /// conflicting arguments and a missing option value are not reported, and
+    /// a help flag after `install`/`uninstall` prints help instead of changing
+    /// the login item.
+    #[test]
+    fn help_wins_over_other_arguments() {
+        let cases: &[&[&str]] = &[
+            &["--hotkey", "not-a-hotkey", "--help"],
+            &["--no-such-flag", "-h"],
+            &["--measure-ttfp", "--capture-visuals", "out", "--help"],
+            &["-h", "--hotkey"],
+            &["--chat-hotkey", "Ctrl+Shift+Space", "-h"],
+            &["install", "--binary", "/opt/ah-background", "--help"],
+            &["install", "-h"],
+            &["uninstall", "--help"],
+        ];
+        for case in cases {
+            let args = std::iter::once("ah-background").chain(case.iter().copied());
+            let config = Tier1Config::from_args_and_env(args)
+                .unwrap_or_else(|err| panic!("{case:?} should select help: {err:#}"));
+
+            assert_eq!(config.mode, Tier1Mode::Help, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_arguments_still_error() {
+        // Only the exact spellings `-h` and `--help` request help; near
+        // misses stay unsupported arguments.
+        for arg in [
+            "--no-such-flag",
+            "-x",
+            "--helpme",
+            "--help=yes",
+            "help",
+            "-help",
+        ] {
+            let err = Tier1Config::from_args_and_env(["ah-background", arg])
+                .expect_err("unknown argument must be rejected");
+
+            assert_eq!(err.to_string(), format!("unsupported argument: {arg}"));
+        }
+    }
+
+    #[test]
+    fn usage_lists_every_accepted_argument() {
+        // Every argument `Tier1Config::from_args_and_env` and
+        // `parse_install_args` accept. Adding one to the parser without
+        // documenting it in `USAGE` fails here.
+        let accepted = [
+            "--help",
+            "-h",
+            "--hotkey",
+            "--coding-hotkey",
+            "--chat-hotkey",
+            "--hold-to-talk-hotkey",
+            "--always-on-audio",
+            "--voice-leader",
+            "--voice-leader-suffix",
+            "--voice-silence-timeout-ms",
+            "--voice-max-capture-seconds",
+            "--voice-microphone-device",
+            "--voice-save-audio",
+            "--no-voice-save-audio",
+            "--tray-animation",
+            "--no-tray-animation",
+            "--tray-target-tokens-per-sec",
+            "--verify-hotkey-x11",
+            "--verify-hotkey-x11-timeout-ms",
+            "--measure-idle-cpu-seconds",
+            "--measure-audio-footprint-seconds",
+            "--measure-ttfp",
+            "--measure-ttfp-cycles",
+            "--measure-ttfp-timeout-ms",
+            "--capture-tray-gallery",
+            "--preview-notification",
+            "--preview",
+            "--capture-visuals",
+            "install",
+            "--binary",
+            "uninstall",
+        ];
+        for arg in accepted {
+            assert!(USAGE.contains(arg), "USAGE does not mention {arg}");
+        }
+        for line in USAGE.lines() {
+            assert!(line.len() <= 80, "USAGE line over 80 columns: {line:?}");
+        }
     }
 
     fn audio_footprint_report(

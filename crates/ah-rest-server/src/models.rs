@@ -228,6 +228,37 @@ pub struct InternalSession {
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras_request: Option<StoredExtrasRequest>,
+    /// The cleanup handle of the workspace the executor provisioned for the
+    /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
+    /// Recorded together with the workspace's mount path before the agent
+    /// starts, moved with a hand-over to a continuation, and cleared once the
+    /// workspace is released, so a stop or cancel after a server restart still
+    /// releases it. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
+}
+
+/// The cleanup handle of a workspace the executor provisioned for a session
+/// (the `ah branch create --json` output), kept on the session record until a
+/// stop or cancel releases the workspace with `ah agent workspace cleanup`
+/// (`specs/REST-Service/API.md`, "Stop / Cancel"). It is the record, not the
+/// memory of the executor that provisioned the workspace, that lets the
+/// executor of a later server process release it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionedWorkspaceCleanup {
+    /// Where the workspace is (`--exec-path`).
+    pub exec_path: std::path::PathBuf,
+    /// The provider's idempotent teardown handle (`--cleanup-token`).
+    pub cleanup_token: String,
+    /// The snapshot provider that made the workspace.
+    pub provider: String,
+    /// Cache root used by providers whose cleanup token resolves paths
+    /// relative to process configuration (`AH_CACHE_HOME` for the cleanup).
+    /// AntiGravity needs this to retain the visible worktree root selected
+    /// during provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cache_home: Option<std::path::PathBuf>,
 }
 
 /// A session's stored Extensions request ([`InternalSession::extras_request`]).
@@ -410,6 +441,9 @@ struct PersistedSessionRuntimeParts {
     allowed_tools: Option<Vec<String>>,
     /// The task's Extensions request ([`InternalSession::extras_request`]).
     extras_request: Option<StoredExtrasRequest>,
+    /// The provisioned workspace's cleanup handle
+    /// ([`InternalSession::provisioned_workspace_cleanup`]).
+    provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
     /// The task's LLM provider as stored ([`persisted_llm_provider`]).
     llm_provider: Option<LlmProviderConfig>,
     /// The launch's `--description` ([`Session::description`]).
@@ -429,6 +463,10 @@ pub(crate) const PERSISTED_WITHHELD_KEY: &str = "withheld";
 
 /// The key the persisted record stores a session's LLM provider under.
 const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
+
+/// The key the persisted record stores the provisioned workspace's cleanup
+/// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
+const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -562,6 +600,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
             }
             None => {}
         }
+        if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
+            map.insert(
+                PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
+                serde_json::to_value(cleanup).unwrap_or(serde_json::Value::Null),
+            );
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -604,6 +648,21 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extras_request = persisted_extras_request(value.get("extras_request"));
+    // A handle that does not read back is logged, not dropped silently: the
+    // workspace it names stays held until an operator removes it.
+    let provisioned_workspace_cleanup = value
+        .get(PERSISTED_WORKSPACE_CLEANUP_KEY)
+        .filter(|cleanup| !cleanup.is_null())
+        .and_then(|cleanup| {
+            serde_json::from_value::<ProvisionedWorkspaceCleanup>(cleanup.clone())
+                .map_err(|error| {
+                    tracing::warn!(
+                        %error,
+                        "a session record's provisioned workspace cleanup handle cannot be read"
+                    );
+                })
+                .ok()
+        });
     let llm_provider = persisted_llm_provider(value.get(PERSISTED_LLM_PROVIDER_KEY));
     let description = value
         .get(PERSISTED_DESCRIPTION_KEY)
@@ -630,6 +689,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         starting_point_selection,
         allowed_tools,
         extras_request,
+        provisioned_workspace_cleanup,
         llm_provider,
         description,
         withheld,
@@ -1510,6 +1570,7 @@ impl SessionStore for InMemorySessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -2980,6 +3041,7 @@ impl DatabaseSessionStore {
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extras_request: persisted.extras_request,
+            provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
 
@@ -4078,6 +4140,7 @@ impl SessionStore for DatabaseSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    provisioned_workspace_cleanup: None,
                     session: Session {
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
@@ -5514,6 +5577,43 @@ mod tests {
                 .await?
                 .expect("session")
                 .extras_request,
+            None
+        );
+        Ok(())
+    }
+
+    /// The cleanup handle of a provisioned workspace survives the session
+    /// record: a fresh store over the same database reads it back, and a
+    /// record updated without it reads back without it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_provisioned_workspace_cleanup_handle_survives_the_session_record()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut internal = store.get_session(&id).await?.expect("session");
+        assert_eq!(internal.provisioned_workspace_cleanup, None);
+        let handle = ProvisionedWorkspaceCleanup {
+            exec_path: std::path::PathBuf::from("/scratch/cache/ah/git-worktrees/ah_1_2_0_main"),
+            cleanup_token: "git:worktree:ah_1_2_0:main".to_string(),
+            provider: "git".to_string(),
+            workspace_cache_home: Some(std::path::PathBuf::from("/scratch/cache")),
+        };
+        internal.provisioned_workspace_cleanup = Some(handle.clone());
+        store.update_session(&id, &internal).await?;
+        // A fresh store over the same database reads the record, not a cache.
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut internal = reread.get_session(&id).await?.expect("session");
+        assert_eq!(internal.provisioned_workspace_cleanup, Some(handle));
+        internal.provisioned_workspace_cleanup = None;
+        reread.update_session(&id, &internal).await?;
+        assert_eq!(
+            DatabaseSessionStore::new(Arc::clone(&db))
+                .get_session(&id)
+                .await?
+                .expect("session")
+                .provisioned_workspace_cleanup,
             None
         );
         Ok(())
@@ -7340,6 +7440,7 @@ mod tests {
 
         let internal = InternalSession {
             extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
