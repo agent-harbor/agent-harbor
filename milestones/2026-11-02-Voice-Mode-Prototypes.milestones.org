@@ -181,10 +181,10 @@
 *** Verification
     - test_name: python3 PoC/voice-mode/check_fleet.py
       file: PoC/voice-mode/check_fleet.py
-      description: voice_poc_fleet_hosts_home_arpa. No .local or high-mem-server proxy defaults remain under PoC/voice-mode, and no entry script enters a shell except through dev-shell.sh; every PoC dev shell (PoC/voice-mode, livekit, rust-call-core, screen-context, wake-and-voice-id) enters via direnv on m4 with the Apple SDK 15 and a GC-rooted Python, and so does the nix develop fallback of dev-shell.sh
-      status: passing 2026-11-02 on m4 (load average 6-7); all three sections ok, 71 s; rerun with the profile-holds-this-flake's-shell check, load average 5-7: all three sections ok, 226 s
+      description: voice_poc_fleet_hosts_home_arpa. No .local or high-mem-server proxy defaults remain under PoC/voice-mode, and no entry script enters a shell except through dev-shell.sh; every PoC dev shell (PoC/voice-mode, livekit, rust-call-core, screen-context, wake-and-voice-id) enters via direnv on m4 with the Apple SDK 15 and a GC-rooted Python, and so does the nix develop fallback of dev-shell.sh; a script started by a relative name (=bash run.sh= from its own directory) re-enters through both entries
+      status: passing 2026-11-02 on m4 (load average 6-7); all three sections ok, 71 s; rerun with the profile-holds-this-flake's-shell check, load average 5-7: all three sections ok, 226 s; rerun with check 7 (=relative_script_checks()=): all four sections ok
       vacuity_guard: the source checks fail when git finds fewer than 50 files under PoC/voice-mode; each shell check compares VOICE_POC_SHELL with the directory's name and asks nix-store --query --roots for the profile and the Python, and the direnv and nix develop profiles must both resolve to the shell nix develop wrote for the flake during the run, so a shell that never entered, a root that is missing or a stale profile fails
-      falsifying_mutation: a gpu-server-002.local URL in speech/backends.json, a .local URL in a README code block, a high-mem-server line and a nix shell nixpkgs#uv line in talker/run.sh gave 6 failures (--static); dropping apple-sdk_15 from screen-context/flake.nix's buildInputs failed both of its shell checks (DEVELOPER_DIR apple-sdk-14.4); retargeting livekit's direnv profile (.direnv/flake-profile-*) at another, stale shell failed its direnv check (the profile does not hold this flake's shell); dropping --profile from dev-shell.sh's nix develop failed every flake's nix develop check (profile not written by this entry); each restored and checked (readlink, shasum)
+      falsifying_mutation: a gpu-server-002.local URL in speech/backends.json, a .local URL in a README code block, a high-mem-server line and a nix shell nixpkgs#uv line in talker/run.sh gave 6 failures (--static); dropping apple-sdk_15 from screen-context/flake.nix's buildInputs failed both of its shell checks (DEVELOPER_DIR apple-sdk-14.4); retargeting livekit's direnv profile (.direnv/flake-profile-*) at another, stale shell failed its direnv check (the profile does not hold this flake's shell); dropping --profile from dev-shell.sh's nix develop failed every flake's nix develop check (profile not written by this entry); restoring dev-shell.sh's pre-fix =voice_poc_dev_shell()= (bare =$0=) failed check 7 through both entries (direnv exit 1, nix develop exit 127, "run.sh: not found"); each restored and checked (readlink, shasum)
       allowed_mocks: none; the real files, direnv, nix and nix-store
     - test_name: bash PoC/voice-mode/talker/run.sh test ws://gpu-server-002.home.arpa:8770/v1/realtime
       file: PoC/voice-mode/talker/test_client.py
@@ -213,8 +213,11 @@
       before trying IPv4; curl, with Happy Eyeballs, loses 0.2 s. Written up
       in =speech/README.md= and =conductor-design.md=.
     - Hub and LLM proxy on macbook-2012, found by probing the host (=ss
-      -ltnp= and =systemctl cat= over ssh) and confirmed from m4 with curl;
-      the infra repo has no macbook-2012 definition. The hub
+      -ltnp= and =systemctl cat= over ssh) and confirmed from m4 with curl.
+      The workspace's agent-harbor =infra= repo has no macbook-2012
+      definition; the host's NixOS configuration is in metacraft-labs/infra
+      (=machines/server/macbook-2012/configuration.nix=, =mcl.llm-api-proxy=,
+      backends from =lib/infra-constants.nix= =llm.proxyBackends=). The hub
       (=agent-harbor-hub.service=) serves REST and the web UI at
       =http://macbook-2012.home.arpa:39030= (=/api/v1/sessions= answers 401
       without a token) and QUIC on :4433. The fleet LLM proxy
@@ -309,25 +312,48 @@
     - Formatting hooks: =prek run --files= on every changed file passes;
       13 words used by the touched READMEs (=Speaches=, =httpx=, =ttft=, ...)
       were added to =.cspell.json=.
-    - Defects outside this repository, not fixed here (recorded for the
-      operator): =llm-api-proxy.service= on macbook-2012 names its backends
-      =gpu-server-001.local= and =m3.local=, so every new backend connection
-      can pay the mDNS IPv6 delay; and while gpu-server-001 was rebooting,
-      no backend was healthy, so the proxy sent =local-default= on to its
-      default provider (OpenAI) with its upstream provider key, the
-      unit's =--api-key=, a local placeholder rather than an OpenAI key, and
-      passed OpenAI's 401 back to the client instead of "no backend". The
-      401 was OpenAI rejecting the proxy's upstream key, not the proxy
-      asking the client for one.
+    - Follow-up fix (2026-11-02): =cd brain && bash run.sh ...= failed with
+      "command 'run.sh' not found on PATH": the scripts hand =$0= to
+      =voice_poc_dev_shell()=, and =bash run.sh= makes it a bare name that
+      =direnv exec= and =nix develop -c= look up on PATH. =dev-shell.sh= now
+      makes a relative script path absolute before re-executing it (any
+      other command, such as check_fleet.py's =bash -c=, is run as given),
+      and check_fleet.py's =relative_script_checks()= (check 7) runs a probe
+      =run.sh= by its relative name through both entries.
+    - Found outside this prototype tree, not fixed here. The macbook-2012
+      proxy backends' =.local= names are planned work, not an issue: they
+      are =migration= entries of metacraft-labs/infra's peer-address gate,
+      moved by HN8 of =docs/Home-Network-Addressing.milestones.org=. On
+      macbook-2012 the proxy resolves them from =/etc/hosts= (=lanHosts=
+      pins; infra's =llm.proxyBackends= comment: the proxy is a static
+      binary), not through mDNS, so the 1 s IPv6 delay measured from m4
+      does not apply to it. While gpu-server-001 was rebooting, no backend
+      was healthy, so the proxy sent =local-default= on to its default
+      provider (OpenAI) with its upstream key, the unit's placeholder
+      =--api-key=, and passed OpenAI's 401 back to the client, with HTTP
+      200, instead of "no backend". Recorded as
+      =issues/2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=,
+      =issues/2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=
+      and =issues/2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200.org=.
 
 *** Key Source Files
-    - PoC/voice-mode/dev-shell.sh - =voice_poc_dev_shell()=: the one entry into a prototype's dev shell (direnv, else nix develop --profile), both GC-rooted
-    - PoC/voice-mode/check_fleet.py - =static_checks()=, =envrc_checks()=, =shell_checks()=: the VMP-M1 verification
+    - PoC/voice-mode/dev-shell.sh - =voice_poc_dev_shell()=: the one entry into a prototype's dev shell (direnv, else nix develop --profile), both GC-rooted; re-executes the calling script by its absolute path
+    - PoC/voice-mode/check_fleet.py - =static_checks()=, =envrc_checks()=, =shell_checks()=, =relative_script_checks()=: the VMP-M1 verification
     - PoC/voice-mode/flake.nix - =apple-sdk_15= in =buildInputs=, =VOICE_POC_SHELL=
+    - PoC/voice-mode/livekit/flake.nix - the LiveKit prototype's shell: uv, Python 3.12, livekit-server, =apple-sdk_15=, =VOICE_POC_SHELL=livekit=
+    - PoC/voice-mode/livekit/flake.lock - pins the flake's nixpkgs input (generated by nix)
+    - PoC/voice-mode/livekit/.envrc - =source_up= then =use flake .=: layers the shell on PoC/voice-mode's (and the repository's)
+    - PoC/voice-mode/rust-call-core/flake.nix - the Rust call core's shell (=mkShellNoCC=: curl, bzip2, =apple-sdk_15=; cargo comes from the repository's shell), =VOICE_POC_SHELL=rust-call-core=
+    - PoC/voice-mode/rust-call-core/flake.lock - pins the flake's nixpkgs input (generated by nix)
+    - PoC/voice-mode/rust-call-core/.envrc - =source_up= then =use flake .=
+    - PoC/voice-mode/wake-and-voice-id/flake.nix - the wake-name and voice-ID shell: uv, Python 3.11, curl, PortAudio (=PORTAUDIO_LIB=), =apple-sdk_15=, =VOICE_POC_SHELL=wake-and-voice-id=
+    - PoC/voice-mode/wake-and-voice-id/flake.lock - pins the flake's nixpkgs input (generated by nix)
+    - PoC/voice-mode/wake-and-voice-id/.envrc - =source_up= then =use flake .=
     - PoC/voice-mode/brain/responder.py - =PRESETS=, =NO_THINKING=, =OpenAIResponder(key_env, key_required, extra)=
-    - PoC/voice-mode/brain/ttft.py - =one_run()=, =host_load()=: responder time to first token
+    - PoC/voice-mode/brain/ttft.py - =one_run()=, =host_load()=, =server_hosts()=, =server_load()=: responder time to first token, with the load of m4 and of each fleet host serving the responder (ssh, failing soft to "unknown")
     - PoC/voice-mode/talker/test_client.py - =check()=, =CHECKS=: what the scenario asserts
     - PoC/voice-mode/speech/bench.py - PEP 723 script metadata; =speech/bench.py.lock=
+    - PoC/voice-mode/speech/bench.py.lock - the bench's locked httpx environment (=uv lock --script bench.py=)
 
 ** VMP-M2: Idle-host latency baseline
    :PROPERTIES:

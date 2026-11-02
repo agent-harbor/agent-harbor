@@ -37,6 +37,11 @@ with its own flake.nix):
      (`nix develop <dir> --profile` stores the shell it realizes for the
      flake there, rewriting the link on every entry) and is a registered GC
      root, and (except rust-call-core) uv and a GC-rooted Python come with it.
+  7. A script started by a relative name from its own directory
+     (`cd brain && bash run.sh`, where $0 is `run.sh`) re-executes itself in
+     the shell through both entries: dev-shell.sh hands `direnv exec` and
+     `nix develop -c` the script's absolute path, not a bare name they would
+     look up on PATH.
 
 Exits 1 when any check fails. Nothing is mocked: it reads the real files and
 enters the real shells with the real direnv and nix.
@@ -51,6 +56,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -258,6 +264,39 @@ def shell_checks() -> list[str]:
     return failures
 
 
+# Check 7's probe script: enters PoC/voice-mode's shell the way every run.sh
+# does, then reports the shell it found itself in.
+RELATIVE_SCRIPT = """#!/usr/bin/env bash
+set -euo pipefail
+source {dev_shell}
+voice_poc_dev_shell {flake} "$0" "$@"
+printf 'shell=%s\\n' "${{VOICE_POC_SHELL:-}}"
+"""
+
+
+def relative_script_checks() -> list[str]:
+    failures = []
+    entries = [("nix develop", {"VOICE_POC_NO_DIRENV": "1"})]
+    if direnv_allowed(HERE):
+        entries.insert(0, ("direnv", {}))
+    with tempfile.TemporaryDirectory(prefix="voice-poc-relative-") as scratch:
+        script = Path(scratch) / "run.sh"
+        script.write_text(RELATIVE_SCRIPT.format(dev_shell=shlex.quote(str(HERE / "dev-shell.sh")),
+                                                 flake=shlex.quote(str(HERE))))
+        script.chmod(0o755)  # as git checks out every run.sh
+        for how, extra in entries:
+            print(f"  bash run.sh through {how} ...", flush=True)
+            env = {k: v for k, v in os.environ.items() if k not in ("VOICE_POC_SHELL", "VOICE_POC_SHELL_ENTERING")}
+            env.update(extra)
+            # Relative on purpose: `bash run.sh` from the script's directory.
+            run = subprocess.run(["bash", "run.sh"], cwd=scratch, capture_output=True, text=True,
+                                 env=env, timeout=1800)
+            if run.returncode or "shell=voice-mode" not in run.stdout.splitlines():
+                failures.append(f"`bash run.sh` from its own directory did not re-enter through {how} "
+                                f"(exit {run.returncode}): {run.stderr[-600:]}")
+    return failures
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--static", action="store_true", help="only the source checks; do not enter the shells")
@@ -266,6 +305,7 @@ def main(argv=None) -> int:
                 ("flake.nix + .envrc per prototype", envrc_checks)]
     if not args.static:
         sections.append(("every dev shell enters, GC-rooted", shell_checks))
+        sections.append(("a script run by a relative name re-enters", relative_script_checks))
     failed = 0
     for title, check in sections:
         print(f"{title}:", flush=True)

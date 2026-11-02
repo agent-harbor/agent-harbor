@@ -12,6 +12,7 @@
 //! See `specs/CLI/sandbox.md` and `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specifications.
 
 use crate::SubcommandOverrides;
+use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
 use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
@@ -30,7 +31,7 @@ use sandbox_core::{
 };
 #[cfg(target_os = "macos")]
 use signal_hook::{
-    consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
+    consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
     iterator::Signals,
 };
 #[cfg(target_os = "macos")]
@@ -111,6 +112,32 @@ async fn delay_workspace_cleanup_for_tests() {
     }
 }
 
+/// `AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION`: a debug-build-only seam that
+/// fails the launch right after its workspace is prepared and before the
+/// platform's sandbox is built, for the test of a launch that fails there
+/// (`crates/ah-cli/tests/sandbox_git_worktree_cleanup.rs`). The macOS and
+/// Windows launches have steps there that fail on their own (the session
+/// server, the launch outcome); the Linux launch has none a test can trip
+/// from outside (`directory_exposure` refuses only a granted source, which
+/// `ah sandbox` never grants; `create_sandbox` only assembles a
+/// configuration). A release build never reads it.
+#[cfg(debug_assertions)]
+const FAIL_AFTER_WORKSPACE_PREPARATION_ENV: &str = "AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION";
+
+/// Fail the launch after its workspace is prepared when a test asks for it
+/// ([`FAIL_AFTER_WORKSPACE_PREPARATION_ENV`]); nothing otherwise.
+fn fail_after_workspace_preparation_for_tests() -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(FAIL_AFTER_WORKSPACE_PREPARATION_ENV).is_some_and(|value| !value.is_empty())
+    {
+        anyhow::bail!(
+            "the launch failed after preparing its workspace, for a test \
+             ({FAIL_AFTER_WORKSPACE_PREPARATION_ENV})"
+        );
+    }
+    Ok(())
+}
+
 struct SandboxPreparedWorkspace {
     workspace: PreparedWorkspace,
     cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
@@ -188,6 +215,9 @@ impl SandboxPreparedWorkspace {
             provider
                 .cleanup(&self.workspace.cleanup_token)
                 .context("failed to clean up sandbox workspace")?;
+            // A launch-owned Git worktree is gone: nothing is left for the
+            // guard of `SandboxRunArgs::run`, or for the stop path, to do.
+            crate::agent::launch_worktree::forget_removed_worktree(&self.workspace);
             return Ok(());
         }
 
@@ -196,8 +226,45 @@ impl SandboxPreparedWorkspace {
             self.workspace.provider.clone(),
             &self.workspace.cleanup_token,
         );
+        crate::agent::launch_worktree::forget_removed_worktree(&self.workspace);
         Ok(())
     }
+}
+
+/// A stop signal reached the launch while it prepared its workspace, before
+/// there was a sandbox to pass it on to: the run is over before it began.
+/// What was prepared is released — a Git worktree the launch owns through
+/// the guard it would have armed, so that a failed explicit cleanup is
+/// retried once from the same slot — and the launch ends by the signal, as
+/// it would have without the forwarding, without running the command.
+#[cfg(target_os = "linux")]
+async fn stop_before_sandbox(
+    signal: libc::c_int,
+    prepared: Result<SandboxPreparedWorkspace>,
+    workspace_path: &Path,
+) -> ! {
+    match prepared {
+        Ok(mut prepared_workspace) => {
+            let git_worktree_guard = GitWorktreeRemovedOnReturn::new(Some(&prepared_workspace));
+            if let Err(error) = prepared_workspace.cleanup(workspace_path).await {
+                tracing::warn!(
+                    error = %ErrorChain(&error),
+                    "could not release the workspace of a launch told to stop"
+                );
+            }
+            drop(git_worktree_guard);
+        }
+        Err(error) => tracing::warn!(
+            error = %ErrorChain(&error),
+            "the workspace of a launch told to stop was not prepared"
+        ),
+    }
+    tracing::warn!(
+        signal,
+        "the launch was told to stop while its workspace was prepared; ending by the signal \
+         without running the command"
+    );
+    crate::agent::launch_wait::die_by(signal)
 }
 
 fn combine_sandbox_execution_and_workspace_cleanup<T>(
@@ -1917,7 +1984,24 @@ impl SandboxRunArgs {
             builder.build()
         };
 
-        let mut prepared_workspace = prepare_workspace_with_fallback_owned(
+        // A stop signal (`SIGHUP`, `SIGINT`, `SIGTERM`) that arrives while
+        // the workspace is prepared, or after that and before the sandbox
+        // installs its own forwarding when it runs the command, must not end
+        // this process by the signal's default action: nothing would then
+        // remove a Git worktree the launch prepared for itself. The
+        // forwarding holds such a signal (there is no command to pass it on
+        // to yet) and the launch acts on it once the workspace is prepared
+        // (`stop_before_sandbox`). The sandbox's forwarding nests in this
+        // one for as long as the command runs; a signal during the teardown
+        // that follows is held likewise, so the teardown completes. (A
+        // signal held between the check below and the sandbox's own
+        // installation is dropped by that installation: the window is the
+        // sandbox's assembly, milliseconds, and the command then runs.)
+        #[cfg(target_os = "linux")]
+        let _stop_signals_held = ah_proc_contain::forward_signals::Forwarding::install()
+            .context("failed to install the launch's stop-signal handling")?;
+
+        let prepared = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
             agentharborfs_socket.as_deref(),
@@ -1926,7 +2010,24 @@ impl SandboxRunArgs {
             native_source.as_deref(),
         )
         .await
-        .context("Failed to prepare writable workspace with any provider")?;
+        .context("Failed to prepare writable workspace with any provider");
+        #[cfg(target_os = "linux")]
+        let prepared =
+            match ah_proc_contain::forward_signals::termination_signal_received_while_forwarding() {
+                None => prepared,
+                Some(signal) => stop_before_sandbox(signal, prepared, &workspace_path).await,
+            };
+        let mut prepared_workspace = prepared?;
+
+        // A Git worktree the launch prepared for itself must be removed
+        // however the launch ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+        // § "Launch-owned worktrees"). Every platform's launch below removes
+        // it itself after the command ends, and reports a failed removal in
+        // its exit status; this guard removes it when `run` returns before
+        // that, on an error between the preparation and the command's exit,
+        // and registers it for the stop path. Nothing else would: unlike a
+        // ZFS clone, a Git worktree has no owner-liveness reaper.
+        let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(Some(&prepared_workspace));
 
         // Native providers use the same workspace boundary as other providers.
         let workspace_path = match native_source {
@@ -2182,6 +2283,10 @@ impl SandboxRunArgs {
             let view = std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").unwrap_or(view);
             env_vars.push(("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW".to_string(), view));
         }
+
+        // Where a platform's launch fails after the preparation and before
+        // its sandbox runs the command, for the test of that failure.
+        fail_after_workspace_preparation_for_tests()?;
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
@@ -2590,8 +2695,6 @@ impl SandboxRunArgs {
 
         #[cfg(target_os = "macos")]
         let result: Result<()> = {
-            use ah_macos_launcher::launch_in_sandbox;
-
             let exec_dir = prepared_workspace.exec_path.clone();
             let is_agentharborfs_interpose = provider_kind == SnapshotProviderKind::AgentHarborFs
                 && matches!(
@@ -3122,9 +3225,15 @@ impl SandboxRunArgs {
                 elapsed_ms = phase_clock.elapsed().as_millis() as u64,
                 "Executing command in sandbox"
             );
+            // A launch that owns a Git worktree must outlive the command to
+            // remove it, so the local launcher runs the command as this
+            // process's stand-in for it, instead of `exec`ing the command
+            // over this process as it does for every other workspace.
+            let owns_git_worktree =
+                crate::agent::launch_worktree::is_launch_owned_git_worktree(&prepared_workspace);
             let result = if use_approach_2 {
                 tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
-                launch_in_sandbox(fallback_launcher_config)
+                launch_locally(fallback_launcher_config, owns_git_worktree).await
             } else {
                 // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
                 // causing the request to hang. Guard the daemon path with a short timeout so tests remain
@@ -3167,7 +3276,7 @@ impl SandboxRunArgs {
                     Ok(()) => Ok(()),
                     Err(err) => {
                         tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
-                        launch_in_sandbox(fallback_launcher_config)
+                        launch_locally(fallback_launcher_config, owns_git_worktree).await
                     }
                 }
             };
@@ -5956,6 +6065,65 @@ fn current_winsize() -> Option<(u16, u16)> {
         }
     }
     None
+}
+
+/// Run the sandboxed command with the local launcher. The launcher applies
+/// the Seatbelt profile and `exec`s the command over this process
+/// (`ah_macos_launcher::launch_in_sandbox`, which does not return on
+/// success); a launch that owns the Git worktree it prepared
+/// (`owns_git_worktree`) must outlive the command to remove it, so it runs
+/// the command as its stand-in instead, under the same profile
+/// (`ah_macos_launcher::stand_in_command`): it forwards a `SIGHUP` or
+/// `SIGTERM` addressed to it to the command, survives a `SIGINT` (Ctrl-C
+/// reaches the command through the terminal's foreground process group,
+/// which the command shares with this process; a second copy would turn one
+/// Ctrl-C into two), waits for the command, and reports its failure the way
+/// the Linux launch reports a failed command — the same trade `ah agent
+/// start` made for its plain launch (`run_prepared_command_and_exit`).
+///
+/// A configuration with a root (the privileged launcher's chroot) cannot be
+/// run as a child; it keeps the `exec`, and its worktree, like every other
+/// provider's workspace, is removed by the explicit cleanup only when the
+/// launcher returns.
+#[cfg(target_os = "macos")]
+async fn launch_locally(
+    config: ah_macos_launcher::LauncherConfig,
+    owns_git_worktree: bool,
+) -> Result<()> {
+    if !owns_git_worktree || config.root.is_some() {
+        return ah_macos_launcher::launch_in_sandbox(config);
+    }
+    let command = ah_macos_launcher::stand_in_command(config)
+        .context("failed to prepare the sandboxed command")?;
+    let mut child = tokio::process::Command::from(command)
+        .spawn()
+        .context("failed to spawn the sandboxed command")?;
+    let pid = child.id().map(|pid| pid as libc::pid_t);
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])
+        .context("failed to install the stand-in's signal handlers")?;
+    let handle = signals.handle();
+    let forwarder = std::thread::spawn(move || {
+        for signal in signals.forever() {
+            if signal == SIGINT {
+                continue;
+            }
+            if let Some(pid) = pid {
+                // SAFETY: a plain signal to the child this launch spawned.
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+    });
+    let status = child.wait().await.context("failed to wait for the sandboxed command");
+    handle.close();
+    let _ = forwarder.join();
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Failed to execute command inside sandbox: the command ended with {status}"
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
