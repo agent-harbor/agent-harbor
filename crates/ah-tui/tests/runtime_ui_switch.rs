@@ -18,11 +18,14 @@
 //!   `test_toggle_keyboard_and_footer_click_switch_active_ui`,
 //!   `e2e_runtime_switch_mid_session_keeps_views_correct`).
 //! - **Live recorder** — the session the live `ah agent record` viewer builds
-//!   (`SwitchableSession::for_live_recording`) offers the switch with the
-//!   resolved key (honouring an override), names the recorded agent, stays
+//!   (`SwitchableSession::for_live_recording`) offers the switch (a click
+//!   target; its key follows the leader, whose caption the status row shows,
+//!   `specs/ah-agent-record.md` §6.0.5), names the recorded agent, stays
 //!   hydrated while hidden and never changes the live terminal modes
 //!   (`live_record_session_offers_switch_and_keeps_live_terminal_modes`,
-//!   `live_record_session_honours_toggle_key_override`). The real binary in a
+//!   `live_record_session_honours_toggle_key_override`,
+//!   `live_record_session_status_row_names_the_leader`; the leader key itself
+//!   is in `live_recorder_leader_key.rs`). The real binary in a
 //!   real terminal is covered by `ah-cli`'s
 //!   `recorder_live_view_switches_to_agent_activity_and_back`.
 //!
@@ -875,9 +878,10 @@ fn live_record_config() -> TerminalConfig {
 }
 
 fn live_record_session(settings: Settings) -> SwitchableSession {
-    let mut native = make_native(100, 30);
-    // The live recorder names its close key on the status row (HL22).
-    native.close_session_hint = Some(" F10 Close session ".to_string());
+    // The live recorder no longer sets `close_session_hint`: its status row
+    // names the leader instead (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5),
+    // which the live session draws itself.
+    let native = make_native(100, 30);
     let activity = AgentSessionViewModel::new(
         "live-record",
         Vec::new(),
@@ -898,15 +902,21 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 
 /// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
 /// `ah agent record` / `ah claude` session showed no switch affordance and F4
-/// did nothing). The session the live viewer builds offers
-/// " F4 Switch to AH TUI " on the native view, F4 flips to the Agent Activity
+/// did nothing). The session the live viewer builds offers the
+/// "Switch to AH TUI" click target and the leader caption
+/// "Ctrl+^ to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
+/// bare-key "F4 ..." / "F10 Close session" hints are gone, since both keys
+/// are followers of the leader there), F4 flips to the Agent Activity
 /// view whose footer names the recorded agent, both models stay hydrated while
 /// hidden (PTY bytes and `SessionEvent`s fed meanwhile are shown after the
 /// flip), and the flips never touch the live terminal modes: the recorder
 /// stays on the primary screen without mouse capture in both views.
 #[test]
 fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
+    // narrower rows shorten them, see
+    // `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut session = live_record_session(Settings::default());
     let mut sw = RecordingSwitch::default();
 
@@ -919,12 +929,13 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
     session.render(&mut terminal).unwrap();
     let native = buffer_string(&terminal);
     assert!(
-        native.contains("F4 Switch to AH TUI"),
-        "the live native footer offers the switch with the resolved key:\n{native}"
+        native.contains("Switch to AH TUI") && !native.contains("F4 Switch to AH TUI"),
+        "the live native footer offers the switch as a click target without a key \
+         (LRK-AREQ5):\n{native}"
     );
     assert!(
-        native.contains("F10 Close session"),
-        "the live native footer still names the close key beside the switch:\n{native}"
+        native.contains("Ctrl+^ to execute AH commands") && !native.contains("F10 Close session"),
+        "the live native footer names the leader instead of the close key (LRK-AREQ5):\n{native}"
     );
     assert!(
         native.contains("LIVE-MARKER"),
@@ -969,7 +980,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(back.contains("F4 Switch to AH TUI"));
+    assert!(back.contains("Switch to AH TUI") && back.contains("Ctrl+^ to execute AH commands"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1000,15 +1011,21 @@ fn live_record_session_honours_toggle_key_override() {
         keymap: Some(keymap),
         ..Settings::default()
     };
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
+    // narrower rows shorten them, see
+    // `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut session = live_record_session(settings);
     let mut sw = RecordingSwitch::default();
 
     session.render(&mut terminal).unwrap();
     let native = buffer_string(&terminal);
+    // The native view's switch is a follower of the leader (LRK-AREQ5/6): it
+    // carries no key there; the overridden key shows in the leader-mode row
+    // (`live_recorder_leader_key::lrk_status_row_follows_a_leader_override`).
     assert!(
-        native.contains("F7 Switch to AH TUI"),
-        "the affordance names the overridden key:\n{native}"
+        native.contains("Switch to AH TUI") && !native.contains("F7 Switch to AH TUI"),
+        "the native affordance names no key:\n{native}"
     );
     assert!(
         !session.key_resolves_toggle(f4()),
@@ -1022,4 +1039,34 @@ fn live_record_session_honours_toggle_key_override() {
     ));
     session.render(&mut terminal).unwrap();
     assert!(buffer_string(&terminal).contains("F7 Switch to Claude TUI"));
+}
+
+/// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
+/// always ends with `<leader> to execute AH commands` (default `Ctrl+^`),
+/// at 120 columns and wider, and shows neither bare-key hint of before. A
+/// narrower row (100 columns) keeps the indicators and shortens the caption
+/// to `Ctrl+^ AH commands` and the affordance to `AH TUI` instead.
+#[test]
+fn live_record_session_status_row_names_the_leader() {
+    let mut session = live_record_session(Settings::default());
+    let row = render_footer_row(&mut session, 100, 30);
+    assert!(
+        row.ends_with("  AH TUI  Ctrl+^ AH commands") && row.contains("Context: "),
+        "width 100: the short forms, every indicator kept: {row:?}"
+    );
+    for width in [120_u16, 160] {
+        let mut session = live_record_session(Settings::default());
+        let row = render_footer_row(&mut session, width, 30);
+        assert!(
+            row.ends_with("Ctrl+^ to execute AH commands"),
+            "width {width}: the status row ends with the leader caption: {row:?}"
+        );
+        assert!(row.contains("Switch to AH TUI"), "width {width}: {row:?}");
+        for gone in ["F4 Switch to AH TUI", "F10 Close session"] {
+            assert!(
+                !row.contains(gone),
+                "width {width}: `{gone}` is gone: {row:?}"
+            );
+        }
+    }
 }

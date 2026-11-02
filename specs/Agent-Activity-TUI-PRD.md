@@ -242,6 +242,15 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
   spine then lays out in the whole row by the same order, so a row just too
   narrow for the slot may show `Context: N%` and the compact halts again.
 
+  The live recorder's native view is the one exception: there the slot holds
+  the switch affordance, the inbox segment and the leader caption
+  ([`ah-agent-record.md`](ah-agent-record.md) §6.0.5 LRK-AREQ5). Before any of
+  the steps above, its caption shortens to `<leader> AH commands` and then its
+  affordance to `AH TUI`; the steps above then apply beside those short forms.
+  A row too narrow for them even without any indicator gives up the switch
+  affordance, then the inbox segment, then the caption, and the spine lays out
+  in the room left.
+
   The exit-confirmation prompt, which replaces the bar, keeps its prompt whole
   and degrades the health group before it in the same order; only a row
   narrower than the prompt itself clips it.

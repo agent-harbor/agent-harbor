@@ -18,7 +18,7 @@ use ah_tui::view::HitTestRegistry;
 use ah_tui::view::session_viewer::render_session_viewer;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
+    GutterConfig, LiveStatusRow, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
     SessionViewerViewModel,
 };
 use ratatui::Terminal;
@@ -135,20 +135,35 @@ fn snapshot_session_viewer_status_bar_scrollable() {
     insta::assert_snapshot!("status_bar_scrollable", status_row(&buffer));
 }
 
-/// The live recorder's passive close-session hint (`record.rs`
-/// `close_session_hint`), shown at the right edge of the status row.
-const CLOSE_HINT: &str = " F10 Close session ";
 /// The terminal width the narrow-terminal issue was observed at.
 const NARROW_WIDTH: u16 = 60;
 const NARROW_HEIGHT: u16 = 24;
 
-/// A live recording at 60 columns with the close-session hint and scrollable
-/// output: the configuration in which the status row used to read
+/// Give `vm` the live recorder's native status row as
+/// `SwitchableSession::for_live_recording` sets it up
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5): the keyless
+/// `Switch to AH TUI` affordance and the leader caption, each with its short
+/// form. It replaced the passive ` F10 Close session ` hint the live recorder
+/// docked at the right edge before.
+fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
+    let keymap = ah_tui::settings::Settings::default().keymap();
+    vm.show_switch_affordance = true;
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(None);
+    vm.live_status = Some(LiveStatusRow {
+        leader_caption: ah_tui::live_keys::leader_caption(&keymap),
+        leader_caption_short: ah_tui::live_keys::leader_caption_short(&keymap),
+        switch_affordance_short: Some(ah_tui::switchable::switch_label_to_activity_short()),
+        ..LiveStatusRow::default()
+    });
+}
+
+/// A live recording at 60 columns with the live recorder's status row and
+/// scrollable output: the configuration in which the status row used to read
 /// `... 0 changes recor F10 Close session`.
 fn narrow_live_recording() -> Buffer {
     let mut vm = make_view_model_sized(NARROW_WIDTH, NARROW_HEIGHT);
     seed_footprint(&mut vm);
-    vm.close_session_hint = Some(CLOSE_HINT.to_string());
+    set_live_recorder_row(&mut vm);
     {
         let mut ts = vm.recording_terminal_state.borrow_mut();
         for i in 0..80 {
@@ -159,7 +174,8 @@ fn narrow_live_recording() -> Buffer {
     render_sized(&mut vm, NARROW_WIDTH, NARROW_HEIGHT)
 }
 
-/// At 60 columns the row keeps the close hint at its right edge and switches
+/// At 60 columns the row keeps the leader caption at its right edge, in its
+/// short form beside the short switch affordance (LRK-AREQ5), and switches
 /// the health group to its compact labels instead of cutting a word
 /// (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
 #[test]
@@ -167,20 +183,21 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB F10 Close session",
-        "compact health labels, scroll indicator dropped, close hint kept"
+        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB AH TUI Ctrl+^ AH commands",
+        "compact health labels, scroll indicator dropped, short affordance and caption kept"
     );
     assert!(
-        row.ends_with(CLOSE_HINT.trim_end()),
-        "close hint stays docked at the right edge: {row:?}"
+        row.ends_with("Ctrl+^ AH commands"),
+        "the leader caption stays docked at the right edge: {row:?}"
     );
 }
 
-/// Golden snapshot of the 60-column row (compact labels + close hint).
+/// Golden snapshot of the 60-column row (compact labels + the live
+/// recorder's short affordance and caption).
 #[test]
-fn snapshot_session_viewer_status_bar_narrow_close_hint() {
+fn snapshot_session_viewer_status_bar_narrow_live_recorder() {
     insta::assert_snapshot!(
-        "status_bar_60_cols_close_hint",
+        "status_bar_60_cols_live_recorder",
         status_row(&narrow_live_recording())
     );
 }

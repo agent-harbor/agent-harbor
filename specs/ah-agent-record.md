@@ -667,9 +667,14 @@ resolved key. Leaving leader mode restores the ordinary row.
 The leader caption never pushes the session indicators off the row. When the
 ordinary row does not fit its width, it gives up space in this order: the
 caption shortens to `<leader> AH commands`, then the switch affordance shortens
-to `AH TUI`, and only then do indicators drop as § "Status Bar Indicators"
-already provides; at 120 columns, with the inbox segment absent, every
-indicator, `Context: N%`, the switch affordance and the caption are shown.
+to `AH TUI`, and only then do indicators drop, by whole segments in the order
+[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md) § Footer, "When the
+row is too narrow" gives (the scroll position first, `Context: N%` last). A
+row too narrow for the short forms even without any indicator gives up the
+switch affordance, then the inbox segment, then the caption. No label is cut
+mid-word. At 120 columns, with the inbox segment absent, every indicator,
+`Context: N%`, the switch affordance and the caption are shown (the caption
+may take its short form, as it does while the scroll position is shown).
 
 #### LRK-AREQ6: The native ⇄ Agent Activity switch is a follower
 
