@@ -197,14 +197,23 @@ impl Node {
         self.daemon.stop();
     }
 
+    /// What the process logged: the stderr of each start, then the daemon's
+    /// log file. [`PrivateDaemon::configure`] points `AH_LOG_FILE` at
+    /// `$AH_HOME/daemon.log`, so the tracing output (every start's, appended)
+    /// is there and stderr holds only what is written before logging is set
+    /// up; a secret scan or a failure message that read stderr alone would
+    /// see almost nothing.
     pub fn logs(&self) -> String {
-        (1..=self.starts)
+        let mut logs = (1..=self.starts)
             .map(|start| {
                 std::fs::read_to_string(self.home().join(format!("ah-{start}.log")))
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>()
-            .join("\n--- restart ---\n")
+            .join("\n--- restart ---\n");
+        logs.push_str("\n--- daemon log ---\n");
+        logs.push_str(&std::fs::read_to_string(self.daemon.log_file()).unwrap_or_default());
+        logs
     }
 
     pub async fn database(&self) -> Database {

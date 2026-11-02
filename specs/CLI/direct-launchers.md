@@ -161,6 +161,11 @@ COMMON OPTIONS
                            sub-session". The flag exists so a caller can force
                            the foreground over an `AH_DETACH_AGENTS` or
                            `agents.detach` that says otherwise.
+                           A recorded foreground launch assembles its session
+                           report and publishes `session.finished` exactly as a
+                           detached one does, so `ah session report <id>`
+                           answers for it from the moment it starts
+                           ([session.md](session.md#ah-session-report)).
 
   Sandbox (enabled by default):
   --no-sandbox            Disable sandbox (agent runs directly on host)

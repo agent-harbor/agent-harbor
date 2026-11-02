@@ -30,7 +30,7 @@
 //! bind its scoped socket — a sandbox whose `/` is owned by an unmapped user
 //! refuses it ("scoped socket path component is not owned by root or the
 //! current user: /"). The [`settlement`] tests below drive the same
-//! settlement, `ah_cli::detach::DetachedChildSettlement`, in-process against a
+//! settlement, `ah_cli::detach::LaunchSettlement`, in-process against a
 //! real database, report store, working copy and process table, with each
 //! launch mode's detached log; they run anywhere.
 //!
@@ -842,7 +842,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
     );
 }
 
-/// The settlement layer: `DetachedChildSettlement` driven in-process, with the
+/// The settlement layer: `LaunchSettlement` driven in-process, with the
 /// detached log each launch mode leaves, a report file at the shared
 /// resolver's path, a real git working copy, a real database and notification
 /// queue, and `ah session report` / `ah agent monitor` read as processes.
@@ -852,7 +852,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
 /// path; each case sets it and puts it back.
 mod settlement {
     use super::*;
-    use ah_cli::detach::{DetachedChildSettlement, FinalMessageFormat};
+    use ah_cli::detach::{FinalMessageFormat, LaunchSettlement};
 
     /// The variables a settlement reads, restored on drop.
     struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -1006,7 +1006,7 @@ mod settlement {
             format: Option<FinalMessageFormat>,
             result: anyhow::Result<()>,
         ) {
-            DetachedChildSettlement::for_this_process(unit, format)
+            LaunchSettlement::for_this_process(unit, format)
                 .await
                 .expect("this process is the detached child")
                 .settle(&result)
@@ -1086,7 +1086,7 @@ mod settlement {
         let _env = env_snapshot::EnvSnapshot::take();
         let session = Session::launched("r7-store-scrub", "claude", Some("parent")).await;
         session.write_report("outcome: done — retained launch store");
-        let settlement = DetachedChildSettlement::for_this_process("claude", None)
+        let settlement = LaunchSettlement::for_this_process("claude", None)
             .await
             .expect("detached settlement");
         let _scrub = Environment::set(&[("AH_HOME", None), ("AH_DAEMON_DB_PATH", None)]);

@@ -72,6 +72,11 @@ path = "tests/launcher_session_priority.rs"
 harness = true
 
 [[test]]
+name = "launcher_foreground_report"
+path = "tests/launcher_foreground_report.rs"
+harness = true
+
+[[test]]
 name = "launcher_resume_carry"
 path = "tests/launcher_resume_carry.rs"
 harness = true
