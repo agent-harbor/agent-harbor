@@ -1,0 +1,37 @@
+#+TITLE: The session viewer's status row cuts its labels mid-word on a narrow terminal
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress branch ux-hunt (UX hunt, 2026-10-31)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee
+  :area: crates/ah-tui/src/view/status_bar.rs (render_unified_status_bar)
+  :END:
+
+* Observed
+
+  An interactive =ah claude= session in a 60-column terminal shows the status
+  row as
+
+  : ⛨ 0 halts prevented • ◳ 0 changes recor F10 Close session
+
+  The changes indicator is cut mid-word by the right-docked slot.
+
+* Expected
+
+  Not specified for narrow terminals. specs/Agent-Activity-TUI-PRD.md (Footer)
+  says the left health group is "always visible" and lists its full labels.
+  Proposed: when the spine does not fit, it degrades by whole segments — the
+  scroll indicator first, then compact labels (=⛨ 0=, =◳ 0 · 12 MB=), then the
+  disk size — and never clips a label mid-word; the right-docked slot and
+  =Context: N%= keep their place.
+
+* Evidence
+
+  =render_unified_status_bar= lays the left group, a spacer of at least one
+  column and the right group into one =Paragraph=, which ratatui clips at the
+  area's width.
+
+* Related
+
+  None.
