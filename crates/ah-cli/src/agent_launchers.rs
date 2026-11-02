@@ -3565,7 +3565,13 @@ impl AgentLaunch {
         // (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle). A
         // detached child's row is its launcher's, already written. The daemon
         // is started first only when the recorder will dial it.
-        let registered = if foreground {
+        //
+        // It also starts the session's stored report, exactly as the detached
+        // launcher does, so `ah session report <id>` answers from now on and
+        // the settlement below finishes it and publishes `session.finished`
+        // (`specs/CLI/session.md` § `ah session report`). A detached child's
+        // report is its launcher's, settled by `run_detachable`.
+        let settlement = if foreground {
             let registration = crate::detach::register_launch_session(
                 &launch_session,
                 &session_id,
@@ -3577,7 +3583,14 @@ impl AgentLaunch {
             // recorder would dial next; tell it so, rather than have the
             // launch wait for the same failing discovery twice.
             record_args.daemon_unreachable_after = registration.daemon_unreachable_after();
-            registration.registered()
+            let workspace = registration.workspace().to_path_buf();
+            Some(crate::detach::LaunchSettlement::start_foreground(
+                launch_session.unit,
+                &session_id,
+                registration.registered(),
+                &workspace,
+                record_args.out_file.as_deref(),
+            ))
         } else {
             None
         };
@@ -3627,16 +3640,13 @@ impl AgentLaunch {
             }
         };
 
-        // The row this launch registered reaches a terminal state whichever
-        // way the recorder ended. (The daemon also settles it when the
-        // recorder drains cleanly; an operator's `stopped` is kept.)
-        if foreground {
-            let outcome = if result.is_ok() {
-                ah_notification_routing::TerminalOutcome::Succeeded
-            } else {
-                ah_notification_routing::TerminalOutcome::Failed
-            };
-            crate::detach::settle_launch_session(registered.as_ref(), &session_id, outcome).await;
+        // The row this launch registered, and its report, reach a terminal
+        // state whichever way the recorder ended — an agent's exit, a signal
+        // the recorder forwarded, Ctrl-C — and one `session.finished` carries
+        // it. (The daemon also settles the row when the recorder drains
+        // cleanly; an operator's `stopped` is kept, and reported `cancelled`.)
+        if let Some(settlement) = settlement {
+            settlement.settle(&result).await;
         }
         result
     }

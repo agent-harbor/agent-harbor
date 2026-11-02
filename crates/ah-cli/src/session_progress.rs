@@ -894,7 +894,7 @@ pub struct Recipient {
 ///     that reader is concerned. Inverting the precedence would redirect every
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
-///     own (`detach::DetachedChildSettlement`).
+///     own (`detach::LaunchSettlement`).
 ///
 ///     Which variable carries that agent's id depends on what the launch did to
 ///     the environment: [`ENV_SESSION_ID`] for every process a session

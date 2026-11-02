@@ -1198,7 +1198,7 @@ pub async fn handle_session_command(
         }
         // Reads the report the run assembled on the caller's side, so it
         // answers after every worker workspace is gone.
-        SessionCommands::Report(args) => crate::session_report::run(args, json),
+        SessionCommands::Report(args) => crate::session_report::run(args, json).await,
         SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
