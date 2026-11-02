@@ -317,6 +317,13 @@ ends:
   namespace init first, then the helper; a pid is signalled only after its start
   time is re-checked), and at the start of every `ah sandbox` run.
 
+**Git worktrees.** A task session's Git worktree has no owner-liveness worker:
+the local task manager that prepared it removes it when the session reaches a
+terminal state, records that obligation durably before the agent starts, and
+the daemon's startup reconciliation removes the worktrees of recorded sessions
+that a restart left without a live recorder
+([Git-Based-Snapshots.md § Cleanup](FS-Snapshots/Git-Based-Snapshots.md#cleanup)).
+
 **ZFS objects.** A session-owned workspace closure (a clone and its private
 origin snapshot) is destroyed by its owner's teardown on normal exit, on
 failure, and after a forwarded `SIGTERM`/`SIGINT`/`SIGHUP`. For `SIGKILL` the

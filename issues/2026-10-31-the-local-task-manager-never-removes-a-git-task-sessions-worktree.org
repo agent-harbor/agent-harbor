@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress branch ah-worktree-leaks (HL16 WTLEAK): session-end removal, durable obligation, daemon startup reconciliation
   :recorded: 2026-10-31
-  :observed_in: agent-harbor @ d64b90934f8 (agents), by reading the code (HL16 audit); not yet reproduced
-  :area: crates/ah-core/src/local_task_manager.rs (GenericLocalTaskManager::prepare_session, prepare_workspace_inner, arena_workspaces, cleanup_arena_workspace), crates/ah-core/src/task_manager.rs, crates/ah-server/src/rpc/{client,server}.rs, crates/ah-cli/src/rest_branch_cmd.rs
+  :observed_in: agent-harbor @ 885960227b6 (agents), reproduced 2026-10-31 with the regression tests below
+  :area: crates/ah-core/src/local_task_manager.rs (GenericLocalTaskManager::prepare_session, prepare_workspace_inner, handle_recorder_connection, cleanup_arena_workspace), crates/ah-core/src/session_workspace_cleanup.rs, crates/ah-core/src/task_manager.rs, crates/ah-local-db/src/session_workspace_cleanups.rs, crates/ah-server/src/recorder.rs, crates/ah-cli/src/daemon/runtime.rs
   :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
   :END:
 
@@ -82,6 +82,95 @@
   Note: the TUI agents-selector path uses a separate =prepare_workspace= /
   =cleanup_workspace= pair (=crates/ah-tui/src/view_model/agents_selector_model.rs=)
   and is not affected.
+
+* Confirmed
+
+  2026-10-31, branch =ah-worktree-leaks= (cut from =agents= @ =885960227b6=),
+  with the regression tests added for the fix, run against the unfixed tree
+  through =scripts/run-test-suite.sh= (so the =check-real-git-worktrees.sh=
+  guard applied). The =ah= binary is this checkout's
+  (=$CARGO_TARGET_DIR/debug/ah=, built from =885960227b6=); the unit layer
+  replaces it with a stand-in script for the two subcommands the task manager
+  shells out to, because =ah-fs-snapshots= depends on =ah-core=.
+
+  Unit layer (=crates/ah-core/src/local_task_manager.rs=,
+  =just test-rust-package-focused ah-core git_task_session_worktree_is_removed_when_the_session_ends=):
+
+  #+begin_example
+  FAIL [   0.884s] (1/1) ah-core local_task_manager::tests::git_task_session_worktree_is_removed_when_the_session_ends
+  thread 'local_task_manager::tests::git_task_session_worktree_is_removed_when_the_session_ends' panicked at crates/ah-core/src/local_task_manager.rs:4900:9:
+  the session's worktree must be removed from the cache when the session ends; still present: ["ah_fake_1013469_main"]
+  Summary [   0.979s] 1 test run: 0 passed, 1 failed, 841 skipped
+  -- test log --
+  prepared worktree: <scratch>/cache/ah/git-worktrees/ah_fake_1013469_main
+  terminal state: Completed
+  cache entries after session end: ["ah_fake_1013469_main"]
+  registered worktrees after session end: ["<scratch>/repo", "<scratch>/cache/ah/git-worktrees/ah_fake_1013469_main"]
+  cleanup invocations:
+  (none)
+  #+end_example
+
+  The session reached =Completed= through the recorder socket and nothing
+  invoked the workspace cleanup: the worktree stayed in the cache and
+  registered in the repository.
+
+  Restart layer (same file,
+  =just test-rust-package-focused ah-core recorded_git_worktree_obligation_survives_a_task_manager_restart=):
+  the test lives in the file the fix changes and asserts on the durable
+  record and the reconciliation entry point
+  (=GenericLocalTaskManager::reconcile_session_workspaces=), neither of
+  which exists on the unfixed tree, so it has no unfixed-tree run: there,
+  the first test above already shows the worktree surviving the session,
+  and a second task manager on the same database has nothing to find. On
+  the fixed tree: =Summary [ 0.881s] 1 test run: 1 passed, 843 skipped=.
+
+  Scenario layer (=tests/e2e-tests/acp-client-runs-scenario/tests/local_task_harness_tests.rs=,
+  =local_task_session_git_worktree_is_removed_when_the_session_ends=: the
+  real =ah= prepares the worktree under a scratch =.cache=, the real
+  =mock-agent= answers one turn in it over ACP, the harness's cleanup stops
+  the session through the task manager), run with the production hunks
+  reverted and the tests kept:
+
+  #+begin_example
+  thread 'local_task_session_git_worktree_is_removed_when_the_session_ends' panicked at tests/e2e-tests/acp-client-runs-scenario/tests/local_task_harness_tests.rs:477:5:
+  the session's worktree must be removed from the cache when the session ends; still present: ["ah_3270541_1793603859033453705_0_main"]
+  Summary [   8.530s] 1 test run: 0 passed, 1 failed, 1516 skipped
+  -- test log --
+  session_dir=<scratch>/.cache/ah/git-worktrees/ah_3270541_1793603859033453705_0_main
+  cleanup=Ok(())
+  terminal=Some(Cancelled)
+  cached_after=["ah_3270541_1793603859033453705_0_main"]
+  registered_after=["<scratch>/repo", "<scratch>/.cache/ah/git-worktrees/ah_3270541_1793603859033453705_0_main"]
+  #+end_example
+
+  On the fixed tree: =Summary [ 8.558s] 1 test run: 1 passed, 1516 skipped=
+  (=cached_after=[]=, only the main worktree registered). Two things the
+  harness needed for this launch to run at all, neither of them this issue:
+  it names no model (=mock-agent= cannot select one;
+  =2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=),
+  and the scratch cache is laid out as =<scratch>/.cache=, because the
+  =ah acp client= launched inside the worktree receives the launch's own
+  =--working-copy worktree= and recognizes the prepared worktree only by the
+  literal =/.cache/ah/git-worktrees/= path pattern
+  (=is_already_isolated_workspace=, =crates/ah-cli/src/agent/start.rs=).
+
+* Open product decision
+
+  =ah task= (=crates/ah-cli/src/task.rs=) launches through an in-process
+  task manager (=create_task_manager_no_recording=) whose recorder socket is
+  unique to that process, and the CLI exits right after the launch. That
+  task manager records the worktree obligation but never sees the session
+  end, so its record is discharged only by the daemon's startup
+  reconciliation — whose live-session view is the daemon recording
+  aggregator's, which never saw that session's recorder. Two consequences
+  to decide on: a worktree launched that way is removed at the next daemon
+  start (not at session end), and if that session is still running at that
+  moment its worktree is removed underneath it. Options: have =ah task=
+  launch through the daemon-hosted task manager (as the dashboard does), or
+  give the Git worktree an owner-liveness wrapper like ZFS's
+  =ah agent workspace run-owned= so the process that owns the worktree
+  removes it when the agent exits regardless of which task manager prepared
+  it.
 
 * Reproduction
 

@@ -71,6 +71,7 @@ pub mod session_git_state;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
@@ -392,6 +393,12 @@ pub use session_obligations::{
 /// by `ah review`'s registrar and the REST server's durable session store so
 /// their rows cannot drift apart.
 pub use session_parentage::SpawnParentage;
+/// The local task manager's write-ahead record of the workspaces it must
+/// remove when their sessions end (Git-Based-Snapshots.md § Cleanup, "Task
+/// session worktrees").
+pub use session_workspace_cleanups::{
+    NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

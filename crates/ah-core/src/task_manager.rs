@@ -1128,6 +1128,20 @@ pub trait TaskManager: Send + Sync {
         Ok(())
     }
 
+    /// Finish the workspace removals a previous task-manager process recorded
+    /// and did not complete: remove the recorded workspace of every session
+    /// that is not in `live_sessions` (Git-Based-Snapshots.md § Cleanup, "Task
+    /// session worktrees"). The daemon calls this on startup, once its
+    /// stale-recording reconciliation has decided which sessions still have a
+    /// live recorder. Returns how many workspaces were removed. The default,
+    /// for implementations that prepare no workspaces, removes nothing.
+    async fn reconcile_session_workspaces(
+        &self,
+        _live_sessions: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+
     /// M13d (N4a): prepare a writable workspace ahead of session launch.
     ///
     /// The default implementation invokes the local `ah agent workspace

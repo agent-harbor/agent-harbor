@@ -311,6 +311,22 @@ impl RecordingAggregator {
     /// reconnect and keep the session running. Sessions with no active
     /// recorder after the grace period are marked stopped.
     pub fn spawn_startup_stale_recording_reconciliation(&self) {
+        self.spawn_startup_stale_recording_reconciliation_then(|_| async {});
+    }
+
+    /// [`Self::spawn_startup_stale_recording_reconciliation`], then `after`
+    /// with the sessions that still have a connected recorder once the grace
+    /// period has passed. That set is the daemon's answer to "which of the
+    /// sessions a previous daemon left behind are still running": the cue for
+    /// finishing what the predecessor owed to the sessions that did not
+    /// survive it, such as the task manager's workspace removals
+    /// (Git-Based-Snapshots.md § Cleanup, "Task session worktrees"), without
+    /// touching a session whose recorder reconnected within the grace period.
+    pub fn spawn_startup_stale_recording_reconciliation_then<F, Fut>(&self, after: F)
+    where
+        F: FnOnce(HashSet<String>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let this = self.clone();
         tokio::spawn(async move {
             let grace = this.inner.disconnected_recorder_grace;
@@ -330,6 +346,7 @@ impl RecordingAggregator {
                     "marked stale non-terminal recording sessions as stopped on daemon startup"
                 );
             }
+            after(this.sessions_with_active_recorder()).await;
         });
     }
 
@@ -823,6 +840,19 @@ impl RecordingAggregator {
             marked += 1;
         }
         marked
+    }
+
+    /// The sessions with a recorder connected right now.
+    fn sessions_with_active_recorder(&self) -> HashSet<String> {
+        let guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .filter(|(_, state)| !state.active_generations.is_empty())
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
     }
 
     fn session_has_active_connection(&self, session_id: &str) -> bool {
@@ -3676,6 +3706,95 @@ mod tests {
             ],
             "startup reconciliation must not inject stopped when the recorder reconnects inside the grace window"
         );
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": the daemon
+    /// finishes a predecessor's workspace removals only for the sessions that
+    /// did not survive it. The continuation of the startup reconciliation
+    /// therefore runs after the reconnect grace period and receives exactly the
+    /// sessions whose recorder is connected at that moment: a session whose
+    /// recorder reconnected within the grace is reported live; one left
+    /// non-terminal by the previous daemon with no recorder is not.
+    #[tokio::test]
+    async fn startup_reconciliation_reports_the_sessions_whose_recorder_reconnected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reconnecting = "sess-startup-live";
+        let abandoned = "sess-startup-abandoned";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        for session_id in [reconnecting, abandoned] {
+            before_restart
+                .write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+            before_restart.registry().flush_session(session_id);
+        }
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(80),
+        );
+        let (live_tx, live_rx) = tokio::sync::oneshot::channel();
+        restarted.spawn_startup_stale_recording_reconciliation_then(move |live| async move {
+            let _ = live_tx.send(live);
+        });
+
+        // The reconnecting session's recorder registers before the grace
+        // period ends and stays connected until the decision was reported.
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = restarted.clone();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            agg_clone.handle_connection_from(stream, peer).await
+        });
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: reconnecting.as_bytes().to_vec(),
+            last_event_seq: 1,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 2))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+
+        let live = tokio::time::timeout(Duration::from_secs(10), live_rx)
+            .await
+            .expect("the continuation runs once the grace period has passed")
+            .expect("the continuation reports the live sessions");
+        assert_eq!(
+            live,
+            HashSet::from([reconnecting.to_string()]),
+            "the continuation receives the sessions with a connected recorder and no other"
+        );
+
+        // The stale marking itself is unchanged by the continuation: the
+        // abandoned session was marked stopped, the live one was not. Read
+        // while the recorder is still connected, so no disconnect marking can
+        // interleave.
+        let statuses_of = |session_id: &str| -> Vec<SessionStatus> {
+            reconstruct_session_events(&events_ahr_path(tmp.path(), session_id))
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            statuses_of(abandoned),
+            vec![SessionStatus::Running, SessionStatus::Stopped]
+        );
+        assert_eq!(
+            statuses_of(reconnecting),
+            vec![SessionStatus::Running, SessionStatus::Running]
+        );
+
+        client.shutdown().await.ok();
+        drop(client);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
