@@ -269,6 +269,26 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 - **Multiple Window Mode**: Opens separate windows for different tasks/sessions
 - Window state persistence and restoration
 
+### App Navigation
+
+The window's home screen is the WebUI's tasks view (`/`). Its top bar is the
+app's main navigation and **must** reach every portal page (`/portal/*`) the
+connected deployment offers: a page appears exactly when the portal's side
+navigation would show it for that deployment's mode and capabilities
+(hosted-only pages only against a hosted deployment, capability-gated pages
+only with the capability), so the app never offers a dead link and never
+shows a hidden page. The app adds no navigation of its own for this: it
+loads the WebUI, whose "Portal" group (the pinned "Account limits" link and
+the "Portal pages" menu, keyboard and screen-reader behaviour included) is
+specified once in
+[WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen),
+built from the single nav registry the portal sidebar uses
+(Account-Limits-Dashboard AL47; done in that campaign at the operator's
+request, and open to reassignment). The application menu and the tray keep
+their single "Account limits" entry (AL21) and are not required to list
+every portal page: the main process does not know the deployment's
+capabilities, and a menu entry it cannot gate could be a dead link.
+
 ### Custom URL Scheme Handler
 
 - Registers `agent-harbor://` protocol on installation and acts as the preferred handler when the GUI is present. Headless systems use the standalone AH URL Handler binary.
