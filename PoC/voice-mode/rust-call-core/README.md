@@ -39,8 +39,10 @@ The brain must be running (`../brain/run.sh`). Then:
 
 `run.sh` downloads the models into `~/.cache/agent-harbor/voice-poc/rust-call-core/`
 (about 550 MB: Whisper base 148 MB, Kokoro v1.0 fp32 350 MB, Silero VAD,
-the 3.3M gigaspeech keyword spotter), builds the binary in the repo's dev shell
-into the same cache directory, and sets `DYLD_LIBRARY_PATH` for the
+the 3.3M gigaspeech keyword spotter), builds the binary in this directory's
+dev shell (`./flake.nix` over the voice-mode and repository shells, which
+provide the pinned Rust toolchain and the Apple SDK 15) into the same cache
+directory, and sets `DYLD_LIBRARY_PATH` for the
 sherpa-onnx and onnxruntime dylibs that sherpa-onnx's build script downloads.
 The first build takes about two minutes.
 

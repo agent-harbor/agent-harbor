@@ -5,9 +5,9 @@
 # Keys are the command-line options (dashes or underscores); flags win.
 
 # The talker on gpu-server-002 (MiniCPM-o 4.5); "openai" or "gemini" for the cloud ones.
-talker = "ws://gpu-server-002.local:8770"
+talker = "ws://gpu-server-002.home.arpa:8770"
 # faster-whisper large-v3-turbo on gpu-server-002 (the speech service).
-stt = "http://gpu-server-002.local:8771"
+stt = "http://gpu-server-002.home.arpa:8771"
 stt-model = "deepdml/faster-whisper-large-v3-turbo-ct2"
 brain = "http://127.0.0.1:8787"
 name = "Harbor"

@@ -113,7 +113,7 @@ while the talker plays).
 
 # Talker backends
 ./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
-./run.sh --talker ws://gpu-server-002.local:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
+./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
 ./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY (free tier works)
 ./run.sh --fake-talker                           # fake_talker.py on a free port
@@ -121,7 +121,7 @@ while the talker plays).
 
 # STT backends (the brain's copy of the user's words)
 --stt auto                                        # $VOICE_STT_URL, else http://127.0.0.1:8771 if up, else local
---stt http://gpu-server-002.local:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
+--stt http://gpu-server-002.home.arpa:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
 --stt http://127.0.0.1:8771                       # ../speech on this Mac
 --stt local:small | local:turbo | openai | none
 
@@ -131,10 +131,10 @@ while the talker plays).
 # File mode: no devices, nothing played aloud; real-time paced
 ./run.sh --input-wav q1.wav [--input-wav q2.wav] [--barge-in-after 2] [--output-wav out.wav]
 ./run.sh --fake-talker --test                    # the three scenarios below, with say-generated WAVs
-./run.sh --talker ws://gpu-server-002.local:8770 --test --stt http://gpu-server-002.local:8771 \
+./run.sh --talker ws://gpu-server-002.home.arpa:8770 --test --stt http://gpu-server-002.home.arpa:8771 \
   --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
-FAKE_TALKER_ARGS="--hear http://gpu-server-002.local:8771 --hear-model deepdml/faster-whisper-large-v3-turbo-ct2" \
-  ./run.sh --fake-talker --test --stt http://gpu-server-002.local:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
+FAKE_TALKER_ARGS="--hear http://gpu-server-002.home.arpa:8771 --hear-model deepdml/faster-whisper-large-v3-turbo-ct2" \
+  ./run.sh --fake-talker --test --stt http://gpu-server-002.home.arpa:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
 
 ./run.sh pytest -q                               # unit tests (live cloud tests skip without keys)
 

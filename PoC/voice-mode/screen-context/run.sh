@@ -7,12 +7,12 @@
 #   ./run.sh --reps 9 --only ocr   one stage
 #   ./run.sh --show-live           also print the live screen summary (stdout only)
 # Venv, uv cache, tokenizer and rendered screenshots: ~/.cache/agent-harbor/voice-poc/screen-context/.
-# uv and Python come from ./flake.nix; the script enters that shell when needed.
+# uv and Python come from ./flake.nix; the script enters that shell through
+# ../dev-shell.sh (direnv) when needed.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if ! command -v uv >/dev/null || [[ -z "${UV_PYTHON:-}" ]]; then
-  exec nix --extra-experimental-features 'nix-command flakes' develop "$here" -c "$0" "$@"
-fi
+source "$here/../dev-shell.sh"
+voice_poc_dev_shell "$here" "$0" "$@"
 cache="${SCREEN_CONTEXT_CACHE:-$HOME/.cache/agent-harbor/voice-poc/screen-context}"
 export SCREEN_CONTEXT_CACHE="$cache" UV_PROJECT_ENVIRONMENT="$cache/venv" UV_CACHE_DIR="$cache/uv-cache"
 export TIKTOKEN_CACHE_DIR="$cache/tiktoken" PYTHONUNBUFFERED=1

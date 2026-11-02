@@ -1,9 +1,26 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# The bench's own environment (run.sh bench: `uv run --script`, locked in
+# bench.py.lock), apart from the speech server's: https://peps.python.org/pep-0723/
+# Its only dependency is httpx; httpx's own dependencies are pinned to the
+# versions uv.lock already resolved for the server, so both use the same code.
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "httpx==0.28.1",
+#   "anyio==4.15.1",
+#   "certifi==2026.10.19",
+#   "h11==0.16.0",
+#   "httpcore==1.0.9",
+#   "idna==3.20",
+#   "typing-extensions==4.16.0",
+# ]
+# ///
 """Benchmark an OpenAI-compatible STT/TTS endpoint. Never plays or records audio.
 
   python bench.py http://127.0.0.1:8771/v1                       local (run.sh)
-  python bench.py http://gpu-server-002.local:8771/v1 --tts-url http://gpu-server-002.local:8772/v1
+  python bench.py http://gpu-server-002.home.arpa:8771/v1 --tts-url http://gpu-server-002.home.arpa:8772/v1
   python bench.py gpu            named backend from backends.json (local, local-pocket, gpu,
                                  gpu-large-v3, gpu-speaches-tts, openai, openai-mini, groq);
                                  cloud ones need their API key env var and are skipped without it

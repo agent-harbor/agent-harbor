@@ -13,12 +13,11 @@
 #   ./run.sh pytest [-k ...]                  unit tests
 #   ./run.sh --fake-ga ...                    the fake in OpenAI's GA dialect, through --talker openai
 # Venv and models live in ~/.cache/agent-harbor/voice-poc/conductor/. The
-# environment comes from ../flake.nix via direnv (../.envrc).
+# environment is ../flake.nix, entered through ../dev-shell.sh (direnv).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if ! command -v uv >/dev/null || [[ -z "${PORTAUDIO_LIB:-}" ]]; then
-  exec direnv exec "$HERE/.." "$0" "$@"
-fi
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE/.." "$0" "$@"
 CACHE="${CONDUCTOR_CACHE:-$HOME/.cache/agent-harbor/voice-poc/conductor}"
 mkdir -p "$CACHE"
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv" HF_HOME="$CACHE/hf" HF_HUB_DISABLE_TELEMETRY=1
@@ -32,7 +31,7 @@ if [[ "${1:-}" == pytest ]]; then
   exec "$PY" -m pytest "$@"
 fi
 
-# FAKE_TALKER_ARGS: extra fake_talker.py flags, e.g. "--hear http://gpu-server-002.local:8771 --hear-model ..."
+# FAKE_TALKER_ARGS: extra fake_talker.py flags, e.g. "--hear http://gpu-server-002.home.arpa:8771 --hear-model ..."
 FAKE=0 TEST=0 ARGS=()
 read -r -a FAKE_ARGS <<<"${FAKE_TALKER_ARGS:-}"
 for a in "$@"; do

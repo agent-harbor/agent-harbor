@@ -17,13 +17,13 @@
 #   hf/    Hugging Face cache (MLX Whisper) models/kokoro/  Kokoro ONNX model + voices
 #
 # uv, Python, PortAudio and curl come from the dev shell in ../flake.nix
-# (../.envrc); the script enters it through direnv when started outside it.
+# (../.envrc); the script enters it through ../dev-shell.sh (direnv) when
+# started outside it.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -z "${PORTAUDIO_LIB:-}" ]] || ! command -v uv >/dev/null; then
-  exec direnv exec "$HERE/.." "$0" "$@"
-fi
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE/.." "$0" "$@"
 CACHE="${VOICE_POC_CACHE:-$HOME/.cache/agent-harbor/voice-poc/pipecat}"
 mkdir -p "$CACHE"
 

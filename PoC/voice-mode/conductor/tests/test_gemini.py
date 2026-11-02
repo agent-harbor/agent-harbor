@@ -1,6 +1,19 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""The Gemini Live adapter against a mock server replaying a recorded-style exchange."""
+"""The Gemini Live adapter against a mock server replaying a recorded-style exchange.
+
+Doubles, and why each is justified:
+- mock_server() replaces Google's Gemini Live endpoint with a scripted
+  WebSocket server on 127.0.0.1. What is under test is GeminiTalker's
+  translation between Gemini's BidiGenerateContent messages and the
+  conductor's talker events: the setup message, realtime input, text
+  injection, interruption and transcripts. The real endpoint needs an API key
+  and network, costs money per call and answers nondeterministically, so it
+  cannot pin down which frames the adapter must send and accept. Each script
+  replays the message shapes of a recorded exchange, including binary frames
+  as Gemini sends them. The live endpoint is exercised by test_live_cloud.py
+  when GEMINI_API_KEY is set.
+"""
 
 import asyncio
 import base64
