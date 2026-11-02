@@ -1,0 +1,115 @@
+#+TITLE: The session viewer reserves a gutter column for snapshot indicators that have been retired
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor origin/agents d64b90934f; fleet build 0.6.16 (agent-harbor 4ee2688b)
+  :area: crates/ah-tui/src/record.rs (CliGutterPosition, --gutter, compute_display_area_for_pty), crates/ah-tui/src/view/session_viewer.rs (gutter drawing), crates/ah-tui/src/view_model/session_viewer_model.rs (GutterConfig), specs/ah-agent-record.md §3, §6, §6.0.1, §6.1, §7.4, specs/CLI/server.md (ah agent record)
+  :END:
+
+* Decision
+
+  The operator retired the snapshot indicators (2026-10-31). Instead of
+  marking snapshot / moment lines with `▶` in a gutter column, the viewer
+  restores the native TUI's screen as it was at a moment the user navigates
+  to, ready to fork from there. The gutter column on the left (or right) that
+  carried the indicators is no longer needed.
+
+  Navigation to earlier moments (the §6.0.1 keys, the timeline) stays.
+
+* Observed
+
+  On `origin/agents` the live and replay session viewers still carry the
+  retired design:
+
+  - `ah agent record --gutter <left|right|none>` (default `left` in
+    `specs/CLI/server.md`, `right` in `specs/ah-agent-record.md` §3 and in the
+    `CliGutterPosition` default) selects a snapshot-indicator column;
+  - `compute_display_area_for_pty` and the live viewer subtract that column's
+    width from the agent's PTY width, so the agent runs narrower than the
+    pane by the gutter width;
+  - `render_session_viewer` draws `▶` markers in that column, and the specs
+    describe clicking them as a way to jump to a snapshot.
+
+* Expected
+
+  No gutter column is reserved or drawn for snapshots or moments; the agent's
+  terminal gets the full width the viewer frame allows. `--gutter` no longer
+  changes anything. The specs state the restore-at-moment requirement in
+  place of the gutter text.
+
+  The unrelated stderr gutter of the Agent Activity TUI and the wrap gutter
+  of the Claude safety-prompt recogniser are out of scope.
+
+* Scope of the change
+
+  - Specs: replace every snapshot / moment gutter description with the
+    restore-at-moment requirement.
+  - Code: remove the gutter drawing, its column reservation and its option;
+    keep `--gutter` (and `--line-numbers`, which draws into the same column)
+    accepted as a deprecated no-op so existing launch lines keep parsing.
+  - Restoring the native TUI's screen at a navigated-to moment: verify it on
+    the current code. If it is missing, it is recorded below as a follow-up
+    with a failing scenario rather than built here.
+
+* Cause
+
+  The gutter was a column the viewer and the recorder both carved out of the
+  pane, with no use left once the indicators were retired:
+
+  - =GutterConfig= (=crates/ah-tui/src/view_model/session_viewer_model.rs=)
+    reported a width of 2 for =left= / =right=, and
+    =SessionViewerViewModel::display_cols= subtracted it together with four
+    columns of "horizontal padding" that nothing drew;
+  - =compute_display_area_for_pty= (=crates/ah-tui/src/record.rs=) sized the
+    agent's PTY from the same arithmetic, so in a 140-column pane the agent
+    ran 134 columns wide, and =render_terminal_content=
+    (=crates/ah-tui/src/view/session_viewer.rs=) drew the =▶= column at the
+    pane's left edge, starting the agent's lines at the third column;
+  - =ah <agent>= launches (=crates/ah-cli/src/agent_launchers.rs=) passed
+    =--gutter left=, so every launch had the column, whatever the default;
+  - a live =Event::Resize= resized the agent's PTY to the whole new pane,
+    status bar row included, unlike the size given at the start;
+  - a left click in the column opened the instruction overlay at the nearest
+    snapshot (=handle_mouse_click_for_view=, =crates/ah-tui/src/viewer.rs=).
+
+* Fix
+
+  - The gutter is gone from the viewer: =GutterConfig=, =GutterPosition=,
+    =ViewerConfig.gutter=, the =▶= drawing, the gutter click and
+    =find_nearest_snapshot= are removed. The branch banner and dimming of a
+    selected moment are kept.
+  - The agent's PTY gets the viewer's whole width and every row but the
+    status bar's, at the start and on every resize
+    (=compute_display_area_for_pty=, used by both); =display_cols= is the
+    viewer's width. A post-record review whose recording fills the pane is
+    drawn without the =Terminal (WxH)= frame, which is now shown only when
+    the recorded grid does not match the area (§6 "Terminal viewport
+    preservation"), so the full-width recording is not clipped by a border.
+  - =--gutter= and =--line-numbers= (=ah agent record=) and =--gutter= (=ah
+    agent replay=) are hidden, accepted with the values they took, and
+    ignored.
+  - Specs: =specs/ah-agent-record.md= §3, §6 and §6.0.1 ("Navigating to a
+    Moment", the restore-at-moment requirement), §6.1 (the pipeline sheet is
+    anchored on moments, not on marker lines), §7.4;
+    =specs/CLI/server.md= (=ah agent record=); =specs/ACP.extensions.md=
+    (moment timelines); the docs-site pages for =agent record= / =agent
+    replay=.
+  - Tests: =crates/ah-cli/tests/recorder_terminal_input_e2e.rs::recorder_gives_the_agent_the_whole_pane=
+    (a stand-in agent in a 140x40 tmux pane reports =39 140=, and =29 120=
+    after a resize to 120x30, and its lines start at column 0; fails before
+    the fix with =39 134=);
+    =crates/ah-tui/tests/session_viewer_moments.rs::live_viewer_draws_the_agent_terminal_edge_to_edge=;
+    =record.rs= =display_area_gives_the_agent_the_viewer_width= and
+    =record_args_accept_the_retired_gutter_options=. The =▶= screen goldens
+    and the gutter-row correspondence case of
+    =crates/ah-tui/tests/snapshot_indicator_integration.rs= are removed; its
+    recording-position validation of each snapshot's line stays.
+
+* Follow-up
+
+  Restoring the agent's screen at a navigated-to moment is not built:
+  [[file:2026-11-02-navigating-to-an-earlier-moment-does-not-restore-the-agents-screen.org][2026-11-02 navigating to an earlier moment does not restore the agent's screen]],
+  reproduced by a known-failure case in
+  =crates/ah-tui/tests/session_viewer_moments.rs=.

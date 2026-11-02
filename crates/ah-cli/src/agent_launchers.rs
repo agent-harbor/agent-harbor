@@ -3405,7 +3405,7 @@ impl AgentLaunch {
             // in a tmux pane is still interactive.
             non_interactive: self.common.non_interactive,
             overlay_key: 2,
-            gutter: ah_tui::record::CliGutterPosition::Left,
+            gutter: None,
             line_numbers: false,
             agent_activity_ui: false,
             hooks_available,

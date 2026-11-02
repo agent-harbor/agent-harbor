@@ -604,7 +604,7 @@ impl TerminalState {
     /// Record a snapshot associated with the current cursor position
     ///
     /// This captures both the line and column that were active when the snapshot was taken,
-    /// providing accurate positioning for gutter indicators and branch-points output.
+    /// providing accurate positioning for moments and branch-points output.
     /// Unlike byte-position approaches that can become stale, this associates snapshots
     /// with the exact cursor position that was active at snapshot time.
     ///
@@ -2066,7 +2066,7 @@ impl TerminalState {
     ///
     /// This method is idempotent — calling it multiple times is harmless.
     /// It should be called once after all PTY data has been processed (or
-    /// lazily before the first gutter render).
+    /// lazily before the first render).
     pub fn compute_indicator_lines(&mut self) {
         if self.indicator_lines_computed {
             return;

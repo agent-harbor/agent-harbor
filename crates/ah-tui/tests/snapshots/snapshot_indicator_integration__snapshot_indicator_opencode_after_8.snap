@@ -1,7 +1,0 @@
----
-source: crates/ah-tui/tests/snapshot_indicator_integration.rs
-expression: normalized
----
-
-
-  [STATUS BAR]

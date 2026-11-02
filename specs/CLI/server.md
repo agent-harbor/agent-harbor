@@ -2737,7 +2737,6 @@ OPTIONS
   --rows <N>                 Terminal rows (attempts to resize; default: current size)
   --cols <N>                 Terminal columns (attempts to resize; default: current size)
   --brotli-q <0-11>          Brotli compression quality (default: 4)
-  --gutter <left|right|none> Position of snapshot indicator gutter (default: left)
   --headless                 Run without live viewer UI
   --env <KEY=VALUE>          Environment variable to set (repeatable)
   --task-manager-socket <PATH> Path to task manager socket for event streaming/coordination
@@ -2746,6 +2745,14 @@ ARGUMENTS
   COMMAND                    Command to execute and record
   ARGS                       Arguments for the command
 ```
+
+The live viewer gives the recorded command's terminal its whole width and
+draws nothing beside it. `--gutter <left|right|none>` and `--line-numbers`,
+which placed a column of snapshot indicators there, are retired: they are
+still accepted, so existing launch lines keep parsing, and are ignored, and
+the help no longer lists them. A moment is reached by navigating to it, which
+shows the agent's screen as it was then
+([`ah-agent-record.md`](../ah-agent-record.md) §3, §6.0.1).
 
 `record export` and `record import` are compatibility subcommands recognized
 before launching the historical `record <COMMAND>` path. A command literally

@@ -119,10 +119,10 @@ impl AgentMouseTracking {
 }
 
 /// The area the agent's terminal occupies inside the recorder's: the
-/// session viewer's terminal area (right of the gutter, above the status
-/// row), bottom-aligned to the agent's screen size. While the viewer follows
-/// the agent (it does whenever the agent is written to), the bottom rows of
-/// that area are the agent's screen.
+/// session viewer's terminal area (above the status row), bottom-aligned to
+/// the agent's screen size. While the viewer follows the agent (it does
+/// whenever the agent is written to), the bottom rows of that area are the
+/// agent's screen.
 pub fn agent_area(terminal_area: Rect, agent_rows: u16, agent_cols: u16) -> Rect {
     let height = agent_rows.min(terminal_area.height);
     Rect {
@@ -161,8 +161,7 @@ fn modifier_bits(modifiers: KeyModifiers) -> u16 {
 
 /// Re-encode a mouse event the recorder read (crossterm, 0-based, in the
 /// recorder's terminal) for the agent: 1-based coordinates relative to
-/// `agent_area` (the agent's terminal inside the recorder's, i.e. minus the
-/// gutter). `None` when the event is outside `agent_area`, is a kind the
+/// `agent_area` (the agent's terminal inside the recorder's). `None` when the event is outside `agent_area`, is a kind the
 /// agent's mode does not report, or cannot be written in the agent's
 /// encoding (a default-encoding coordinate past 223).
 pub fn encode_mouse_for_agent(

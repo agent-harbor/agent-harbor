@@ -18,13 +18,12 @@ use crate::view::TuiDependencies;
 use crate::view_model::agent_session_model::AgentSessionMsg;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SessionViewerMsg, SessionViewerViewModel,
-    switch_to_dashboard_window_sync,
+    SessionViewerMsg, SessionViewerViewModel, switch_to_dashboard_window_sync,
 };
 use crate::view_model::task_execution::AgentActivityRow;
 use crate::viewer::{
-    ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
-    launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
+    ViewerConfig, build_session_viewer_view_model, launch_task_from_instruction, render_view_frame,
+    update_row_metadata_with_autofollow,
 };
 use ah_agents::request_capture::{self, REQUEST_CAPTURE_ENV, RequestCaptureSetting};
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
@@ -1553,10 +1552,9 @@ async fn feed_direct_session_file_event(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        CliGutterPosition, RecordArgs, RecordedLlmProxy, SessionEvent,
-        detected_recording_terminal_dimensions, explicit_recording_terminal_dimensions,
-        recorder_status_event, session_metadata_event, terminal_status_for_exit_success,
-        validate_runtime_pty_event,
+        RecordArgs, RecordedLlmProxy, SessionEvent, detected_recording_terminal_dimensions,
+        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
+        terminal_status_for_exit_success, validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
@@ -1611,7 +1609,7 @@ mod session_metadata_tests {
             headless: false,
             non_interactive: false,
             overlay_key: 2,
-            gutter: CliGutterPosition::Left,
+            gutter: None,
             line_numbers: false,
             agent_activity_ui: false,
             hooks_available: false,
@@ -1647,6 +1645,44 @@ mod session_metadata_tests {
             &format!("query=Ok((0, 0))\ndetected={detected:?}\nexpected=(120, 40)\n"),
         );
         assert_eq!(detected, (120, 40), "{}", log_failure_hint(&log_path));
+    }
+
+    /// The retired `--gutter` and `--line-numbers` still parse, so existing
+    /// launch lines keep working, and are hidden from the help
+    /// (`specs/ah-agent-record.md` §3).
+    #[test]
+    fn record_args_accept_the_retired_gutter_options() {
+        let mut log = String::new();
+        for argv in [
+            &["record", "--gutter", "left", "true"][..],
+            &["record", "--gutter", "right", "--line-numbers", "true"],
+            &["record", "--gutter=none", "true"],
+            &["record", "--line-numbers", "true"],
+        ] {
+            let parsed = RecordArgs::try_parse_from(argv);
+            log.push_str(&format!(
+                "argv={argv:?}\nresult={:?}\n",
+                parsed.as_ref().err()
+            ));
+            let parsed = parsed.unwrap_or_else(|error| {
+                let path = write_test_log("record-args-retired-gutter", &log);
+                panic!(
+                    "{argv:?} must still parse: {error}; {}",
+                    log_failure_hint(&path)
+                )
+            });
+            assert_eq!(parsed.command, "true", "{argv:?}");
+        }
+
+        let mut command = <RecordArgs as clap::CommandFactory>::command();
+        let help = command.render_long_help().to_string();
+        log.push_str(&format!("help:\n{help}\n"));
+        let path = write_test_log("record-args-retired-gutter", &log);
+        assert!(
+            !help.contains("--gutter") && !help.contains("--line-numbers"),
+            "the retired options must not be offered in the help; {}",
+            log_failure_hint(&path)
+        );
     }
 
     #[test]
@@ -5447,33 +5483,22 @@ enum RecordMode {
     Overlay,
 }
 
-/// Position of the snapshot indicator gutter
-#[derive(clap::ValueEnum, Clone, Debug, Default)]
+/// The values the retired `--gutter` option accepted. The viewer no longer
+/// draws a snapshot-indicator gutter (`specs/ah-agent-record.md` §3), so the
+/// option is parsed only to keep existing launch lines working, and ignored.
+#[derive(clap::ValueEnum, Clone, Debug)]
 pub enum CliGutterPosition {
-    #[default]
     Right,
     Left,
     None,
 }
 
-/// Convert CLI gutter options to viewer gutter config
-fn cli_gutter_to_viewer_gutter(
-    cli_pos: &CliGutterPosition,
-    show_line_numbers: bool,
-) -> GutterConfig {
-    let position = match cli_pos {
-        CliGutterPosition::Left => GutterPosition::Left,
-        CliGutterPosition::Right => GutterPosition::Right,
-        CliGutterPosition::None => GutterPosition::None,
-    };
-    GutterConfig {
-        position,
-        show_line_numbers,
-    }
-}
-
-fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: u16) -> (u16, u16) {
-    let cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width).max(1);
+/// The size of the agent's PTY under the live viewer, for a viewer of
+/// `outer_cols` x `outer_rows`: the viewer's whole width, and every row but
+/// the status bar. Clamped to at least 1x1, because a just-opened pane can
+/// report a size too small to hold anything.
+fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16) -> (u16, u16) {
+    let cols = outer_cols.max(1);
     let rows = outer_rows.saturating_sub(1).max(1);
     (cols, rows)
 }
@@ -5872,12 +5897,14 @@ pub struct RecordArgs {
     #[arg(long, default_value = "2", value_name = "N")]
     pub overlay_key: u8,
 
-    /// Position of the snapshot indicator gutter column
-    #[arg(long, default_value = "left", value_enum)]
-    pub gutter: CliGutterPosition,
+    /// Deprecated and ignored. The viewer draws no snapshot-indicator gutter;
+    /// the agent's terminal gets the viewer's whole width
+    /// (`specs/ah-agent-record.md` §3).
+    #[arg(long, value_enum, hide = true)]
+    pub gutter: Option<CliGutterPosition>,
 
-    /// Show line numbers in gutter
-    #[arg(long, default_value_t = false)]
+    /// Deprecated and ignored, with `--gutter`, whose column it drew into.
+    #[arg(long, default_value_t = false, hide = true)]
     pub line_numbers: bool,
 
     /// Render the Agent Activity TUI instead of the raw terminal viewer
@@ -9926,12 +9953,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .collect::<Result<Vec<(String, String)>>>()?;
 
     // Calculate display area for PTY (the PTY should match what will be displayed)
-    let gutter_config = cli_gutter_to_viewer_gutter(&args.gutter, args.line_numbers);
-    let gutter_width = gutter_config.width() as u16;
-    let raw_display_cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width); // horizontal padding + gutter
+    let raw_display_cols = outer_cols;
     let raw_display_rows = outer_rows.saturating_sub(1); // status bar
-    let (display_cols, display_rows) =
-        compute_display_area_for_pty(outer_cols, outer_rows, gutter_width);
+    let (display_cols, display_rows) = compute_display_area_for_pty(outer_cols, outer_rows);
 
     if display_cols != raw_display_cols || display_rows != raw_display_rows {
         warn!(
@@ -9953,7 +9977,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // In headless mode the agent's native TUI renders directly in the tmux pane,
     // so the PTY and virtual terminal should match the full pane dimensions.
     // In non-headless mode the session viewer wraps the output, so we subtract
-    // space for gutter and status bar (display_cols/display_rows).
+    // the status bar's row (display_cols/display_rows).
     let (pty_cols, pty_rows) = if args.headless {
         (outer_cols, outer_rows)
     } else {
@@ -11583,7 +11607,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
             scrollback: 1_000_000, // Match the terminal state scrollback
-            gutter: gutter_config,
             is_replay_mode: false,
         };
         activity_viewer_config = Some(viewer_config.clone());
@@ -12079,21 +12102,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             warn!(%error, "Failed to return the live viewer to the agent's terminal");
                                         }
                                     }
-                                    Ok(LiveMouseOutcome::Native) => {
-                                        // A click on the snapshot gutter opens the
-                                        // instruction overlay at that snapshot.
-                                        if matches!(
-                                            mouse_event.kind,
-                                            MouseEventKind::Down(MouseButton::Left)
-                                        ) {
-                                            handle_mouse_click_for_view(
-                                                switchable.native_mut(),
-                                                viewer_config,
-                                                mouse_event.column,
-                                                mouse_event.row,
-                                            );
-                                        }
-                                    }
                                     Ok(outcome) => trace!(?outcome, "live viewer: mouse event handled"),
                                     Err(error) => warn!(%error, "live viewer: mouse handling failed"),
                                 }
@@ -12157,10 +12165,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Resize(width, height) => {
-                                // Handle resize events
                                 let _ = terminal.autoresize();
-                                if let Err(e) = pty_control.resize(width, height) {
-                                    warn!(error = %e, cols = width, rows = height, "Failed to propagate local resize to PTY");
+                                // The viewer now covers the resized terminal,
+                                // and the agent's PTY gets the area the viewer
+                                // gives it, as at the start: every column, and
+                                // every row but the status bar's.
+                                viewer_config.terminal_cols = width;
+                                viewer_config.terminal_rows = height;
+                                let view_model = switchable.native_mut();
+                                view_model.terminal_cols = width;
+                                view_model.terminal_rows = height;
+                                let (cols, rows) = compute_display_area_for_pty(width, height);
+                                if let Err(e) = pty_control.resize(cols, rows) {
+                                    warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
                                 }
                             }
                             _ => {}
@@ -12197,7 +12214,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                 terminal_cols: outer_cols,
                                                 terminal_rows: outer_rows,
                                                 scrollback: 1_000_000,
-                                                gutter: gutter_config,
                                                 is_replay_mode: false,
                                             };
                                             let view_model = build_session_viewer_view_model(
@@ -13788,7 +13804,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
             scrollback: 1_000_000,
-            gutter: gutter_config,
             is_replay_mode: true,
         });
         // Initial active view resolved from the flag (both remain reachable at
@@ -15741,17 +15756,29 @@ mod display_area_tests {
     #[test]
     fn display_area_clamps_tiny_terminals_to_non_zero_size() {
         let mut log = TestLog::new("display_area_clamps_tiny_terminals_to_non_zero_size");
-        let (cols, rows) = compute_display_area_for_pty(5, 45, 2);
+        let (cols, rows) = compute_display_area_for_pty(0, 1);
         let _ = writeln!(log.file, "cols={cols}, rows={rows}");
-        assert_eq!((cols, rows), (1, 44));
+        assert_eq!((cols, rows), (1, 1));
     }
 
+    /// The agent's PTY gets every column of the viewer and every row but the
+    /// status bar's: no column is reserved beside its terminal
+    /// (`specs/ah-agent-record.md` §3, the retired `--gutter`).
     #[test]
-    fn display_area_preserves_normal_terminal_size() {
-        let mut log = TestLog::new("display_area_preserves_normal_terminal_size");
-        let (cols, rows) = compute_display_area_for_pty(120, 40, 2);
-        let _ = writeln!(log.file, "cols={cols}, rows={rows}");
-        assert_eq!((cols, rows), (114, 39));
+    fn display_area_gives_the_agent_the_viewer_width() {
+        let mut log = TestLog::new("display_area_gives_the_agent_the_viewer_width");
+        for (outer_cols, outer_rows) in [(120, 40), (5, 45), (1, 2)] {
+            let (cols, rows) = compute_display_area_for_pty(outer_cols, outer_rows);
+            let _ = writeln!(
+                log.file,
+                "outer={outer_cols}x{outer_rows} -> cols={cols}, rows={rows}"
+            );
+            assert_eq!(
+                (cols, rows),
+                (outer_cols, outer_rows - 1),
+                "the PTY of a {outer_cols}x{outer_rows} viewer"
+            );
+        }
     }
 }
 
