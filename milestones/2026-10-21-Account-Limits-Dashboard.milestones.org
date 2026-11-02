@@ -10040,8 +10040,7 @@
     after =just electron-build-webui=, =just electron-build-mock-server= and
     =vite build=, and the two top-bar tests with =--repeat-each=3=, 6 of 6;
     Electron =tsc --noEmit= only the 2 pre-existing
-    =chat-history-gemini.test.ts= errors. The Electron unit project was not
-    run: no Electron source changed.
+    =chat-history-gemini.test.ts= errors.
 
     Falsifying mutations, each run against the four vitest files below (27
     tests) and restored (=cmp=):
@@ -10061,6 +10060,77 @@
     - Playwright: before the header fix the local-mode test was red (the
       click intercepted); with M2 live in the dev server the hosted test was
       red (the menu missing the seven gated entries).
+
+*** Review (2026-11-02)
+    Re-verified the implementation and every claim above against the code.
+    Gating is unchanged from =origin/agents= (the item and section gates in
+    =nav-registry.ts= are byte-identical; only the section list became the
+    shared =PORTAL_SECTIONS=), so Self-Hosted-Fleet M14's hosted-only set
+    stands. The completeness test walks =routes/portal/= on disk (15 page
+    files, =__tests__= skipped, =index=, =(group)= and =[param]= mapped). The
+    header's =relative z-30= sits below every modal, toast, command palette
+    and notification layer the app uses (=z-40=, =z-50=, the =<dialog>= top
+    layer) and above the page content's resting layers (=z-10=, =z-20=);
+    a content popover open with its own =z-40= backdrop (the filter bar, the
+    session breadcrumbs) still covers the top bar, as before. The header's
+    own popovers (workspace switcher, executor summary, this menu) now paint
+    over the content as intended.
+
+    *Fixed in review:*
+    - The menu stayed open across a route change it did not cause (browser
+      Back, a redirect): the =(app)= layout keeps one top bar mounted across
+      =/=, =/analytics= and =/settings=. =PortalMenu= now closes on any
+      change of =location.pathname=; the new test "closes when the route
+      changes under a top bar that stays mounted" was red before the fix.
+      The spec's keyboard list says so.
+    - =e2e_webui_account_limits_refresh_button_shows_backoff= (AL11b, the
+      account-limits Playwright spec, which shares the top bar) failed from
+      22:00 local time: its expected text was the bare clock, while the page
+      shows the AL44 friendly time, which adds the weekday once the backoff
+      two hours ahead is on the next day ("Backing off until Tue 00:21").
+      The expectation now follows that rule; red at 22:21 on three attempts
+      before the change, green at 22:23 after it.
+    - A stale comment in =Navbar-account-limits.test.tsx= named the retired
+      single-list function.
+    - This section failed the milestone linter: its re-run AL46 test entry
+      repeated the AL46 entry's =test_name= ("Duplicate test name"); it is
+      now named as the AL47 re-run.
+
+    *Issues recorded:*
+    - =issues/2026-11-02-the-portal-layouts-open-menu-button-does-nothing-so-below-the-md-width-the-portal-has-no-navigation.org=:
+      the portal layout's "Open menu" button has no handler, so below 768 px
+      the portal shows none of its navigation.
+    - Added to =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=:
+      the Playwright =webui/e2e-tests/tests/platform-nav-items.spec.ts=
+      local-mode test still expects Dashboard and Usage (red on all three
+      attempts), the same M14 staleness.
+
+    *Review runs* (inside the repo's direnv environment, the pinned
+    =reprobuild-0.2.17= =repro= first on =PATH=, 2670 GB free on =/home=
+    before each Postgres launch): WebUI app vitest 6924 passed, 7 failed
+    (the known =ssr-rendering= 6 and =local-mode-shell= 1); =webui/shared=
+    153 of 153 and =tsc --noEmit= clean; app =tsc -b --noEmit=, eslint
+    (=--max-warnings 0=) and prettier clean on the touched files; the four
+    AL46/AL47 vitest files, 28 tests, 5 runs of 5 green;
+    =just webui-test= with the portal navigation and account-limits specs
+    12 of 12, and the portal navigation spec with =--repeat-each=5= 20 of
+    20; the Electron =tests/account-limits.spec.ts= with =--repeat-each=5=
+    30 of 30 under =scripts/xvfb-run-test.sh= after
+    =just electron-build-webui=, =electron-build-mock-server= and
+    =build:dev=; the Electron unit project 1093 passed, 2 failed (the known
+    =automation-rpc.test.ts= Chromium-cookie pair); Electron =tsc= only the
+    2 known =chat-history-gemini.test.ts= errors.
+
+    *Mutations re-run* (the four vitest files; each restored): M1 4 red, M2
+    7, M3 2, M3b 7, M4 1, M5 3, M6 1, as recorded above, and:
+    - R1, Escape closes without returning focus to the button: 1 red.
+    - R2, focus leaving the menu does not close it: 1 red.
+    - R3, =aria-expanded= stuck at =false=: 2 red.
+    - R4, an outside pointer press does not close it: 1 red.
+    - R5, a registry entry naming no route (=/portal/support= renamed): 4
+      red.
+    - R6, the header's =relative z-30= removed, in the Playwright dev
+      server: all 4 portal navigation tests red (and their retries).
 
 *** Deliverables
     - [X] Spec: =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" (gating rule, per-page table, single registry and its test, presentation, keyboard and a11y, where it runs, remit note) and a "Portal" bullet in the Dashboard Layout header list; =specs/Agent-Harbor-GUI.md= § "App Navigation"; =specs/Account-Limits-Dashboard.md= § Electron app, "Every portal page from the home screen (AL47)", and an Implementation Status row.
@@ -10082,11 +10152,11 @@
       description: Local mode offers exactly Credentials, Account limits, Documentation; hosted with every capability every page in sidebar order; self-hosted with teams and billing the gated pages but no hosted-only one; for all 96 combinations of mode and portal capabilities the home sections equal the sidebar's, never a link the sidebar would not show; Account limits pinned under every set. (Replaces the two AL46 =getHomePortalNavItems= tests.)
       status: passing
       falsifying_mutation: M2, M3, M3b each red.
-    - test_name: Navbar Portal menu (AL47), seven tests
+    - test_name: Navbar Portal menu (AL47), eight tests
       file: webui/app/src/components/layout/__tests__/Navbar-portal-menu.test.tsx
-      description: The real Navbar, PortalMenu, registry, =MemoryRouter= and =PlatformProvider= (capabilities served by a stubbed =fetch=, =ExecutorSummary= stubbed, both justified in the header): a collapsed disclosure button in the "Portal" group of the primary navigation; local, self-hosted-with-teams and hosted-with-everything lists equal the sidebar's, by titled section; each of the 15 entries opens its page, closes the menu and is then =aria-current="page"=; ArrowDown/ArrowUp/Home/End/Escape with wrap and focus return; focus leaving or an outside pointer press closes it.
+      description: The real Navbar, PortalMenu, registry, =MemoryRouter= and =PlatformProvider= (capabilities served by a stubbed =fetch=, =ExecutorSummary= stubbed, both justified in the header): a collapsed disclosure button in the "Portal" group of the primary navigation; local, self-hosted-with-teams and hosted-with-everything lists equal the sidebar's, by titled section; each of the 15 entries opens its page, closes the menu and is then =aria-current="page"=; ArrowDown/ArrowUp/Home/End/Escape with wrap and focus return; a route change under a top bar that stays mounted (the =(app)= layout) closes it (review); focus leaving or an outside pointer press closes it.
       status: passing
-      falsifying_mutation: M1, M2, M3, M3b, M4 each red.
+      falsifying_mutation: M1, M2, M3, M3b, M4 each red; review R1 to R4 below.
     - test_name: AL46 pinned Account limits link, re-run under AL47 (two tests)
       file: webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx
       description: Unchanged; the pinned link still passes.
