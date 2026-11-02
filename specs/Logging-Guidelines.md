@@ -287,10 +287,58 @@ File-backed logging is bounded and private by default:
   Unix. File creation does not inherit a permissive umask.
 - Symlink and multiply linked active, rotation, and lock paths are rejected.
   On Unix, every log-directory component is opened or created relative to a
-  trusted directory descriptor without following symlinks. The directory is
-  revalidated while holding the log lock, and file opens, identity checks,
-  rotation, pruning, and permission repairs remain descriptor-relative, so
-  pathname replacement cannot redirect them to an unrelated directory or file.
+  trusted directory descriptor and is never followed implicitly as a symlink;
+  a symlinked component is followed only under the trust rule below. The
+  directory is revalidated while holding the log lock, and file opens, identity
+  checks, rotation, pruning, and permission repairs remain descriptor-relative,
+  so pathname replacement cannot redirect them to an unrelated directory or
+  file.
+- A log-directory component that is a symlink (a Stow- or home-manager-managed
+  `~/.local/share`, a symlinked home, an `XDG_DATA_HOME` under a linked
+  directory) is followed only when it is trusted under the rule `sshd` applies
+  with `StrictModes`. "Trusted user" means the effective uid of the process or
+  root (uid 0). All of the following must hold:
+  1. The link itself is owned by a trusted user (`lstat` of the link).
+  2. The directory holding the link is owned by a trusted user and is not
+     group- or other-writable, or it is group- or other-writable only with the
+     sticky bit set (such as `/tmp`, mode `1777`), where rule 1 already keeps
+     other users from removing or replacing the link.
+  3. The directory the link resolves to is owned by a trusted user and is not
+     group- or other-writable (mode `& 0o022 == 0`; the sticky bit does not
+     exempt a target). This is checked with `fstat` on the opened target
+     descriptor, not on a pathname. Directories between `/` and the target
+     that are not themselves links are not checked, as for a path without
+     links.
+
+  The link text is read with `readlinkat` relative to the descriptor of its
+  directory. An absolute target restarts the walk from `/`; a relative target
+  continues from the link's directory. The target's own components are walked
+  with these same rules, so a chain of links is accepted only when every link
+  in it is, and at most 40 links are followed for one log directory. Directories
+  are never created inside a link's target path: a link whose target does not
+  exist is refused. Components after the link are opened, or created, relative
+  to the validated target descriptor, so the rest of the walk keeps the
+  descriptor guarantees above. The same rule applies when the directory is
+  revalidated under the log lock, so a link or target that later stops meeting
+  it fails the next write instead of being followed.
+
+- Any other symlink in the log-directory path is refused before anything is
+  created through it. The error names the link and its target, the check that
+  failed with the offending owner uid or mode (for example
+  `the link target has mode 0777`), or the target component that does not
+  exist, and how to proceed: fix the owner or permissions (or create the
+  missing target), or put the log on a path without that link with
+  `--log-file`, `--log-dir`, or `AH_LOG_FILE`. `AH_LOG_FILE` is named because
+  a daemon that `ah` starts on demand takes no log options from the command
+  line but inherits the environment. A raw `Not a directory (os error 20)` is
+  never the whole message, and a non-directory, non-link component is
+  reported as such by name.
+- On macOS, `/tmp`, `/var`, and `/etc` are root-owned links to `/private/tmp`,
+  `/private/var`, and `/private/etc` that belong to the OS layout. Those
+  prefixes, in the log path and in absolute link targets, are rewritten to
+  `/private/...` instead of being followed as links, because `/private/tmp` is
+  world-writable (sticky), which rule 3 would otherwise refuse as a link
+  target.
 - An existing oversized active file is moved to `.1` without truncation before
   new records are written. Normal numbered retention then applies.
 - Cooperating Agent Harbor processes serialize writes and rotation for a shared
@@ -300,6 +348,24 @@ File-backed logging is bounded and private by default:
 - A single formatted event larger than the file limit is omitted instead of
   being split across rotations. The writer emits a bounded format-valid marker
   when one fits and reports the omission on stderr.
+
+Symlinked log directory scenarios:
+
+- _Accepted:_ `~/.local/share` is a home-manager link owned by the user, in
+  the user's `0755` home, to a `0755` directory the user owns. `ah` logs to
+  `~/.local/share/agent-harbor/ah.log`, creating `agent-harbor/` inside the
+  link's target.
+- _Refused:_ `XDG_DATA_HOME=/srv/shared/data`, where `/srv/shared` is a link to
+  the `0777` directory `/mnt/scratch`. `ah` exits non-zero before creating
+  anything and stderr reads, in substance:
+
+  ```text
+  refusing symlink /srv/shared -> /mnt/scratch in the log directory path:
+  the link target has mode 0777, so another user can replace the log
+  directory inside it; fix the owner or permissions named above, or put the
+  log on a path without this link (--log-file or --log-dir, or the
+  AH_LOG_FILE environment variable, which an auto-started daemon inherits)
+  ```
 
 Library users can override the size and retained-file count with
 `FileLoggingConfig` and `init_to_file_with_config`. They must retain the
