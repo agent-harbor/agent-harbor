@@ -32,9 +32,7 @@ use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
-use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerViewModel,
-};
+use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -98,7 +96,6 @@ fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
     let mut vm = SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,

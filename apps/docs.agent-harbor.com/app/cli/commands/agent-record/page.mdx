@@ -15,16 +15,18 @@ ah agent record [OPTIONS] <COMMAND> [ARGS]...
 
 ## Options
 
-| Option                  | Description                                 | Default |
-| ----------------------- | ------------------------------------------- | ------- |
-| `-o, --out-file <PATH>` | Output file path (.ahr)                     | —       |
-| `--headless`            | Disable live viewer (headless mode)         | false   |
-| `--cols <N>`            | Terminal columns                            | current |
-| `--rows <N>`            | Terminal rows                               | current |
-| `--brotli-q <N>`        | Brotli compression quality (0-11)           | 4       |
-| `--env <KEY=VALUE>`     | Environment variable (repeatable)           | —       |
-| `--gutter <POS>`        | Snapshot gutter position: right, left, none | left    |
-| `--line-numbers`        | Show line numbers in gutter                 | false   |
+| Option                  | Description                         | Default |
+| ----------------------- | ----------------------------------- | ------- |
+| `-o, --out-file <PATH>` | Output file path (.ahr)             | —       |
+| `--headless`            | Disable live viewer (headless mode) | false   |
+| `--cols <N>`            | Terminal columns                    | current |
+| `--rows <N>`            | Terminal rows                       | current |
+| `--brotli-q <N>`        | Brotli compression quality (0-11)   | 4       |
+| `--env <KEY=VALUE>`     | Environment variable (repeatable)   | —       |
+
+The live viewer gives the recorded command's terminal its whole width. The
+retired `--gutter` and `--line-numbers` options are still accepted, so existing
+command lines keep working, and are ignored.
 
 ## Examples
 

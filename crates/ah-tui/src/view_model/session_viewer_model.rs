@@ -229,8 +229,6 @@ pub fn build_dashboard_switch_command(socket: &str) -> String {
 pub enum SessionViewerMouseAction {
     /// Click on a specific line in the terminal output
     ClickLine(usize),
-    /// Click on the gutter area
-    ClickGutter,
     /// Footer switch affordance click — flip to the Agent Activity UI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
@@ -291,31 +289,6 @@ pub enum SessionViewerMsg {
     Tick,
     /// Application lifecycle events
     Quit,
-}
-
-/// Gutter position options
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GutterPosition {
-    Left,
-    Right,
-    None,
-}
-
-/// Gutter display configuration
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GutterConfig {
-    pub position: GutterPosition,
-    pub show_line_numbers: bool,
-}
-
-impl GutterConfig {
-    /// Width in columns required by the gutter configuration
-    pub fn width(&self) -> usize {
-        match self.position {
-            GutterPosition::None => 0,
-            GutterPosition::Left | GutterPosition::Right => 2, // Always 3 columns: 1 for left space, 1 for snapshot indicator, 1 for right space
-        }
-    }
 }
 
 /// Search mode state for incremental search
@@ -426,9 +399,6 @@ pub struct SessionViewerViewModel {
 
     /// Status bar state
     pub status_bar: StatusBarViewModel,
-
-    /// Gutter configuration
-    pub gutter_config: GutterConfig,
 
     /// Terminal recording state (shared with viewer)
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
@@ -647,7 +617,6 @@ impl SessionViewerViewModel {
     pub fn new(
         task_entry: TaskEntryViewModel,
         recording_terminal_state: Rc<RefCell<TerminalState>>,
-        gutter_config: GutterConfig,
         terminal_cols: u16,
         terminal_rows: u16,
         autocomplete_dependencies: std::sync::Arc<AutocompleteDependencies>,
@@ -685,7 +654,6 @@ impl SessionViewerViewModel {
                 status_message: None,
                 exit_confirmation_message: None,
             },
-            gutter_config,
             recording_terminal_state,
             autocomplete: InlineAutocomplete::with_dependencies(autocomplete_dependencies.clone()),
             autocomplete_dependencies,
@@ -952,14 +920,11 @@ impl SessionViewerViewModel {
         Some((abs_line, abs_col))
     }
 
-    /// Calculate the display area columns (terminal width minus horizontal padding and gutter)
+    /// The display area columns: the agent's terminal gets the viewer's whole
+    /// width. Nothing is drawn beside it (`specs/ah-agent-record.md` §6), so
+    /// the recorder sizes the agent's PTY to this width.
     pub fn display_cols(&self) -> u16 {
-        const LEFT_PADDING: u16 = 2; // Left padding
-        const RIGHT_PADDING: u16 = 2; // Right padding (3 spaces as requested)
         self.terminal_cols
-            .saturating_sub(LEFT_PADDING)
-            .saturating_sub(RIGHT_PADDING)
-            .saturating_sub(self.gutter_config.width() as u16)
     }
 
     /// Get the dimensions of the recorded terminal content
@@ -2006,21 +1971,6 @@ impl SessionViewerViewModel {
         }
     }
 
-    /// Find nearest snapshot for provided row index
-    pub fn find_nearest_snapshot(&self, row_index: usize) -> Option<Snapshot> {
-        let recording_state = self.recording_terminal_state.borrow();
-        let snapshots = recording_state.all_snapshots();
-
-        if let Some(snapshot) = snapshots.iter().find(|s| s.line.0 == row_index) {
-            return Some(snapshot.clone());
-        }
-
-        snapshots
-            .iter()
-            .min_by_key(|s| (s.line.0 as i64 - row_index as i64).abs())
-            .cloned()
-    }
-
     /// Start instruction overlay seeded with optional text
     pub fn start_instruction_overlay(&mut self, id_suffix: &str, text: Option<String>) {
         let task_entry = Self::build_task_entry_view_model(
@@ -2395,15 +2345,6 @@ impl SessionViewerViewModel {
             branch_ahead_behind: None,
             working_tree_dirty: false,
             branch_missing: false,
-        }
-    }
-}
-
-impl Default for GutterConfig {
-    fn default() -> Self {
-        Self {
-            position: GutterPosition::Left,
-            show_line_numbers: false,
         }
     }
 }

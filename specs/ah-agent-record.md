@@ -61,7 +61,7 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - `--brotli-q <0..11>`: Brotli level (default: 4 for fast/compact balance).
 - `--cols <n> --rows <n>`: Initial terminal size; resizes are tracked live. When specified, attempts to resize the current terminal window using Window Ops escape sequences. By default, preserve the size of the current terminal.
 - `--ipc <auto|uds|tcp:host:port>`: Instruction injection server transport.
-- `--gutter <left|right|none>`: Position of the snapshot indicator gutter column (default: right).
+- `--gutter <left|right|none>` and `--line-numbers`: Retired. They selected a column of snapshot indicators beside the agent's terminal (and line numbers drawn into it), which the viewer no longer draws (§6, §6.0.1). Both are still accepted, with the values they took, so existing launch lines keep parsing, and are ignored; neither is listed in the help. The agent's terminal always gets the viewer's whole width.
 - `--events-pipe-fd <FD>`: File descriptor of an unnamed pipe for streaming SSE-like events to parent process (used by TUI/CLI for real-time task monitoring).
 - **Input injection (`inject_message`)**: every recording session exposes a PTY-backed control channel that can simulate keystrokes inside the launched third-party agent. SessionViewer, the supervisor CLI, or ACP bridges call `inject_message` to feed bytes into the recorder; those bytes travel through the same TTY, are captured in the `.ahr`, and reach the child process exactly as if the user had typed them live (useful for responding to prompts such as sudo passwords).
 
@@ -124,7 +124,7 @@ Replay Pipeline:
    - Then to the **AHR file writer** for persistent storage
    - Finally to the **viewer** for real-time display
 
-4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, snapshot indicators at the correct lines, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
+4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
 
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
@@ -277,46 +277,53 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
-- **Gutter system:** The viewer supports an optional gutter column (`agent.record.gutter: <left|right|none>`) that displays snapshot indicators. Snapshot markers appear in the gutter at positions corresponding to when snapshots were taken during recording. The position is determined by the TerminalState's vt100 parser state.
+- **Nothing beside the agent's terminal:** The agent's terminal gets the viewer's whole width: the recorder sizes the agent's PTY to every column of the viewer and every row but the status bar's, at the start and on every resize. The viewer draws no column of snapshot indicators or line numbers beside it; a moment is reached by navigating to it (§6.0.1), not by a marker drawn next to its line. (Earlier versions reserved a `▶` gutter column for snapshot indicators, selected with `--gutter`; that design is retired, and `--gutter` and `--line-numbers` are accepted and ignored, §3.)
 
-### 6.0.1 Snapshot Indicator Design (Simplified)
+### 6.0.1 Navigating to a Moment
 
-The snapshot indicator line uses a **visually distinctive background color** to stand
-out from the third-party agent's own terminal output. When the user navigates to a
-snapshot, the viewer:
+Each snapshot the recorder takes is a **moment** of the session: a point in the
+recording the user can return to and fork from. The user navigates between moments
+with the moment keys below and with the timeline. When the user navigates to an
+earlier moment, the viewer:
 
-1. **Rewinds the AHR recording** to the snapshot's byte offset, replaying terminal
-   data through the vt100 parser to reconstruct the exact screen state at that moment.
-   This is the "how the agent's TUI looked at that time" view.
+1. **Restores the agent's screen as it was at that moment.** The viewport shows the
+   native TUI's terminal grid exactly as the agent had drawn it when the moment was
+   recorded: every row, in place, with its colors and attributes, and nothing the
+   agent drew after it. For a full-screen agent that redraws its screen (Claude Code,
+   Codex), this is that earlier screen, not the line history scrolled to the moment's
+   line. The screen is reconstructed by replaying the recording up to the moment's
+   byte offset through a vt100 parser (the AHR rewind below). This is the "how the
+   agent's TUI looked at that time" view, and the session is ready to be forked from
+   there.
 
-2. **Renders the snapshot indicator** as a full-width highlighted line at the snapshot's
-   position in the gutter. The line has:
+2. **Marks the branch point** with a full-width highlighted line, so the user sees
+   that the instructions they type continue the session from this moment. The line
+   has:
    - A distinct background color (e.g., amber/warning theme color) that is visually
      separate from the agent's own UI chrome
    - Horizontal padding on both sides of the message
    - Text: `"The agent session will be branched here"`
 
 3. **Keeps the instructions box at the bottom** of the screen (fixed position). The
-   instructions box does NOT move to the snapshot position — this simplifies the UI
+   instructions box does NOT move to the moment's position — this simplifies the UI
    significantly compared to the previous design where the instructions box would be
    injected between terminal lines. The user types their branching prompt in the
-   fixed bottom box while viewing the agent's historical state above.
+   fixed bottom box while viewing the agent's restored screen above. Submitting it
+   forks the session from the moment.
+
+Navigating forward to the latest moment, or dismissing the instructions box, returns
+the viewport to the agent's current terminal.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│▶│ $ cargo build                                                                │
-│ │    Compiling foo v0.1.0                                                      │
-│ │    Compiling bar v0.2.0                                                      │
-│ │     Finished in 2.3s                                                         │
-│▶│ $ cargo test                                                                 │
-│ │ running 5 tests                                                              │
-│ │ test test_a ... ok                                                           │
-│ │                                                                              │
-│ │ ░░░░░ The agent session will be branched here ░░░░░                          │
-│ │                                                                              │
-│ │ test test_b ... ok   ← dimmed: lines after the branch point                 │
-│ │ test test_c ... ok                                                           │
-│ │ ...                                                                          │
+│ $ cargo test                                                                     │
+│ running 5 tests                                                                  │
+│ test test_a ... ok                                                               │
+│                                                                                  │
+│ (the agent's screen as it was at the moment, restored row by row)                │
+│                                                                                  │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ ░░░░░░░░░░░░░░░░ The agent session will be branched here ░░░░░░░░░░░░░░░░░░░░░ │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB      42/61 ↕  Context: 45% │
 ├──────────────────────────────────────────────────────────────────────────────────┤
@@ -333,9 +340,9 @@ contents at the snapshot point, which the viewer renders in the main viewport.
 
 **Navigation:**
 
-- `Ctrl+Shift+Up` / `Ctrl+Shift+Down`: Move to previous/next snapshot
-- Clicking a gutter `▶` marker: Jump to that snapshot
-- Lines after the current snapshot are dimmed to indicate they won't be part of the branch
+- `Ctrl+Shift+Up` / `Ctrl+Shift+Down` (`keys:move-to-previous-snapshot` /
+  `keys:move-to-next-snapshot`): Move to the previous/next moment
+- The timeline: select a moment to move to it
 - The instructions box at the bottom always stays visible
 
 ### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
@@ -715,11 +722,11 @@ terminal**:
   the agent's PTY, re-encoded in the encoding the agent asked for (SGR `1006`,
   SGR-pixel `1016` treated as SGR, URXVT `1015`, UTF-8 `1005`, else the
   default X10 form; when the agent has enabled more than one, SGR wins, then
-  URXVT, then UTF-8) with coordinates relative to the agent's terminal (minus
-  the gutter), and only the event kinds the agent's mode reports: presses,
-  releases and wheel steps (buttons 64/65, horizontal 66/67) for `1000` (`9`:
-  presses only), plus drags for `1002`, plus motion for `1003`. The wheel
-  therefore reaches the agent and tmux does not enter copy mode.
+  URXVT, then UTF-8) with coordinates relative to the agent's terminal, and
+  only the event kinds the agent's mode reports: presses, releases and wheel
+  steps (buttons 64/65, horizontal 66/67) for `1000` (`9`: presses only), plus
+  drags for `1002`, plus motion for `1003`. The wheel therefore reaches the
+  agent and tmux does not enter copy mode.
 - Events over Agent Harbor's status row are the recorder's: they click the
   switch affordance, the inbox buttons, or the leader caption (which enters
   leader mode, so the follower list is discoverable by mouse). While the Agent
@@ -737,15 +744,15 @@ follow the agent, not the view.
 
 ### 6.1 Pipeline Explorer UX (Detailed)
 
-In SessionViewer every tool execution already emits a snapshot marker (gutter indicator plus inline banner). Pipeline insight is an extension of that system: each marker line gains a subtle `P` badge when the underlying command formed a pipeline (e.g., `find … | grep … | head`). Hovering the badge (mouse) or focusing the marker with the keyboard and pressing `Enter` opens a context sheet anchored to that line. From the footer the viewer advertises the shortcut `P Pipeline Details` whenever focus is on a command marker; pressing `P` (or clicking the badge) toggles the pipeline sheet. Power users can also call `Ctrl+Shift+P` to open the sheet for the currently followed execution without moving focus.
+In SessionViewer every tool execution already records a moment (§6.0.1), shown with an inline banner when the user navigates to it. Pipeline insight is an extension of that system: when the user is on a moment whose underlying command formed a pipeline (e.g., `find … | grep … | head`), the footer advertises the shortcut `P Pipeline Details`; pressing `P` toggles a context sheet for that command. Power users can also call `Ctrl+Shift+P` to open the sheet for the currently followed execution without moving focus.
 
 **Layout**
 
 ```
 ┌─────────────────────────────── Terminal / Follower PTY ───────────────────────────────┬───── Pipeline Context Sheet ───┐
-│ marker ▸ find . -type f                                                              │ Pipelines ▾ (Execution: exec…) │
+│ moment ▸ find . -type f                                                              │ Pipelines ▾ (Execution: exec…) │
 │   │ snapshot #42                                                                    │ ┌────────────────────────────┐  │
-│   │ pipeline badge (mouse clickable)                                                │ │ #3 find | grep | head   8s│  │
+│   │ P Pipeline Details (footer shortcut)                                            │ │ #3 find | grep | head   8s│  │
 │                                                                                     │ │ #2 npm test            45s│  │
 │  (Live terminal output; dimmed slightly when sheet focused)                         │ │ #1 env-setup             2s│  │
 └──────────────────────────────────────────────────────────────────────────────────────│ └────────────────────────────┘  │
@@ -762,8 +769,8 @@ In SessionViewer every tool execution already emits a snapshot marker (gutter in
 
 **Interactions**
 
-- Mouse: clicking the pipeline badge on a marker line opens the sheet anchored to that line; within the sheet, clicking a pipeline row focuses it; scroll wheel over the list switches pipelines without affecting main terminal focus.
-- Keyboard: while the sheet is open, `Tab` moves focus between the pipeline list, step timeline, and micro terminal. `Alt+Up/Down` navigates pipelines; `Alt+Left/Right` moves between steps. `P` (from the terminal) opens/closes the sheet when a marker is focused. `F` toggles “Follow Step” streaming, `B` branches a new session at the step snapshot, `S` opens the snapshot inspector.
+- Mouse: within the sheet, clicking a pipeline row focuses it; scroll wheel over the list switches pipelines without affecting main terminal focus.
+- Keyboard: while the sheet is open, `Tab` moves focus between the pipeline list, step timeline, and micro terminal. `Alt+Up/Down` navigates pipelines; `Alt+Left/Right` moves between steps. `P` (from the terminal) opens/closes the sheet when the user is on a pipeline's moment. `F` toggles “Follow Step” streaming, `B` branches a new session at the step snapshot, `S` opens the snapshot inspector.
 - Hover tooltips show derived metadata (e.g., “stdout 3.4 MiB, truncated”).
 
 **Visual design cues**
@@ -775,7 +782,7 @@ In SessionViewer every tool execution already emits a snapshot marker (gutter in
 **Activation from other contexts**
 
 - From the follower tray: selecting an execution automatically opens the sheet if the execution contains pipelines; otherwise a toast hints that no pipelines were captured.
-- From the timeline gutter: clicking a pipeline marker jumps the main terminal to that timestamp and opens the sheet focused on the associated pipeline.
+- From the timeline: selecting a pipeline's moment moves the main terminal to that moment and opens the sheet focused on the associated pipeline.
 
 All UI states (open/closed, selected pipeline/step, follow mode) are exposed via the telemetry API so Scenario Format tests can assert deterministic rendering.
 
@@ -784,7 +791,6 @@ All UI states (open/closed, selected pipeline/step, follow mode) are exposed via
 - Scroll: PgUp/PgDn / Mouse
 - Task Entry UI: `keys:move-to-previous-snapshot` activates instruction entry at latest snapshot, `keys:move-to-previous-snapshot`/`keys:navigate-up` (previous snapshot), `keys:move-to-next-snapshot`/`keys:navigate-down` (next snapshot)
 - Insert instruction: `i` or mouse click → overlay → submit
-- Gutter interaction: Click on gutter snapshot markers to insert instruction UI between program output lines
 - Incremental search with `/`
 - Support all standard short-cuts from `less` and `more`
 - Navigate nearest instruction: `[`/`]` (prev/next by anchor)
@@ -962,9 +968,9 @@ from a dropped one. Verified by
 #### Live Recording
 
 ```rust
-// Terminal size is adjusted for UI elements (gutter width subtracted)
-let effective_cols = cols - gutter_width;
-let mut recording_state = TerminalState::new(rows, effective_cols);
+// The agent's terminal is the viewer's width, and its height but the status bar's row
+let effective_rows = rows - 1;
+let mut recording_state = TerminalState::new(effective_rows, cols);
 
 // As PTY data arrives through the unified pipeline
 recording_state.process_data(pty_bytes);
@@ -972,11 +978,8 @@ recording_state.process_data(pty_bytes);
 // When snapshots are created via IPC (after draining buffers)
 recording_state.record_snapshot(snapshot);
 
-// Viewer queries for rendering
+// Viewer queries for rendering: the agent's lines, edge to edge
 for line_idx in 0..recording_state.line_count() {
-    if recording_state.has_snapshot_at_line(line_idx) {
-        // Show ▶ indicator
-    }
     let content = recording_state.line_content(line_idx);
     // Render line
 }
@@ -987,9 +990,8 @@ for line_idx in 0..recording_state.line_count() {
 Replay uses the same unified pipeline as live recording, but sources events from the stored AHR file instead of live PTY/IPC input:
 
 ```rust
-// Terminal size is adjusted for UI elements (gutter width subtracted from recorded size)
-let effective_cols = recorded_cols - gutter_width;
-let mut recording_state = TerminalState::new(recorded_rows, effective_cols);
+// The terminal has the recorded size
+let mut recording_state = TerminalState::new(recorded_rows, recorded_cols);
 
 // Replay all events from AHR file through the same pipeline as recording
 // Events are processed in chronological order: TerminalState first, then viewer
@@ -1039,7 +1041,7 @@ The core algorithm ensures that terminal output data and snapshots are received 
 2. Snapshot notifications arrive via IPC from external commands
 3. When snapshot received: drain all pending PTY data buffers first
 4. Process events in chronological order: TerminalState → AHR writer → viewer
-5. Viewer renders from TerminalState with correct colors and snapshot indicators
+5. Viewer renders from TerminalState with correct colors and moment positions
 
 **Replay flow**:
 
