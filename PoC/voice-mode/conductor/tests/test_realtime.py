@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import json
 
 import numpy as np
 import pytest
@@ -122,3 +123,22 @@ async def test_second_response_create_while_active_is_an_error():
         error, _ = await until(talker, "error")
         assert "active response" in error.text
         await talker.close()
+
+
+async def test_prefill_option_and_unknown_events_pass_through():
+    async with Server("subset") as server:
+        talker = RealtimeTalker(server.url, instructions="x", prefill="incremental")
+        await talker.connect()
+        assert talker.prefill_echo == "incremental"  # the fake echoes the session it was given
+        assert server.sessions[0].session.get("x_prefill") == "incremental"
+        await talker.begin_user_audio()
+        await talker.append(SPEECH[:3200].tobytes())
+        await talker.commit_and_respond(respond=False)
+        timing, seen = await until(talker, "timing")
+        assert timing.data["stage"] == "commit_prefill" and timing.item_id
+        kinds = [e.kind for e in seen]
+        assert "committed" in kinds and "other" in kinds  # input_audio_buffer.cleared passes through
+        await talker.close()
+    # Only our own dialect gets x_prefill.
+    ga = RealtimeTalker("ws://x", instructions="x", dialect="ga", prefill="incremental")
+    assert "x_prefill" not in json.dumps(ga.session_update())

@@ -47,13 +47,17 @@ class BrainClient:
         except Exception:
             return False
 
-    async def send(self, events):
+    async def send(self, events, on_first=None):
+        """on_first(t): called when the response's first bytes (its headers) arrive.
+        The brain answers in one piece today, so that is also when it is done."""
         import aiohttp
 
         session = await self._http()
         started = time.time()
         async with session.post(self.url + "/v1/brain/events", json={"name": self.name, "events": events},
                                 timeout=aiohttp.ClientTimeout(total=900)) as r:
+            if on_first is not None:
+                on_first(time.time())
             if r.status == 404:
                 raise RuntimeError(f"{self.url} has no /v1/brain/events: start the brain from this "
                                    "worktree (PoC/voice-mode/brain/run.sh)")
@@ -79,9 +83,11 @@ class FakeBrainClient:
     async def check(self):
         return True
 
-    async def send(self, events):
+    async def send(self, events, on_first=None):
         self.requests.append(events)
         await asyncio.sleep(self.delay)
+        if on_first is not None:
+            on_first(time.time())
         note = self.replies.pop(0) if self.replies else None
         return {"note": note, "raw": note or "NOTHING", "elapsed": self.delay}
 

@@ -69,6 +69,7 @@ class Player:
         self.current = None  # tag being played
         self.played = {}  # tag -> bytes played
         self.queued_bytes = 0
+        self.marks = {}  # tag -> [(byte offset, callback)]: callback(tag, t) once playback passes it
 
     @property
     def playing(self):
@@ -93,13 +94,21 @@ class Player:
             self.current = None
         return tag, self.played.get(tag, 0) / 2 / OUT_RATE
 
+    def mark(self, tag, offset_bytes, callback):
+        """Call callback(tag, t) on the event loop when playback of `tag` reaches offset_bytes."""
+        with self.lock:
+            if self.played.get(tag, 0) > offset_bytes:
+                self.loop.call_soon_threadsafe(callback, tag, time.time())
+            else:
+                self.marks.setdefault(tag, []).append((offset_bytes, callback))
+
     def played_ms(self, tag):
         return self.played.get(tag, 0) / 2 / OUT_RATE * 1000
 
     def take(self, nbytes) -> bytes:
         """Called by the clock (file mode) or the device callback: the next nbytes."""
         out = bytearray()
-        started, drained = [], []
+        started, drained, reached = [], [], []
         with self.lock:
             while len(out) < nbytes and self.chunks:
                 tag, data = self.chunks[0]
@@ -110,8 +119,15 @@ class Player:
                     started.append(tag)
                 piece = data[: nbytes - len(out)]
                 del data[: len(piece)]
+                at = len(out)
                 out += piece
-                self.played[tag] = self.played.get(tag, 0) + len(piece)
+                before = self.played.get(tag, 0)
+                self.played[tag] = before + len(piece)
+                for mark in list(self.marks.get(tag, ())):
+                    if mark[0] < before + len(piece):
+                        self.marks[tag].remove(mark)
+                        # its sample plays (mark - before) bytes into this block
+                        reached.append((mark[1], tag, (at + mark[0] - before) / 2 / OUT_RATE))
                 self.queued_bytes -= len(piece)
                 if not data:
                     self.chunks.popleft()
@@ -125,6 +141,8 @@ class Player:
             self.loop.call_soon_threadsafe(self._fire, self.on_start, tag, now)
         for tag in drained:
             self.loop.call_soon_threadsafe(self._fire, self.on_drained, tag, now)
+        for callback, tag, offset in reached:
+            self.loop.call_soon_threadsafe(callback, tag, now + offset)
         return bytes(out) + b"\0" * (nbytes - len(out))
 
     @staticmethod

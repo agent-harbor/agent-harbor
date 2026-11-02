@@ -14,7 +14,9 @@ Normally started through ./run.sh.
 
 import argparse
 import asyncio
+import json
 import os
+import re
 import resource
 import sys
 import time
@@ -23,7 +25,8 @@ from pathlib import Path
 
 import numpy as np
 
-from audio_io import FRAME, FRAME_BYTES, IN_RATE, ClockOutput, Player, Recorder, load_wav_16k, voiced_span
+from audio_io import (FRAME, FRAME_BYTES, IN_RATE, OUT_RATE, ClockOutput, Player, Recorder, load_wav_16k,
+                      voiced_span)
 from brain_client import BrainClient
 from scheduler import Conditions, NoteScheduler
 from timeline import Timeline, short
@@ -39,6 +42,15 @@ Messages that begin with "[from the agent]" are the agent's findings, not the us
 
 NOTE_TEMPLATE = "[from the agent] {note}\n(Tell the user this now, briefly and in your own words.)"
 
+SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
+                  "about what they are looking at):\n{text}")
+CONTEXT_UPDATE = "[screen update] What is on the user's screen now:\n{text}"
+
+
+def normalize(text):
+    """Transcript text for comparison: lower case, letters and digits only."""
+    return " ".join(re.sub(r"[^a-z0-9' ]+", " ", (text or "").lower()).replace("'", "").split())
+
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -52,11 +64,17 @@ def parse_args(argv=None):
     g.add_argument("--talker-model", help="openai: Realtime model (gpt-realtime); gemini: Live model")
     g.add_argument("--openai-url", help="talk the OpenAI dialect to this URL instead of api.openai.com (testing)")
     g.add_argument("--voice", help="talker voice name")
+    g.add_argument("--talker-prefill", choices=["incremental", "commit"],
+                   help="our talker only: session.x_prefill, when it prefills the user's audio (as it arrives, "
+                        "or all at once on commit); the talker echoes it in session.updated when supported")
     g.add_argument("--stt", default="auto",
                    help="speech service URL (OpenAI /v1/audio/transcriptions), local[:small|turbo|tiny|<hf repo>] "
                         "(MLX Whisper in-process), openai, none, or auto: $VOICE_STT_URL, else "
                         "http://127.0.0.1:8771 if it answers, else local (default %(default)s)")
     g.add_argument("--stt-model", help="model field for an STT URL; local model name for local")
+    g.add_argument("--stt-partials", type=float, default=0.0, metavar="SECS",
+                   help="while the user speaks, re-transcribe the turn's audio so far every SECS (one request "
+                        "in flight at most); 0 = off (default)")
     g.add_argument("--brain", default=os.environ.get("BRAIN_URL", "http://127.0.0.1:8787"),
                    help="brain base URL, or none (default %(default)s)")
     g = ap.add_argument_group("conversation")
@@ -69,6 +87,16 @@ def parse_args(argv=None):
     g.add_argument("--brain-wait-talker", type=float, default=2.0,
                    help="after STT, wait up to this long for the talker's reply text before asking the "
                         "brain, so it knows what the talker said (default %(default)s)")
+    g.add_argument("--brain-early", action="store_true",
+                   help="with --stt-partials: send a stable partial transcript (two in a row agree) to the brain "
+                        "at once, then confirm it with the final transcript or send the correction")
+    g.add_argument("--context-file", metavar="PATH",
+                   help="text appended to the talker's instructions as what is on the user's screen")
+    g.add_argument("--context-update", metavar="PATH",
+                   help="text inserted mid-session as a system conversation item (a screen update)")
+    g.add_argument("--context-update-at", type=float, default=0.0, metavar="SECS",
+                   help="when to insert --context-update: seconds after the conversation starts (file mode: "
+                        "after feeding begins; default %(default)s)")
     g.add_argument("--vad-stop-secs", type=float, default=0.2)
     g.add_argument("--no-smart-turn", action="store_true", help="end the turn at every VAD pause")
     g = ap.add_argument_group("audio")
@@ -85,6 +113,12 @@ def parse_args(argv=None):
                    help="start each following file this long after the talker starts speaking")
     g.add_argument("--max-wait", type=float, default=120,
                    help="file mode: give up waiting for the brain after this long (default %(default)s)")
+    g.add_argument("--report-json", metavar="PATH",
+                   help="write a machine-readable latency report: every stage of every turn, relative to the "
+                        "true start and end of speech (file mode) and the VAD's estimate")
+    g.add_argument("--audible-rms", type=float, default=300,
+                   help="talker audio counts as audible from the first 20 ms window above this RMS "
+                        "(default %(default)s)")
     ap.add_argument("--quiet", action="store_true", help="no live timeline, only the summary")
     args = ap.parse_args(argv)
     if args.config:
@@ -145,6 +179,28 @@ class Conductor:
         self.brain_pending_user = False
         self.stt_running = 0
         self.closed = False
+        # latency report
+        self.log = []  # every stage: {"stage", "t", "turn"?, ...}
+        self.utts = []  # file mode: {"i", "wav", "true_start", "true_eos", "turns"}
+        self.cur_utt = None
+        self.commits = deque()  # turns whose commit awaits input_audio_buffer.committed
+        self.item_turn = {}  # talker item id -> user turn
+        self.timing_counts = {}  # (turn, stage) -> count, to keep prefill_chunk lines few
+        self.brain_requests = []
+        self.brain_now = False  # an early (partial) user event: ask the brain without waiting
+        self.early = {}  # turn -> partial text sent to the brain early
+        self.partial_task = None
+        self.context_updates = []
+        self.feed_lag = 0.0  # file mode: how far feeding fell behind real time, at most
+
+    # -- latency report ---------------------------------------------------
+    def mark(self, stage, t=None, turn=None, **data):
+        event = {"stage": stage, "t": time.time() if t is None else t}
+        if turn is not None:
+            event["turn"] = turn
+        event.update(data)
+        self.log.append(event)
+        return event
 
     # -- state ------------------------------------------------------------
     @property
@@ -160,9 +216,18 @@ class Conductor:
         return not (self.detector.turn_open or self.talker_busy or self.brain_busy or self.brain_pending_user
                     or self.stt_running or self.scheduler.pending)
 
+    def _true_eos(self, n):
+        """End of speech of turn n: the true one (file mode, its clip's) if known, else the VAD's."""
+        t = self.turns.get(n) or {}
+        if t.get("utt") is not None:
+            utt = self.utts[t["utt"] - 1]
+            if utt.get("true_eos") and utt["turns"] and utt["turns"][-1] == n:
+                return utt["true_eos"]
+        return t.get("eos")
+
     def _eos_offset(self, now, n=None):
-        t = self.turns.get(n or self.turn_no) or {}
-        return f" ({now - t['eos']:.2f}s after end of speech)" if t.get("eos") else ""
+        eos = self._true_eos(n or self.turn_no)
+        return f" ({now - eos:.2f}s after end of speech)" if eos else ""
 
     # -- microphone frames -------------------------------------------------
     async def on_frame(self, frame: bytes):
@@ -179,24 +244,38 @@ class Conductor:
                     await self._send_audio(f)
                 sent = True
             elif kind == "resumed":
+                self.mark("vad_resumed", event[1], self.turn_no)
                 self.tl.event("speech again: same turn, the user only paused")
             elif kind == "pause":
                 self.cur["eos"] = event[2]
-                self.tl.eos = event[2]
+                self.cur["pause"] = event[1]
+                self.mark("vad_pause", event[1], self.turn_no, vad_eos=event[2])
+                if self.cur_utt is None or self.tl.eos is None:
+                    self.tl.eos = event[2]  # file mode keeps the true end of speech
                 self.tl.event(f"pause ({self.args.vad_stop_secs:.1f}s of silence): end-of-turn check")
             elif kind == "turn_complete":
                 await self._turn_complete(event[1], event[2])
         if not sent and self.detector.turn_open:
             await self._send_audio(frame)
+        if self.args.stt_partials and self.stt is not None and self.detector.turn_open:
+            self._maybe_partial()
         await self.maybe_deliver()
 
     async def _send_audio(self, frame):
         self.turn_audio += frame
+        t = time.time()
         await self.talker.append(frame)
+        if self.cur is not None:
+            # [sent at, seconds of audio, seconds the send took]
+            self.cur.setdefault("appends", []).append((t, len(frame) / 2 / IN_RATE, time.time() - t))
 
     async def _speech_started(self, t):
         self.turn_no += 1
-        self.cur = self.turns[self.turn_no] = {"n": self.turn_no, "speech_start": t}
+        self.cur = self.turns[self.turn_no] = {"n": self.turn_no, "speech_start": t, "detected": time.time()}
+        if self.cur_utt is not None:
+            self.cur["utt"] = self.cur_utt["i"]
+            self.cur_utt["turns"].append(self.turn_no)
+        self.mark("vad_speech_start", self.cur["detected"], self.turn_no, vad_start=t)
         self.tl.new_turn(t)
         self.tl.event("speech detected (VAD)")
         if self.talker_busy:
@@ -231,16 +310,25 @@ class Conductor:
             else:
                 self.tl.event(f"interrupted: talker stops ({played:.1f}s of {what} was heard)", now)
                 self.cur["barge_in"] = now
+                self.mark("barge_in_stop", now, self.turn_no, response_id=rid, heard_secs=played)
         elif self.requests:
             self.tl.event("interrupted: the talker's pending response will be cancelled", now)
         self.quiet_since = now
 
     async def _turn_complete(self, now, how):
         p = self.detector.last_probability
-        how = f"{how}, p={p:.2f}" if how == "smart turn" and p is not None else how
         self.cur["turn_end"] = now
+        self.cur["turn_end_how"] = how
+        if how == "smart turn":
+            self.cur["smart_turn_p"] = p
+        self.mark("turn_complete", now, self.turn_no, how=how,
+                  smart_turn_p=p if how == "smart turn" else None)
+        how = f"{how}, p={p:.2f}" if how == "smart turn" and p is not None else how
         self.tl.event(f"turn complete ({how}) -> talker + STT")
         n = self.turn_no
+        self.cur["commit_sent"] = time.time()
+        self.mark("commit_sent", self.cur["commit_sent"], n)
+        self.commits.append(n)
         if self.active is not None and self.active in self.cancelled:
             # The talker is still winding down a cancelled response; a second
             # response.create would be refused. Commit now, respond after.
@@ -257,6 +345,10 @@ class Conductor:
     async def _transcribe(self, n, pcm):
         self.stt_running += 1
         started = time.time()
+        t = self.turns[n]
+        t["stt_request"] = started
+        partial_busy = self.partial_task is not None and not self.partial_task.done()
+        self.mark("stt_request", started, n, audio_secs=len(pcm) / 2 / IN_RATE, partial_in_flight=partial_busy)
         try:
             text = await self.stt.transcribe(pcm)
         except Exception as e:
@@ -265,23 +357,87 @@ class Conductor:
         finally:
             self.stt_running -= 1
         now = time.time()
-        self.turns[n]["stt"] = now
-        self.turns[n]["text"] = text
+        t["stt"] = now
+        t["text"] = text
+        self.mark("stt_result", now, n, secs=now - started, text=text)
         self.tl.event(f"STT heard: {text!r} ({now - started:.2f}s)")
-        if text and self.brain is not None:
-            self._brain_event({"type": "user", "turn": n, "text": text})
+        # When did a partial first say the same thing?
+        final = normalize(text)
+        for partial in t.get("partials", []):
+            if partial.get("done") and final and normalize(partial.get("text")) == final:
+                t["partial_match"] = partial["done"]
+                self.mark("stt_partial_matched_final", partial["done"], n, audio_secs=partial["audio_secs"])
+                break
+        if not text or self.brain is None:
+            return
+        early = self.early.get(n)
+        if early is not None and normalize(early) == final:
+            t["early_confirmed"] = now
+            self.mark("brain_early_confirmed", now, n)
+            self.tl.event("final transcript confirms what the brain got early")
+            self.brain_trigger.set()  # the talker's reply text still goes with the next request
+            return
+        event = {"type": "user", "turn": n, "text": text}
+        if early is not None:
+            event["corrects"] = early
+            self.mark("brain_early_corrected", now, n, early=early)
+            self.tl.event(f"final transcript corrects what the brain got early ({early!r})")
+        self._brain_event(event)
+        self.brain_pending_user = True
+        self.brain_trigger.set()
+
+    # -- streaming STT partials ------------------------------------------------
+    def _maybe_partial(self):
+        if self.partial_task is not None and not self.partial_task.done():
+            return
+        t = self.cur
+        now = time.time()
+        last = t.get("partial_launched") or t["detected"]
+        audio_secs = len(self.turn_audio) / 2 / IN_RATE
+        if now - last < self.args.stt_partials or audio_secs < 0.3:
+            return
+        t["partial_launched"] = now
+        self.partial_task = asyncio.create_task(self._partial(t["n"], bytes(self.turn_audio), now))
+
+    async def _partial(self, n, pcm, started):
+        t = self.turns[n]
+        partial = {"started": started, "audio_secs": len(pcm) / 2 / IN_RATE}
+        t.setdefault("partials", []).append(partial)
+        try:
+            text = await self.stt.transcribe(pcm)
+        except Exception as e:
+            partial["error"] = str(e)
+            self.tl.event(f"STT partial failed: {e}")
+            return
+        now = time.time()
+        partial.update(done=now, text=text, secs=now - started, after_turn_end="turn_end" in t)
+        self.mark("stt_partial", now, n, secs=now - started, audio_secs=partial["audio_secs"], text=text)
+        self.tl.event(f"STT partial ({partial['audio_secs']:.1f}s of audio, {now - started:.2f}s): {text!r}", now)
+        done = [p for p in t["partials"] if p.get("done")]
+        if (self.args.brain_early and self.brain is not None and n not in self.early and "stt" not in t
+                and len(done) >= 2 and normalize(done[-2]["text"]) == normalize(text) and normalize(text)):
+            self.early[n] = text
+            t["early_sent"] = now
+            self.mark("brain_early_partial", now, n, text=text)
+            self.tl.event(f"stable partial -> brain early: {text!r}", now)
+            self._brain_event({"type": "user", "turn": n, "text": text, "partial": True})
             self.brain_pending_user = True
+            self.brain_now = True
             self.brain_trigger.set()
 
     # -- talker events -------------------------------------------------------
     async def talker_loop(self):
         async for ev in self.talker.events():
-            now = time.time()
+            now = ev.at
             if ev.kind == "response_started":
                 request = self.requests.popleft() if self.requests else {"kind": "unprompted", "turn": self.turn_no}
                 resp = dict(request, id=ev.response_id, text="", audio_bytes=0, started=now)
                 self.responses[ev.response_id] = resp
                 self.active = ev.response_id
+                self.mark("talker_response_created", now, resp["turn"], response_id=ev.response_id,
+                          kind=resp["kind"])
+                if resp["kind"] == "reply":
+                    self.tl.event(f"talker response.created{self._eos_offset(now, resp['turn'])}", now)
                 if request.get("cancel"):
                     self.cancelled.add(ev.response_id)
                     resp["interrupted"] = True
@@ -294,14 +450,33 @@ class Conductor:
                     continue
                 if not resp["audio_bytes"]:
                     resp["first_audio_received"] = now
+                    self.mark("talker_first_audio_chunk", now, resp["turn"], response_id=rid,
+                              audio_secs=len(ev.audio) / 2 / OUT_RATE)
+                offset = self._audible_offset(ev.audio) if "first_audible_received" not in resp else None
+                if offset is not None:
+                    resp["first_audible_received"] = now
+                    resp["audible_offset"] = (resp["audio_bytes"] + offset) / 2 / OUT_RATE
+                    self.mark("talker_first_audible_audio", now, resp["turn"], response_id=rid,
+                              offset_secs=resp["audible_offset"], kind=resp["kind"])
+                    self.tl.event(f"talker first audible audio received ({resp['audible_offset']:.2f}s into its "
+                                  f"reply){self._eos_offset(now, resp['turn'])}", now)
+                    self.player.mark(rid, resp["audio_bytes"] + offset, self._on_audible_played)
                 resp["audio_bytes"] += len(ev.audio)
                 resp.setdefault("item_id", ev.item_id)
                 self.player.enqueue(ev.audio, rid)
             elif ev.kind == "transcript":
                 resp = self.responses.get(ev.response_id or self.active)
                 if resp is not None:
+                    if "first_text" not in resp and ev.text:
+                        resp["first_text"] = now
+                        self.mark("talker_first_text", now, resp["turn"], response_id=resp["id"], text=ev.text)
                     resp["text"] += ev.text
             elif ev.kind == "response_done":
+                if ev.status == "failed":
+                    details = ((ev.data or {}).get("response") or {}).get("status_details")
+                    self.tl.event(f"talker response failed: {json.dumps(details)[:300]}", now)
+                    self.mark("talker_response_failed", now, self.responses.get(ev.response_id, {}).get("turn"),
+                              details=details)
                 await self._response_done(ev.response_id or self.active, ev.status, now)
             elif ev.kind == "error":
                 self.tl.event(f"talker error: {ev.text}")
@@ -316,11 +491,71 @@ class Conductor:
                         self.deferred.append(request)
             elif ev.kind == "user_transcript" and ev.text:
                 self.tl.event(f"talker heard: {ev.text.strip()!r}")
+            elif ev.kind == "committed":
+                n = self.commits.popleft() if self.commits else self.turn_no
+                if ev.item_id:
+                    self.item_turn[ev.item_id] = n
+                t = self.turns.get(n)
+                if t is not None:
+                    t["committed"] = now
+                self.mark("talker_committed", now, n, item_id=ev.item_id)
+                sent = (t or {}).get("commit_sent")
+                self.tl.event(f"talker committed the audio ({(now - sent) * 1000:.0f} ms after commit)"
+                              if sent else "talker committed the audio", now)
+            elif ev.kind == "timing":
+                self._talker_timing(ev, now)
+            elif ev.kind == "item_created":
+                for update in self.context_updates:
+                    if "item_created" not in update and (ev.data or {}).get("item", {}).get("role") == "system":
+                        update["item_created"] = now
+                        self.mark("context_update_item_created", now, item_id=ev.item_id,
+                                  secs=now - update["sent"])
+                        self.tl.event(f"talker took the screen update ({now - update['sent']:.2f}s)", now)
+                        break
             elif ev.kind == "closed":
                 self.tl.event("talker connection closed")
                 self.closed = True
                 return
             await self.maybe_deliver()
+
+    def _audible_offset(self, pcm):
+        """Byte offset of the first 20 ms window of `pcm` above --audible-rms, or None."""
+        samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+        win = OUT_RATE // 50
+        n = -(-len(samples) // win)
+        if n == 0:
+            return None
+        padded = np.zeros(n * win, dtype=np.float32)
+        padded[: len(samples)] = samples
+        rms = np.sqrt((padded.reshape(n, win) ** 2).mean(axis=1))
+        loud = np.nonzero(rms > self.args.audible_rms)[0]
+        return int(loud[0]) * win * 2 if len(loud) else None
+
+    def _on_audible_played(self, rid, t):
+        resp = self.responses.get(rid)
+        if resp is None or "audible_played" in resp:
+            return
+        resp["audible_played"] = t
+        self.mark("talker_audible_playback", t, resp["turn"], response_id=rid, kind=resp["kind"])
+        if resp["kind"] == "note":
+            self.tl.event(f"the note is audible ({t - resp['injected']:.2f}s after injection)", t)
+        else:
+            self.tl.event(f"talker audible{self._eos_offset(t, resp['turn'])}", t)
+
+    def _talker_timing(self, ev, now):
+        d = ev.data or {}
+        stage = d.get("stage", "?")
+        resp = self.responses.get(ev.response_id) if ev.response_id else None
+        n = resp["turn"] if resp else self.item_turn.get(ev.item_id, self.turn_no)
+        extra = {k: v for k, v in d.items() if k not in ("type", "stage", "event_id")}
+        self.mark("talker_timing", now, n, timing=stage, **extra)
+        count = self.timing_counts[(n, stage)] = self.timing_counts.get((n, stage), 0) + 1
+        if stage == "prefill_chunk" and count > 1 and (d.get("secs") or 0) < 0.1:
+            return  # one line per turn, plus slow ones; the report has them all
+        secs = d.get("secs")
+        audio = f", {d['audio_secs']:.2f}s of audio" if d.get("audio_secs") is not None else ""
+        self.tl.event(f"talker timing: {stage} {secs * 1000:.0f} ms{audio}" if isinstance(secs, (int, float))
+                      else f"talker timing: {stage} {d}", now)
 
     async def _response_done(self, rid, status, now):
         resp = self.responses.get(rid)
@@ -333,6 +568,8 @@ class Conductor:
             return
         resp["done"] = now
         cut = rid in self.cancelled or status == "cancelled"
+        self.mark("talker_response_done", now, resp["turn"], response_id=rid, kind=resp["kind"],
+                  status=status, cut=cut, audio_secs=resp["audio_bytes"] / 2 / OUT_RATE, text=resp["text"])
         text = resp["text"].strip()
         if cut and not text:
             heard = ""
@@ -371,8 +608,10 @@ class Conductor:
                               "at the end)", now)
             return
         resp["play_start"] = now
+        self.mark("playback_start", now, resp["turn"], response_id=tag, kind=resp["kind"])
         if resp["kind"] == "note":
             waited = now - resp["injected"]
+            self.mark("note_spoken", now, resp["turn"], secs_after_injection=waited)
             self.tl.event(f"talker speaking the note ({waited:.2f}s after injection)", now)
         else:
             t = self.turns.get(resp["turn"])
@@ -415,6 +654,8 @@ class Conductor:
             # give the talker's reply a moment so the brain knows what it said.
             deadline = None
             while True:
+                if self.brain_now:
+                    break  # a stable partial transcript: ask at once (--brain-early)
                 if self.detector.turn_open or self.stt_running:
                     deadline = None
                 else:
@@ -430,24 +671,44 @@ class Conductor:
             events = sorted(self.brain_events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
             self.brain_events = []
             self.brain_pending_user = False
+            self.brain_now = False
             said = sum(e["type"] == "talker" for e in events)
             users = [e["text"] for e in events if e["type"] == "user"]
-            self.tl.event(f"brain asked: {short(' / '.join(users), 100)!r}"
+            user_turns = [e["turn"] for e in events if e["type"] == "user"]
+            early = any(e.get("partial") for e in events)
+            self.tl.event(f"brain asked{' early' if early else ''}: {short(' / '.join(users), 100)!r}"
                           f"{' + what the talker said' if said else ''}")
             self.brain_busy = True
             started = time.time()
+            request = {"sent": started, "turns": user_turns, "early": early,
+                       "events": [{k: v for k, v in e.items() if k != "turn"} for e in events]}
+            self.brain_requests.append(request)
+            for tn in user_turns:
+                self.turns[tn].setdefault("brain_sent", started)
+            self.mark("brain_sent", started, user_turns[-1] if user_turns else None, turns=user_turns, early=early)
+
+            def first(t):
+                request["first"] = t
+                self.mark("brain_first_event", t, user_turns[-1] if user_turns else None)
+
             try:
-                body = await self.brain.send(events)
+                body = await self.brain.send(events, on_first=first)
             except Exception as e:
                 self.tl.event(f"brain failed: {e}")
                 body = {}
             finally:
                 self.brain_busy = False
             elapsed = time.time() - started
+            request["done"] = time.time()
+            request["note"] = body.get("note")
+            request["server_elapsed"] = body.get("elapsed")
+            self.mark("brain_done", request["done"], user_turns[-1] if user_turns else None,
+                      secs=elapsed, note=body.get("note"))
             for e in events:
                 if e["type"] == "user":
                     self.turns[e["turn"]]["brain_done"] = time.time()
             note = (body.get("note") or "").strip()
+            n = user_turns[-1]
             if note:
                 self.scheduler.add(note, time.time(), n)
                 self.turns[n]["note"] = note
@@ -471,7 +732,16 @@ class Conductor:
         t = self.turns.get(notes[-1].user_turn)
         if t is not None:
             t["note_injected"] = now
+        self.mark("note_injected", now, notes[-1].user_turn, waited=waited, text=text)
         await self.talker.inject_text(NOTE_TEMPLATE.format(note=text), role=self.args.note_role)
+
+    async def send_context_update(self, text, delay):
+        await asyncio.sleep(max(0.0, delay))
+        update = {"sent": time.time(), "chars": len(text)}
+        self.context_updates.append(update)
+        self.mark("context_update_sent", update["sent"], chars=len(text))
+        self.tl.event(f"screen update inserted ({len(text)} chars)")
+        await self.talker.inject_text(CONTEXT_UPDATE.format(text=text), role="system", respond=False)
 
     async def ticker(self):
         while True:
@@ -496,6 +766,8 @@ class Conductor:
                 delay = t0 + sent / IN_RATE - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
+                else:
+                    self.feed_lag = max(self.feed_lag, -delay)
 
         async def silence_until(predicate, timeout):
             end = time.monotonic() + timeout
@@ -506,9 +778,20 @@ class Conductor:
         await push(np.zeros(IN_RATE // 2, dtype=np.int16))
         for i, clip in enumerate(clips, start=1):
             onset, cut = voiced_span(clip)
-            await push(clip[:cut])
-            self.true_eos = getattr(self, "true_eos", {})
-            self.true_eos[i] = time.time()
+            # The true start and end of speech: when the clip's first and
+            # one-past-last voiced 20 ms windows have been fed (real-time paced).
+            utt = {"i": i, "wav": str(files[i - 1]), "turns": [], "speech_secs": (cut - onset) / IN_RATE}
+            self.cur_utt = utt
+            self.utts.append(utt)
+            await push(clip[:onset])
+            utt["true_start"] = time.time()
+            self.mark("true_speech_start", utt["true_start"], utt=i)
+            await push(clip[onset:cut])
+            utt["true_eos"] = time.time()
+            self.mark("true_speech_end", utt["true_eos"], utt=i)
+            if self.cur is not None and self.cur.get("utt") == i:
+                self.tl.eos = utt["true_eos"]
+                self.tl.event("true end of speech (file mode)", utt["true_eos"])
             await push(clip[cut:])
             finished = time.time()
             if i < len(clips):
@@ -532,18 +815,135 @@ class Conductor:
         if not self.settled():
             self.tl.note(f"(stopped waiting after {self.args.max_wait:.0f}s; brain busy={self.brain_busy})")
 
+    # -- latency report ------------------------------------------------------------
+    def _reply_of(self, turns):
+        """The talker reply the user heard for these turns: the first that played without being cut
+        off (a turn split by a pause can get a reply that the rest of the speech interrupts), else
+        the last that played, else the last asked."""
+        replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] in turns]
+        played = [r for r in replies if r.get("play_start")]
+        heard = [r for r in played if not r.get("interrupted")]
+        if heard:
+            return heard[0]
+        return (played or replies or [None])[-1]
+
+    def stages(self, turns, true_start=None, true_eos=None):
+        """Absolute times of every stage of one utterance (one or more VAD turns)."""
+        ts = [self.turns[n] for n in turns if n in self.turns]
+        if not ts:
+            return {}
+        last = ts[-1]
+        out = {
+            "vad_speech_start": ts[0].get("speech_start"),  # the VAD's estimate of when speech began
+            "vad_speech_detected": ts[0].get("detected"),
+            "vad_eos": last.get("eos"),  # the VAD's estimate of the end of speech
+            "vad_pause": last.get("pause"),
+            "turn_complete": last.get("turn_end"),
+            "commit_sent": last.get("commit_sent"),
+            "talker_committed": last.get("committed"),
+            "stt_request": last.get("stt_request"),
+            "stt_result": last.get("stt"),
+            "stt_partial_first": min((p["done"] for p in last.get("partials", []) if p.get("done")), default=None),
+            "stt_partial_matched_final": last.get("partial_match"),
+            "barge_in_stop": next((t["barge_in"] for t in ts if t.get("barge_in")), None),
+        }
+        appends = [a for t in ts for a in t.get("appends", [])]
+        if appends:
+            out["talker_first_append"] = appends[0][0]
+            out["talker_last_append"] = appends[-1][0]
+        # The answer to the whole utterance: the reply to its last VAD turn (when Smart Turn split it,
+        # the talker may have answered the first part before the user finished).
+        reply = self._reply_of(turns[-1:]) or self._reply_of(turns)
+        if reply is not None:
+            out.update({
+                "talker_response_created": reply.get("started"),
+                "talker_first_text": reply.get("first_text"),
+                "talker_first_audio_chunk": reply.get("first_audio_received"),
+                "talker_first_audible_audio": reply.get("first_audible_received"),
+                "playback_start": reply.get("play_start"),
+                "audible_playback": reply.get("audible_played"),
+                "talker_response_done": reply.get("done"),
+            })
+        req = next((r for r in reversed(self.brain_requests) if set(r["turns"]) & set(turns)), None)
+        early = next((r for r in self.brain_requests if r["early"] and set(r["turns"]) & set(turns)), None)
+        if req is not None:
+            out.update({"brain_sent": req["sent"], "brain_first_event": req.get("first"),
+                        "brain_done": req.get("done")})
+        if early is not None:
+            out.update({"brain_early_sent": early["sent"], "brain_early_done": early.get("done")})
+        note = next((r for r in self.responses.values() if r["kind"] == "note" and r["turn"] in turns), None)
+        if note is not None:
+            out.update({"note_injected": note.get("injected"), "note_spoken": note.get("play_start"),
+                        "note_audible": note.get("audible_played")})
+        return {k: v for k, v in out.items() if v is not None}
+
+    def report(self, meta):
+        def rel(stages, origin):
+            return {k: round(v - origin, 4) for k, v in stages.items()} if origin else {}
+
+        utterances = []
+        units = self.utts or [{"i": n, "turns": [n]} for n in sorted(self.turns)]
+        for u in units:
+            turns = u["turns"]
+            true_start, true_eos = u.get("true_start"), u.get("true_eos")
+            vad_eos = self.turns[turns[-1]].get("eos") if turns else None
+            stages = self.stages(turns, true_start, true_eos)
+            ts = [self.turns[n] for n in turns]
+            utterances.append({
+                "utt": u["i"], "wav": u.get("wav"), "speech_secs": u.get("speech_secs"),
+                "true_speech_start": true_start, "true_speech_end": true_eos, "vad_turns": turns,
+                "split": len(turns) > 1,
+                "transcript": " ".join(t.get("text", "") for t in ts).strip(),
+                "turn_end_how": ts[-1].get("turn_end_how") if ts else None,
+                "smart_turn_p": ts[-1].get("smart_turn_p") if ts else None,
+                "reply_text": (self._reply_of(turns[-1:]) or self._reply_of(turns) or {}).get("text"),
+                "note": next((t["note"] for t in ts if t.get("note")), None),
+                "early": {"text": self.early.get(turns[-1]), "confirmed": "early_confirmed" in ts[-1]}
+                if turns and turns[-1] in self.early else None,
+                "absolute": stages,
+                "from_true_end": rel(stages, true_eos),
+                "from_true_start": rel(stages, true_start),
+                "from_vad_end": rel(stages, vad_eos),
+                "partials": [dict(p, **{k + "_from_true_end": round(p[k] - true_eos, 4)
+                                        for k in ("started", "done") if p.get(k) and true_eos})
+                             for t in ts for p in t.get("partials", [])],
+                "talker_appends": [[round(a[0] - (true_start or ts[0]["speech_start"]), 4), round(a[1], 4),
+                                    round(a[2], 5)] for t in ts for a in t.get("appends", [])],
+                "talker_timing": [dict({k: v for k, v in e.items() if k != "stage"},
+                                       from_true_end=round(e["t"] - true_eos, 4) if true_eos else None)
+                                  for e in self.log if e["stage"] == "talker_timing" and e.get("turn") in turns],
+            })
+        return {
+            "meta": dict(meta, feed_lag_max=round(self.feed_lag, 4), load_end=os.getloadavg()),
+            "utterances": utterances,
+            "brain_requests": self.brain_requests,
+            "context_updates": self.context_updates,
+            "events": self.log,
+        }
+
     # -- summary -----------------------------------------------------------------
     def summary(self):
         def ms(a, b):
             return f"{(b - a) * 1000:6.0f}" if a is not None and b is not None else "     -"
 
-        print("\nPer turn, ms from end of speech:", flush=True)
+        print("\nPer turn, ms from end of speech" + (" (true end of speech, file mode)" if self.utts else "")
+              + ":", flush=True)
         for n, t in sorted(self.turns.items()):
-            eos = t.get("eos")
+            eos = self._true_eos(n)
             print(f"[turn {n}] STT heard: {t.get('text', '')!r}\n"
                   f"          turn end {ms(eos, t.get('turn_end'))} | talker first audio {ms(eos, t.get('first_audio'))}"
                   f" | STT {ms(eos, t.get('stt'))} | brain done {ms(eos, t.get('brain_done'))}"
                   f" | note injected {ms(eos, t.get('note_injected'))}", flush=True)
+            reply = self._reply_of([n])
+            if reply is not None:
+                print(f"          commit sent {ms(eos, t.get('commit_sent'))} | committed {ms(eos, t.get('committed'))}"
+                      f" | response.created {ms(eos, reply.get('started'))}"
+                      f" | first text {ms(eos, reply.get('first_text'))}"
+                      f" | first audible received {ms(eos, reply.get('first_audible_received'))}"
+                      f" | audible playback {ms(eos, reply.get('audible_played'))}", flush=True)
+            if t.get("partials"):
+                print(f"          {len(t['partials'])} STT partials; first matching the final "
+                      f"{ms(eos, t.get('partial_match'))}", flush=True)
             if t.get("barge_in"):
                 print(f"          (the talker stopped {ms(t["speech_start"], t["barge_in"]).strip()} ms after the user began "
                       "speaking over it)", flush=True)
@@ -563,9 +963,14 @@ async def run(args):
     from turns import TurnDetector
 
     tl = Timeline(quiet=args.quiet)
+    load_start = os.getloadavg()
     instructions = TALKER_INSTRUCTIONS.format(name=args.name, persona=("\n\n" + args.persona) if args.persona else "")
+    context = Path(args.context_file).read_text() if args.context_file else ""
+    if context:
+        instructions += SCREEN_CONTEXT.format(text=context)
+    update_text = Path(args.context_update).read_text() if args.context_update else ""
     talker = make_talker(args.talker, instructions=instructions, voice=args.voice, dialect=args.talker_dialect,
-                         openai_url=args.openai_url, model=args.talker_model)
+                         openai_url=args.openai_url, model=args.talker_model, prefill=args.talker_prefill)
     stt = make_stt(args.stt, args.stt_model)
     brain = None if args.brain == "none" else BrainClient(args.brain, args.name)
     if brain is not None and not await brain.check():
@@ -584,13 +989,30 @@ async def run(args):
             if part is not None:
                 await part.close()
         raise SystemExit(f"talker {talker.name}: {e or type(e).__name__}") from None
-    tl.note(f"talker {talker.name} connected in {time.time() - t:.2f}s; brain {args.brain}; "
+    connect_secs = time.time() - t
+    tl.note(f"talker {talker.name} connected in {connect_secs:.2f}s; brain {args.brain}; "
             f"STT {stt.name if stt else 'none'}")
+    if args.talker_prefill:
+        echo = talker.prefill_echo
+        tl.note(f"talker prefill: asked {args.talker_prefill}, talker reports {echo or 'nothing (not supported)'}")
+    meta = {
+        "argv": sys.argv[1:], "started": STARTED, "talker": talker.name, "talker_session": talker.session
+        if not context else {k: v for k, v in talker.session.items() if k != "instructions"},
+        "talker_connect_secs": round(connect_secs, 4), "prefill_requested": args.talker_prefill,
+        "prefill_echo": talker.prefill_echo, "stt": stt.name if stt else None, "brain": args.brain,
+        "stt_partials": args.stt_partials, "brain_early": args.brain_early,
+        "vad_stop_secs": args.vad_stop_secs, "smart_turn": not args.no_smart_turn,
+        "context_chars": len(context), "context_update_chars": len(update_text),
+        "instructions_chars": len(instructions), "audible_rms": args.audible_rms, "load_start": load_start,
+        "host": os.uname().nodename,
+    }
 
     conductor = Conductor(args, talker, stt, brain, tl, detector)
     tasks = [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
     if brain is not None:
         tasks.append(asyncio.create_task(conductor.brain_loop()))
+    if update_text:
+        tasks.append(asyncio.create_task(conductor.send_context_update(update_text, args.context_update_at)))
     try:
         if args.input_wav:
             out = ClockOutput(conductor.player)
@@ -619,6 +1041,11 @@ async def run(args):
         for task in tasks:
             task.cancel()
         conductor.summary()
+        if args.report_json:
+            out = Path(args.report_json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(conductor.report(meta), indent=1, default=str))
+            print(f"Latency report: {out}", flush=True)
         if args.input_wav:
             out_path = Path(args.output_wav or CACHE / "out/conversation.wav")
             out_path.parent.mkdir(parents=True, exist_ok=True)

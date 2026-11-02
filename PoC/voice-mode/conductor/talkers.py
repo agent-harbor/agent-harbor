@@ -24,7 +24,8 @@ import itertools
 import json
 import os
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -34,12 +35,16 @@ OUT_RATE = 24000  # what every talker returns
 
 @dataclass
 class TalkerEvent:
-    kind: str  # ready | response_started | audio | transcript | response_done | error | committed | user_transcript
+    # ready | response_started | audio | transcript | response_done | error | committed | user_transcript
+    # | item_created | timing (x.talker.timing) | other (any event this module does not interpret)
+    kind: str
     response_id: str | None = None
     audio: bytes = b""
     text: str = ""
     status: str = ""
     item_id: str | None = None
+    data: dict | None = None  # the raw server event, for timing / item_created / other
+    at: float = field(default_factory=time.time)  # when it was received
 
 
 def _log(message):
@@ -52,6 +57,7 @@ class Talker:
 
     name = "talker"
     input_rate = 24000
+    prefill_echo = None  # RealtimeTalker: the x_prefill our talker echoed in session.updated
 
     def __init__(self):
         self.queue: asyncio.Queue[TalkerEvent] = asyncio.Queue()
@@ -139,8 +145,9 @@ class RealtimeTalker(Talker):
     input_rate = 24000
 
     def __init__(self, url, *, instructions, voice=None, dialect="subset", headers=None,
-                 truncate=False, name=None):
+                 truncate=False, name=None, prefill=None):
         super().__init__()
+        self.prefill = prefill  # our talker's x_prefill session option (subset dialect only)
         self.url = url
         self.instructions = instructions
         self.voice = voice
@@ -175,7 +182,16 @@ class RealtimeTalker(Talker):
             }
             if self.voice:
                 session["voice"] = self.voice
+            if self.prefill:
+                # Our own talker's extension: when to prefill the user's audio
+                # (incremental: as it arrives; commit: all at once on commit).
+                session["x_prefill"] = self.prefill
         return {"type": "session.update", "session": session}
+
+    @property
+    def prefill_echo(self):
+        """The x_prefill the talker reports in session.updated (None: not supported)."""
+        return self.session.get("x_prefill")
 
     async def connect(self, timeout=15):
         from websockets.asyncio.client import connect
@@ -201,7 +217,7 @@ class RealtimeTalker(Talker):
         elif kind == "session.created":
             self.session = m.get("session", {})
         elif kind == "response.created":
-            self._emit("response_started", response_id=m.get("response", {}).get("id"))
+            self._emit("response_started", response_id=m.get("response", {}).get("id"), data=m)
         elif kind in AUDIO_DELTA:
             self._emit("audio", response_id=m.get("response_id"), item_id=m.get("item_id"),
                        audio=base64.b64decode(m.get("delta", "")))
@@ -210,7 +226,8 @@ class RealtimeTalker(Talker):
                        text=m.get("delta", ""))
         elif kind == "response.done":
             response = m.get("response", {})
-            self._emit("response_done", response_id=response.get("id"), status=response.get("status", ""))
+            self._emit("response_done", response_id=response.get("id"), status=response.get("status", ""),
+                       data=m)
         elif kind == "input_audio_buffer.committed":
             self._emit("committed", item_id=m.get("item_id"))
         elif kind == "conversation.item.input_audio_transcription.completed":
@@ -221,6 +238,15 @@ class RealtimeTalker(Talker):
             if not self._ready.done():
                 self._ready.set_exception(RuntimeError(f"{self.url}: {text}"))
             self._emit("error", text=text or json.dumps(m)[:200])
+        elif kind == "x.talker.timing":
+            self._emit("timing", response_id=m.get("response_id"), item_id=m.get("item_id"), data=m)
+        elif kind in ("conversation.item.created", "conversation.item.added"):
+            item = m.get("item") or {}
+            self._emit("item_created", item_id=item.get("id"), data=m)
+        else:
+            # Anything else (output_item.added, content_part.*, *.done, our own
+            # x.* extensions, ...) is passed through for the latency report.
+            self._emit("other", response_id=m.get("response_id"), item_id=m.get("item_id"), data=m)
 
     # -- client -> server ---------------------------------------------------
     async def begin_user_audio(self):
@@ -421,11 +447,13 @@ class GeminiTalker(Talker):
                                             "turnComplete": bool(respond)}})
 
 
-def make_talker(spec, *, instructions, voice=None, dialect="subset", openai_url=None, model=None):
+def make_talker(spec, *, instructions, voice=None, dialect="subset", openai_url=None, model=None, prefill=None):
     if spec == "openai":
         return openai_talker(instructions, voice=voice, model=model, url=openai_url)
     if spec == "gemini":
         return GeminiTalker(instructions=instructions, voice=voice, model=model)
     if spec.startswith(("ws://", "wss://")):
-        return RealtimeTalker(spec, instructions=instructions, voice=voice, dialect=dialect)
+        # x_prefill only goes to our own talker (the subset dialect).
+        return RealtimeTalker(spec, instructions=instructions, voice=voice, dialect=dialect,
+                              prefill=prefill if dialect == "subset" else None)
     raise SystemExit(f"--talker: expected ws://..., wss://..., openai or gemini, got {spec!r}")

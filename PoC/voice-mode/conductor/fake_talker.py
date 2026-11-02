@@ -168,6 +168,9 @@ class Session:
             log(f"committed {len(self.audio) / 2 / RATE:.2f}s of audio")
             self.audio = bytearray()
             await self.send({"type": "input_audio_buffer.committed", "item_id": item_id})
+            # Our talker's timing extension, so the conductor's report can be tested.
+            await self.send({"type": "x.talker.timing", "stage": "commit_prefill", "secs": 0.0,
+                             "audio_secs": round(len(self.items[-1][1]) / 2 / RATE, 3), "item_id": item_id})
             await self.send({"type": "conversation.item.created",
                              "item": {"id": item_id, "type": "message", "role": "user",
                                       "content": [{"type": "input_audio"}]}})

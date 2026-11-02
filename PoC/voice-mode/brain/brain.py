@@ -298,7 +298,8 @@ class Brain:
     def think(self, events, name):
         """One conductor update in, (note or None, raw reply) out.
 
-        events: [{"type": "conversation_start"}, {"type": "user", "text"}, {"type": "talker", "text",
+        events: [{"type": "conversation_start"}, {"type": "user", "text", "partial"?, "corrects"?},
+        {"type": "talker", "text",
         "interrupted"?}, {"type": "talker_interrupted", "heard"},
         {"type": "note", "text", "status": "spoken" | "interrupted"}]
         """
@@ -308,6 +309,12 @@ class Brain:
             if kind == "conversation_start":
                 lines.append("(A new voice conversation has started: the user has not heard anything said in "
                              "earlier conversations, so answer again what they ask again.)")
+            elif kind == "user" and e.get("partial"):
+                # --brain-early: a stable partial transcript, sent before the user's turn ended
+                lines.append(f'User (partial transcript, they may still be speaking): "{e.get("text", "")}"')
+            elif kind == "user" and e.get("corrects"):
+                lines.append(f'User (final transcript; the partial "{e["corrects"]}" was wrong): '
+                             f'"{e.get("text", "")}"')
             elif kind == "user":
                 lines.append(f'User: "{e.get("text", "")}"')
             elif kind == "talker":

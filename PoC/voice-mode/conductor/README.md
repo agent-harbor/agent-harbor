@@ -137,6 +137,15 @@ FAKE_TALKER_ARGS="--hear http://gpu-server-002.local:8771 --hear-model deepdml/f
   ./run.sh --fake-talker --test --stt http://gpu-server-002.local:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
 
 ./run.sh pytest -q                               # unit tests (live cloud tests skip without keys)
+
+# Latency measurement (see ../latency/ for the bench that drives these)
+--report-json run.json        # every stage of every turn, machine-readable (below)
+--talker-prefill incremental  # our talker only: session.x_prefill = incremental | commit
+--stt-partials 0.5            # re-transcribe the growing turn every 0.5 s while the user speaks (0 = off)
+--brain-early                 # with partials: a stable partial goes to the brain at once
+--context-file screen.txt     # appended to the talker's instructions as what is on the user's screen
+--context-update screen.txt [--context-update-at 0]  # inserted mid-session as a system item
+--audible-rms 300             # talker audio is "audible" from the first 20 ms window above this RMS
 ```
 
 File mode feeds each WAV in real time, waits for the talker's reply to
@@ -175,6 +184,59 @@ nothing to add`, `talker heard: …` (the talker's own input transcription,
 when it sends one), errors. A per-turn summary (ms from end of speech: turn
 end, talker first audio, STT, brain done, note injected), the note
 latencies, peak RSS and CPU follow at the end.
+
+## Latency report (`--report-json`)
+
+One JSON per run: `meta` (arguments, talker session echo, whether the talker
+echoed `x_prefill`, STT, load average at start and end, how far file-mode
+feeding fell behind real time), `utterances`, `brain_requests`,
+`context_updates` and `events` (the raw log: every stage with its wall
+time and VAD turn).
+
+Each utterance (one input WAV; one or more VAD turns when Smart Turn split
+it) has the same stages four ways: `absolute`, `from_true_end`,
+`from_true_start` and `from_vad_end`. File mode knows the **true** start and
+end of speech exactly (the clip's first and last voiced 20 ms windows, at
+the moment they were fed), so latency is measured from there; the VAD's own
+estimate (`vad_eos`, `vad_speech_start`) is recorded beside it. Live mode has
+only the VAD's.
+
+| Stage                                                    | What                                                                         |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `vad_speech_start`, `vad_speech_detected`                | the VAD's speech start estimate, and when it said so                         |
+| `talker_first_append`, `talker_last_append`              | first and last audio batch sent; every batch is in `talker_appends`          |
+| `vad_eos`, `vad_pause`                                   | the VAD's end-of-speech estimate; its pause event (after `--vad-stop-secs`)  |
+| `turn_complete`                                          | end of turn (Smart Turn, its probability in `smart_turn_p`, or the pause)    |
+| `commit_sent`, `talker_committed`                        | `input_audio_buffer.commit` sent; `input_audio_buffer.committed` received    |
+| `talker_response_created`, `talker_first_text`           | `response.created`; first transcript delta                                   |
+| `talker_first_audio_chunk`, `talker_first_audible_audio` | first audio chunk; first chunk with a window above `--audible-rms`           |
+| `playback_start`, `audible_playback`                     | the reply starts playing; its first audible sample plays                     |
+| `stt_request`, `stt_result`                              | final transcription request and result                                       |
+| `stt_partial_first`, `stt_partial_matched_final`         | first partial; first partial equal to the final transcript after normalizing |
+| `brain_sent`, `brain_first_event`, `brain_done`          | brain request (the brain answers in one piece, so first event ≈ done)        |
+| `brain_early_sent`, `brain_early_done`                   | `--brain-early`: the request carrying the stable partial                     |
+| `note_injected`, `note_spoken`, `note_audible`           | note inserted; its playback starts; its first audible sample                 |
+| `barge_in_stop`                                          | playback dropped because the user spoke over the talker                      |
+
+`partials` lists every partial (audio length, latency, text, whether it
+finished after the turn ended), and `talker_timing` every `x.talker.timing`
+event our talker sends (`prefill_chunk`, `commit_prefill`, `queue_wait`,
+`response_wait_pending`, `first_text`, `first_audio`, `context_prefill`,
+`text_item_prefill`, `replay`, `rollback`, `oom_recovery`: server-side durations). The timeline shows those too
+(`prefill_chunk` once per turn plus slow ones). `talkers.py` passes every
+event it does not interpret through (`other`), so new server events never
+break the conductor.
+
+In file mode the timeline's second column is the true end of speech, and a
+`true end of speech (file mode)` line marks it.
+
+`--brain-early`: a partial is "stable" when two partials in a row agree.
+It goes to the brain at once as `{"type": "user", "partial": true}`,
+without waiting for the end of the turn or the talker's reply. If the final
+transcript matches it, nothing more is sent; otherwise the final goes as
+`{"type": "user", "corrects": "<partial>"}` with the next request. The
+brain is one synchronous agent session, so a correction waits until the
+early request finishes; see ../latency/README.md.
 
 ## Measured (2026-10-20, M1 Pro under heavy load from other sessions, load average 20–30)
 
