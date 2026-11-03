@@ -51,6 +51,35 @@ const TERMINAL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 pub struct TerminalOutput {
     frame: Vec<u8>,
     queue: Arc<Mutex<QueuedWriter>>,
+    /// While held ([`FrameHold`]), flushes do not commit.
+    hold: FrameHold,
+}
+
+/// Holds a [`TerminalOutput`]'s flushes so a frame and what goes with it are
+/// committed in one piece. ratatui flushes more than once per `draw` (after
+/// the cells, and again for each cursor command), and the viewer completes
+/// the frame's cursor after it (`specs/ah-agent-record.md` §6.0.6
+/// CUR-AREQ5); committed separately, the terminal could show a frame with
+/// its cursor still where the drawing left it. The live viewer's loop keeps
+/// a handle ([`LiveRelay::frame_hold`]) because the output itself is owned
+/// by the ratatui backend.
+#[derive(Clone, Default)]
+pub struct FrameHold(Arc<AtomicBool>);
+
+impl FrameHold {
+    /// Hold every flush until [`Self::release`].
+    pub fn hold(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Stop holding; the output's next flush commits everything held.
+    pub fn release(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    fn is_held(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl Write for TerminalOutput {
@@ -60,7 +89,7 @@ impl Write for TerminalOutput {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.frame.is_empty() {
+        if self.hold.is_held() || self.frame.is_empty() {
             return Ok(());
         }
         let frame = std::mem::take(&mut self.frame);
@@ -167,6 +196,7 @@ pub struct LiveRelay {
     drawn_notice: Option<String>,
     deferred: bool,
     full_redraw: bool,
+    frame_hold: FrameHold,
 }
 
 impl LiveRelay {
@@ -187,6 +217,7 @@ impl LiveRelay {
             stop: AtomicBool::new(false),
         });
         spawn_watchdog(Arc::clone(&heartbeat), Arc::clone(&queue));
+        let frame_hold = FrameHold::default();
         let relay = Self {
             output,
             input,
@@ -195,12 +226,20 @@ impl LiveRelay {
             drawn_notice: None,
             deferred: false,
             full_redraw: false,
+            frame_hold: frame_hold.clone(),
         };
         let writer = TerminalOutput {
             frame: Vec::new(),
             queue,
+            hold: frame_hold,
         };
         (relay, writer)
+    }
+
+    /// The handle that holds the live viewer's output while a frame is
+    /// drawn ([`FrameHold`]).
+    pub fn frame_hold(&self) -> FrameHold {
+        self.frame_hold.clone()
     }
 
     /// The loop is alive. Returns whether the watchdog painted over the
@@ -474,6 +513,7 @@ mod tests {
         let mut output = TerminalOutput {
             frame: Vec::new(),
             queue: Arc::new(Mutex::new(queue)),
+            hold: FrameHold::default(),
         };
         output.write_all(b"half a frame").unwrap();
         assert!(
@@ -485,5 +525,35 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
         output.write_all(b"next frame").unwrap();
         output.flush().expect("a frame that fits is queued");
+    }
+
+    /// While the frame is held, ratatui's flushes (after the
+    /// cells, after each cursor command) commit nothing: the frame and its
+    /// cursor reach the terminal in one write (§6.0.6 CUR-AREQ5).
+    #[test]
+    fn a_held_frame_is_committed_once_at_its_end() {
+        let queue = QueuedWriter::spawn(
+            "test-terminal-out-held",
+            Box::new(io::sink()),
+            WritableWait::Retry,
+            1024,
+        );
+        let status = queue.status();
+        let mut output = TerminalOutput {
+            frame: Vec::new(),
+            queue: Arc::new(Mutex::new(queue)),
+            hold: FrameHold::default(),
+        };
+        let hold = output.hold.clone();
+        hold.hold();
+        output.write_all(b"\x1b[?25lcells").unwrap();
+        output.flush().unwrap();
+        output.write_all(b"\x1b[?25h\x1b[5;7H").unwrap();
+        output.flush().unwrap();
+        assert!(status.is_idle(), "a held frame is not committed by a flush");
+        assert_eq!(output.frame, b"\x1b[?25lcells\x1b[?25h\x1b[5;7H");
+        hold.release();
+        output.flush().expect("the whole frame is committed");
+        assert!(output.frame.is_empty());
     }
 }

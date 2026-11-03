@@ -15,9 +15,10 @@ use crate::view_model::session_viewer_model::{
     SearchState, SessionViewerFocusState, SessionViewerMode, SessionViewerMouseAction,
     SessionViewerViewModel, TerminalOutputSpan,
 };
+use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -63,6 +64,14 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
     let (_rows, cols) = screen.size();
     for col in 0..cols {
         if let Some(cell) = screen.cell(0, col) {
+            // The second cell of a wide character (CJK, most emoji) holds
+            // nothing: the character drawn in the first cell covers it, as
+            // ratatui's buffer does. Drawing a space for it would push every
+            // later cell of the line one column right of the agent's grid,
+            // and of its cursor (`specs/ah-agent-record.md` §6.0.6).
+            if cell.is_wide_continuation() {
+                continue;
+            }
             let ch = match cell.contents().chars().next() {
                 Some(c) if !c.is_control() => c,
                 _ => ' ',
@@ -103,13 +112,6 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
 
             current_style = cell_style;
             current_text.push(ch);
-
-            // Handle wide characters
-            let (_rows, cols) = screen.size();
-            if cell.is_wide() && col + 1 < cols {
-                // Skip the next cell as it's part of this wide character
-                // The VT100 parser should handle this properly
-            }
         }
     }
 
@@ -151,13 +153,45 @@ fn map_vt100_bg_color(c: vt100::Color, default_bg: Color) -> Color {
     }
 }
 
-/// Render the session viewer interface
+/// Render the session viewer interface, with the hardware cursor where
+/// [`render_session_viewer_frame`] puts it.
 pub fn render_session_viewer(
     frame: &mut Frame<'_>,
     view_model: &mut SessionViewerViewModel,
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
+    let cursor = render_session_viewer_frame(frame, view_model, hit_registry, theme);
+    apply_frame_cursor(frame, cursor);
+}
+
+/// Show the frame's hardware cursor where `cursor` puts it, when it is
+/// visible. ratatui hides the cursor of a frame that sets no position; moving
+/// a hidden cursor to its cell ([`FrameCursor::hidden_placement`]) is left to
+/// the caller that writes the frame to the terminal.
+pub fn apply_frame_cursor(frame: &mut Frame<'_>, cursor: FrameCursor) {
+    if let Some(position) = cursor.shown_at() {
+        frame.set_cursor_position(position);
+    }
+}
+
+/// Render the session viewer interface and decide its hardware cursor
+/// (`specs/ah-agent-record.md` §6.0.6): the agent's cursor while its terminal
+/// has the focus, translated to the screen (CUR-AREQ2, CUR-AREQ4), unless an
+/// overlay of the viewer's own owns it (CUR-AREQ3). The caller applies it
+/// ([`apply_frame_cursor`]) once it has drawn anything of its own over the
+/// frame, and mirrors its shape onto the terminal.
+pub fn render_session_viewer_frame(
+    frame: &mut Frame<'_>,
+    view_model: &mut SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    theme: &Theme,
+) -> FrameCursor {
+    // The topmost overlay of the viewer's own that takes the keys owns the
+    // cursor: each one considered below is drawn above the ones before it.
+    let mut overlay_cursor: Option<OverlayCursor> = None;
+    let task_entry_focused = view_model.task_entry_visible
+        && view_model.focus_element == SessionViewerFocusState::TaskEntry;
     let area = frame.area();
     // Paint the full viewport with the app background so no terminal pixels bleed through.
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
@@ -168,7 +202,7 @@ pub fn render_session_viewer(
     let inline_task_entry =
         view_model.task_entry_visible && view_model.current_snapshot_index.is_some();
 
-    if inline_task_entry {
+    let pane_cursor = if inline_task_entry {
         // Inline positioning: task entry is inserted between terminal lines
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -177,13 +211,14 @@ pub fn render_session_viewer(
 
         let (terminal_area, status_area) = (chunks[0], chunks[1]);
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-
-        if let Some(search) = &view_model.search_state {
-            render_search_overlay(frame, search, theme);
+        let content =
+            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        if task_entry_focused {
+            overlay_cursor = content.task_entry_cursor.map(OverlayCursor::at);
         }
 
         render_status_bar(frame, status_area, view_model, hit_registry, theme);
+        content.pane_cursor
     } else {
         // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
         let overlay_height = if view_model.task_entry_visible {
@@ -215,25 +250,34 @@ pub fn render_session_viewer(
             (chunks[0], None, chunks[1])
         };
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        let content =
+            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
 
         if let Some(task_entry_area) = draft_card_area {
             if view_model.task_entry_visible {
                 frame.render_widget(Clear, task_entry_area);
-                render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                let entry_cursor =
+                    render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                if task_entry_focused {
+                    overlay_cursor = Some(OverlayCursor::at(entry_cursor));
+                }
             }
         }
 
-        if let Some(search) = &view_model.search_state {
-            render_search_overlay(frame, search, theme);
-        }
-
         render_status_bar(frame, status_area, view_model, hit_registry, theme);
+        content.pane_cursor
+    };
+
+    // The incremental search field is drawn over the status row, so it is
+    // drawn after it (drawn before it, the status bar hid it).
+    if let Some(search) = &view_model.search_state {
+        overlay_cursor = Some(render_search_overlay(frame, search, theme));
     }
 
     // The recorded-changes management modal renders on top of everything.
     if let Some(modal) = &view_model.changes_modal {
         render_changes_modal(frame, area, modal, theme);
+        overlay_cursor = Some(OverlayCursor::hidden());
     }
 
     // The `?` keyboard-shortcut help modal (shared with the Agent Activity view)
@@ -244,6 +288,12 @@ pub fn render_session_viewer(
         let settings = crate::settings::Settings::default();
         let entries = crate::view::dialogs::build_session_viewer_shortcuts(&settings);
         crate::view::dialogs::render_shortcut_help_entries(frame, area, &entries, theme);
+        overlay_cursor = Some(OverlayCursor::hidden());
+    }
+
+    match overlay_cursor {
+        Some(overlay) => FrameCursor::resolve(Some(overlay), None),
+        None => pane_cursor,
     }
 }
 
@@ -341,12 +391,13 @@ fn render_changes_modal(
     );
 }
 
+/// Draw the instruction entry and return where its text cursor is.
 fn render_instruction_entry(
     frame: &mut Frame<'_>,
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
-) {
+) -> Position {
     let layout = render_draft_card(frame, area, task_entry, theme, true);
 
     // Position cursor in the textarea
@@ -358,40 +409,25 @@ fn render_instruction_entry(
         .unwrap_or(layout.textarea);
     let cursor_x = inner_rect.x + cursor_col as u16;
     let cursor_y = inner_rect.y + cursor_row as u16;
-    frame.set_cursor_position((cursor_x, cursor_y));
+    Position::new(cursor_x, cursor_y)
 }
 
 /// Render a span of terminal lines, one per row, starting at `start_row` of
 /// `terminal_area`, and return the row after the last one drawn.
 ///
 /// The line at `selected_snapshot_line` (the moment the user navigated to) is
-/// replaced by the branch indicator, and the lines after it are dimmed. When
-/// `focus_element` is the terminal, the cursor is placed on the line that
-/// holds the agent's cursor.
-#[allow(clippy::too_many_arguments)] // Rendering needs the frame, geometry, state and focus together.
+/// replaced by the branch indicator, and the lines after it are dimmed.
 fn render_terminal_lines_span(
     frame: &mut Frame<'_>,
     span: &TerminalOutputSpan,
     terminal_area: Rect,
     start_row: u16,
     recording_state: &TerminalState,
-    focus_element: SessionViewerFocusState,
     selected_snapshot_line: Option<LineIndex>,
     theme: &Theme,
 ) -> u16 {
     let mut current_row = start_row;
     let mut current_line_idx = span.first_line.as_usize();
-    let parser = recording_state.parser();
-    let screen = parser.screen();
-    let (cursor_row, cursor_col) = screen.cursor_position();
-    // Only compute cursor position if the agent hasn't hidden the cursor.
-    // TUI agents (Codex, Claude Code) hide the cursor during full-screen redraws
-    // via CSI ?25l (DECTCEM reset) and show it again at their prompt.
-    let cursor_line_index = if screen.hide_cursor() {
-        None
-    } else {
-        Some(recording_state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize)))
-    };
 
     for _ in 0..span.len() {
         // Calculate terminal chunk for this line
@@ -415,17 +451,6 @@ fn render_terminal_lines_span(
             // Render the branch indicator across the full terminal width
             render_branch_indicator_line(frame, terminal_chunk, theme);
         } else {
-            // Check if we should position the cursor on this line (only when terminal is focused
-            // and the agent hasn't hidden the cursor via DECTCEM)
-            if matches!(focus_element, SessionViewerFocusState::Terminal)
-                && cursor_line_index == Some(LineIndex(current_line_idx))
-            {
-                // Cursor is on this line - position it
-                let cursor_x = terminal_chunk.x + cursor_col;
-                let cursor_y = terminal_chunk.y;
-                frame.set_cursor_position((cursor_x, cursor_y));
-            }
-
             // Render terminal content
             let line_content_formatted = recording_state
                 .line_content_by_line_index_formatted(LineIndex(current_line_idx))
@@ -451,13 +476,80 @@ fn render_terminal_lines_span(
     current_row
 }
 
+/// The cursors [`render_terminal_content`] found while drawing.
+#[derive(Debug, Default)]
+struct TerminalContentCursors {
+    /// The agent's cursor translated to the screen
+    /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2, CUR-AREQ4), when the
+    /// agent's terminal has the focus; hidden otherwise.
+    pane_cursor: FrameCursor,
+    /// The text cursor of the inline instruction entry, when it is drawn.
+    task_entry_cursor: Option<Position>,
+}
+
+/// The agent's cursor, as its program last set it.
+fn agent_pane_cursor(recording_state: &TerminalState) -> PaneCursor {
+    let program = recording_state.program_cursor();
+    PaneCursor {
+        row: program.row,
+        col: program.col,
+        visible: program.visible,
+        shape: CursorShape::from_decscusr(program.shape).unwrap_or_default(),
+    }
+}
+
+/// Where the agent's cursor is on screen, given the spans of terminal lines
+/// drawn (each with the screen row it starts on): each span is a viewport
+/// onto the agent's grid, whose top row is the absolute line
+/// `grid_top_line`. The cursor is not placed on the branch indicator that
+/// replaces the line of a selected moment.
+fn place_agent_cursor(
+    cursor: PaneCursor,
+    grid_top_line: LineIndex,
+    terminal_area: Rect,
+    spans: &[(&TerminalOutputSpan, u16)],
+    selected_snapshot_line: Option<LineIndex>,
+) -> FrameCursor {
+    if selected_snapshot_line == Some(LineIndex(grid_top_line.as_usize() + cursor.row as usize)) {
+        return FrameCursor {
+            shape: cursor.shape,
+            ..FrameCursor::default()
+        };
+    }
+    let mut placed = FrameCursor {
+        shape: cursor.shape,
+        ..FrameCursor::default()
+    };
+    for (span, start_row) in spans {
+        if span.is_empty() {
+            continue;
+        }
+        let viewport = PaneViewport {
+            area: Rect {
+                x: terminal_area.x,
+                y: terminal_area.y + start_row,
+                width: terminal_area.width,
+                height: (span.len() as u16).min(terminal_area.height.saturating_sub(*start_row)),
+            },
+            top_grid_row: span.first_line.as_usize() as i64 - grid_top_line.as_usize() as i64,
+        };
+        let candidate = FrameCursor::resolve(None, Some((cursor, viewport)));
+        if candidate.position.is_some() {
+            placed = candidate;
+            break;
+        }
+    }
+    placed
+}
+
 fn render_terminal_content(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &mut SessionViewerViewModel,
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
-) {
+) -> TerminalContentCursors {
+    let mut cursors = TerminalContentCursors::default();
     // Session-Sharing M14: when scrubbing landed on a moment older than the
     // follower's buffered passthrough window, the viewer is showing recorded
     // history fetched via the M13 seek RPC rather than the live grid. Render the
@@ -482,7 +574,7 @@ fn render_terminal_content(
             .style(Style::default().bg(theme.bg))
             .wrap(Wrap { trim: false });
         frame.render_widget(paragraph, area);
-        return;
+        return cursors;
     }
 
     let recorded_cols = view_model.display_cols();
@@ -515,11 +607,7 @@ fn render_terminal_content(
     view_model.recording_terminal_state.borrow_mut().compute_indicator_lines();
 
     // Render content starting from row 0.
-    // Use the view model's actual focus state so the cursor is drawn on terminal
-    // lines whenever the terminal is focused, regardless of whether the inline
-    // task entry is also visible.
     let mut current_row = 0;
-    let actual_focus = view_model.focus_element;
 
     // Compute the selected snapshot line index for branch indicator rendering.
     // When a snapshot is selected, lines at the snapshot get a branch indicator
@@ -529,13 +617,13 @@ fn render_terminal_content(
         .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
 
     // Render before_task_entry lines
+    let before_start_row = current_row;
     current_row = render_terminal_lines_span(
         frame,
         &display_structure.before_task_entry,
         terminal_area,
         current_row,
         &view_model.recording_terminal_state.borrow(),
-        actual_focus,
         selected_snapshot_line,
         theme,
     );
@@ -554,22 +642,45 @@ fn render_terminal_content(
 
         // Render task entry
         frame.render_widget(Clear, terminal_chunk);
-        render_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
+        cursors.task_entry_cursor = Some(render_instruction_entry(
+            frame,
+            terminal_chunk,
+            &view_model.task_entry,
+            theme,
+        ));
 
         current_row += task_entry_height;
     }
 
     // Render after_task_entry lines
+    let after_start_row = current_row;
     let _ = render_terminal_lines_span(
         frame,
         &display_structure.after_task_entry,
         terminal_area,
         current_row,
         &view_model.recording_terminal_state.borrow(),
-        actual_focus,
         selected_snapshot_line,
         theme,
     );
+
+    // The agent's cursor is the frame's while its terminal has the focus,
+    // on the row that shows its grid row (§6.0.6 CUR-AREQ2): the spans are
+    // the viewports, so the scroll position and the inline instruction entry
+    // between them are accounted for, and a cursor scrolled off is hidden.
+    if view_model.focus_element == SessionViewerFocusState::Terminal {
+        let state = view_model.recording_terminal_state.borrow();
+        cursors.pane_cursor = place_agent_cursor(
+            agent_pane_cursor(&state),
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            terminal_area,
+            &[
+                (&display_structure.before_task_entry, before_start_row),
+                (&display_structure.after_task_entry, after_start_row),
+            ],
+            selected_snapshot_line,
+        );
+    }
 
     // M5 click-to-open: record the terminal geometry so a mouse cell can be
     // mapped back to an absolute vt100 line/column, then draw the clickable
@@ -593,6 +704,7 @@ fn render_terminal_content(
             theme,
         );
     }
+    cursors
 }
 
 /// Draw the click-to-open file-path overlay (M5) and register hit zones.
@@ -675,20 +787,31 @@ fn render_branch_indicator_line(frame: &mut Frame<'_>, area: Rect, theme: &Theme
     frame.render_widget(widget, area);
 }
 
-fn render_search_overlay(frame: &mut Frame<'_>, search: &SearchState, theme: &Theme) {
+/// Draw the incremental search field over the status row and return its
+/// cursor, after the typed query (§6.0.6 CUR-AREQ3).
+fn render_search_overlay(
+    frame: &mut Frame<'_>,
+    search: &SearchState,
+    theme: &Theme,
+) -> OverlayCursor {
     let area = frame.area();
     let overlay_area = Rect {
-        x: 0,
-        y: area.height - 1,
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
         width: area.width,
         height: 1,
     };
 
     let search_text = format!("/{}", search.query);
+    let typed_width = ratatui::text::Line::from(search_text.as_str()).width() as u16;
     let search_widget =
         Paragraph::new(search_text).style(Style::default().bg(theme.primary).fg(theme.bg));
 
+    // The field replaces the status row it is drawn over.
+    frame.render_widget(Clear, overlay_area);
     frame.render_widget(search_widget, overlay_area);
+    let cursor_x = overlay_area.x + typed_width.min(overlay_area.width.saturating_sub(1));
+    OverlayCursor::at(Position::new(cursor_x, overlay_area.y))
 }
 
 fn render_status_bar(

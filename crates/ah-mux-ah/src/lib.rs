@@ -36,6 +36,7 @@
 //!         └── Pane E [PTY + TerminalState]
 //! ```
 
+pub mod cursor;
 pub mod layout;
 pub mod overlay;
 pub mod pane;

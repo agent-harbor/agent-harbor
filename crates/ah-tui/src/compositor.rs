@@ -36,6 +36,7 @@
 //! drawn by the viewer just before it.
 
 use ah_domain_types::SplitMode;
+use ah_mux_ah::cursor::{FrameCursor, PaneViewport};
 use ah_mux_ah::layout::LayoutNode;
 use ah_mux_ah::overlay::{FloatingOverlay, OverlayStyle, render_floating_overlay};
 use ah_mux_ah::pane::AhPane;
@@ -43,6 +44,7 @@ use ah_mux_ah::render::{BorderStyle, render_pane_with_border, render_terminal_st
 use ah_tui_multiplexer::{ViewPlacement, view_placement_for_split_mode};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::widgets::{Block, Borders};
 
 /// Layout-tree id used for the primary (active) session view leaf.
 const PRIMARY_ID: &str = "__ah_primary__";
@@ -262,6 +264,36 @@ impl ViewCompositor {
             .and_then(|i| self.hosted.get(i))
             .map(|h| h.interactive && h.pane.is_running())
             .unwrap_or(false)
+    }
+
+    /// The hardware cursor while a live interactive hosted pane has the focus
+    /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2): that pane's program's
+    /// cursor, in the rectangle [`Self::render_layer`] draws it in for
+    /// `area` (inside the border of a split, the whole area when it is in
+    /// front full-screen). `None` while no such pane has the focus.
+    pub fn focused_pane_cursor(&self, area: Rect) -> Option<FrameCursor> {
+        if !self.has_interactive_focus() {
+            return None;
+        }
+        let view = self.hosted.get(self.focused_hosted?)?;
+        let layout = self.compute_layout(area);
+        let content = match &layout.full_screen_front {
+            Some((id, rect)) if *id == view.id => *rect,
+            // Another view is in front of the focused one: it is not drawn.
+            Some(_) => return Some(FrameCursor::default()),
+            None => {
+                let (_, rect) = layout.splits.iter().find(|(id, _)| *id == view.id)?;
+                Block::default().borders(Borders::ALL).inner(*rect)
+            }
+        };
+        let viewport = PaneViewport {
+            area: content,
+            top_grid_row: 0,
+        };
+        Some(FrameCursor::resolve(
+            None,
+            Some((view.pane.terminal_state().pane_cursor(), viewport)),
+        ))
     }
 
     /// The focused hosted view's pane when it is a live interactive editor

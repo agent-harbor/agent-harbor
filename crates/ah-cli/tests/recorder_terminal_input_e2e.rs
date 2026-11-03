@@ -50,6 +50,10 @@
 //!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
 //!   a stand-in's leave from the alternate screen redraws the main screen
 //!   there (HL19), so its sign-in interstitial is not left on the pane.
+//! * `recorder_mirrors_the_agents_cursor`: the pane's cursor is the agent's
+//!   (position, visibility, shape), the command palette owns it while open,
+//!   and text after a wide character stays in the agent's columns
+//!   (`specs/ah-agent-record.md` §6.0.6).
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -1717,6 +1721,217 @@ fn recorder_leaves_wheel_to_tmux_when_the_agent_tracks_no_mouse() {
     // Leave copy mode, then close the session.
     tmux.keys(&["-X", "cancel"]);
     drop(client);
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent that keeps its terminal cursor where an inline TUI keeps
+/// it (`specs/ah-agent-record.md` §6.0.6): it draws a prompt box, parks the
+/// cursor after `> ` with CUP in a steady underline (DECSCUSR 4), echoes
+/// typed letters and moves the cursor after them. `Ctrl-O` writes a status
+/// line far from the prompt and returns the cursor, `Ctrl-T` hides the
+/// cursor and `Ctrl-Y` shows it, `Ctrl-U` selects a blinking block, and
+/// `Ctrl-W` writes `日本 x` on row 16 (two wide characters) with the cursor
+/// after it.
+const CURSOR_AGENT: &str = r#"#!/usr/bin/env bash
+stty raw -echo
+printf '\033[4 q\033[2J\033[HCURSOR-AGENT READY'
+printf '\033[10;1H+--------------------------------------+'
+printf '\033[11;1H|\033[11;40H|\033[12;1H+--------------------------------------+'
+printf '\033[11;3H> '
+row=11; col=5; n=0
+printf '\033[%d;%dH' $row $col
+while IFS= read -r -s -n1 -d '' ch; do
+  case "$ch" in
+    $'\x0f') n=$((n+1)); printf '\033[4;1Hstatus line %d with a long tail of text\033[K\033[%d;%dH' $n $row $col ;;
+    $'\x14') printf '\033[?25l' ;;
+    $'\x19') printf '\033[?25h' ;;
+    $'\x15') printf '\033[1 q' ;;
+    $'\x17') row=16; col=7; printf '\033[16;1H日本 x\033[16;7H' ;;
+    [a-z]) printf '%s' "$ch"; col=$((col+1)); printf '\033[%d;%dH' $row $col ;;
+  esac
+done
+"#;
+
+/// The pane's cursor as tmux keeps it: (x, y, shown, shape, blinking).
+fn pane_cursor(tmux: &TmuxServer) -> (u16, u16, bool, String, bool) {
+    let report = pane_format(
+        tmux,
+        "#{cursor_x} #{cursor_y} #{cursor_flag} #{cursor_shape} #{cursor_blinking}",
+    );
+    let fields: Vec<&str> = report.split(' ').collect();
+    assert_eq!(fields.len(), 5, "tmux cursor report {report:?}");
+    (
+        fields[0].parse().expect("cursor_x"),
+        fields[1].parse().expect("cursor_y"),
+        fields[2] == "1",
+        fields[3].to_string(),
+        fields[4] == "1",
+    )
+}
+
+/// Wait until the pane's cursor satisfies `done`; panics with the last
+/// report and the screen otherwise.
+fn wait_for_cursor(
+    tmux: &TmuxServer,
+    log: &mut TestLog,
+    what: &str,
+    done: impl Fn(&(u16, u16, bool, String, bool)) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let cursor = pane_cursor(tmux);
+        if done(&cursor) {
+            log.line(format!("== {what}: ok {cursor:?}"));
+            return;
+        }
+        if Instant::now() > deadline {
+            let screen = tmux.screen();
+            log.line(format!("== {what}: FAILED {cursor:?}\n{screen}"));
+            panic!(
+                "{what}: the pane's cursor is {cursor:?}; screen:\n{screen}\nlog: {}",
+                log.path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Finding E (2026-11-03): the recorder's terminal cursor is the agent's
+/// (`specs/ah-agent-record.md` §6.0.6): at the agent's cursor cell as it
+/// types and writes elsewhere, in the agent's shape, at the agent's cell
+/// while hidden (where an input method and a screen reader look for it),
+/// at the command palette's search while that is open and back at the
+/// agent's input after it closes; and the text after a wide character stays
+/// in the agent's columns. The agent's terminal is drawn from the pane's
+/// top-left corner, so the agent's 1-based (row, col) is the pane's
+/// 0-based (col - 1, row - 1). Before the fix the shape was always a steady
+/// bar, a hidden cursor stayed where the frame's drawing left it, the
+/// palette left the cursor at the agent's prompt under it, and every wide
+/// character was followed by a blank column.
+#[test]
+fn recorder_mirrors_the_agents_cursor() {
+    let name = "recorder_mirrors_the_agents_cursor";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("cursor-agent");
+    std::fs::write(&agent, CURSOR_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let sockets = world.runtime.path().join("sockets");
+    std::fs::create_dir_all(&sockets).expect("socket dir");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("AH_SOCKET_DIR", sockets.display().to_string()),
+            (
+                "XDG_CACHE_HOME",
+                world.root.path().join("cache").display().to_string(),
+            ),
+            (
+                "AH_LOG_FILE",
+                world.root.path().join("ah.log").display().to_string(),
+            ),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "cursor", &script);
+    tmux.wait_for(&mut log, "the stand-in is ready", |screen| {
+        screen.contains("CURSOR-AGENT READY") || screen.contains("AH-EXITED")
+    });
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "ah ended before any key"
+    );
+
+    wait_for_cursor(
+        &tmux,
+        &mut log,
+        "after the prompt, in the agent's shape",
+        |c| (c.0, c.1, c.2, c.3.as_str(), c.4) == (4, 10, true, "underline", false),
+    );
+    tmux.type_text("abc");
+    wait_for_cursor(&tmux, &mut log, "after the typed text", |c| {
+        (c.0, c.1, c.2) == (7, 10, true)
+    });
+    tmux.keys(&["C-o"]);
+    tmux.wait_for(&mut log, "the status line", |screen| {
+        screen.contains("status line 1 with")
+    });
+    wait_for_cursor(
+        &tmux,
+        &mut log,
+        "back at the input after the status line",
+        |c| (c.0, c.1, c.2) == (7, 10, true),
+    );
+
+    // Hidden: not shown, and still at the agent's cell after the agent wrote
+    // elsewhere (the frame drew the status line last).
+    tmux.keys(&["C-t"]);
+    wait_for_cursor(&tmux, &mut log, "hidden", |c| !c.2);
+    tmux.keys(&["C-o"]);
+    tmux.wait_for(&mut log, "the second status line", |screen| {
+        screen.contains("status line 2 with")
+    });
+    wait_for_cursor(&tmux, &mut log, "hidden, at the agent's cell", |c| {
+        (c.0, c.1, c.2) == (7, 10, false)
+    });
+    tmux.keys(&["C-y"]);
+    wait_for_cursor(&tmux, &mut log, "shown again", |c| {
+        (c.0, c.1, c.2) == (7, 10, true)
+    });
+    tmux.keys(&["C-u"]);
+    wait_for_cursor(&tmux, &mut log, "a blinking block", |c| {
+        (c.3.as_str(), c.4) == ("block", true)
+    });
+
+    // The command palette owns the cursor: after its search text.
+    tmux.keys(&[LEADER, "?"]);
+    let screen = tmux.wait_for(&mut log, "the palette", |screen| {
+        screen.contains("Agent Harbor commands")
+    });
+    let (search_row, search_col) = screen
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.chars().position(|c| c == '\u{203a}').map(|col| (row as u16, col as u16))
+        })
+        .expect("the palette's search prompt");
+    wait_for_cursor(&tmux, &mut log, "at the palette's search", |c| {
+        (c.0, c.1, c.2) == (search_col + 2, search_row, true)
+    });
+    tmux.keys(&["Escape"]);
+    tmux.wait_for(&mut log, "the palette closes", |screen| {
+        !screen.contains("Agent Harbor commands")
+    });
+    wait_for_cursor(&tmux, &mut log, "back at the agent's input", |c| {
+        (c.0, c.1, c.2, c.3.as_str()) == (7, 10, true, "block")
+    });
+
+    // Wide characters: the text after them stays in the agent's columns.
+    tmux.keys(&["C-w"]);
+    let screen = tmux.wait_for(&mut log, "the wide characters", |screen| {
+        screen.lines().nth(15).is_some_and(|line| line.contains('x'))
+    });
+    let row = screen.lines().nth(15).unwrap_or_default().trim_end().to_string();
+    assert_eq!(
+        row,
+        "日本 x",
+        "a wide character is followed by no blank column; log: {}",
+        log.path.display()
+    );
+    wait_for_cursor(&tmux, &mut log, "right after the wide text", |c| {
+        (c.0, c.1, c.2) == (6, 15, true)
+    });
+
     tmux.keys(&[LEADER, "F10"]);
     tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
