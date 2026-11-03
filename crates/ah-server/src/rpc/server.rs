@@ -11,16 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
+    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest, DesktopResponse,
+    GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
     GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
-    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
-    PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
-    SaveDraftResponse, SendPromptResponse, SessionRouteResponse, SessionStreamFramePush,
-    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
-    SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
-    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
-    UnsubscribeSessionEventsResponse,
+    MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
+    MintSessionCapabilityResponse, MintUiCredentialRequest, MintUiCredentialResponse,
+    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
+    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    SessionRouteResponse, SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse,
+    SubscribeAckResponse, SubscribeSessionEventsRequest, SubscribeSessionEventsResponse,
+    TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN,
+    UI_CREDENTIAL_LOGIN_CODE, UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -561,6 +562,9 @@ pub struct ControlPeer {
     attested: bool,
     ui_minter: Option<UiCredentialMinter>,
     session_minter: Option<SessionCapabilityMinter>,
+    /// The desktop input service (GA7, DMI-AREQ1). `None` on a daemon with no
+    /// desktop backend, which answers desktop requests `backend-unavailable`.
+    desktop: Option<Arc<crate::desktop_input::DesktopService>>,
 }
 
 impl ControlPeer {
@@ -571,6 +575,7 @@ impl ControlPeer {
             attested: false,
             ui_minter: None,
             session_minter: None,
+            desktop: None,
         }
     }
 
@@ -582,6 +587,7 @@ impl ControlPeer {
             attested: true,
             ui_minter,
             session_minter: None,
+            desktop: None,
         }
     }
 
@@ -617,6 +623,17 @@ impl ControlPeer {
         minter: Option<SessionCapabilityMinter>,
     ) -> Self {
         self.session_minter = minter;
+        self
+    }
+
+    /// Serve GA7's desktop requests (`ControlRequest::Desktop`,
+    /// `DesktopGrants`, `MintDesktopCapability`) from `desktop`. A connection
+    /// without one answers them `backend-unavailable`.
+    pub fn with_desktop_service(
+        mut self,
+        desktop: Option<Arc<crate::desktop_input::DesktopService>>,
+    ) -> Self {
+        self.desktop = desktop;
         self
     }
 }
@@ -716,6 +733,164 @@ pub fn authorize_session_steering(peer: &ah_ipc::PeerProcess) -> Result<(), Stri
 /// The most accounts one `MintSessionCapability` may name: a session's
 /// launch account and its permitted alternates, never a registry dump.
 const MAX_SESSION_CAPABILITY_ACCOUNTS: usize = 64;
+
+/// GA7 / DMI-AREQ1: answer one desktop request for `control_peer`.
+async fn answer_desktop(request: &DesktopRequest, control_peer: &ControlPeer) -> DesktopResponse {
+    let refused = |request_id: u64, code: &str, grant: Vec<u8>, message: String| DesktopResponse {
+        request_id,
+        ok: false,
+        code: code.as_bytes().to_vec(),
+        grant,
+        message: message.into_bytes(),
+        result_json: Vec::new(),
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        let refusal = crate::desktop_input::backend_unavailable();
+        return refused(
+            request.request_id,
+            refusal.code,
+            Vec::new(),
+            refusal.message,
+        );
+    };
+    let decoded = (|| -> Result<(String, String, ah_core::desktop_input::DesktopOp), String> {
+        let session = std::str::from_utf8(&request.session_id)
+            .map_err(|_| "the session id is not UTF-8".to_string())?;
+        let capability = std::str::from_utf8(&request.capability)
+            .map_err(|_| "the capability is not UTF-8".to_string())?;
+        let op = ah_core::desktop_input::DesktopOp::from_json(&request.op_json)
+            .map_err(|error| format!("the desktop operation does not decode: {error}"))?;
+        Ok((session.to_string(), capability.to_string(), op))
+    })();
+    let (session, capability, op) = match decoded {
+        Ok(decoded) => decoded,
+        Err(reason) => {
+            let refusal = crate::desktop_input::bad_request(reason);
+            return refused(
+                request.request_id,
+                refusal.code,
+                Vec::new(),
+                refusal.message,
+            );
+        }
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match service.handle(&facts, &session, &capability, op).await {
+        Ok(message) => DesktopResponse {
+            request_id: request.request_id,
+            ok: true,
+            code: Vec::new(),
+            grant: Vec::new(),
+            message: message.into_bytes(),
+            result_json: Vec::new(),
+        },
+        Err(refusal) => {
+            let grant = refusal
+                .grant
+                .map(|grant| grant.as_str().as_bytes().to_vec())
+                .unwrap_or_default();
+            refused(request.request_id, refusal.code, grant, refusal.message)
+        }
+    }
+}
+
+/// GA7 / DMI-AREQ1: the grant status, for the user's own client only.
+fn answer_desktop_grants(
+    request: &DesktopGrantsRequest,
+    control_peer: &ControlPeer,
+) -> DesktopGrantsResponse {
+    let refuse = |error: String| DesktopGrantsResponse {
+        request_id: request.request_id,
+        ok: false,
+        grants_json: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant status is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    match serde_json::to_vec(&service.grants()) {
+        Ok(grants_json) => DesktopGrantsResponse {
+            request_id: request.request_id,
+            ok: true,
+            grants_json,
+            error: Vec::new(),
+        },
+        Err(error) => refuse(format!("the grant status does not encode: {error}")),
+    }
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, for the
+/// user's own client only (the `MintSessionCapability` pattern).
+fn mint_desktop_capability(
+    request: &MintDesktopCapabilityRequest,
+    control_peer: &ControlPeer,
+) -> MintDesktopCapabilityResponse {
+    let refuse = |error: String| MintDesktopCapabilityResponse {
+        request_id: request.request_id,
+        ok: false,
+        token: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            warn!(
+                target: "ah_audit",
+                event = "desktop_capability_refused",
+                "refused a desktop capability to a sandboxed caller"
+            );
+            return refuse("a sandboxed caller cannot mint a desktop capability".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let text = |bytes: &[u8], what: &str| {
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| format!("{what} is not UTF-8"))
+    };
+    let spec = (|| -> Result<crate::desktop_input::CapabilitySpec, String> {
+        Ok(crate::desktop_input::CapabilitySpec {
+            session_id: text(&request.session_id, "the session id")?,
+            agent: text(&request.agent, "the agent label")?,
+            verbs: request
+                .verbs
+                .iter()
+                .map(|verb| text(verb, "a capability verb"))
+                .collect::<Result<_, _>>()?,
+            apps: request
+                .apps
+                .iter()
+                .map(|app| text(app, "an application name"))
+                .collect::<Result<_, _>>()?,
+            ttl: std::time::Duration::from_secs(request.ttl_secs),
+        })
+    })();
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(error) => return refuse(error),
+    };
+    match service.mint_capability(spec) {
+        Ok(token) => MintDesktopCapabilityResponse {
+            request_id: request.request_id,
+            ok: true,
+            token: token.into_bytes(),
+            error: Vec::new(),
+        },
+        Err(error) => refuse(error),
+    }
+}
 
 /// Answer a `MintSessionCapability` for `control_peer` (Account Limits
 /// Dashboard AL2c). The peer must attest unsandboxed, exactly as for a UI
@@ -950,6 +1125,24 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::MintUiCredential(r) = &req {
             let response = mint_ui_credential(r, &control_peer, &mut bound_credentials);
             send(&writer, ControlResponse::MintUiCredential(response)).await;
+            continue;
+        }
+        // GA7 / DMI-AREQ1: desktop input is answered here, where the peer's
+        // kernel facts are known. The service classifies the caller and
+        // applies the capability, consent, kill switch and rate limit.
+        if let ControlRequest::Desktop(r) = &req {
+            let response = answer_desktop(r, &control_peer).await;
+            send(&writer, ControlResponse::Desktop(response)).await;
+            continue;
+        }
+        if let ControlRequest::DesktopGrants(r) = &req {
+            let response = answer_desktop_grants(r, &control_peer);
+            send(&writer, ControlResponse::DesktopGrants(response)).await;
+            continue;
+        }
+        if let ControlRequest::MintDesktopCapability(r) = &req {
+            let response = mint_desktop_capability(r, &control_peer);
+            send(&writer, ControlResponse::MintDesktopCapability(response)).await;
             continue;
         }
         // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
@@ -1381,6 +1574,11 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // refuse anything that does not attest unsandboxed, so passing this
         // gate would gain a sandboxed peer nothing.
         ControlRequest::MintUiCredential(_) | ControlRequest::MintSessionCapability(_) => None,
+        // GA7: desktop requests are gated by `crate::desktop_input`, not by the
+        // session-steering rule; the three are answered before the dispatcher.
+        ControlRequest::Desktop(_)
+        | ControlRequest::DesktopGrants(_)
+        | ControlRequest::MintDesktopCapability(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
         // a subscription it holds, and dropping the connection releases
@@ -2129,6 +2327,45 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     ok: false,
                     secret: Vec::new(),
                     error: b"UI credentials are minted only by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::Desktop(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(
+                &writer,
+                ControlResponse::Desktop(DesktopResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    code: ah_core::desktop_input::CODE_BACKEND_UNAVAILABLE.as_bytes().to_vec(),
+                    grant: Vec::new(),
+                    message: b"desktop requests are answered by the connection loop".to_vec(),
+                    result_json: Vec::new(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::DesktopGrants(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopGrants(DesktopGrantsResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    grants_json: Vec::new(),
+                    error: b"the grant status is answered by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::MintDesktopCapability(r) => {
+            send(
+                &writer,
+                ControlResponse::MintDesktopCapability(MintDesktopCapabilityResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    token: Vec::new(),
+                    error: b"desktop capabilities are minted by the connection loop".to_vec(),
                 }),
             )
             .await;

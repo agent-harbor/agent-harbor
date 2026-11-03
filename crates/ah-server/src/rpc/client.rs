@@ -213,6 +213,9 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 | ControlResponse::GetSessionTimeline(r)
                 | ControlResponse::AttachSessionTerminal(r) => r.request_id,
                 ControlResponse::GetFleetTargets(r) => r.request_id,
+                ControlResponse::Desktop(r) => r.request_id,
+                ControlResponse::DesktopGrants(r) => r.request_id,
+                ControlResponse::MintDesktopCapability(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -1234,6 +1237,103 @@ pub async fn unsubscribe_session_events_on_stream(
                 ));
             }
         }
+    }
+}
+
+/// GA7 / DMI-AREQ1: send one desktop request on an already-connected control
+/// stream and return the daemon's answer as it arrived. `ok` and the refusal
+/// fields are the caller's to read; a transport failure or an unexpected
+/// reply is `Err`.
+///
+/// `capability` is empty for the user's own client. A sandboxed caller
+/// presents the token it was given for `session_id`.
+pub async fn desktop_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    session_id: &str,
+    capability: &str,
+    op: &ah_core::desktop_input::DesktopOp,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopResponse, String> {
+    use ah_core::control_plane_wire::DesktopRequest;
+    let req = ControlRequest::Desktop(DesktopRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        capability: capability.as_bytes().to_vec(),
+        op_json: op.to_json(),
+    });
+    req.write_to(stream).await.map_err(|e| format!("write Desktop: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read Desktop response: {e}"))?;
+    match resp {
+        ControlResponse::Desktop(r) if r.request_id == request_id => Ok(r),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to Desktop: {other:?}")),
+    }
+}
+
+/// GA7 / DMI-AREQ1: the grant status query, for the user's own client.
+pub async fn desktop_grants_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<ah_core::control_plane_wire::DesktopGrantsResponse, String> {
+    use ah_core::control_plane_wire::DesktopGrantsRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::DesktopGrants(DesktopGrantsRequest { request_id });
+    req.write_to(stream).await.map_err(|e| format!("write DesktopGrants: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read DesktopGrants response: {e}"))?;
+    match resp {
+        ControlResponse::DesktopGrants(r) if r.request_id == request_id => Ok(r),
+        other => Err(format!("unexpected reply to DesktopGrants: {other:?}")),
+    }
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, from the
+/// user's own client. Returns the token; the daemon refuses any other caller.
+///
+/// # Errors
+///
+/// The daemon's refusal, or a transport failure.
+pub async fn mint_desktop_capability_on_stream(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    agent: &str,
+    verbs: &[&str],
+    apps: &[String],
+    ttl_secs: u64,
+) -> std::result::Result<String, String> {
+    use ah_core::control_plane_wire::MintDesktopCapabilityRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintDesktopCapability(MintDesktopCapabilityRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        agent: agent.as_bytes().to_vec(),
+        verbs: verbs.iter().map(|verb| verb.as_bytes().to_vec()).collect(),
+        apps: apps.iter().map(|app| app.as_bytes().to_vec()).collect(),
+        ttl_secs,
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write MintDesktopCapability: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintDesktopCapability response: {e}"))?;
+    match resp {
+        ControlResponse::MintDesktopCapability(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(String::from_utf8_lossy(&r.error).into_owned());
+            }
+            String::from_utf8(r.token)
+                .map_err(|_| "the daemon returned a capability that is not UTF-8".to_string())
+        }
+        other => Err(format!(
+            "unexpected reply to MintDesktopCapability: {other:?}"
+        )),
     }
 }
 
