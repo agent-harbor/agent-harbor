@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :status: in_progress
-  :current_milestone: LU-M1
+  :current_milestone: LU-M2
   :last_updated: 2026-11-03
   :executive_summary: Make every layer of a running Agent Harbor installation upgradable without interrupting sessions, starting with the `ai --ah-lite` launch shape the fleet runs: daemon hand-over that the next launch keeps (M1), daemon restarts that never mark live sessions stopped or downgrade (M2), the agent PTY moved out of the viewer into a headless runner (M3), in-place viewer upgrades behind an "upgrading" placeholder (M4), a safe-checkpoint detector (M5), agent upgrade policies and version transitions (M6), and `ah upgrade` plus the fleet procedure (M7).
-  :next_steps: LU-M1 in progress (this session). LU-M2, LU-M3 and LU-M5 can start in parallel in separate sessions once the spec is approved.
+  :next_steps: LU-M1 completed 2026-11-03. LU-M2, LU-M3 and LU-M5 can start in parallel in separate sessions once the spec is approved.
   :END:
 
 * Introduction
@@ -46,7 +46,7 @@
 
 ** LU-M1: The daemon publishes the payload identity its clients compute
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :implementer: the live-upgrades worker session on nixos-ci-bare-003 (this one)
    :reviewer: a separate adversarial reviewer session
    :parallel: no
@@ -59,28 +59,31 @@
    daemon), so it does not wait for Live-Upgrades.md to be approved.
 
 *** Deliverables
-    - [ ] A daemon given no =AH_DAEMON_PAYLOAD_VERSION= publishes the identity
+    - [X] A daemon given no =AH_DAEMON_PAYLOAD_VERSION= publishes the identity
       of its identity executable (=AH_BIN= when set, else the running
       executable), the rule its clients apply; the successor and rollback
       daemons get =AH_BIN= set to their own binary.
-    - [ ] The hand-over successor is no longer stamped with the
+    - [X] The hand-over successor is no longer stamped with the
       installed-version directory's name.
-    - [ ] Existing hand-over tests assert the identity instead of the
+    - [X] Existing hand-over tests assert the identity instead of the
       directory name.
+    - [X] Verified end to end in the lab (nixos-ci-bare-003): fleet-pin daemon
+      with a live session, hand-over to the fixed build, then an =ah claude=
+      launch of that build keeps the successor and the session =running=.
 
 *** Verification
     - test_name: unstamped_daemon_publishes_its_executable_identity
       file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
       description: A daemon its spawner did not stamp publishes the identity its build's clients compute.
-      status: pending (fails without the fix, verified 2026-11-03)
+      status: passing (failed without the fix, 2026-11-03)
     - test_name: handover_completes_when_the_predecessor_drains_longer_than_the_prepare_budget
       file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
       description: The successor publishes this build's identity (asserted for every successful hand-over test through assert_handover_succeeded).
-      status: pending (fails without the fix, verified 2026-11-03)
+      status: passing (failed without the fix, 2026-11-03)
     - test_name: successor_behind_a_wrapper_publishes_the_identity_its_clients_compute
       file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
       description: A successor whose bin/ah is a Nix-style wrapper publishes the wrapper's identity, not the stale AH_BIN the coordinator inherited.
-      status: pending (fails with the AH_BIN fix disabled, verified 2026-11-03)
+      status: passing (failed with the AH_BIN fix disabled, 2026-11-03)
 
 ** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
    :PROPERTIES:

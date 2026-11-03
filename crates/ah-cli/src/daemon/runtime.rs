@@ -2876,8 +2876,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: crate::daemon::own_payload_version(),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
