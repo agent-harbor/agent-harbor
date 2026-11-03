@@ -23,7 +23,7 @@
 > 1.0.52 ([§ Implementation](#m1-implemented-2026-10-28-remote-mode)).
 > ☐ Deferred: local mode, a switch without a pending request (Q5), and the
 > placements of Q2 ([§ Implementation](#implementation)). _Serves:_
-> [ACS-AREQ1](Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows).
+> [ACS-AREQ1](Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it).
 > Strategy per agent and version:
 > [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy),
 > as data in `agent-credential-switching/strategy.toml`.

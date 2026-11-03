@@ -3,9 +3,8 @@
 > **Status:** ☐ Planned. The authoritative requirements below were stated by
 > the operator on 2026-11-01. The design is a proposal: nothing here is
 > implemented yet, and the sections it supersedes describe what runs today
-> (§ What this replaces). The operator answered UCP-Q1 to UCP-Q5 on
-> 2026-11-03 (§ Decisions). UCP-Q6, raised by those answers, is open for
-> the operator.
+> (§ What this replaces). The operator answered UCP-Q1 to UCP-Q6 on
+> 2026-11-03 (§ Decisions).
 >
 > Namespace `UCP` (unified capture path): requirements `UCP-AREQn`,
 > milestones `UCP-Mn`, questions `UCP-Qn`.
@@ -95,7 +94,7 @@ conditions as a local one.
 ### No impersonation of the agent's own login
 
 This is not a new requirement here. It is
-[ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows):
+[ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
 where an agent's measured behaviour lets the agent present a credential
 itself, Agent Harbor uses that way, and the proxy rewrites no field of the
 agent's own. Proxy-side substitution (M6) is the allowed alternative only
@@ -331,30 +330,45 @@ agent process by its executable (the known agent CLIs).
   started through `ah` as a launch of its own, with its own capture
   session, account selection and AHR file.
 
+### UCP-Q6: Who refreshes a rotating login that the device holds? (decided)
+
+The question: UCP-Q4 puts Claude Code's real login on the device. Its
+claude.ai login rotates its refresh token on every refresh, a reused refresh
+token revokes the whole token family, and today only the proxy host
+refreshes such logins
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
+
+> "I think the proxy can observe the refresh if that's valuable somehow
+> (e.g. it can potentially block other agent sessions from continuing to
+> use the now stale credentials). I also think this is mostly a problem of
+> regular rotatable credentials (which of course should be handled
+> properly, but please be mindful that Claude Code also supports setup
+> tokens which are simpler to handle)."
+
+- **The agent refreshes its own login, and the proxy observes it.** The
+  refresh crosses the capture listener and the proxy like any other
+  request. The proxy records the rotation, and may refuse other sessions
+  that still present the login it replaced, rather than let them spend a
+  rotated refresh token.
+- **Setup tokens are the simpler case.** A Claude Code setup token
+  (`claude setup-token`, presented as `CLAUDE_CODE_OAUTH_TOKEN`) lasts about
+  a year and is never refreshed, so a device can hold one with no rotation
+  to coordinate
+  ([Claude-Code.md](3rd-Party-Agents/Claude-Code.md), and
+  [Credentials-Management.md](Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Its limits are recorded there: `user:inference` scope only, so no plan in
+  the banner and no claude.ai MCP servers.
+- **Rotating logins still need a design** that keeps one refresh in flight
+  per login across the fleet. It belongs to UCP-M4.
+
 ## Open Questions
 
-### UCP-Q6: Who refreshes a rotating login that the device holds?
-
-> **Decision Needed (operator).**
-
-UCP-Q4 puts Claude Code's real login on the device. Claude Code's
-claude.ai login rotates its refresh token on every refresh, and a reused
-refresh token revokes the whole token family
-([Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)).
-Today only the proxy host refreshes such logins, so each has one holder
-([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)). With
-the login on the device, the agent refreshes it there, and a second holder
-of the same account (another device's session, or the proxy host) spends a
-refresh token the first one already rotated.
-
-- **(a) The proxy answers the agent's refresh.** The agent's refresh
-  request goes through the capture listener to the proxy host, which stays
-  the one holder: it refreshes the login itself and returns the new tokens
-  to the agent. That changes no auth header of the agent's own, though it
-  does answer one of the agent's requests on the provider's behalf.
-- **(b) The device becomes the holder.** One login is never held by two
-  places at once. Account selection hands a login to one device session at
-  a time and takes the rotated tokens back when the session ends.
+None in this document. The two questions the operator's answers raised
+for switching are open in
+[Credential-Switching.md § Open questions](3rd-Party-Agents/Credential-Switching.md#open-questions):
+Q3 (cloaking: refused outright, or an opt-in with a disclaimer) and Q4 (the
+substitution that predates the amended ACS-AREQ1, and who blesses a
+closed-source version).
 
 ## What this replaces
 
@@ -386,5 +400,5 @@ everything on the proxy host except its header handling (UCP-Q1, UCP-Q4).
   `CONNECT` path.
 - **UCP-M3.** Devcontainer and VM guests (RLP-AREQ5).
 - **UCP-M4.** UCP-Q1's and UCP-Q4's rules for the start-up credential and
-  the remote proxy's header handling, UCP-Q5's nested agents, and UCP-Q6
-  once the operator decides it.
+  the remote proxy's header handling, UCP-Q5's nested agents, and UCP-Q6's
+  refresh handling for rotating logins on the device.
