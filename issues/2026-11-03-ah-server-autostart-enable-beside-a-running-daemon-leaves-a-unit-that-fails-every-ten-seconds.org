@@ -1,0 +1,87 @@
+#+TITLE: ah server autostart enable beside a running daemon leaves a login unit that fails and restarts every ten seconds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: ah 0.6.16 at agent-harbor 7611e7b6 (fleet pin, dotfiles 50284e1) on nixos-ci-bare-003; code unchanged on agents @ d1cc792bd
+  :area: crates/ah-core/src/resident/autostart.rs (render of the systemd user unit, enable_linux), crates/ah-cli/src/daemon/modes.rs (daemon_autostart_spec), crates/ah-cli/src/daemon/runtime.rs (acquire_daemon_instance_lock)
+  :END:
+
+* Observed
+
+  =ah server autostart enable= on Linux writes
+  =agent-harbor-daemon.service= and runs =systemctl --user start= on it. The
+  unit's =ExecStart= is the on-demand spawn recipe (=… server start --acp-uds
+  … --no-access-point-loop=), with =Type=simple=, =Restart=on-failure= and
+  =RestartSec=5s=:
+
+  #+begin_example
+  [Service]
+  Type=simple
+  ExecStart="/nix/store/5anf08jn…-agent-harbor-cli-0.6.16/bin/.ah-wrapped" "--log-file" "…/daemon.log" "server" "start" "--acp-uds" "…/acp.sock" "--no-access-point-loop"
+  Restart=on-failure
+  RestartSec=5s
+  #+end_example
+
+  On a host where anyone has used =ah= recently, an on-demand daemon is
+  already running and holds the instance lock. The unit's process then waits
+  the 5 s lock timeout, fails, and systemd restarts it 5 s later, for as long
+  as the on-demand daemon lives:
+
+  #+begin_example
+  21:07:03 .ah-wrapped[2317901]: Error: another daemon is already running for …/.local/state/agent-harbor/server.pid (pid 2312580): …
+  21:07:03 systemd[8772]: hl1-autostart-probe.service: Main process exited, code=exited, status=1/FAILURE
+  21:07:08 systemd[8772]: hl1-autostart-probe.service: Scheduled restart job, restart counter is at 1.
+  21:07:14 .ah-wrapped[2323032]: Error: another daemon is already running for … (pid 2312580): …
+  21:07:14 systemd[8772]: hl1-autostart-probe.service: Main process exited, code=exited, status=1/FAILURE
+  21:07:19 systemd[8772]: hl1-autostart-probe.service: Scheduled restart job, restart counter is at 2.
+  #+end_example
+
+  The default start limit (5 starts in 10 s) never trips at this cadence, so
+  the loop does not stop on its own. =ah server autostart status= meanwhile
+  reports =state: enabled=, and the journal gains two failure lines every ten
+  seconds until the on-demand daemon idles out or is stopped.
+
+* Expected
+
+  - Auto-Daemonization.md § "The instance lock: one daemon per PID file":
+    clients "never spawn a second one beside it". The =systemctl --user
+    start= that =enable= issues spawns a second daemon beside the running
+    one.
+  - CLI/server.md § =ah server autostart= and Auto-Daemonization.md §
+    "Resident modes": the toggle activates a mode of software that is already
+    running and is "a data change plus, at most, a per-user registration". A
+    unit that fails in a loop is not the "Start at startup" mode the user
+    turned on, and "status reports what the platform supervisor and the daemon
+    actually say": systemd says the unit is failing, while =status= says
+    =enabled=.
+  - Enabling the mode on a machine that is in use is the ordinary case. The
+    onboarding wizard enables it with the checkbox pre-checked, and a host
+    the fleet configures does the same.
+
+* Evidence
+
+  nixos-ci-bare-003, 2026-11-03 19:06–19:07Z, with an isolated test home so
+  that the user's real daemon was not disturbed. =ah login= started an
+  on-demand daemon (pid 2312580). =ah server autostart enable --json= reported
+  =action: installed=, =state: enabled= and rendered the unit above. Its exact
+  =ExecStart= then ran as a transient user unit with the unit's restart policy
+  (=systemd-run --user -p Restart=on-failure -p RestartSec=5s …=). After 25 s,
+  =systemctl --user show= read =NRestarts=2=, and the journal lines above are
+  that unit's. The failing path is =acquire_daemon_instance_lock= in
+  =daemon/runtime.rs=, which bails after =DAEMON_INSTANCE_LOCK_WAIT= (5 s), and
+  =enable_linux= in =resident/autostart.rs= calls =systemctl --user start=
+  unconditionally.
+
+* Suggested direction
+
+  Do not start the unit when a daemon already holds the instance lock: the
+  registration alone takes effect at the next login. Alternatively, let the
+  unit's process exit successfully, without a restart, when it finds a live
+  daemon of the same identity. Either way, =status= should report a failing
+  unit as failing. Do not lengthen =RestartSec= to hide the loop.
+
+* Related
+
+  issues/2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server.org
