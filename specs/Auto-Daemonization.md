@@ -1240,7 +1240,10 @@ What belongs here is the daemon-side lifecycle:
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —
-   logging in is precisely the moment the user asked to be reachable.
+   logging in is precisely the moment the user asked to be reachable. A
+   running daemon of another build is poked as it is and never replaced:
+   replacing it would end the sessions it runs (_Graceful shutdown_), and the
+   reconcile reads the shared login store, which any compatible daemon serves.
 3. **Failures never escalate.** A reconciliation error (offline, expired
    session, `executor.self_enroll` denied by tenant policy) is recorded on the
    row, logged, and surfaced by `ah enroll status` and in the GUI's connection

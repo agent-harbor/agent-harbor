@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-03
+  :resolved: 2026-11-03
   :observed_in: released ah 0.6.16 (store path 03fbvq7y…, fleet pin 7521d7f3) on macbook-2009; the code path is unchanged on agents @ dc3d05626
   :area: crates/ah-cli/src/fleet/mod.rs (poke_daemon_reconcile, DaemonSpawn::IfAbsent), crates/ah-cli/src/rest_cli.rs (strict_local_daemon_ensure_options), crates/ah-server/src/client.rs (ensure_daemon_running)
   :END:
@@ -80,3 +81,23 @@
 
   issues/2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades.org
   (the same version policy, reached from a stale launcher)
+
+* Resolution
+
+  =poke_daemon_reconcile= (=DaemonSpawn::IfAbsent=) now goes through
+  =observer_local_daemon_ensure_options=: a live daemon of any build is poked
+  as it is, and one is spawned, with the same recipe, only when none
+  answers. This covers =ah login= (API-key and platform paths) and
+  =ah server remote-tasks=. Auto-Daemonization.md § "Automatic fleet
+  enrollment", step 2 now says so explicitly.
+
+  Regression test: =test_login_reuses_a_running_daemon_of_another_build=
+  (=crates/ah-cli/tests/login_api_key_e2e.rs=). It starts the daemon under a
+  second executable identity, logs in again, and requires the same daemon
+  pid, the same PID-file identity and the daemon's reconcile summary in the
+  login's =--json=. It failed before the change (the daemon was replaced) and
+  passes after it.
+
+  Not covered here: the next =ah <agent>= launch still uses the strict recipe
+  and replaces a daemon of another build. That is the subject of
+  issues/2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades.org.
