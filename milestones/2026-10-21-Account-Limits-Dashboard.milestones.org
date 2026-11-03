@@ -10297,9 +10297,9 @@
       - =bodies.rs= =test_body_parsers_map_usage_payloads_to_windows= (7 to 8, and the marker asserted =present=);
       - =tests/variants.rs= (the intact Anthropic body, 6 to 7);
       - =tests/browser_pages.rs= (=summary= leaves markers out, and each route's marker is asserted);
-      - =account_limits_auto_refresh= (5 to 6);
+      - =account_limits_auto_refresh= (5 to 6, reverted in review: the refresh counts windows, not the marker);
       - =account_limits_scheduler='s =windows_and_history= (markers left out: they carry no share);
-      - =account_limits_browser= (3 to 4 in three tests; the DOM =source_details= is checked without the API marker of the earlier run);
+      - =account_limits_browser= (the stored rows gain the marker; the refresh count stays the window count after review; the DOM =source_details= is checked without the API marker of the earlier run);
       - =llm-api-proxy= =account_limits_breakage= (2 to 3) and =account_limits_recording= (5 to 6, and the marker asserted).
     - =credentials_status.rs= AL4 JSON field list: =five_hour_limit= and =plan= are served for Anthropic accounts.
     - No existing golden frame changed. =account_limits_page__al48_no_five_hour_cap_100.snap= is new.

@@ -421,8 +421,9 @@ async fn e2e_browser_collector_reads_claude_usage_page_windows() {
     ];
 
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    // Three windows and the 5-hour-limit marker (AL48).
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    // Three windows; the 5-hour-limit marker (AL48) is recorded with them
+    // but is no window, so the refresh does not count it.
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(summary(&windows), expected);
     assert_eq!(
@@ -447,8 +448,9 @@ async fn e2e_browser_collector_reads_claude_usage_page_windows() {
     world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::NoJson));
     daemon.clock.advance(Duration::from_secs(16 * 60));
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    // Three windows and the 5-hour-limit marker (AL48).
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    // Three windows; the 5-hour-limit marker (AL48) is recorded with them
+    // but is no window, so the refresh does not count it.
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(
         summary(&windows),
@@ -513,7 +515,8 @@ async fn e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour
 
     world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::Verified));
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    // The two weekly windows; the marker is recorded but not counted.
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 2), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(
         summary(&windows),
@@ -529,7 +532,7 @@ async fn e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour
     world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::VerifiedNoJson));
     daemon.clock.advance(Duration::from_secs(16 * 60));
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 2), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(summary(&windows), weekly);
     assert_eq!(
@@ -545,7 +548,7 @@ async fn e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour
     world.script(BrowserUsageScript::default());
     daemon.clock.advance(Duration::from_secs(16 * 60));
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert!(
         five_hour_markers(&windows)
@@ -735,10 +738,10 @@ async fn e2e_browser_collector_refuses_an_unknown_page_variant() {
     .await;
     let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
 
-    // The known variant: the page's usage JSON (three windows and the
-    // 5-hour-limit marker, AL48).
+    // The known variant: the page's usage JSON: three windows counted, and
+    // four rows stored with the 5-hour-limit marker (AL48).
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
     assert_eq!(daemon.windows("claude:work-a").await.len(), 4);
     assert_eq!(
         daemon.state("claude:work-a").await.last_variant.as_deref(),
@@ -988,8 +991,9 @@ async fn test_browser_collector_paces_runs_per_device_and_account() {
     );
     std::fs::remove_file(lock).expect("release the lock");
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    // Three windows and the 5-hour-limit marker (AL48).
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    // Three windows; the 5-hour-limit marker (AL48) is recorded with them
+    // but is no window, so the refresh does not count it.
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
     assert_eq!(world.instances_left(), 0);
 }
 
