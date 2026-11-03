@@ -2636,6 +2636,41 @@
           doCheck = true;
         };
 
+        # Use the production daemon crate, not a copy of its socket-opening
+        # code: Rust's musl OpenOptions masks O_PATH differently from glibc.
+        # Only the lifecycle tests run, covering cleanup and the actual daemon
+        # bind_paths entry point in this focused cross-libc gate.
+        server-socket-cleanup-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-server-socket-cleanup-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "ah-server"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "ah-server"
+            "--lib"
+            "lifecycle::tests::"
+          ];
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+            alsa-lib.dev
+            alsa-lib.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+          doCheck = true;
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {

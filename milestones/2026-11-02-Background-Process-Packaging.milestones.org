@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a and BPP-M2b are landed; home-pc: BPP-M2d's Playwright archive prerequisite is landed; finish and land BPP-M2c's approved release-selector prerequisite, then resume BPP-M2 artifact qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d are landed; home-pc: land BPP-M2e's independently reviewed musl daemon socket-pin prerequisite, then resume BPP-M2 final AppImage qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
   :last_updated: 2026-11-03
   :current_milestone: BPP-M3
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
@@ -539,10 +539,143 @@
     - tests/electron_playwright_package_test.cjs - Real dependency archive and ESM import regression with negative controls.
     - Justfile - Reproducible focused archive test entry point.
 
+** BPP-M2e: Preserve Linux daemon socket pins under musl
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Open the daemon's Linux O_PATH inode pin without libc-dependent OpenOptions flag masking, retaining atomic close-on-exec and ownership-aware cleanup.
+    - [x] Real production-path tests verify socket pinning, descriptor flags, unlinked inode lifetime and replacement safety under native glibc and musl.
+    - [x] Prove the original production open fails the musl regression; pass the native ah-server package suite and changed-file gates.
+
+*** Verification
+    - test_name: just test-server-socket-cleanup-musl
+      file: Justfile
+      description: Build the production ah-server package with the pinned static musl toolchain and execute its real-kernel socket cleanup tests.
+      status: passing (home-pc, 2026-11-03; 9 passed, 0 failed, 0 ignored; real x86_64 musl execution)
+      vacuity_guard: All nine lifecycle tests execute, including bind_paths. The guard descriptor must carry O_PATH and FD_CLOEXEC, its unlinked inode must stay alive, and a replacement listener must accept a real connection after the guard drops.
+      falsifying_mutation: Restoring only the original production OpenOptions block from 24b80448af in the Nix sandbox gives 3 passing and 6 failing lifecycle tests; all six failures report ENXIO/os error 6, including both new socket tests and bind_paths. Every test is identical to the passing build, with no mocks or fixture setup failure.
+      allowed_mocks: None; the production guard, compiler, libc, sockets, descriptors and filesystem are real.
+    - test_name: socket_cleanup_pins_real_socket_with_cloexec
+      file: crates/ah-server/src/lifecycle.rs
+      description: A real non-UTF-8 socket pathname opens successfully, the guard owns an O_PATH and FD_CLOEXEC descriptor for that socket, and dropping it removes the original path.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: socket_cleanup_pin_prevents_aba_and_preserves_replacement_socket
+      file: crates/ah-server/src/lifecycle.rs
+      description: After closing and unlinking the original listener, its inode remains pinned with zero links; 64 replacements have distinct identities, and a final replacement accepts a connection after the old guard drops.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: socket_cleanup_reports_path_open_errors
+      file: crates/ah-server/src/lifecycle.rs
+      description: The production open reports missing paths and embedded NULs accurately without opening or deleting the valid NUL-prefix socket.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: just test-rust-package-focused ah-server
+      file: Justfile
+      description: Complete native daemon package suite, including listener lifecycle and readiness integration tests.
+      status: passing (home-pc, 2026-11-03; 193 passed, 1 pre-existing skipped; all 9 lifecycle tests executed)
+    - test_name: prek run --files crates/ah-server/src/lifecycle.rs nix/packages.nix Justfile milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: Every matching changed-file gate, including workspace Clippy, formatting, script checks and milestone lint.
+      status: passing (home-pc, 2026-11-03; exit 0, no hook bypasses)
+
+*** Implementation Details
+    - The actual intermediate AppImage reached native CLI daemon startup but
+      failed while recording cleanup metadata for =ah-home/daemon.sock= with
+      =ENXIO= (os error 6). Evidence:
+      =.result/test-logs/appimage-background-wy2ppm4p/native-cli.log=.
+      The standalone compiler probe and actual syscall trace are in
+      =/tmp/bpp-socket-metadata-probe-final.log= and
+      =/tmp/bpp-socket-metadata-musl-open.strace=.
+    - Rust's =OpenOptions= masks custom flags with =!O_ACCMODE=. Musl includes
+      =O_PATH= in that mask, so the real open became =O_RDONLY|O_CLOEXEC=
+      (plus =O_LARGEFILE=) and cannot open a Unix socket. GNU retained =O_PATH=.
+    - =SocketCleanup::for_bound_path= now calls =libc::open= with
+      =O_PATH|O_CLOEXEC= directly after checked byte-preserving CString
+      conversion. A successful descriptor immediately enters =OwnedFd=;
+      errors preserve errno. The existing metadata comparison, inode pin,
+      birth-time handling and Drop protection are unchanged.
+    - This restores the existing ownership-aware cleanup contract in
+      [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], Daemon identity,
+      sockets, and discovery. No specified behavior changes. BPP-M2's final
+      packaged GUI/resident qualification remains pending.
+    - The byte-path fixture binds on real =/dev/shm= tmpfs. On home-pc,
+      both the home and =/tmp= ZFS datasets have =utf8only= set to =on= and reject
+      a non-UTF-8 socket name with =EILSEQ= (errno 84) before the guard runs.
+      =/tmp/bpp-m2e-byte-path-fixture.log= records the dataset properties and
+      independent real binds: those two filesystems reject the name, and
+      tmpfs accepts it. The byte-preservation assertion is retained.
+    - Each new test keeps its log in =AH_TEST_LOG_DIR= when provided, or in
+      the workspace's =.result/test-logs=, so the native dev shell's temporary
+      directory cleanup cannot erase failure evidence. The complete native
+      package run uses the focused recipe without a filter: these tests do
+      not spawn the unrelated repository helpers that the generic recipe
+      pre-builds. Its tmux namespace and Postgres instance are private.
+    - Native verification: =/tmp/bpp-m2e-native-package-final.log= records
+      193 passing tests across 14 binaries, including all nine lifecycle
+      tests. The one pre-existing ignored test is
+      =a_server_added_while_a_session_runs_is_sent_that_session=, governed by
+      [[file:../issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org][the existing late-server registration issue]];
+      this change does not alter it. The retained socket-pin log records
+      =F_GETFL= as =0x200000= and =F_GETFD= as =0x1=. The private tmux directory and
+      Postgres process are gone after the successful run.
+    - The corrected musl check built derivation =5vb2w8yv9xcr7qd37wc8nz96xk49k1s3=
+      and output =ygxlzh3y9g05is7aci0rkyqqydlvgjlb-ah-server-socket-cleanup-musl-check-static-x86_64-unknown-linux-musl-0.6.16=.
+      =/tmp/bpp-m2e-musl-corrected-build.log= records nine passing tests,
+      zero failed or ignored, with 113 unrelated unit tests filtered out.
+      Its real static inputs include libseccomp, OpenSSL and ALSA; the
+      lifecycle tests open no audio device or desktop session.
+    - The sandbox-only original-open mutation is derivation
+      =0c0hga9a9bg1c5nrlyyyjgnd2q4nlmqb=. Its six expected ENXIO failures and
+      three passing controls are in =/tmp/bpp-m2e-musl-original-open-build.log=,
+      also preserved as =.result/test-logs/bpp-m2e-original-open/full-build.log=.
+      The failed build is retained under
+      =/nix/var/nix/builds/nix-2509161-4098222341/build=; its raw tempfile logs
+      remain private to the Nix build user, while the complete test failure
+      output is readable in the preserved build log. The live source stayed
+      corrected throughout both runs.
+    - =/tmp/bpp-m2e-source-comparison.log= compares the actual Nix source
+      snapshots with the final source using the pinned rustfmt. The positive
+      build and final source are byte-identical after formatting; the only
+      post-snapshot change was one test-log expression's line wrapping.
+      Within =lifecycle.rs= the mutation differs only in the production
+      opening block, which exactly matches =24b80448af=; every test and all
+      other code in that file are identical.
+    - Changed-file gates passed in =/tmp/bpp-m2e-prek-verified.log=.
+      The current CLI also passed =lint --check-tests --check-paths= for this
+      plan (=/tmp/bpp-m2e-references.log=). No authoritative spec changed.
+    - The current CLI passed the reference and milestone checks and closed
+      BPP-M2e through =ah milestone complete=, with all three gates passing
+      (=/tmp/bpp-m2e-complete.log=). BPP-M2 remains =partially_completed=;
+      its final AppImage GUI/resident qualification is still pending.
+    - Independent review on home-pc (2026-11-03) found no substantive defect
+      in descriptor ownership, atomic close-on-exec, byte-preserving paths,
+      errno conversion or the unchanged non-Linux branches. The reviewer
+      reran the complete native package recipe: 193 passed, the same one
+      pre-existing ignored test, and all nine lifecycle tests executed
+      (=/tmp/bpp-m2e-review-native-package.log=). The private Postgres stopped
+      and the owned tmux namespace was removed afterward. Per-test logs are
+      retained under =.result/test-logs/bpp-m2e-review/=.
+    - The reviewer retrieved both immutable Nix logs independently (positive:
+      nine passed; original-open mutation: six ENXIO failures and three passing
+      controls) and realized the existing positive derivation from cache.
+      =/tmp/bpp-m2e-review-provenance.log= reproduces the formatted source
+      comparison and exact baseline opening block. All 5,863 Rust source
+      files in the two input snapshots match before the mutation's postPatch;
+      the snapshots also differ in generated WebUI assets and a target
+      directory, which do not change the tested lifecycle source. No
+      assertions were weakened, and no ignores or skips were added.
+
+*** Key Source Files
+    - crates/ah-server/src/lifecycle.rs - Production Linux inode pin open and real-kernel regression tests.
+    - nix/packages.nix - Focused static musl production-package regression gate.
+    - Justfile - Reproducible musl test entry point.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: partially_completed
-   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d
+   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d, BPP-M2e
    :complexity: medium
    :requires: linux
    :END:

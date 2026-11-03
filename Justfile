@@ -4586,6 +4586,10 @@ test-electron-playwright-package *cases:
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
 
+# Run production daemon socket cleanup regressions with the pinned musl libc.
+test-server-socket-cleanup-musl:
+    nix build .#checks.{{arch()}}-linux.server-socket-cleanup-musl --no-link --print-out-paths
+
 # Exercise a production Background Process binary on private X11 and D-Bus.
 test-background-linux-dbus binary:
     python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
