@@ -197,6 +197,8 @@ fn hub_failure_phrase(hub: &str, reason: Option<&str>) -> String {
         Some("refused") => format!("{hub} refused this device's credential"),
         Some("unavailable") => format!("{hub} unavailable (server error)"),
         Some("unsupported") => format!("{hub} does not serve account limits"),
+        Some("all_addresses_unreachable") => format!("{hub} unreachable at every address"),
+        Some("all_addresses_timeout") => format!("{hub} not answering at any address"),
         _ => format!("{hub} could not be read"),
     }
 }

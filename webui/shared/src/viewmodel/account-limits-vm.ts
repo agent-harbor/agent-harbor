@@ -257,6 +257,11 @@ function hubFailurePhrase(hub: string, reason: string | undefined): string {
       return `${hub} unavailable (server error)`;
     case 'unsupported':
       return `${hub} does not serve account limits`;
+    // Milestone AL49: a hub named by several addresses (`fallback_urls`).
+    case 'all_addresses_unreachable':
+      return `${hub} unreachable at every address`;
+    case 'all_addresses_timeout':
+      return `${hub} not answering at any address`;
     default:
       return `${hub} could not be read`;
   }
