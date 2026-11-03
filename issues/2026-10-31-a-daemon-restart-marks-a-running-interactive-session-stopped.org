@@ -171,6 +171,10 @@
 
 * Resolution
 
+  Fixed by bfac0ed935 (fix(daemon): adopt live sessions after a daemon
+  restart instead of stopping them), with its startup and adoption events
+  logged since b3f0262e33.
+
   The new daemon now adopts a session when its recorder reconnects, as
   specs/Auto-Daemonization.md § Foreground reconnection requires. The
   section's new "Adoption" text and § AHR streaming upstream step 3
@@ -284,3 +288,6 @@
     post-grace workspace cleanup (=reconcile_session_workspaces=) runs
     without that worktree. The longer grace makes this less likely, but an
     in-place session is the only kind it cannot affect.
+
+  Defects the review found in the fix, not decisions, are in
+  [[file:2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop.org][2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop]].
