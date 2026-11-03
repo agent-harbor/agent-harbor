@@ -40,7 +40,11 @@ import {
   mergeGeminiConversationTimes,
   type GeminiConversationListing,
 } from './history-rpc.js';
-import { classifyGeminiLoginHost, classifyGeminiLoginPage } from './login-check.js';
+import {
+  classifyGeminiLoginHost,
+  classifyGeminiLoginPage,
+  isGoogleConsentHost,
+} from './login-check.js';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector, SelectorBuilder } from '../selector.js';
 import {
@@ -52,6 +56,7 @@ import {
   type ListChatsOptions,
   type ChatSummary,
   type LoginStatus,
+  type VerifyLoginOptions,
   type DeepResearchOptions,
 } from '../types.js';
 import {
@@ -317,22 +322,46 @@ export class GeminiAdapter
    * Frames that cannot evaluate scripts fall back to the selector lists in
    * `geminiAuthSelectors`. See `specs/Encrypted-Chat-History-Database.md` §6.5.
    *
+   * With `options.readOnly` nothing is clicked and no sign-in flow is
+   * navigated: Google's consent page (consent.google.com) or inline consent
+   * modal is reported as `unknown` with gate `consent_required`, and a
+   * signed-out page is `not_authenticated` without the passive SSO attempt
+   * (types.ts `VerifyLoginOptions`).
+   *
    * @param frame - The Playwright Frame containing the Gemini UI
+   * @param options - `readOnly`: click nothing, navigate nowhere
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
-  async verifyLogin(frame: Frame): Promise<LoginStatus> {
+  async verifyLogin(frame: Frame, options?: VerifyLoginOptions): Promise<LoginStatus> {
     const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
     const onGemini = currentUrl.includes('gemini.google.com');
+    const readOnly = options?.readOnly === true;
 
     if (currentUrl) {
       const host = classifyGeminiLoginHost(currentUrl);
       if (host === 'sign-in-flow') return { status: 'not_authenticated' };
-      if (host === 'other-google') return { status: 'unknown' };
+      if (host === 'other-google') {
+        return readOnly && isGoogleConsentHost(currentUrl)
+          ? { status: 'unknown', gate: 'consent_required' }
+          : { status: 'unknown' };
+      }
+    }
+
+    if (readOnly && onGemini && typeof frame.evaluate === 'function') {
+      const consentShown = await frame
+        .evaluate(() =>
+          Array.from(document.querySelectorAll('button')).some(b => {
+            const text = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            return (text === 'accept all' || text === 'i agree') && b.getClientRects().length > 0;
+          }),
+        )
+        .catch(() => false);
+      if (consentShown) return { status: 'unknown', gate: 'consent_required' };
     }
 
     // Dismiss inline Google cookie consent modal ("Before you continue to Google")
     // if rendered directly on gemini.google.com.
-    if (onGemini && typeof frame.evaluate === 'function') {
+    if (!readOnly && onGemini && typeof frame.evaluate === 'function') {
       const dismissedConsent = await frame
         .evaluate(() => {
           const buttons = Array.from(document.querySelectorAll('button'));
@@ -357,7 +386,9 @@ export class GeminiAdapter
       if (page) {
         switch (page.state) {
           case 'signed-out':
-            return this.signedOutUnlessPassiveSso(frame);
+            return readOnly
+              ? { status: 'not_authenticated' }
+              : this.signedOutUnlessPassiveSso(frame);
           case 'signed-in':
             return { status: 'authenticated', username: page.account };
           case 'indeterminate':
@@ -374,7 +405,7 @@ export class GeminiAdapter
       try {
         const element = await frame.$(selector);
         if (element) {
-          return this.signedOutUnlessPassiveSso(frame);
+          return readOnly ? { status: 'not_authenticated' } : this.signedOutUnlessPassiveSso(frame);
         }
       } catch {
         // Selector might fail, continue checking

@@ -13,6 +13,10 @@ samples, missing silent-output switches, an unrecorded load, a loaded host on
 a measurement, a loosened criterion or threshold, a wrong kind, a functional
 export claiming to be a measurement, a captured reply that does not match,
 a wrong caption, an edited summary, a missing markdown row or README link.
+A diagnostic provider export (--any-load) passes at any load only while it
+says, in its note and markdown, that it is not a latency measurement; a
+provider run whose page was not signed in, and a transcript carrying an
+e-mail address, fail.
 
 Doubles, and why each is justified: the runs are synthetic records in the
 shape browser_bench.compact() makes from the driver's report (a real run is
@@ -43,7 +47,7 @@ IDLE = {"host": "m4", "at": T0, "loadavg": [2.5, 3.0, 3.5], "ncpu": 16, "memory_
 BUSY = dict(IDLE, loadavg=[18.0, 15.0, 12.0])
 
 
-def run(service: str, utt: str, rep: int, load=IDLE, first=0.95) -> dict:
+def run(service: str, utt: str, rep: int, load=IDLE, first=0.95, any_load=False) -> dict:
     t = T0 + 100 * (list(bb.UTTERANCES).index(utt) * 10 + rep)
     speech = 1.84
     stages = {"mic_opened": t + 0.3, "input_onset": t + 2.0, "true_speech_end": round(t + 2.0 + speech, 3),
@@ -54,7 +58,9 @@ def run(service: str, utt: str, rep: int, load=IDLE, first=0.95) -> dict:
     r = {
         "name": f"{STAMP}-{service}-{utt}-r{rep}", "service": service, "utt": utt, "repeat": rep, "attempt": 1,
         "rc": 0, "wall": 9.0, "load_before": copy.deepcopy(load), "load_after": copy.deepcopy(load),
-        "ok": True, "problems": [], "speech_s": speech, "stages": stages,
+        "ok": True, "problems": [], "login": None if service == "local-test" else "authenticated",
+        "profile_source": None if service == "local-test" else {"kind": "managed", "store": "root"},
+        "speech_s": speech, "stages": stages,
         "from_true_end": {k: round(stages[k] - end, 3) for k in bb.FROM_END_KEYS},
         "reply_audible_s": 2.4,
         "reply_match": {"correlation": 0.99, "lagS": 0.0, "capturedS": 2.4, "referenceS": 2.4, "reference": "r.wav"}
@@ -67,14 +73,15 @@ def run(service: str, utt: str, rep: int, load=IDLE, first=0.95) -> dict:
                      "args": ["--use-fake-device-for-media-stream", "--mute-audio", "--disable-audio-output"],
                      "recorder": "worklet", "headless": True},
     }
-    r["rejected"] = bb.run_reasons(bb.guard.IdleThreshold(), bb.kind_of(service), r)
+    r["rejected"] = bb.run_reasons(bb.guard.IdleThreshold(), bb.kind_of(service, any_load), r)
     r["accepted"] = not r["rejected"]
     return r
 
 
-def export(tmp_path: Path, service="local-test", load=IDLE, mutate=None, mutate_md=None, readme=True):
-    runs = [run(service, u, k, load) for u in bb.UTTERANCES for k in (1, 2, 3)]
-    doc = bb.build_export(service, STAMP, 3, runs, created="2026-11-03T14:00:00+0200")
+def export(tmp_path: Path, service="local-test", load=IDLE, mutate=None, mutate_md=None, readme=True,
+           any_load=False):
+    runs = [run(service, u, k, load, any_load=any_load) for u in bb.UTTERANCES for k in (1, 2, 3)]
+    doc = bb.build_export(service, STAMP, 3, runs, created="2026-11-03T14:00:00+0200", any_load=any_load)
     if mutate:
         mutate(doc)
     stem = tmp_path / "results" / f"2026-11-03-m4-browser-{service}"
@@ -108,6 +115,55 @@ def test_a_loaded_run_smuggled_into_a_measurement_fails(tmp_path):
         doc["runs"][0]["load_after"] = copy.deepcopy(BUSY)
     problems = export(tmp_path, service="gemini", mutate=smuggle)
     assert any("conductor host load after 18.00 > 4.00" in p for p in problems)
+
+
+def test_a_diagnostic_provider_export_passes_at_any_load_and_says_so(tmp_path):
+    assert export(tmp_path, service="grok", load=BUSY, any_load=True) == []
+    problems = export(tmp_path, service="grok", load=BUSY, any_load=True,
+                      mutate=lambda doc: doc.update(note="diagnostic"))
+    assert any("must say it is not a latency measurement" in p for p in problems)
+    problems = export(tmp_path, service="grok", load=BUSY, any_load=True,
+                      mutate_md=lambda md: md.replace("**Not a latency measurement**", "Latency"))
+    assert any("does not say the diagnostic run is not a latency measurement" in p for p in problems)
+    # Relabelled as a measurement, the loaded runs fail the idle threshold.
+    problems = export(tmp_path, service="grok", load=BUSY, any_load=True,
+                      mutate=lambda doc: doc.update(kind="measurement", note=bb.NOTES["measurement"]))
+    assert any("conductor host load before 18.00 > 4.00" in p for p in problems)
+    # The local page has no diagnostic kind.
+    assert any("kind 'diagnostic'" in p for p in export(tmp_path, mutate=lambda doc: doc.update(kind="diagnostic")))
+
+
+def test_a_provider_run_must_be_signed_in(tmp_path):
+    problems = export(tmp_path, service="grok", load=BUSY, any_load=True,
+                      mutate=first_run(lambda r: r.update(login="not_authenticated")))
+    assert any("was not signed in (login check: not_authenticated)" in p for p in problems)
+    t = bb.guard.IdleThreshold()
+    signed_out = run("chatgpt", "question", 1)
+    signed_out["login"] = "unknown"
+    assert any("not signed in" in r for r in bb.run_reasons(t, "measurement", signed_out))
+
+
+def test_a_provider_run_must_record_the_engine_store_it_used(tmp_path):
+    # A run without the driver's profile record (an older driver, which read
+    # the profile's Default/ directly) is not accepted.
+    problems = export(tmp_path, service="grok", load=BUSY, any_load=True,
+                      mutate=first_run(lambda r: r.pop("profile_source")))
+    assert any("is not recorded as the engine's session store" in p for p in problems)
+    t = bb.guard.IdleThreshold()
+    for source, ok in (({"kind": "managed", "store": "root"}, True), ({"kind": "managed", "store": "default"}, True),
+                       ({"kind": "profile-dir"}, True), ({"kind": "managed", "store": "Default/Cookies"}, False),
+                       ({"kind": "managed"}, False)):
+        r = run("grok", "question", 1, load=BUSY, any_load=True)
+        r["profile_source"] = source
+        assert (bb.run_reasons(t, "diagnostic", r) == []) is ok, source
+    # The local page uses no profile.
+    assert bb.run_reasons(t, "functional", run("local-test", "question", 1)) == []
+
+
+def test_a_transcript_with_an_account_identifier_fails(tmp_path):
+    problems = export(tmp_path, service="grok", any_load=True,
+                      mutate=first_run(lambda r: r["transcript"].update(user="hi, user.name@example.test here")))
+    assert any("user transcript carries an e-mail address" in p for p in problems)
 
 
 def first_run(f):
@@ -176,7 +232,11 @@ def test_the_bench_rejects_unisolated_or_failed_runs():
     bad["evidence"]["microphone_labels"] = []
     assert any("microphone" in r for r in bb.run_reasons(t, "functional", bad))
     assert bb.kind_of("local-test") == "functional"
+    assert bb.kind_of("local-test", any_load=True) == "functional"
     assert all(bb.kind_of(s) == "measurement" for s in ("chatgpt", "gemini", "grok"))
+    assert all(bb.kind_of(s, any_load=True) == "diagnostic" for s in ("chatgpt", "gemini", "grok"))
+    # A diagnostic run is not rejected for load, a measurement run is.
+    assert bb.run_reasons(t, "diagnostic", run("grok", "question", 1, load=BUSY, any_load=True)) == []
 
 
 def test_compact_keeps_what_the_checker_needs():
@@ -185,6 +245,7 @@ def test_compact_keeps_what_the_checker_needs():
         "stages": {k: T0 + i for i, k in enumerate(bb.STAGE_KEYS)}, "from_true_end": {"reply_first_audible": 1.0},
         "reply": {"audible_s": 2.0, "match": {"correlation": 0.99}, "sources": [{"kind": "webaudio"}]},
         "transcript": {"user": "u", "assistant": "a"}, "controls_verification": {"status": "verified"},
+        "login": "authenticated", "profile_source": {"kind": "managed", "store": "root"},
         "evidence": {"microphone_labels": ["Fake Default Audio Input"], "no_real_audio_device": True,
                      "args": ["--mute-audio"], "recorder": "worklet", "headless": True,
                      "audio_devices": {"processes": {"available": True, "samples": 12,
@@ -192,6 +253,8 @@ def test_compact_keeps_what_the_checker_needs():
     }
     c = bb.compact(report)
     assert c["speech_s"] == 1.5 and c["reply_match"] == {"correlation": 0.99}
+    assert c["login"] == "authenticated"
+    assert c["profile_source"] == {"kind": "managed", "store": "root"}
     assert c["evidence"]["audio_process_samples"] == 12
     assert c["evidence"]["host_audio_processes"] == ["/usr/bin/afplay"]
     assert set(c["stages"]) == set(bb.STAGE_KEYS)

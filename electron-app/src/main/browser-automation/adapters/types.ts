@@ -944,4 +944,32 @@ export interface ShareResult {
 export type LoginStatus =
   | { status: 'authenticated'; username?: string; tier?: string }
   | { status: 'not_authenticated' }
-  | { status: 'unknown' };
+  | {
+      status: 'unknown';
+      /**
+       * Set only by a read-only check ({@link VerifyLoginOptions.readOnly}):
+       * the page is held by a gate that needs the user's answer, which the
+       * check did not give.
+       */
+      gate?: LoginGate;
+    };
+
+/**
+ * A page that stands between the visitor and the service and asks for an
+ * answer: a terms-of-service update (`terms_gate`), a cookie or data-use
+ * consent (`consent_required`), or a bot challenge (`challenge`).
+ */
+export type LoginGate = 'terms_gate' | 'consent_required' | 'challenge';
+
+/** Options for an adapter's `verifyLogin`. */
+export interface VerifyLoginOptions {
+  /**
+   * Observe only: never click a terms, consent or challenge control and never
+   * navigate through a sign-in flow (Gemini's passive SSO). A gate is
+   * reported as `unknown` with its `gate`. Default false, which keeps `ah
+   * ask`'s behaviour (it dismisses Grok's terms gate and Google's consent
+   * modal). The browser voice backend always passes true
+   * (specs/Voice-Backend-System.md, "Profile and login").
+   */
+  readOnly?: boolean;
+}

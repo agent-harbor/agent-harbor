@@ -38,7 +38,7 @@
  */
 
 import { chromium } from 'playwright';
-import type { BrowserContext, Page } from 'playwright';
+import type { BrowserContext, Frame, Page } from 'playwright';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
@@ -70,6 +70,8 @@ import {
   readWav,
   speechBounds,
 } from './fake-microphone.js';
+import type { VoiceLoginStatus } from './provider-login.js';
+import { type SideChannelResult, typeDuringVoice } from './side-channel.js';
 import {
   PageVoiceSession,
   type VoiceModeControls,
@@ -246,6 +248,31 @@ export async function launchVoiceBrowser(options: VoiceBrowserOptions): Promise<
 }
 
 /**
+ * The problem a provider run reports when its login check is not
+ * `authenticated`; its first word is the status class (`not_authenticated`
+ * for a signed-out or undecided page, else the gate: `challenge`,
+ * `terms_gate`, `consent_required`), so a bench and a reader can tell a
+ * challenge page from a signed-out one. Shared with the probe (`outcome`:
+ * what was not done).
+ */
+export function loginRefusal(
+  serviceId: string,
+  login: VoiceLoginStatus | null,
+  outcome = 'voice mode was not started',
+): string {
+  switch (login) {
+    case 'challenge':
+      return `challenge: ${serviceId} shows a bot-challenge page; it was not answered and ${outcome}`;
+    case 'terms_gate':
+      return `terms_gate: ${serviceId} asks to accept updated terms; they were not answered and ${outcome}`;
+    case 'consent_required':
+      return `consent_required: ${serviceId} asks for cookie or data-use consent; it was not answered and ${outcome}`;
+    default:
+      return `not_authenticated: ${serviceId} login check reported ${login ?? 'nothing'}; ${outcome}`;
+  }
+}
+
+/**
  * Why a run was not isolated from the host's audio hardware: a microphone
  * that is not Chromium's fake device, or the browser running a CoreAudio
  * stream on a real device (audio-device-monitor.ts). With the per-process
@@ -305,6 +332,20 @@ export interface VoiceTurnOptions {
    */
   referenceReplyWav?: string;
   /**
+   * A provider's login check (provider-login.ts), run on the page before
+   * voice mode is started. Anything but `authenticated` ends the turn and no
+   * voice session is started: a signed-out page is never driven (and never
+   * shown a login form), and a page held by a gate is reported by it
+   * (`challenge:`, `terms_gate:`, `consent_required:`), not answered.
+   */
+  loginCheck?: (frame: Frame) => Promise<VoiceLoginStatus>;
+  /**
+   * After the reply, type this into the page's composer while voice mode is
+   * still on, and report what happened (side-channel.ts). The turn's stages
+   * are taken before it, so it does not change them.
+   */
+  sideChannelText?: string;
+  /**
    * Called with the page after the turn, before the browser closes (a test
    * reads the local page's own record here). Its failure is a problem in the
    * report, not an exception.
@@ -360,6 +401,10 @@ export interface VoiceTurnReport {
     match: (ReplyMatch & { reference: string }) | null;
   };
   transcript: { user: string | null; assistant: string | null };
+  /** The side-channel check's result (null: not asked for). */
+  side_channel: SideChannelResult | null;
+  /** The provider login check's result (null: no check, the local page). */
+  login: VoiceLoginStatus | null;
   evidence: {
     browser: string;
     headless: boolean;
@@ -416,8 +461,15 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   let snap: TapSnapshot | null = null;
   let transcript = { user: null as string | null, assistant: null as string | null };
   let clicked: number | null = null;
+  let login: VoiceTurnReport['login'] = null;
+  let sideChannel: SideChannelResult | null = null;
   try {
     await browser.page.goto(url, { waitUntil: 'domcontentloaded' });
+    if (options.loginCheck) {
+      login = await options.loginCheck(browser.page.mainFrame());
+      if (login !== 'authenticated')
+        throw new Error(loginRefusal(options.controls.serviceId, login));
+    }
     const session = await PageVoiceSession.start(browser.page.mainFrame(), options.controls, {
       audibleRms,
       replySilenceMs: options.replySilenceMs,
@@ -454,6 +506,18 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
     }
     transcript = await session.transcripts();
     snap = await session.snapshot(true);
+    if (options.sideChannelText) {
+      try {
+        sideChannel = await typeDuringVoice(
+          browser.page.mainFrame(),
+          options.controls,
+          options.sideChannelText,
+          { audibleRms },
+        );
+      } catch (err) {
+        problems.push(`side channel: ${String((err as Error).message ?? err).split('\n')[0]}`);
+      }
+    }
     await session.stop();
   } catch (err) {
     problems.push(String((err as Error).message ?? err));
@@ -565,6 +629,8 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
       match,
     },
     transcript,
+    side_channel: sideChannel,
+    login,
     evidence: {
       browser: browser.executablePath,
       headless,

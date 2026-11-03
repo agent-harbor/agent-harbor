@@ -252,6 +252,11 @@ export const chatGptFeatureSelectors = {
  * adapter already relies on. A live probe
  * (voice/web-voice-session.ts `probeVoiceMode`) must confirm them before a
  * benchmark run; the first logged-in run records what the page really has.
+ *
+ * Still unverified on 2026-11-03 (VMP-M7): the operator's managed profile was
+ * not signed in to chatgpt.com in the voice browser (headless: a Cloudflare
+ * challenge page; headed: redirected to /auth/login), so the page with the
+ * Voice icon was never reached.
  */
 export const chatGptVoiceModeSelectors = {
   /** Candidates for the composer's "start voice mode" button, tried in order. */

@@ -228,7 +228,9 @@ test.describe('browser voice backend', () => {
 
   test('the driver refuses a provider run without an operator-chosen profile', () => {
     const base = ['--wav', 'q.wav', '--report-json', 'r.json', '--out-dir', 'o'];
-    expect(() => parseArgs(['--service', 'chatgpt', ...base])).toThrow(/--profile-dir is required/);
+    expect(() => parseArgs(['--service', 'chatgpt', ...base])).toThrow(
+      /--browser-profile or --profile-dir is required/,
+    );
     expect(() => parseArgs(['--service', 'local-test', ...base])).toThrow(/--reply-wav/);
     expect(() => parseArgs(['--service', 'claude', ...base])).toThrow(/--service must be/);
     expect(parseArgs(['--service', 'gemini', '--profile-dir', '/p', ...base]).profileDir).toBe(
@@ -236,11 +238,12 @@ test.describe('browser voice backend', () => {
     );
   });
 
-  test('each provider adapter starts voice mode through its own unverified controls', async () => {
+  test('each provider adapter starts voice mode through its own controls', async () => {
     test.setTimeout(60_000);
     // Wiring only: a blank page carrying each adapter's first start candidate.
-    // Whether the real provider page has that control is the live probe's job
-    // (the controls say "unverified").
+    // Whether the real provider page has that control is the live probe's job:
+    // Grok's were observed on the signed-in page (2026-11-03), ChatGPT's and
+    // Gemini's were not (the controls say "unverified").
     const browser = await launchVoiceBrowser({ wavPath: questionWav });
     // An https document (init scripts, and so the tap, do not reach data: URLs;
     // a secure context, as provider pages are), served by Playwright's router:
@@ -252,7 +255,9 @@ test.describe('browser voice backend', () => {
       for (const adapter of [new ChatGptAdapter(), new GeminiAdapter(), new GrokAdapter()]) {
         const controls = adapter.voiceModeControls();
         expect(controls).toEqual(voiceModeControlsFor(adapter.serviceId));
-        expect(controls.verification.status).toBe('unverified');
+        expect(controls.verification.status).toBe(
+          adapter.serviceId === 'grok' ? 'verified' : 'unverified',
+        );
         await browser.page.goto('https://voice-wiring.invalid/none');
         expect(await browser.page.evaluate(() => navigator.webdriver)).toBe(true);
         expect(await probeVoiceMode(browser.page.mainFrame(), controls)).toEqual({
@@ -261,11 +266,13 @@ test.describe('browser voice backend', () => {
         });
         await expect(
           adapter.startVoiceSession(browser.page.mainFrame(), { startTimeoutMs: 300 }),
-        ).rejects.toThrow(/no voice-mode control appeared.*unverified/);
+        ).rejects.toThrow(
+          new RegExp(`no voice-mode control appeared.*${controls.verification.status}`),
+        );
         await browser.page.goto('https://voice-wiring.invalid/voice');
         await browser.page.evaluate((sel: string) => {
           const b = document.createElement('button');
-          for (const [, k, v] of sel.matchAll(/\[([\w-]+)\*?="([^"]+)"/g)) b.setAttribute(k, v);
+          for (const [, k, v] of sel.matchAll(/\[([\w-]+)[*^]?="([^"]+)"/g)) b.setAttribute(k, v);
           b.textContent = 'voice';
           b.onclick = () => document.body.setAttribute('data-clicked', '1');
           document.body.appendChild(b);
