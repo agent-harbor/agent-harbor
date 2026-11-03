@@ -481,6 +481,34 @@ The new spawn path uses the same primitives. Differences:
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
 
+#### Reaping the spawned daemon
+
+`setsid()` gives the daemon its own session, so the launcher's terminal and
+process group can no longer signal it, but it does not change the daemon's
+parent: the daemon stays a child of the process that spawned it until that
+process exits. On Unix a child that exits stays a zombie until its parent
+waits for it. A launcher is often long-lived — an `ah claude` recorder runs
+for the whole agent session and retries discovery while the daemon is
+unreachable — so the rule is:
+
+- **A process that spawns the daemon reaps it.** No start-up attempt leaves a
+  zombie behind: an attempt that exits during initialisation is reaped before
+  or while the launcher retries, and a daemon that starts and exits later is
+  reaped when it exits. The number of unreaped children a launcher holds does
+  not grow with the number of attempts it makes.
+- **Reaping never ties the daemon to the launcher.** The launcher waits on a
+  thread of its own, so the spawn returns at once; it never kills the daemon
+  to reap it, and the launcher's own exit does not take the daemon down (the
+  daemon is re-parented and keeps serving its other clients).
+
+The detached-spawn primitive (`ah_server::spawn::spawn_detached`) enforces
+both: dropping the handle it returns hands a child that is still running to
+a reaper thread instead of forgetting it. A caller that needs the exit status
+(a detached `ah review` checking that its run started) keeps the handle and
+waits on it itself; once the handle is dropped, the reaper owns the pid and
+nothing else in the process may wait for it. On Windows there is no zombie
+state; dropping the handle only closes it.
+
 ### Activity and idle shutdown
 
 The daemon's main loop is the same accept-vs-idle-timer

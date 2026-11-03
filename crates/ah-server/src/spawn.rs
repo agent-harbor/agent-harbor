@@ -1,7 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Detached child-process spawn primitive (Unix `setsid()` + null stdio).
+//! Detached child-process spawn primitive (Unix `setsid()` + null stdio), and
+//! the [`DetachedChild`] handle that reaps the child when it is dropped.
 
 use std::ffi::{OsStr, OsString};
 
@@ -58,30 +59,137 @@ fn append_to(path: &std::path::Path) -> Result<std::process::Stdio> {
     Ok(std::process::Stdio::from(file))
 }
 
+/// A detached child process: the handle [`spawn_detached`] and
+/// [`spawn_detached_with_output`] return.
+///
+/// `setsid()` detaches the child from the launcher's session, terminal and
+/// process group, but not from the launcher itself: it stays the launcher's
+/// child until the launcher exits, and on Unix a child that exits stays a
+/// zombie until its parent waits for it. `std::process::Child` never waits on
+/// drop, so a launcher that dropped the handle kept every daemon it ever
+/// started as a zombie — one per failed start-up attempt, and one per healthy
+/// daemon that exited later — for as long as it ran. A recorder retrying
+/// against a daemon that could not start piled up tens of thousands of them
+/// (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
+///
+/// This wrapper makes reaping the default: dropping it hands a child that has
+/// not been reaped yet to a dedicated thread that waits for it. Dropping it
+/// therefore neither kills the child nor blocks the caller, and the child's
+/// life stays independent of the launcher's: the thread only waits, and it
+/// dies with the launcher, whose exit re-parents the child as before.
+///
+/// It dereferences to the [`std::process::Child`], so a caller that wants the
+/// exit status itself (`try_wait`, `wait`) or the handle
+/// ([`ah_ipc::ReadinessWaiter::watch_child`]) uses it as before; a child it has
+/// already reaped is not handed to the thread. Once the handle is dropped the
+/// thread owns the pid: a raw `waitpid` on it elsewhere in the process races
+/// the thread and may find it already reaped (`ECHILD`).
+///
+/// The alternative, a double fork that makes the daemon a child of `init`
+/// instead, was not taken: it would hand back the pid of the intermediate
+/// process rather than the daemon's, and a detached `ah review` needs the real
+/// child to tell a run that died at start-up from one that is running. Nor was
+/// a `SIGCHLD` handler calling `waitpid(-1)`: it would reap every child of the
+/// process, including the agent and tool children whose exit statuses other
+/// code (`std` and Tokio `Child` handles) waits for.
+#[derive(Debug)]
+pub struct DetachedChild {
+    /// Always `Some` until [`Drop`] takes it.
+    child: Option<std::process::Child>,
+}
+
+impl DetachedChild {
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+}
+
+impl std::ops::Deref for DetachedChild {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        self.child.as_ref().expect("DetachedChild holds its child until dropped")
+    }
+}
+
+impl std::ops::DerefMut for DetachedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.child.as_mut().expect("DetachedChild holds its child until dropped")
+    }
+}
+
+/// Stack for a reaper thread, which only calls `waitpid` and, on failure, logs
+/// one line. Far below the 2 MiB default because a launcher may hold one per
+/// child that is still running.
+#[cfg(unix)]
+const REAPER_THREAD_STACK_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+impl Drop for DetachedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        match child.try_wait() {
+            // Exited and reaped now, or reaped earlier by the caller (std keeps
+            // the status, so this is not a second `waitpid`).
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            // Not ours to wait for any more (`ECHILD`): nothing is left to reap.
+            Err(error) => {
+                tracing::debug!(pid, %error, "detached child cannot be polled; not reaping it");
+                return;
+            }
+        }
+        let reaper = std::thread::Builder::new()
+            .name(format!("ah-reap-{pid}"))
+            .stack_size(REAPER_THREAD_STACK_BYTES)
+            .spawn(move || {
+                if let Err(error) = child.wait() {
+                    tracing::debug!(pid, %error, "waiting for a detached child failed");
+                }
+            });
+        if let Err(error) = reaper {
+            // The child keeps running; only its exit status is lost, and it
+            // stays a zombie from its exit until this process exits.
+            tracing::warn!(
+                pid,
+                %error,
+                "could not start a thread to reap a detached child; it will remain a \
+                 zombie after it exits until this process exits"
+            );
+        }
+    }
+}
+
 /// Spawn a detached child with the daemon stdio convention.
 ///
 /// Thin wrapper over [`spawn_detached_with_output`]; see [`DetachedOutput`].
 pub fn spawn_detached(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
     spawn_detached_with_output(args, env, DetachedOutput::DaemonLogFile)
 }
 
-/// Spawn the detached child and hand back its [`std::process::Child`].
+/// Spawn the detached child and hand back its [`DetachedChild`].
 ///
 /// The handle is returned rather than dropped so the caller can arm
 /// [`ah_ipc::ReadinessWaiter::watch_child`] with it: on Windows that process
 /// handle is the only way a child that dies before signalling readiness can be
 /// observed as an event instead of as an elapsed timeout. Callers that do not
-/// need it may drop it immediately — the child is already detached, so dropping
-/// the handle neither kills nor waits for it.
+/// need it may drop it immediately: dropping it neither kills the child nor
+/// waits for it on the caller's thread, and on Unix it hands the child to a
+/// reaper thread so that it does not stay a zombie once it exits (see
+/// [`DetachedChild`]).
 #[cfg(unix)]
 pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -104,16 +212,17 @@ pub fn spawn_detached_with_output(
         });
     }
 
-    cmd.spawn().context("spawning detached daemon child")
+    cmd.spawn().map(DetachedChild::new).context("spawning detached daemon child")
 }
 
-/// See the Unix variant for why the [`std::process::Child`] is returned.
+/// See the Unix variant for why the [`DetachedChild`] is returned. Windows has
+/// no zombie state, so dropping it only closes the process handle.
 #[cfg(windows)]
 pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     output: DetachedOutput,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -160,7 +269,9 @@ pub fn spawn_detached_with_output(
     // Clearing the inherit flag for the duration of the spawn is the narrow
     // fix. It is restored immediately afterwards so later children of this
     // process (agent CLIs, node loop scripts) still inherit the console.
-    with_std_handles_uninheritable(|| cmd.spawn()).context("spawning detached daemon child")
+    with_std_handles_uninheritable(|| cmd.spawn())
+        .map(DetachedChild::new)
+        .context("spawning detached daemon child")
 }
 
 /// Serializes the clear/spawn/restore window below.
@@ -233,7 +344,7 @@ pub fn spawn_detached_with_output(
     _args: Vec<OsString>,
     _env: Vec<(OsString, OsString)>,
     _output: DetachedOutput,
-) -> Result<std::process::Child> {
+) -> Result<DetachedChild> {
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }
 
