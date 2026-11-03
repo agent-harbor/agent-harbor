@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed (2026-11-03) for the test runner; the product questions below are open
+  :status: fixed (2026-11-04, 52d682d072) for the test runner; the product questions below are open
   :recorded: 2026-11-03
   :observed_in: agent-harbor bf918f933b (agents), a shared Linux development host running several agent sessions, =just test-rust-package-focused ah-cli=, cargo-nextest 0.9.143
   :area: .config/nextest.toml (setup scripts), crates/ah-cli/src/daemon/serve.rs (=resolve_rest_port_pref=, =bind_rest_listener=), every test that starts a daemon directly or through a command that auto-starts one
@@ -77,7 +77,7 @@
   leaks themselves are the subject of the related issues: one launcher
   suite leaks a daemon per run, and daemons write the real log.)
 
-* Fix
+* Fix (52d682d072)
 
   The runner sets the default. A new setup script, =isolate-rest-port= in
   =.config/nextest.toml= (=filter = 'all()'=, in the =default= profile,
