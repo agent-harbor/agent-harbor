@@ -1083,6 +1083,15 @@ pub mod view_reason {
     pub const FORCED_LOCAL: &str = "forced_local";
     /// No hub is configured.
     pub const NOT_CONFIGURED: &str = "not_configured";
+    /// Milestone AL49: the hub's catalog entry names it by several addresses
+    /// (`fallback_urls`, Self-Hosted-Fleet.md §3.10), and every one refused
+    /// the connection (or answered `421`) within `hub-timeout`. A
+    /// single-address entry says [`UNREACHABLE`] instead.
+    pub const ALL_ADDRESSES_UNREACHABLE: &str = "all_addresses_unreachable";
+    /// Milestone AL49: the hub's catalog entry names it by several
+    /// addresses, and `hub-timeout` ran out before any of them answered. A
+    /// single-address entry says [`TIMEOUT`] instead.
+    pub const ALL_ADDRESSES_TIMEOUT: &str = "all_addresses_timeout";
 }
 
 /// The values of [`AccountLimitsView::scope`] (milestone AL40).

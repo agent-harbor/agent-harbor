@@ -31,6 +31,19 @@
 //! `snapshot` from the hub. So only the first read after a failure waits for
 //! the timeout.
 //!
+//! **Several addresses** (milestone AL49; `addresses`). A hub's catalog
+//! entry may name it by `url` and `fallback_urls`. Each request's
+//! `hub-timeout` is the deadline the transport's address resolver walks the
+//! addresses under; the resolver alone chooses the address, and a fallback
+//! that answers is the hub's answer (`view.origin` `hub`, no banner). The
+//! reader's outage starts only when the walk as a whole fails: every
+//! address refused (`all_addresses_unreachable`), the deadline ran out
+//! (`all_addresses_timeout`), or an address answered with a failure (a
+//! `401`, a `5xx`: the reasons of AL40, never retried at another address).
+//! The outage's background probe is one more walk, so the resolver's
+//! stickiness and its re-probe of `url` go on underneath the reader's
+//! backoff, never beside it.
+//!
 //! **Scope.** While the local copy's last merge with the hub is younger than
 //! `fallback-max-age`, the fallback is the merged fleet copy
 //! (`scope: fleet`); when it is older, or the copy never merged, it is this
@@ -51,6 +64,7 @@
 //! bankable-reset and freshness cells): `ah account-limits` and the `ah tui`
 //! limits page (milestones AL42, AL43) both lay them out.
 
+pub mod addresses;
 pub mod dense;
 mod stream;
 pub mod transport;
@@ -68,6 +82,7 @@ use futures::stream::BoxStream;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
+pub use addresses::{Attempt, HubAddresses, SelectorClock, WalkError};
 pub use stream::StreamFrame;
 pub use transport::{HubAnswer, HubEventStream, HubTransport, RestHubTransport, TransportError};
 
@@ -376,6 +391,12 @@ pub enum HubFailure {
     /// The routes are not served there (`404` on the list, `503`, or an
     /// answer that is not the contract).
     Unsupported,
+    /// Milestone AL49: every address of a multi-address entry refused (the
+    /// resolver's `AllAddressesRefused`).
+    AllAddressesRefused,
+    /// Milestone AL49: `hub-timeout` ran out before any address of a
+    /// multi-address entry answered (the resolver's `DeadlineExhausted`).
+    DeadlineExhausted,
 }
 
 impl HubFailure {
@@ -387,6 +408,8 @@ impl HubFailure {
             HubFailure::Refused => view_reason::REFUSED,
             HubFailure::Unavailable => view_reason::UNAVAILABLE,
             HubFailure::Unsupported => view_reason::UNSUPPORTED,
+            HubFailure::AllAddressesRefused => view_reason::ALL_ADDRESSES_UNREACHABLE,
+            HubFailure::DeadlineExhausted => view_reason::ALL_ADDRESSES_TIMEOUT,
         }
     }
 
@@ -398,6 +421,8 @@ impl HubFailure {
             TransportError::Refused => HubFailure::Refused,
             TransportError::TooLarge => HubFailure::Unavailable,
             TransportError::Status(status) => Self::of_status(status),
+            TransportError::AllAddressesRefused => HubFailure::AllAddressesRefused,
+            TransportError::DeadlineExhausted => HubFailure::DeadlineExhausted,
         }
     }
 
@@ -555,15 +580,26 @@ impl Route for HistoryRoute<'_> {
     }
 }
 
-/// Ask the hub one route, within `timeout`.
+/// How long past a request's deadline the reader waits for its transport
+/// before it gives up on it itself. The transport bounds the request by the
+/// deadline it is given and reports which failure ran it out (a
+/// multi-address entry's `DeadlineExhausted` is not a single address's
+/// timeout); this guard only catches a transport that does not.
+pub(crate) const DEADLINE_GUARD: Duration = Duration::from_millis(250);
+
+/// Ask the hub one route, within `timeout` (the request's deadline, which
+/// the transport's address resolver is bounded by).
 async fn ask_hub<R: Route>(
     route: &R,
     target: &HubTarget,
     timeout: Duration,
 ) -> HubOutcome<R::Answer> {
+    let deadline = std::time::Instant::now() + timeout;
     let answer = match tokio::time::timeout(
-        timeout,
-        target.transport.get(&route.path(), ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES),
+        timeout + DEADLINE_GUARD,
+        target
+            .transport
+            .get(&route.path(), ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES, deadline),
     )
     .await
     {
@@ -1051,6 +1087,10 @@ mod tests {
         TooLarge,
         NotTheContract,
         RenewalRefused,
+        /// AL49: every address of a multi-address entry refused.
+        AllAddressesRefused,
+        /// AL49: the deadline ran out before any address answered.
+        DeadlineExhausted,
     }
 
     fn account_json(account_id: &str) -> serde_json::Value {
@@ -1094,7 +1134,12 @@ mod tests {
 
     #[async_trait]
     impl HubTransport for ScriptedHub {
-        async fn get(&self, path: &str, _max_bytes: usize) -> Result<HubAnswer, TransportError> {
+        async fn get(
+            &self,
+            path: &str,
+            _max_bytes: usize,
+            _deadline: std::time::Instant,
+        ) -> Result<HubAnswer, TransportError> {
             let body = match self.script {
                 Script::Answer if path.contains("/history") => history_json(HUB_DEVICE, 1_000),
                 Script::Answer if path.starts_with(&format!("{LIST_PATH}/")) => {
@@ -1117,6 +1162,8 @@ mod tests {
                     });
                 }
                 Script::RenewalRefused => return Err(TransportError::Refused),
+                Script::AllAddressesRefused => return Err(TransportError::AllAddressesRefused),
+                Script::DeadlineExhausted => return Err(TransportError::DeadlineExhausted),
             };
             Ok(HubAnswer {
                 status: 200,
@@ -1128,6 +1175,7 @@ mod tests {
             &self,
             _path: &str,
             _max_event_bytes: usize,
+            _deadline: std::time::Instant,
         ) -> Result<HubEventStream, TransportError> {
             let event = |name: &str, data: String| -> Result<SseItem, TransportError> {
                 Ok(SseItem::Event(SseEvent {
@@ -1156,6 +1204,8 @@ mod tests {
                     "<html>".to_string(),
                 )]))),
                 Script::RenewalRefused => Err(TransportError::Refused),
+                Script::AllAddressesRefused => Err(TransportError::AllAddressesRefused),
+                Script::DeadlineExhausted => Err(TransportError::DeadlineExhausted),
             }
         }
     }
@@ -1216,6 +1266,8 @@ mod tests {
             Just(Script::TooLarge),
             Just(Script::NotTheContract),
             Just(Script::RenewalRefused),
+            Just(Script::AllAddressesRefused),
+            Just(Script::DeadlineExhausted),
         ]
     }
 
@@ -1406,6 +1458,15 @@ mod tests {
             (Script::Status(404), view_reason::UNSUPPORTED),
             (Script::Status(503), view_reason::UNSUPPORTED),
             (Script::NotTheContract, view_reason::UNSUPPORTED),
+            // AL49: a multi-address entry's typed outcomes, two reasons.
+            (
+                Script::AllAddressesRefused,
+                view_reason::ALL_ADDRESSES_UNREACHABLE,
+            ),
+            (
+                Script::DeadlineExhausted,
+                view_reason::ALL_ADDRESSES_TIMEOUT,
+            ),
         ] {
             let (reader, mode) = reader(Case::Hub(script), Some(9_000));
             let list = reader.list(&AccountLimitsQuery::default(), mode).await.unwrap();

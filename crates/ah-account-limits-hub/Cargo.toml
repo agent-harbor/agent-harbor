@@ -23,6 +23,9 @@ repository.workspace = true
 # share. Pure model code; no credential crate (its own dependency-closure
 # test).
 ah-account-limits = { workspace = true }
+# Milestone AL49: the multi-address resolver (`AddressSelector`) of a
+# `[servers.<name>]` entry with `fallback_urls` (Self-Hosted-Fleet.md §3.10).
+ah-config-types = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # The hub's credential, renewed after a `401` like every other REST call, and
 # the SSE decoder.

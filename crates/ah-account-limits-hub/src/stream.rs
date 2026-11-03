@@ -37,8 +37,8 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 
 use crate::{
-    CarriesView as _, EVENTS_PATH, HubChoice, HubEventStream, HubFailure, HubTarget, HubViewReader,
-    ReadMode, STREAM_SILENCE_TIMEOUT, Viewed, hub_view, with_query,
+    CarriesView as _, DEADLINE_GUARD, EVENTS_PATH, HubChoice, HubEventStream, HubFailure,
+    HubTarget, HubViewReader, ReadMode, STREAM_SILENCE_TIMEOUT, Viewed, hub_view, with_query,
 };
 
 /// How long a burst of local writes is coalesced into one snapshot.
@@ -144,34 +144,45 @@ fn hub_snapshot(
 }
 
 /// Open the hub's stream for `query` and read up to its first snapshot,
-/// within `timeout`.
+/// within `timeout`. The transport's address resolver connects up to the
+/// response headers by the same deadline; the open stream itself has none
+/// (the silence rule bounds it).
 async fn open_hub(
     target: &HubTarget,
     query: &AccountLimitsQuery,
     timeout: Duration,
 ) -> Result<(HubEventStream, AccountLimitsList), HubFailure> {
     let path = with_query(EVENTS_PATH, query);
+    let deadline = std::time::Instant::now() + timeout;
     let opened = async {
         let mut upstream = target
             .transport
-            .stream(&path, ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES)
+            .stream(&path, ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES, deadline)
             .await
             .map_err(HubFailure::of_transport)?;
-        loop {
-            match upstream.next().await {
-                None => return Err(HubFailure::Unreachable),
-                Some(Err(error)) => return Err(HubFailure::of_transport(error)),
-                Some(Ok(SseItem::Comment(_))) => {}
-                Some(Ok(SseItem::Event(event))) => match decode(&event) {
-                    HubEvent::Snapshot(list) => return Ok((upstream, list)),
-                    HubEvent::Invalid => return Err(HubFailure::Unsupported),
-                    // Nothing comes before the snapshot; skip it if it does.
-                    HubEvent::Frame(_) | HubEvent::Ignored => {}
-                },
+        let first = async {
+            loop {
+                match upstream.next().await {
+                    None => return Err(HubFailure::Unreachable),
+                    Some(Err(error)) => return Err(HubFailure::of_transport(error)),
+                    Some(Ok(SseItem::Comment(_))) => {}
+                    Some(Ok(SseItem::Event(event))) => match decode(&event) {
+                        HubEvent::Snapshot(list) => return Ok(list),
+                        HubEvent::Invalid => return Err(HubFailure::Unsupported),
+                        // Nothing comes before the snapshot; skip it if it does.
+                        HubEvent::Frame(_) | HubEvent::Ignored => {}
+                    },
+                }
             }
-        }
+        };
+        // The snapshot is the reader's own wait, after an address answered:
+        // a hub slow to send it is `timeout`, whatever its addresses.
+        let list = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), first)
+            .await
+            .map_err(|_| HubFailure::Timeout)??;
+        Ok((upstream, list))
     };
-    match tokio::time::timeout(timeout, opened).await {
+    match tokio::time::timeout(timeout + DEADLINE_GUARD, opened).await {
         Ok(result) => result,
         Err(_) => Err(HubFailure::Timeout),
     }
