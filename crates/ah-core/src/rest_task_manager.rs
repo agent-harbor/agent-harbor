@@ -799,6 +799,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // The kind of the wait the park above opened (LU-M5). It refines that park,
+        // so it is logged at debug level beside it rather than as a timeline item.
+        ah_rest_api_contract::SessionEvent::SessionAwaitingInputKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session awaiting input kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

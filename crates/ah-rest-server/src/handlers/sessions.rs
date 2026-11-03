@@ -1242,6 +1242,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
         SessionEvent::ProxySilence(_) => "proxy_silence",
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
+        SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
     }
 }
 
@@ -1417,6 +1418,9 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.class),
             event.silent_ms
         ),
+        SessionEvent::SessionAwaitingInputKind(event) => {
+            format!("Session awaiting input kind: {:?}", event.kind)
+        }
         SessionEvent::InvestigationVerdict(event) => format!(
             "Silence investigation: {}{}",
             String::from_utf8_lossy(&event.verdict),

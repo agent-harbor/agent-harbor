@@ -231,6 +231,9 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.class),
             evt.silent_ms
         )),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => {
+            agent_chunk(&format!("[awaiting input] {:?}", evt.kind))
+        }
         ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
             "[silence investigation] {} {}",
             bytes_to_string(&evt.verdict),
@@ -1289,6 +1292,12 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "tag": evt.tag,
             "participantId": evt.participant_id.as_ref().map(|p| bytes_to_string(p)),
             "text": bytes_to_string(&evt.text),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => json!({
+            "type": "session_awaiting_input_kind",
+            "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LoginRequired(evt) => json!({

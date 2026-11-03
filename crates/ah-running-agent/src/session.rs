@@ -423,11 +423,13 @@ impl Session {
         self.mark_dormant();
         self.awaiting_input = true;
         self.persist_status(SessionStatus::Paused);
-        self.emit(SessionEvent::session_awaiting_input_of(
+        for event in SessionEvent::awaiting_input_pair(
             request,
             ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             now_millis(),
-        ));
+        ) {
+            self.emit(event);
+        }
     }
 
     /// Transition: the session parks on a **synchronous blocking question** the
@@ -463,11 +465,13 @@ impl Session {
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
         // question event carrying the kind/prompt/options.
-        self.emit(SessionEvent::session_awaiting_input_of(
+        for event in SessionEvent::awaiting_input_pair(
             request.clone(),
             ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             now_millis(),
-        ));
+        ) {
+            self.emit(event);
+        }
         self.emit(SessionEvent::agent_question(
             request,
             kind,
@@ -511,11 +515,13 @@ impl Session {
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
         // login-required event carrying the provider/surface.
-        self.emit(SessionEvent::session_awaiting_input_of(
+        for event in SessionEvent::awaiting_input_pair(
             request_id.clone(),
             ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             now_millis(),
-        ));
+        ) {
+            self.emit(event);
+        }
         self.emit(SessionEvent::login_required(
             request_id,
             provider,

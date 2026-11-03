@@ -15656,10 +15656,6 @@
           "timestamp"
         ],
         "properties": {
-          "kind": {
-            "$ref": "#/components/schemas/AwaitingInputKind",
-            "description": "What the wait is for (LU-M5). Readers decide on this field, never on\n`request`, which is a producer's label. `Unknown` for events written\nbefore the field existed."
-          },
           "request": {
             "type": "array",
             "items": {
@@ -15668,6 +15664,36 @@
               "minimum": 0
             },
             "description": "The request that opened the wait (e.g. a feedback-request id). UTF-8\nencoded for SSZ compatibility."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionAwaitingInputKindEvent": {
+        "type": "object",
+        "description": "What a session's wait is for (LU-M5), carried by\n[`SessionEvent::SessionAwaitingInputKind`]. Its SSZ layout is the\nappended union variant's; [`SessionAwaitingInputEvent`] keeps the layout it\nhad before LU-M5, so a peer that predates the kind decodes every park.",
+        "required": [
+          "request",
+          "timestamp",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "Readers decide on this field, never on `request`, which is a\nproducer's label."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request the wait opened. Matches the `request` of the\n[`SessionAwaitingInputEvent`] it refines. UTF-8 encoded for SSZ."
           },
           "timestamp": {
             "type": "integer",
@@ -17631,6 +17657,29 @@
               }
             ],
             "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAwaitingInputKindEvent",
+                "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_awaiting_input_kind"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
           }
         ]
       },
