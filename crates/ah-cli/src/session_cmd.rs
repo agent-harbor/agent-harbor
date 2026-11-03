@@ -3970,7 +3970,10 @@ async fn get_session_raw(target: &RestTarget, path: &str) -> Result<RawDocument>
     {
         return Err(busy);
     }
-    bail!("REST request failed with HTTP {}: {text}", document.status)
+    bail!(
+        "{}",
+        crate::rest_cli::describe_refusal(document.status, &text)
+    )
 }
 
 async fn fetch_session_files(
