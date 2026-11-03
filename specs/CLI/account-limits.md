@@ -110,8 +110,12 @@ Every `--json` answer, and the first NDJSON event of a watch, carries `view`
 
 `origin` is `hub`, `local_fallback`, `local` (`--local`) or `local_only` (no hub
 configured). `reason` comes from a fixed vocabulary (`unreachable`, `timeout`,
-`refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`),
-never from response text. `hub` is the catalog name, never its URL.
+`refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`, and
+from AL49, for a hub whose catalog entry names several addresses,
+`all_addresses_unreachable` and `all_addresses_timeout`), never from response
+text. `hub` is the catalog name, never its URL or any of its addresses. A hub
+answering through one of its `fallback_urls` is `origin: hub`, with no line
+(`specs/Account-Limits-Dashboard.md` § "As implemented (AL49)").
 
 ## ah account-limits
 

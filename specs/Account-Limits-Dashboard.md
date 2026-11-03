@@ -119,6 +119,7 @@ wait-out, which today read the merged snapshot.
 | Electron deep link and top-bar entry                    | ⚠     | AL46 implemented: `agent-harbor://account-limits` opens the dashboard whether the app is running or not (a launch link waits for the first WebUI page instead of being replaced by it, `electron-app/src/main/deep-link-navigation.ts`), on the launch command line, a second instance's argv and macOS `open-url`; the tasks view's top bar has a data-driven "Portal" group holding "Account limits". See [As implemented (AL46)](#as-implemented-al46). Its unit and Electron tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Every portal page from the home screen                  | ⚠     | AL47 implemented (operator request 2026-11-02; app-wide navigation done in this campaign, open to reassignment): the tasks view's top bar has a "Portal pages" menu listing every portal page the portal sidebar shows for the deployment, derived from the one nav registry; see [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen). Its unit and Playwright tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Accounts with no 5-hour limit                           | ⚠     | AL48 (operator 2026-11-03, from the Anthropic announcement of 2026-10-30) implemented: the 5-hour-limit marker rows (`ah_account_limits::five_hour_limit`), signal (a) in the usage-body parser and signal (b) in the claude.ai DOM capture, the served `five_hour_limit` and `plan` (REST, SSE), the weekly-only binding in `pacing_with`, `limit_etas_with` and `depletion_key_with` with shared vectors, and the "No 5h cap" cell on the WebUI, the TUI and the CLI. NEEDS-LIVE and Open Question 25 pending; see [Accounts with no 5-hour limit](#accounts-with-no-5-hour-limit-al48-operator-2026-11-03).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Hub named by several addresses                          | ⚠     | AL49 implemented (the manager's promise to Self-Hosted-Fleet §3.10's author, 2026-11-03): the hub-view reader, the daemon's relay, the CLI and the TUI read a hub whose `[servers.<name>]` entry carries `fallback_urls` through the `ah-config-types` resolver (`ah_account_limits_hub::HubAddresses`, `RestHubTransport`), under each read's `hub-timeout`; the AL16 sync worker pushes and pulls the same way; `RestClient::get_response_via` and `send_with_headers_via` confine every request to the entry's validated origins; `view.reason` gains `all_addresses_unreachable` and `all_addresses_timeout` (§ As implemented (AL49)). The `just` recipe legs and the live check have not run.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 ## Goals `[status:proposed]`
 
@@ -3740,8 +3741,10 @@ records passively.
 > (the push: facts, roster, device status, push on write, the hub's listing)
 > and AL40 (the hub-view reader, the daemon's relay, the marked local
 > fallback) are implemented, and so are the WebUI's and the Electron app's use
-> of the view (AL41), the CLI's (AL42) and the TUI's (AL43). The `just` recipe
-> legs and the live checks of AL39-AL43 have not run yet.
+> of the view (AL41), the CLI's (AL42) and the TUI's (AL43). AL49 reads a hub
+> whose catalog entry names it by several addresses ([As implemented
+> (AL49)](#as-implemented-al49)). The `just` recipe legs and the live checks
+> of AL39-AL43 and AL49 have not run yet.
 
 Serves: AL-AREQ4, AL-AREQ5, AL-AREQ6.
 
@@ -4038,14 +4041,14 @@ events of the daemon that ran the refresh).
 Every list, one-account answer, history answer and SSE `snapshot` carries
 `view`, and the stream sends a `view` event whenever it changes:
 
-| Field                      | Meaning                                                                                                                                                                    |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `origin`                   | `hub` (the hub's answer), `local_fallback` (the hub was configured and could not be read), `local` (the caller asked for the local copy), `local_only` (no hub configured) |
-| `hub`                      | The hub's catalog name, when one is configured (never its URL)                                                                                                             |
-| `as_of_ms`                 | `hub`: the hub's `now_ms`. Otherwise the last time the local copy merged the hub's rows (`last_sync_at_ms`), or `null` when it never has                                   |
-| `hub_unreachable_since_ms` | `local_fallback`: the first failure of the current outage                                                                                                                  |
-| `reason`                   | From a fixed vocabulary, never response text: `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`                          |
-| `scope`                    | `fleet` (the merged copy) or `own_device` (only this device's rows: the copy is older than `fallback-max-age`)                                                             |
+| Field                      | Meaning                                                                                                                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `origin`                   | `hub` (the hub's answer), `local_fallback` (the hub was configured and could not be read), `local` (the caller asked for the local copy), `local_only` (no hub configured)                                                |
+| `hub`                      | The hub's catalog name, when one is configured (never its URL)                                                                                                                                                            |
+| `as_of_ms`                 | `hub`: the hub's `now_ms`. Otherwise the last time the local copy merged the hub's rows (`last_sync_at_ms`), or `null` when it never has                                                                                  |
+| `hub_unreachable_since_ms` | `local_fallback`: the first failure of the current outage                                                                                                                                                                 |
+| `reason`                   | From a fixed vocabulary, never response text: `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; from AL49 also `all_addresses_unreachable` and `all_addresses_timeout` |
+| `scope`                    | `fleet` (the merged copy) or `own_device` (only this device's rows: the copy is older than `fallback-max-age`)                                                                                                            |
 
 The hub itself serves `{origin: "hub", as_of_ms}`; the reader adds `hub`.
 `view` replaces nothing: `sync_status` (AL16) still says whether **this
@@ -4125,18 +4128,21 @@ with the rows the AL16 pull last brought from the hub.
 
 #### Failure modes
 
-| Situation                                                                            | `view` and what the surface does                                                                                                                                                     |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Hub not reachable (connect refused, no route, DNS)                                   | `local_fallback`, `unreachable`                                                                                                                                                      |
-| No answer within `hub-timeout`; stream silent for 45 s (three keep-alives)           | `local_fallback`, `timeout`                                                                                                                                                          |
-| Hub refuses the credential (`401`, `403`)                                            | `local_fallback`, `refused`; the line names the catalog entry and `ah login`, never the response text                                                                                |
-| Hub `5xx`                                                                            | `local_fallback`, `unavailable`                                                                                                                                                      |
-| The catalog entry does not serve the account-limit routes (`404` on the list, `503`) | `local_fallback`, `unsupported` (a hosted deployment today)                                                                                                                          |
-| No hub configured                                                                    | `local_only`, `not_configured`: "This device's data only (no hub configured)"                                                                                                        |
-| The hub answers, but this device's push fails                                        | `hub`, with `sync_status` `unreachable` or `refused`: "This device's readings have not reached hub hub-a since 13:02". The hub's view is shown as it is; local rows are not overlaid |
-| The hub predates AL39 (ack names no `accepted` member)                               | `hub`; `sync_status.reason` `hub_partial`: "Hub hub-a does not store credential expiry or refresh state; update it"                                                                  |
-| The daemon is not running (CLI, TUI)                                                 | No effect on the hub read. The fallback reads the daemon database read-only                                                                                                          |
-| Neither the hub nor a local copy can be read                                         | The surface says so; the CLI exits 4                                                                                                                                                 |
+| Situation                                                                                  | `view` and what the surface does                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Hub not reachable (connect refused, no route, DNS)                                         | `local_fallback`, `unreachable`                                                                                                                                                      |
+| A hub named by several addresses (AL49): every address refused within `hub-timeout`        | `local_fallback`, `all_addresses_unreachable`: "Hub hub-a unreachable at every address since 13:02; …"                                                                               |
+| A hub named by several addresses (AL49): `hub-timeout` ran out before any address answered | `local_fallback`, `all_addresses_timeout`: "Hub hub-a not answering at any address since 13:02; …"                                                                                   |
+| A hub named by several addresses (AL49): one address fails, another answers                | `hub`: the answer is the hub's, whichever address served it; no line, no banner                                                                                                      |
+| No answer within `hub-timeout`; stream silent for 45 s (three keep-alives)                 | `local_fallback`, `timeout`                                                                                                                                                          |
+| Hub refuses the credential (`401`, `403`)                                                  | `local_fallback`, `refused`; the line names the catalog entry and `ah login`, never the response text                                                                                |
+| Hub `5xx`                                                                                  | `local_fallback`, `unavailable`                                                                                                                                                      |
+| The catalog entry does not serve the account-limit routes (`404` on the list, `503`)       | `local_fallback`, `unsupported` (a hosted deployment today)                                                                                                                          |
+| No hub configured                                                                          | `local_only`, `not_configured`: "This device's data only (no hub configured)"                                                                                                        |
+| The hub answers, but this device's push fails                                              | `hub`, with `sync_status` `unreachable` or `refused`: "This device's readings have not reached hub hub-a since 13:02". The hub's view is shown as it is; local rows are not overlaid |
+| The hub predates AL39 (ack names no `accepted` member)                                     | `hub`; `sync_status.reason` `hub_partial`: "Hub hub-a does not store credential expiry or refresh state; update it"                                                                  |
+| The daemon is not running (CLI, TUI)                                                       | No effect on the hub read. The fallback reads the daemon database read-only                                                                                                          |
+| Neither the hub nor a local copy can be read                                               | The surface says so; the CLI exits 4                                                                                                                                                 |
 
 #### As implemented (AL40)
 
@@ -4234,6 +4240,122 @@ made so:
   once a second for its reads, with the sync worker's resolver, so both
   present the same credential.
 - **`?view=`** other than `local` is refused `400`.
+
+#### As implemented (AL49)
+
+A hub's `[servers.<name>]` entry may name it by `url` and an ordered
+`fallback_urls` list ([Self-Hosted-Fleet.md §3.10](Self-Hosted-Fleet.md#310-server-address-resolution-and-fallback)).
+From AL49 every reader of the hub walks those addresses with the
+resolver of `ah-config-types` (`AddressSelector`, `AddressRun`): the hub-view
+reader's list, one-account, history and stream reads, so the daemon's relay,
+the CLI and the TUI; and the AL16 sync worker's pushes and pulls. The pieces
+are `ah_account_limits_hub::HubAddresses` (one entry's client and selector),
+`RestHubTransport` over it, `RestClient::with_alternate_bases`,
+`get_response_via` and `send_with_headers_via` in `ah-rest-client`, and
+`ServerAccess::fallback_urls` in `ah-cli`. Where §3.10 and the text above
+left a choice open, it was made so:
+
+- **One selector per resolved entry.** The client, its credential (and its
+  renewal) and the selector belong to the entry, not to a request: every read
+  of a reader shares them, and the daemon's resolver keeps them while the
+  entry's name and addresses stay the same. The relay and the sync worker each
+  resolve the entry, so each keeps its own selector. A run works on a copy of
+  the selector and writes it back when it ends; of two concurrent runs the
+  later one's observation stands.
+- **The reader's deadline drives the resolver.** Each read computes one
+  deadline, `hub-timeout` (default 3 s) from its start, and passes it to the
+  transport. The resolver walks the addresses under it: each attempt is bounded
+  by the smaller of the remaining deadline and the resolver's per-address cap,
+  and an attempt covers connecting up to the response headers. The answer's
+  body is due by the same deadline. The reader's own bound is 250 ms past the
+  deadline and only catches a transport that does not keep it. The cap and the
+  re-probe interval are the resolver's defaults; no account-limits code sets
+  them, so the operator's answers to OQ-SF1 and OQ-SF2 change `ah-config-types`
+  alone.
+- **What moves on.** A transport failure (connection refused, connect
+  timeout, TLS), an attempt that runs out of its time, and a `421` move on to
+  the next address. Every other status is the hub's answer and is mapped as
+  in [As implemented (AL40)](#as-implemented-al40): a `401` or `403` is
+  `refused`, a `5xx` `unavailable`, and none of them is retried at another
+  address.
+- **The resolver alone chooses the address; the reader declares the outage.**
+  A fallback that answers is the hub answering: `view.origin` is `hub`, under
+  the catalog name, and no surface shows a line or a banner for it. The
+  reader's outage starts only when a walk as a whole fails
+  (`all_addresses_unreachable`, `all_addresses_timeout`), or when an address
+  answers with a failure (the AL40 reasons). The outage's background probe
+  (1 s doubling to 30 s) is one more walk; the resolver has no backoff of its
+  own, only its order, so the two never back off twice. During an outage the
+  sticky address has failed, so the resolver's order is back at `url` and
+  every probe walks from it. While a fallback serves, the resolver's re-probe
+  (60 s, OQ-SF1) makes the next request try `url` first. That costs a read at
+  most one cap while `url` stays down, and it is not an outage.
+- **The new reasons and their words.** `view.reason` gains two values,
+  additive (a client that predates them reads "could not be read"). An entry
+  with one address keeps the AL40 reasons (`unreachable`, `timeout`).
+
+  | Reason                      | When                                                                       | WebUI and Electron banner, TUI header line, CLI stderr line                                        |
+  | --------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+  | `all_addresses_unreachable` | Every address of the entry refused (or answered `421`) within the deadline | "Hub hub-a unreachable at every address since 13:02; showing this device's local copy as of 12:58" |
+  | `all_addresses_timeout`     | The deadline ran out before any address answered                           | "Hub hub-a not answering at any address since 13:02; showing this device's local copy as of 12:58" |
+
+  An address that sent its headers and then stalls is the hub being slow,
+  not an address that cannot be reached: `timeout`, as for one address. The
+  CLI's exit status and `--no-fallback` line are unchanged: "Hub hub-a could not
+  be read (unreachable at every address); …".
+
+- **Streams.** The stream's open is one walk: connecting up to the response
+  headers within the deadline, then the first snapshot within the same
+  deadline, the reader's own wait (a hub slow to send it is `timeout`). After
+  that the stream has no deadline, and the resolver never closes it: the
+  45 s silence rule is the only bound. When the open stream's connection breaks
+  or ends, its address is reported to the resolver as failed, as a refusal in
+  a run would be. The reconnect after the outage's probe therefore walks from
+  `url` again under a fresh deadline, and never tries the dead address first.
+- **The view names the catalog entry.** `view.hub` is the catalog name, never
+  an address or a host name. The reader's outage identity is the catalog name
+  with every address (`ServerAccess::identity`), so an edited entry starts
+  afresh; it is never shown. The resolver's log lines are at debug level and
+  name an address by its position (`0` is `url`). An error from resolving the
+  entry, which may quote an address, is logged at debug, and the warning names
+  the catalog entry only.
+- **Origin confinement by set.** The entry's client knows its validated
+  origins. `get_response_via` and `send_with_headers_via` accept only one of
+  them, refuse every other origin before anything is sent, and confine the
+  path at that origin exactly as `get_response` confines it at the base URL
+  (no dot segment; nothing above the base path; an absolute URL naming another
+  server refused). An alternate takes the base URL's own path, so a request
+  resolves to the same route at every address. The credential is the entry's,
+  presented at whichever address answers; the caller's is never forwarded, and
+  the relay still takes no target from its caller.
+- **Validation.** The catalog loader does not validate an entry (recorded as
+  an issue: `issues/2026-11-03-the-servers-catalog-loader-does-not-validate-fallback-urls.org`).
+  Resolving the entry for these readers refuses `fallback_urls` whose scheme,
+  port or path differs from `url`'s: the hub is then unusable, `refused`, and
+  the line says to check its `[servers.<name>]` entry. The client checks the
+  addresses again when it is built.
+- **The AL16 sync worker.** Its pushes and pulls target the same hub, so they
+  walk the same addresses under each request's 30 s bound: an attempt is
+  bounded by the cap up to the response headers, the body is read within what
+  is left, and a transport failure or a `421` moves on. A refusal (`401`,
+  `403`, a device-identity `409`) is the hub's answer. No address answering is
+  `unreachable` in `sync_status`, the AL16 vocabulary, unchanged. A batch is
+  idempotent on the hub (a replay of a `local_seq` is a no-op), so a batch
+  retried at another address is stored once.
+- **Unchanged.** The 8 MiB answer bound, the relay's 32 distinct upstream
+  streams, the silence rule, `fallback-max-age` and the reader's outage
+  backoff.
+- **Known limits.**
+  - A per-address cap shorter than the hub's answer time moves every request
+    on. That includes a batch push that takes longer than the cap to be
+    acknowledged at every address, which the worker then sees as
+    `unreachable`. A single-address entry is exempt: the cap exists to move
+    on, and there is nowhere to move to, so its attempt has the whole
+    deadline, as before AL49. This bears on OQ-SF2.
+  - A stored `ah login` session is renewed at the server it was issued by,
+    the entry's `url`. While `url` is down, an expired session cannot be
+    renewed and the reader reports `refused`. The catalog entry's API key,
+    which the device daemons use, needs no renewal.
 
 #### Authorization and scope
 
