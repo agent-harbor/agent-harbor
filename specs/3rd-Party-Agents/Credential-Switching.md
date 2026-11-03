@@ -71,8 +71,8 @@ the operator on 2026-11-03 (open-source agents, blessed versions, the
 stop-and-resume fallback and the start-up credential), in the session that
 answered UCP-Q1 and UCP-Q4 of
 [Unified-Capture-Path.md](../Unified-Capture-Path.md#decisions); the wording
-of rules 1 to 4 approved the same day. The paragraph on cloaking records
-the operator's remarks of that day, and its wording awaits approval._
+of rules 1 to 4 approved the same day. The paragraph after them records
+the operator's decisions Q3 and Q5 of that day._
 
 For every agent and version, Agent Harbor switches a session's account, and
 gives a session its start-up credential, in the first of these ways that
@@ -101,9 +101,10 @@ account identity fields that must match it, in the requests of the version
 it was chosen or blessed for. It never makes a request look like a
 different client or a different version of the agent ("cloaking", as
 CLIProxyAPI does it:
-[CLIProxyAPI-Comparison.md § Which versions it trusts](CLIProxyAPI-Comparison.md#which-versions-it-trusts)).
-Cloaking is never on by default; whether it is refused outright or allowed
-as an opt-in that the configuration states with a disclaimer is Q3.
+[CLIProxyAPI-Comparison.md § Which versions it trusts](CLIProxyAPI-Comparison.md#which-versions-it-trusts)),
+unless the configuration opts into cloaking with a stated disclaimer (Q3).
+A closed-source version is blessed by an agent, once its requests are
+captured and an independent reviewer has confirmed their wire shape (Q5).
 
 - _Rationale:_ an agent's wire signature (beta headers, body signatures,
   account identifiers, system prompt) changes with its releases and is not
@@ -254,6 +255,29 @@ whether it re-reads its login on one is not known until it is measured.
 | [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                             |
 | Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range             |
 
+## Milestones
+
+From the operator's decision Q4 (2026-11-03).
+
+- **ACS-M1: Review.** Every substitution the proxy performs today (Q4's
+  list), and the start-up credential of every agent
+  ([Unified-Capture-Path.md](../Unified-Capture-Path.md#decisions) UCP-Q4),
+  checked against the amended ACS-AREQ1 and compared with how CLIProxyAPI
+  handles the same agent
+  ([CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)). The result is,
+  per agent and version range, the rule of ACS-AREQ1 that applies and what
+  is missing for it: a source study, a blessing, or stop and resume.
+- **ACS-M2: Flags.** What the proxy does today, put behind configuration flags:
+  agent-side switching, substitution under a source study or a blessing,
+  cloaking (off by default, with its disclaimer, Q3), and stop and resume.
+- **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
+  combination the flags allow works: the source studies, the blessings
+  (Q5), stop and resume, and the cloaking opt-in.
+- **ACS-M4: The matrix under test.** Each agent's rows in
+  `agent-credential-switching/strategy.toml` carry their rule and evidence,
+  and `just check-agent-credential-switch-coverage` fails for a version
+  with neither.
+
 ## Decisions
 
 - **Q1: the `401` of M1′ — approved.** _Decided by the operator on
@@ -307,6 +331,35 @@ whether it re-reads its login on one is not known until it is measured.
   login on (Claude Code: Anthropic's `authentication_error` "OAuth token has
   expired."; grok: `token_expired`), as the probe faulted with it.
 
+- **Q3: cloaking — an opt-in with a disclaimer.** _Decided by the operator
+  on 2026-11-03._ Cloaking (making an agent's requests look like another
+  client or another version) is off by default. The configuration can turn
+  it on, and doing so states a disclaimer: a provider can tell an
+  impersonated client by behaviour other than its headers, and the
+  operator noted that "Anthropic in particular has had hostile attitudes
+  towards proxies in the past". The opt-in's scope (the proxy, or one
+  account) is left to its design (ACS-M3).
+
+- **Q4: the substitution that predates the amendment.** _Decided by the
+  operator on 2026-11-03:_ "The current implementation has to be reviewed
+  against the new requirements and compared to CLIProxyAPI which is widely
+  used and thus known to work to some extent, then slotted behind the right
+  configuration flags and then the remaining gaps must be filled to support
+  the full matrix of configuration possibilities." The places it applies
+  to: the M6 rows of Codex and Gemini CLI (open source) and of agy, Cursor
+  Agent and Amp (closed source); OpenCode in remote mode
+  ([Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4; open
+  source); a Claude Code or grok version outside the measured ranges, and an
+  M1′ switch whose acknowledgement does not arrive (closed source). The
+  work is ACS-M1 to ACS-M4. Until ACS-M2 puts it behind its flags, the
+  substitution runs as it does today.
+
+- **Q5: who blesses a closed-source version — an agent, after review.**
+  _Decided by the operator on 2026-11-03._ An agent may bless a version
+  once that version's requests are captured and an independent reviewer has
+  confirmed their wire shape. The blessing, with the captured requests and
+  the review, is recorded in the agent's spec per version range.
+
 ## Open questions
 
 - **Q2: grok's documented file watcher.** grok's bundled user guide says it
@@ -314,19 +367,3 @@ whether it re-reads its login on one is not known until it is measured.
   restart"; no measured grok version did, in a headless or a TUI session, with
   the file renamed over or rewritten in place. A run with a real `grok login`
   may differ.
-
-- **Q3: cloaking.** _Raised by the operator on 2026-11-03._ Making an
-  agent's requests look like another client or another version is never on
-  by default (ACS-AREQ1). Either it is refused outright, or it is allowed as
-  an opt-in that the configuration states with a disclaimer.
-- **Q4: the substitution that predates the amendment.** The proxy
-  substitutes today, with no source study or blessing recorded, in these
-  places: the M6 rows of Codex and Gemini CLI (open source) and of agy,
-  Cursor Agent and Amp (closed source); OpenCode in remote mode
-  ([Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4; open
-  source); a Claude Code or grok version outside the measured ranges, and an
-  M1′ switch whose acknowledgement does not arrive (closed source). Until
-  each has its study or blessing, ACS-AREQ1 selects stop and resume there,
-  which the coordinator does not implement yet. Who blesses a closed-source
-  version, and whether the measured rows are blessed as they stand, is the
-  operator's to decide.
