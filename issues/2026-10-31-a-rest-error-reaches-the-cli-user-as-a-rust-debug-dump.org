@@ -1,0 +1,48 @@
+#+TITLE: A REST error reaches the CLI user as a Rust =Debug= dump of =ProblemDetails=
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress branch ux-hunt (UX hunt, 2026-10-31)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee
+  :area: crates/ah-rest-client/src/error.rs (RestClientError::ServerError), crates/ah-cli/src/session_cmd.rs
+  :END:
+
+* Observed
+
+  Against this machine's daemon, for an id it does not hold:
+
+  : $ ah session show nope
+  : Error: Server returned error status 404 Not Found: ProblemDetails { problem_type: "https://docs.example.com/errors/not-found", title: "Session Not Found", status: Some(404), detail: "Session with ID 'nope' not found", errors: {} }
+
+  =ah session logs=, =timeline= and =priority= print the same shape. =ah session
+  stop= and =prompt= wrap the same failure in a sentence of their own ("session
+  not found: this machine's daemon does not hold it and no server is
+  connected") but still end with the dump, so one condition reads two ways.
+
+  At 495bed1465, =ah session pause=, =resume=, =cancel= and =stop= (whose request
+  goes through =RestTarget= rather than =RestClient=) print a third shape for the
+  same refusal: =REST request failed with HTTP 404 Not Found:= followed by the
+  raw problem JSON.
+
+* Expected
+
+  #+begin_quote
+  - 0 success; non-zero on validation, environment, or network errors (with descriptive stderr messages).
+  #+end_quote
+  — specs/CLI/README.md § General Exit Codes
+
+  A descriptive message is the problem's title and detail (RFC 9457 fields the
+  server already sends), its status, and any per-field errors — not the
+  struct's field names, =Some(..)= wrappers and an empty =errors: {}=.
+
+* Evidence
+
+  =RestClientError::ServerError= is rendered by
+  =#[error("Server returned error status {status}: {details:?}")]=, i.e. the
+  derived =Debug= of =ah_rest_api_contract::ProblemDetails=, which has no
+  =Display=. Every REST-backed command that returns the error with =?= prints it.
+
+* Related
+
+  - specs/REST-Service/API.md (problem documents).
