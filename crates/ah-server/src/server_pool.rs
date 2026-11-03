@@ -1208,16 +1208,29 @@ pub(crate) fn describe_error(err: &RestClientError) -> String {
     }
 }
 
-/// `url` without userinfo; an unparseable URL is reported as-is up to its
-/// first `@`, so a credential embedded in it is never echoed.
+/// `url` without userinfo, query or fragment (either may carry a token).
+/// Anything that is not an `http`/`https` URL with a host — an unparseable
+/// one, or `user:secret@host`, which parses with `user` as an opaque scheme —
+/// loses its query and fragment and keeps only what follows its last `@`, so
+/// a credential embedded in it is never echoed.
 fn redact_url(url: &str) -> String {
     match url::Url::parse(url) {
-        Ok(mut parsed) => {
+        Ok(mut parsed)
+            if matches!(parsed.scheme(), "http" | "https") && !parsed.cannot_be_a_base() =>
+        {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
             parsed.to_string().trim_end_matches('/').to_string()
         }
-        Err(_) => url.split('@').next().unwrap_or_default().to_string(),
+        _ => {
+            let bare = url.split(['?', '#']).next().unwrap_or_default();
+            match bare.rsplit_once('@') {
+                Some((_, rest)) => format!("[REDACTED]@{rest}"),
+                None => bare.to_string(),
+            }
+        }
     }
 }
 
@@ -1276,10 +1289,18 @@ mod tests {
             "https://hub.invalid:8443/base"
         );
         assert_eq!(redact_url("http://127.0.0.1:3001"), "http://127.0.0.1:3001");
+        // Anything but an http(s) URL with a host keeps only what follows its
+        // last `@`: the userinfo before it is the credential, never the part
+        // to echo.
+        assert_eq!(redact_url("not a url user:secret@x"), "[REDACTED]@x");
+        assert_eq!(redact_url("user:secret@hub.local"), "[REDACTED]@hub.local");
+        assert_eq!(redact_url("hub.local:8443"), "hub.local:8443");
+        assert_eq!(redact_url("not a url?token=ahpx_secret"), "not a url");
         assert_eq!(
-            redact_url("not a url user:secret@x"),
-            "not a url user:secret"
+            redact_url("https://hub.invalid/base?token=ahpx_secret#frag"),
+            "https://hub.invalid/base"
         );
+        assert!(!redact_url("ht!tp://u:p@ss@host").contains("p@ss"));
     }
 
     #[test]
