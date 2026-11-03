@@ -174,12 +174,17 @@ pub fn switch_to_dashboard_window() {
     let socket = ah_mux::tmux::resolve_tmux_socket();
     // Build the switch command with explicit client discovery via list-clients.
     let cmd = build_dashboard_switch_command(&socket);
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // Not waited for here, so the viewer never blocks on tmux; dropping the
+    // handle hands the shell to a reaper thread, so it does not stay a zombie
+    // of the viewer once the switch is done (`specs/Auto-Daemonization.md`
+    // § "Reaping what a long-lived process spawns").
+    let _ = ah_proc_contain::ReapOnDrop::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 }
 
 /// Synchronous variant of [`switch_to_dashboard_window`].

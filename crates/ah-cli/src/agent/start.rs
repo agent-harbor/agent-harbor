@@ -17531,18 +17531,12 @@ fn spawn_temporary_vm_cleanup_watchdog(vm_id: &ah_vm::VmId, orchestrator_id: &st
         }
     };
     let args = temporary_vm_cleanup_watchdog_args(vm_id, orchestrator_id, std::process::id());
-    let mut command = Command::new(executable);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match command.spawn() {
-        Ok(child) => {
+    match crate::agent::vm_session_launcher::spawn_vm_cleanup_watchdog_process(&executable, &args) {
+        Ok(watchdog_pid) => {
             tracing::info!(
                 vm_id = %vm_id,
                 orchestrator_id,
-                watchdog_pid = child.id(),
+                watchdog_pid,
                 "spawned temporary VM cleanup watchdog"
             );
         }

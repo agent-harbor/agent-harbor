@@ -7,8 +7,10 @@ voice mode, and the reply captured from the page (the browser voice backend,
 electron-app/src/main/browser-automation/voice/; README.md "Browser voice").
 
     ./run.sh browser --service local-test --repeat 3 --stamp S --export results/<date>-m4-browser-local
-    ./run.sh browser --service chatgpt --profile-dir DIR --copy-profile --headed \\
-        --repeat 3 --stamp S --export results/<date>-m4-browser-chatgpt
+    ./run.sh browser --service grok --browser-profile default \\
+        --repeat 3 --stamp S --export results/<date>-m4-browser-grok
+    ./run.sh browser --service grok --browser-profile default --any-load \\
+        --repeat 3 --stamp S --export results/<date>-m4-browser-grok   # diagnostic
     ./run.sh browser --summarize --service local-test --stamp S --export STEM
 
 Stages, per run, from the true end of speech as the conductor bench measures
@@ -17,7 +19,7 @@ end of speech -> first audible reply, -> last audible reply, the last
 audible microphone window (a cross-check), and the transcripts the page
 shows, where it shows them.
 
-Two kinds of run:
+Three kinds of run:
 - **functional** (`--service local-test`): the local test page, which replies
   after its own 0.6 s end-of-turn silence and a 0.3 s delay. It checks the
   backend and the bench end to end; its latency is the page's own constant,
@@ -28,6 +30,16 @@ Two kinds of run:
   conductor host's load and memory pressure within guard.IdleThreshold before
   and after each run (the provider's own servers are out of reach), a run
   outside it rejected and run again.
+- **diagnostic** (a provider with --any-load): the same runs at whatever load
+  the conductor host has, recorded per run and never a reason to reject a
+  run; the export says it is not a latency measurement (the plan's rule:
+  latency counts only from an idle host). It takes the bench lock too.
+
+A provider run uses a signed-in browser profile: --browser-profile NAME, the
+managed Agent Browser Profile `ah ask --browser-profile NAME` uses (the
+driver resolves it and always runs on a copy), or --profile-dir DIR. The
+driver checks the login on the page first and never starts voice mode on a
+signed-out page; a run whose page was not signed in does not count.
 
 Every run must also be isolated: the page's microphone is Chromium's fake
 device, and no process of the browser ran CoreAudio IO (the backend's
@@ -93,8 +105,10 @@ STAGE_KEYS = ("mic_opened", "input_onset", "true_speech_end", "input_last_audibl
 FROM_END_KEYS = ("input_last_audible", "reply_first_audible", "reply_last_audible")
 
 
-def kind_of(service: str) -> str:
-    return "functional" if service == "local-test" else "measurement"
+def kind_of(service: str, any_load: bool = False) -> str:
+    if service == "local-test":
+        return "functional"
+    return "diagnostic" if any_load else "measurement"
 
 
 # --------------------------------------------------------------------------
@@ -142,6 +156,8 @@ def driver_argv(args, utt_wav: Path, run_dir: Path) -> list[str]:
         argv += ["--reply-wav", str(local_reply_wav()), "--play", LOCAL_PAGE["play"],
                  "--silence-ms", str(LOCAL_PAGE["silence_ms"]),
                  "--reply-delay-ms", str(LOCAL_PAGE["reply_delay_ms"]), "--reply-text", LOCAL_REPLY]
+    elif args.browser_profile:
+        argv += ["--browser-profile", args.browser_profile]
     else:
         argv += ["--profile-dir", str(args.profile_dir)]
         if args.copy_profile:
@@ -159,6 +175,8 @@ def compact(report: dict) -> dict:
     reply = report.get("reply") or {}
     return {
         "ok": report.get("ok"), "problems": report.get("problems") or [],
+        "login": report.get("login"),
+        "profile_source": report.get("profile_source"),
         "speech_s": (report.get("input") or {}).get("speech_s"),
         "stages": {k: (report.get("stages") or {}).get(k) for k in STAGE_KEYS},
         "from_true_end": report.get("from_true_end") or {},
@@ -176,6 +194,13 @@ def compact(report: dict) -> dict:
             "recorder": ev.get("recorder"), "headless": ev.get("headless"),
         },
     }
+
+
+# What a provider run's profile may be (the driver's report, turn-cli.ts
+# ProfileSource): a copy of a managed profile's session store as `ah ask`'s
+# engine resolves it (managed-profile.ts), or an operator's --profile-dir.
+VALID_PROFILE_SOURCES = ({"kind": "managed", "store": "root"}, {"kind": "managed", "store": "default"},
+                         {"kind": "profile-dir"})
 
 
 def run_reasons(threshold: guard.IdleThreshold, kind: str, run: dict) -> list[str]:
@@ -196,6 +221,11 @@ def run_reasons(threshold: guard.IdleThreshold, kind: str, run: dict) -> list[st
     for k in ("load_before", "load_after"):
         if "loadavg" not in (run.get(k) or {}):
             out.append(f"conductor host {k} not recorded")
+    if kind != "functional" and run.get("login") != "authenticated":
+        out.append(f"the provider page was not signed in (login check: {run.get('login')})")
+    if kind != "functional" and run.get("profile_source") not in VALID_PROFILE_SOURCES:
+        out.append(f"the profile the run used is not recorded as the engine's session store or a "
+                   f"profile directory: {run.get('profile_source')}")
     if kind == "measurement":
         out += threshold.host_reasons(run.get("load_before"), "before")
         out += threshold.host_reasons(run.get("load_after"), "after")
@@ -224,7 +254,7 @@ def run_once(args, utt: str, rep: int, attempt: int, threshold) -> dict:
         run.update(compact(json.loads((run_dir / "report.json").read_text())))
     except (OSError, ValueError) as e:
         run.update({"ok": False, "problems": [f"no report: {e}; {(stderr or '').strip()[-300:]}"]})
-    run["rejected"] = run_reasons(threshold, kind_of(args.service), run)
+    run["rejected"] = run_reasons(threshold, kind_of(args.service, args.any_load), run)
     run["accepted"] = not run["rejected"]
     (run_dir / "run.json").write_text(json.dumps(run, indent=1) + "\n")
     # The recordings are a few hundred kB each; keep them only on request.
@@ -280,9 +310,19 @@ def summarize(runs: list[dict]) -> dict:
     return out
 
 
-def build_export(service: str, stamp: str, repeat: int, runs: list[dict], created: str | None = None) -> dict:
+NOTES = {
+    "functional": ("functional: the local test page replies after its own constant delays; the numbers "
+                   "check the backend and the bench, they are not a latency measurement"),
+    "measurement": "measurement: runs within guard.IdleThreshold on the conductor host",
+    "diagnostic": ("diagnostic: provider runs at whatever load the conductor host had (recorded per run); "
+                   "not a latency measurement, which needs runs within guard.IdleThreshold"),
+}
+
+
+def build_export(service: str, stamp: str, repeat: int, runs: list[dict], created: str | None = None,
+                 any_load: bool = False) -> dict:
     accepted = [r for r in runs if r.get("accepted")]
-    kind = kind_of(service)
+    kind = kind_of(service, any_load)
     doc = {
         "schema": SCHEMA, "kind": kind, "service": service, "stamp": stamp, "repeat": repeat,
         "created": created or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -291,9 +331,7 @@ def build_export(service: str, stamp: str, repeat: int, runs: list[dict], create
         "criterion": copy.deepcopy(CRITERION), "threshold": guard.IdleThreshold().as_dict(),
         "utterances": dict(UTTERANCES),
         "local_page": dict(LOCAL_PAGE, reply_text=LOCAL_REPLY) if kind == "functional" else None,
-        "note": ("functional: the local test page replies after its own constant delays; the numbers "
-                 "check the backend and the bench, they are not a latency measurement" if kind == "functional"
-                 else "measurement: runs within guard.IdleThreshold on the conductor host"),
+        "note": NOTES[kind],
         "runs": sorted(accepted, key=lambda r: (list(UTTERANCES).index(r["utt"]), r["repeat"])),
         "rejected": [r for r in runs if not r.get("accepted")],
     }
@@ -324,6 +362,10 @@ def markdown(doc: dict) -> str:
                   f"{lp['silence_ms']} ms of silence and a {lp['reply_delay_ms']} ms delay). "
                   "**Not a latency measurement**: the page's reply time is its own constant. "
                   "No idle requirement applies; the load is recorded anyway.", ""]
+    elif doc["kind"] == "diagnostic":
+        lines += ["Diagnostic provider runs at whatever load the conductor host had (recorded per run). "
+                  "**Not a latency measurement**: latency counts only from runs within guard.IdleThreshold "
+                  "(README.md, \"Measurement validity\"); every run was signed in and isolated.", ""]
     else:
         lines += ["Measurement: every accepted run had the conductor host within guard.IdleThreshold "
                   "before and after it.", ""]
@@ -365,7 +407,7 @@ def export(stem: Path, doc: dict) -> None:
 # --------------------------------------------------------------------------
 
 def bench(args, threshold) -> int:
-    kind = kind_of(args.service)
+    kind = kind_of(args.service, args.any_load)
     for utt in args.utts:
         for rep in range(1, args.repeat + 1):
             done = [r for r in load_runs(args.stamp, args.service) if r["utt"] == utt and r["repeat"] == rep]
@@ -401,7 +443,11 @@ def main(argv=None) -> int:
     ap.add_argument("--utts", default=",".join(UTTERANCES), help="utterances (comma-separated; default all)")
     ap.add_argument("--export", type=Path, metavar="STEM", help="write STEM.json and STEM.md from the stamp's runs")
     ap.add_argument("--summarize", action="store_true", help="only write the export from the saved runs")
+    ap.add_argument("--browser-profile", metavar="NAME",
+                    help="a provider's managed Agent Browser Profile (the one `ah ask --browser-profile` uses)")
     ap.add_argument("--profile-dir", type=Path, help="a provider's logged-in Chromium profile (operator's choice)")
+    ap.add_argument("--any-load", action="store_true",
+                    help="provider: diagnostic runs at any conductor-host load (not a latency measurement)")
     ap.add_argument("--copy-profile", action="store_true", help="run each turn on a temporary copy of the profile")
     ap.add_argument("--headed", action="store_true", help="a visible browser window")
     ap.add_argument("--reply-timeout", type=float, default=60, help="seconds to wait for the reply")
@@ -413,12 +459,16 @@ def main(argv=None) -> int:
     unknown = [u for u in args.utts if u not in UTTERANCES]
     if unknown:
         ap.error(f"unknown utterances {unknown}")
-    if args.service != "local-test" and not args.profile_dir and not args.summarize:
-        ap.error("--profile-dir is required for a provider (the operator names the logged-in profile)")
+    if args.service != "local-test" and not (args.profile_dir or args.browser_profile) and not args.summarize:
+        ap.error("--browser-profile or --profile-dir is required for a provider (the operator's signed-in profile)")
+    if args.profile_dir and args.browser_profile:
+        ap.error("--browser-profile and --profile-dir are exclusive")
+    if args.any_load and args.service == "local-test":
+        ap.error("--any-load is for provider runs (the local page never waits for idle)")
     threshold = guard.IdleThreshold()
     if not args.summarize:
         lock = None
-        if kind_of(args.service) == "measurement":
+        if kind_of(args.service, args.any_load) != "functional":
             try:
                 lock = guard.BenchLock(BENCH_CACHE / "bench.lock", sys.argv).acquire()
             except guard.BenchBusy as e:
@@ -432,7 +482,8 @@ def main(argv=None) -> int:
         if rc:
             return rc
     if args.export:
-        export(args.export, build_export(args.service, args.stamp, args.repeat, load_runs(args.stamp, args.service)))
+        export(args.export, build_export(args.service, args.stamp, args.repeat, load_runs(args.stamp, args.service),
+                                         any_load=args.any_load))
     return 0
 
 

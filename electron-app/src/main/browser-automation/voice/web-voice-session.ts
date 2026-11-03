@@ -41,6 +41,15 @@ export interface VoiceModeControls {
   start: string[];
   /** Candidates for the control that ends it. */
   stop: string[];
+  /**
+   * Controls a user would click away first because they cover the page (a
+   * cookie notice's "Reject All", a promotional prompt's "No, thank you"):
+   * each one visible when voice mode is about to start is clicked once, in
+   * order. Never a login, consent-to-terms or challenge control.
+   */
+  dismiss?: string[];
+  /** Candidates for the page's text composer (the side-channel check types there). */
+  composer?: string[];
   /** Elements whose text is the user's side of the transcript (the last one counts). */
   userTranscript?: string;
   /** Elements whose text is the assistant's side of the transcript (the last one counts). */
@@ -137,6 +146,43 @@ export async function probeVoiceMode(
   return { startControl, tapInstalled };
 }
 
+/**
+ * Wording of a control the voice path must never answer: a login, a terms or
+ * consent question, or a challenge (specs/Voice-Backend-System.md,
+ * "Overlays"). A `dismiss` candidate whose selector or matched element says
+ * any of it is not clicked.
+ */
+export const GATE_CONTROL_WORDS =
+  /log\s*-?\s*in|sign\s*-?\s*(in|up)|terms|accept|agree|consent|verify|challenge|captcha|human|got it|continue with/i;
+
+/**
+ * Click each of `candidates` that is visible now, once, in order (the
+ * controls' `dismiss` list). A candidate that is gone or not clickable is
+ * skipped: an overlay that is not shown is not an error. A candidate whose
+ * selector, or the matched element's label or text, has gate wording
+ * ({@link GATE_CONTROL_WORDS}) is never clicked.
+ *
+ * @returns the candidates clicked
+ */
+export async function dismissOverlays(frame: Frame, candidates: string[]): Promise<string[]> {
+  const clicked: string[] = [];
+  for (const sel of candidates) {
+    if (GATE_CONTROL_WORDS.test(sel)) continue;
+    try {
+      const loc = frame.locator(sel).first();
+      if (await loc.isVisible()) {
+        const label = `${(await loc.getAttribute('aria-label')) ?? ''} ${(await loc.innerText()) ?? ''}`;
+        if (GATE_CONTROL_WORDS.test(label)) continue;
+        await loc.click({ timeout: 3000 });
+        clicked.push(sel);
+      }
+    } catch {
+      // Not shown, or gone between the check and the click.
+    }
+  }
+  return clicked;
+}
+
 /** Text of the last element matching `selector`, trimmed, or null. */
 async function lastText(frame: Frame, selector: string | undefined): Promise<string | null> {
   if (!selector) return null;
@@ -223,6 +269,7 @@ export class PageVoiceSession implements WebVoiceSession {
       replySilenceMs: options.replySilenceMs ?? 2000,
     };
     await readAudioTap(frame); // throws when the tap is missing
+    await dismissOverlays(frame, controls.dismiss ?? []);
     const deadline = Date.now() + opts.startTimeoutMs;
     let control: string | null = null;
     while (!(control = await firstVisible(frame, controls.start))) {

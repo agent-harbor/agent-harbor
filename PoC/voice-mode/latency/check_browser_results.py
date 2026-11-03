@@ -9,7 +9,8 @@ Exit 0 when every check holds, 1 with the problems listed otherwise. The
 checks, each against browser_bench's own definitions (the file cannot loosen
 them):
 - schema, criterion, idle threshold and utterances are the bench's, and the
-  kind matches the service (local-test: functional; a provider: measurement);
+  kind matches the service (local-test: functional; a provider: measurement,
+  or diagnostic when run with --any-load);
 - every utterance x repeat has exactly one accepted run, and each run's
   service and name are the export's;
 - each run is clean (ok, no problems, driver exit 0) and isolated: its
@@ -21,8 +22,11 @@ them):
   onset plus the utterance's speech, and every "from the true end" value
   equals a recomputation from the stages;
 - the conductor host's load is recorded before and after every run; for a
-  measurement each is within guard.IdleThreshold; a functional export says
-  it is not a measurement;
+  measurement each is within guard.IdleThreshold; a functional or diagnostic
+  export says it is not a latency measurement (note and markdown);
+- a provider run's page was signed in (the driver's login check), and no
+  transcript carries an e-mail address (account identifiers stay out of the
+  repository);
 - local-test only: the captured reply matches the page's reply (spectrogram
   correlation >= the criterion) and the page's assistant caption is its reply
   text;
@@ -36,6 +40,7 @@ It prints the per-utterance table.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -46,6 +51,8 @@ import browser_bench as bb  # noqa: E402
 import guard  # noqa: E402
 
 README = HERE / "README.md"
+# An account identifier in a transcript (the page's own text may name the account).
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")
 
 
 def run_problems(doc: dict, run: dict, threshold: guard.IdleThreshold) -> list[str]:
@@ -78,6 +85,9 @@ def run_problems(doc: dict, run: dict, threshold: guard.IdleThreshold) -> list[s
         want = s[k] - s["true_speech_end"]
         if not isinstance(fe.get(k), (int, float)) or abs(fe[k] - want) > tol:
             out.append(f"{name}: from_true_end.{k} {fe.get(k)} is not {want:.3f} (from the stages)")
+    for side, text in (run.get("transcript") or {}).items():
+        if isinstance(text, str) and EMAIL.search(text):
+            out.append(f"{name}: the {side} transcript carries an e-mail address (strip account identifiers)")
     if doc.get("service") == "local-test":
         m = run.get("reply_match") or {}
         corr = m.get("correlation")
@@ -106,10 +116,13 @@ def check(path: Path, readme: Path = README) -> list[str]:
     service = doc.get("service")
     if service not in bb.SERVICES:
         problems.append(f"unknown service {service!r}")
-    elif doc.get("kind") != bb.kind_of(service):
-        problems.append(f"kind {doc.get('kind')!r}, but {service} runs are {bb.kind_of(service)!r}")
-    if doc.get("kind") == "functional" and "not a latency measurement" not in (doc.get("note") or ""):
-        problems.append("a functional export must say it is not a latency measurement")
+    else:
+        allowed = {bb.kind_of(service), bb.kind_of(service, any_load=True)}
+        if doc.get("kind") not in allowed:
+            problems.append(f"kind {doc.get('kind')!r}, but {service} runs are {' or '.join(sorted(map(repr, allowed)))}")
+    not_latency = doc.get("kind") in ("functional", "diagnostic")
+    if not_latency and doc.get("note") != bb.NOTES.get(doc.get("kind")):
+        problems.append(f"a {doc.get('kind')} export must say it is not a latency measurement (browser_bench.NOTES)")
     repeat = doc.get("repeat") if isinstance(doc.get("repeat"), int) else 0
     if repeat < 1:
         problems.append("no repeats")
@@ -143,8 +156,8 @@ def check(path: Path, readme: Path = README) -> list[str]:
         for r in runs:
             if r.get("name") not in first_cells:
                 problems.append(f"{md.name} has no row for run {r.get('name')}")
-        if doc.get("kind") == "functional" and "Not a latency measurement" not in text:
-            problems.append(f"{md.name} does not say the functional run is not a latency measurement")
+        if not_latency and "Not a latency measurement" not in text:
+            problems.append(f"{md.name} does not say the {doc.get('kind')} run is not a latency measurement")
     try:
         if md.name not in readme.read_text():
             problems.append(f"latency/README.md does not link {md.name}")

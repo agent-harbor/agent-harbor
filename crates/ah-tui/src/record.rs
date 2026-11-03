@@ -1439,11 +1439,11 @@ impl NativeTurnSettle {
         None
     }
 
-    fn settled(&mut self, now: std::time::Instant) -> Option<SessionEvent> {
+    fn settled(&mut self, now: std::time::Instant) -> Option<Vec<SessionEvent>> {
         if self.candidate.is_some_and(|candidate| now >= candidate) {
             self.candidate = None;
             self.awaiting = true;
-            Some(SessionEvent::session_awaiting_input_of(
+            Some(SessionEvent::awaiting_input_pair(
                 "codex-task-complete",
                 ah_rest_api_contract::AwaitingInputKind::TurnEnded,
                 chrono::Utc::now().timestamp_millis() as u64,
@@ -1523,7 +1523,10 @@ mod native_turn_settle_tests {
         settle.observe(&complete, now);
         let awaiting = settle.settled(now).unwrap();
         assert!(
-            matches!(awaiting, SessionEvent::SessionAwaitingInput(wait) if wait.request == b"codex-task-complete")
+            matches!(&awaiting[0], SessionEvent::SessionAwaitingInput(wait) if wait.request == b"codex-task-complete")
+        );
+        assert!(
+            matches!(&awaiting[1], SessionEvent::SessionAwaitingInputKind(kind) if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded)
         );
         assert!(
             settle.settled(now + Duration::from_secs(10)).is_none(),
@@ -5680,13 +5683,29 @@ fn build_live_switchable_session(
 /// Render the live viewer's active view: the agent's terminal (its row metadata
 /// refreshed with auto-follow first, so it is current whenever it is shown) or
 /// the Agent Activity view.
+///
+/// The frame is committed to the terminal in one piece with its cursor
+/// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ5): it starts by hiding the
+/// cursor, so the cursor is never seen at a cell being drawn, and ends with
+/// what ratatui does not write (a hidden cursor's cell, the shape).
 fn render_live_viewer(
     switchable: &mut SwitchableSession,
     viewer_config: &ViewerConfig,
     terminal: &mut LiveTerminal,
+    hold: &crate::live_relay::FrameHold,
 ) -> std::io::Result<()> {
+    use std::io::Write as _;
     update_row_metadata_with_autofollow(switchable.native_mut(), viewer_config);
-    switchable.render(terminal)
+    hold.hold();
+    // Writes to the held output only append to the frame: they cannot fail.
+    let _ = terminal.backend_mut().write_all(b"\x1b[?25l");
+    let drawn = switchable.render(terminal);
+    if drawn.is_ok() {
+        let _ = terminal.backend_mut().write_all(&switchable.cursor_frame_suffix());
+    }
+    hold.release();
+    let committed = terminal.backend_mut().flush();
+    drawn.and(committed)
 }
 
 /// What the agent asks of the mouse, for the live viewer's mouse mirror and
@@ -9104,16 +9123,22 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 command = hook_rx.recv() => match command {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
                         let now = chrono::Utc::now().timestamp_millis() as u64;
-                        let event = if awaiting_input {
-                            SessionEvent::session_awaiting_input_of(
+                        let events = if awaiting_input {
+                            SessionEvent::awaiting_input_pair(
                                 "claude-stop-hook",
                                 ah_rest_api_contract::AwaitingInputKind::TurnEnded,
                                 now,
                             )
                         } else {
-                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                            vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
                         };
-                        let result = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await;
+                        let mut result = Ok(());
+                        for event in events {
+                            result = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await;
+                            if result.is_err() {
+                                break;
+                            }
+                        }
                         let response = match result {
                             Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
@@ -9175,9 +9200,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let ev = tokio::select! {
                             event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
                             _ = tick.tick() => {
-                                if let Some(event) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
-                                    if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
-                                        warn!(%error, "Failed to forward native turn settlement");
+                                if let Some(events) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
+                                    for event in events {
+                                        if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
+                                            warn!(%error, "Failed to forward native turn settlement");
+                                        }
                                     }
                                 }
                                 continue;
@@ -11847,7 +11874,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
+        let hold = live_relay.as_ref().map(|relay| relay.frame_hold()).unwrap_or_default();
+        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal, &hold) {
             error!("Failed to render initial viewer frame: {}", e);
         }
     }
@@ -12762,12 +12790,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if use_settle_heuristic {
-                    if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
+                    if let Some(events) = turn_settle.settled(std::time::Instant::now()) {
                         tui_injection.turn_ended(std::time::Instant::now());
-                        let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
-                        agent_event_idx = agent_event_idx.saturating_add(1);
-                        if let Err(error) = send_sse_event(&mut daemon_client, event).await {
-                            warn!(%error, "Failed to forward estimated turn end");
+                        for event in events {
+                            let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                warn!(%error, "Failed to forward estimated turn end");
+                            }
                         }
                     }
                 }
@@ -13464,25 +13494,35 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
                         let now = chrono::Utc::now().timestamp_millis() as u64;
-                        let event = if awaiting_input {
+                        let events = if awaiting_input {
                             tui_injection.turn_ended(std::time::Instant::now());
-                            SessionEvent::session_awaiting_input_of(
+                            SessionEvent::awaiting_input_pair(
                                 "claude-stop-hook",
                                 ah_rest_api_contract::AwaitingInputKind::TurnEnded,
                                 now,
                             )
                         } else {
                             tui_injection.turn_started();
-                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                            vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
                         };
-                        let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
-                        agent_event_idx = agent_event_idx.saturating_add(1);
-                        let response = match result {
-                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
-                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
-                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
-                            },
-                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        // The park and its kind are recorded and sent in order; the first
+                        // failure answers the hook, so the pair is never half-sent silently.
+                        let mut failure = None;
+                        for event in events {
+                            let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            if let Err(error) = result {
+                                failure = Some(error.to_string());
+                                break;
+                            }
+                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                failure = Some(error.to_string());
+                                break;
+                            }
+                        }
+                        let response = match failure {
+                            Some(error) => ah_recorder::ipc::Response::error(error),
+                            None => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
                         };
                         let _ = response_tx.send(response);
                     }
@@ -13575,8 +13615,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     if relay.begin_draw() {
                         if relay.take_full_redraw() {
                             let _ = terminal.clear();
+                            // A refused frame may have carried a shape change.
+                            switchable.forget_cursor_shape();
                         }
-                        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
+                        let hold = relay.frame_hold();
+                        if let Err(e) =
+                            render_live_viewer(switchable, viewer_config, terminal, &hold)
+                        {
                             error!("Failed to render viewer: {}", e);
                             relay.frame_refused();
                         }

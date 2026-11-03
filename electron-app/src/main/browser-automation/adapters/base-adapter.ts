@@ -43,6 +43,7 @@ import {
   type ShareOptions,
   type ShareResult,
   type LoginStatus,
+  type VerifyLoginOptions,
   type UsageRecord,
 } from './types.js';
 
@@ -502,9 +503,10 @@ export abstract class ChatServiceAdapter
    * Verify login status for this service.
    *
    * @param frame - The Playwright Frame containing the chat UI
+   * @param options - `readOnly`: answer no gate (types.ts `VerifyLoginOptions`)
    * @returns Login status information
    */
-  abstract verifyLogin(frame: Frame): Promise<LoginStatus>;
+  abstract verifyLogin(frame: Frame, options?: VerifyLoginOptions): Promise<LoginStatus>;
 
   /**
    * Collect provider usage-limit telemetry from the authenticated browser page.

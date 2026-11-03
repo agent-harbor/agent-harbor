@@ -14,8 +14,10 @@
  *     --service local-test --wav question.wav --reply-wav reply.wav \
  *     --report-json out/report.json --out-dir out
  *   node_modules/.bin/tsx electron-app/scripts/browser-voice-turn.ts \
- *     --service chatgpt --profile-dir <logged-in profile> --copy-profile --headed \
+ *     --service chatgpt --browser-profile default \
  *     --wav question.wav --report-json out/report.json --out-dir out
+ *   node_modules/.bin/tsx electron-app/scripts/browser-voice-turn.ts \
+ *     --service grok --browser-profile default --probe --report-json out/probe.json
  *
  * Options:
  *   --service S          local-test | chatgpt | gemini | grok
@@ -33,17 +35,43 @@
  *   --silence-ms N       the page's end-of-turn silence (default 600)
  *   --reply-delay-ms N   the page's delay before replying (default 300)
  *   --user-text T, --reply-text T   the page's captions
- *   providers only:
- *   --profile-dir DIR    a logged-in Chromium profile (required; never a default)
+ *   providers only (one of --browser-profile and --profile-dir is required):
+ *   --browser-profile N  the managed Agent Browser Profile N, the one `ah ask
+ *                        --browser-profile N` uses (managed-profile.ts); always
+ *                        run on a temporary copy of the session store `ah
+ *                        ask`'s engine uses, never in place
+ *   --profile-dir DIR    a logged-in Chromium profile directory
  *   --copy-profile       run on a temporary copy of it (deleted afterwards)
+ *   --probe              do not talk: describe the page (login status, bot
+ *                        challenge, voice-like controls; provider-probe.ts)
+ *   --side-channel-text T  after the reply, type T into the composer while
+ *                        voice mode is on and report it (side-channel.ts)
+ *   --probe-click        --probe, then click the start control once and
+ *                        describe the page again (the microphone is silent);
+ *                        refused, like a turn, unless signed in and free of a
+ *                        challenge
+ *   Every provider run checks the login first (provider-login.ts, the
+ *   adapters' verifyLogin, read-only) and never starts voice mode on a page
+ *   that is not signed in (`not_authenticated:` in the report's problems) or
+ *   is held by a gate it does not answer (`challenge:`, `terms_gate:`,
+ *   `consent_required:`).
  *
- * Exit status: 0 the turn is clean, 1 the report lists problems, 2 usage or
- * start-up error (no report).
+ * Exit status: 0 the turn is clean (or the probe ran), 1 the report lists
+ * problems, 2 usage or start-up error (no report), 3 the managed profile is
+ * not signed in for the service (`not_authenticated:` on stderr, no browser
+ * started).
  */
 
 import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { createIsolatedProfileCopy } from '../profile-copy.js';
+import {
+  ManagedProfileNotAuthenticated,
+  copyManagedSessionStore,
+  resolveManagedProfile,
+} from './managed-profile.js';
+import { voiceLoginCheckFor } from './provider-login.js';
+import { probeProviderPage } from './provider-probe.js';
 import { type TestPagePlayMode, startVoiceTestPage } from './local-test-page/server.js';
 import { VOICE_SERVICES, voiceModeControlsFor } from './providers.js';
 import { runVoiceTurn } from './voice-browser.js';
@@ -66,10 +94,14 @@ interface Args {
   userText?: string;
   replyText?: string;
   profileDir?: string;
+  browserProfile?: string;
   copyProfile: boolean;
+  probe: boolean;
+  probeClick: boolean;
+  sideChannelText?: string;
 }
 
-const FLAGS = new Set(['--headed', '--copy-profile']);
+const FLAGS = new Set(['--headed', '--copy-profile', '--probe', '--probe-click']);
 
 /** Parse `argv` (without node and the script). Throws on a usage error. */
 export function parseArgs(argv: string[]): Args {
@@ -105,11 +137,12 @@ export function parseArgs(argv: string[]): Args {
   if (!['webaudio', 'element', 'rtc', 'element-muted', 'none'].includes(play)) {
     throw new Error('--play must be webaudio, element, rtc, element-muted or none');
   }
+  const probe = raw.has('--probe') || raw.has('--probe-click');
   const args: Args = {
     service,
-    wav: resolve(need('--wav')),
+    wav: probe ? '' : resolve(need('--wav')),
     reportJson: resolve(need('--report-json')),
-    outDir: resolve(need('--out-dir')),
+    outDir: probe ? '' : resolve(need('--out-dir')),
     leadSilence: num('--lead-silence'),
     replyTimeoutMs: num('--reply-timeout-ms'),
     headed: raw.has('--headed'),
@@ -122,18 +155,41 @@ export function parseArgs(argv: string[]): Args {
     userText: raw.get('--user-text'),
     replyText: raw.get('--reply-text'),
     profileDir: raw.get('--profile-dir') ? resolve(raw.get('--profile-dir')!) : undefined,
-    copyProfile: raw.has('--copy-profile'),
+    browserProfile: raw.get('--browser-profile'),
+    // A managed profile is never used in place.
+    copyProfile: raw.has('--copy-profile') || raw.has('--browser-profile'),
+    probe,
+    probeClick: raw.has('--probe-click'),
+    sideChannelText: raw.get('--side-channel-text'),
   };
+  if (args.profileDir && args.browserProfile) {
+    throw new Error('--profile-dir and --browser-profile are exclusive');
+  }
+  if (probe && service === 'local-test') {
+    throw new Error('--probe is for provider pages');
+  }
   if (service === 'local-test' && !args.replyWav) {
     throw new Error('--reply-wav is required for the local test page');
   }
-  if (service !== 'local-test' && !args.profileDir) {
+  if (service !== 'local-test' && !args.profileDir && !args.browserProfile) {
     // A provider run uses an account; which profile carries it is the
     // operator's decision, so there is no default.
-    throw new Error(`--profile-dir is required for ${service} (a profile the operator logged in)`);
+    throw new Error(
+      `--browser-profile or --profile-dir is required for ${service} (the operator's signed-in profile)`,
+    );
   }
   return args;
 }
+
+/**
+ * The profile a provider run used, as reports record it: a managed Agent
+ * Browser Profile's session store (`root`: the Electron session store `ah
+ * ask`'s engine uses; `default`: its `Default/`; managed-profile.ts), or a
+ * `--profile-dir`.
+ */
+export type ProfileSource =
+  | { kind: 'managed'; store: 'root' | 'default' }
+  | { kind: 'profile-dir' };
 
 /** Run one turn as the command line says; returns the exit status. */
 export async function main(argv: string[]): Promise<number> {
@@ -145,12 +201,48 @@ export async function main(argv: string[]): Promise<number> {
     return 2;
   }
   const controls = voiceModeControlsFor(args.service);
+  const profileDir = args.profileDir;
+  let profileCopy: string | null = null;
+  // Where the browser's profile came from, for the report (never the
+  // profile's name, which may be an account name).
+  let profileSource: ProfileSource | null = profileDir ? { kind: 'profile-dir' } : null;
+  if (args.browserProfile) {
+    try {
+      const profile = resolveManagedProfile(args.service, args.browserProfile);
+      const copy = copyManagedSessionStore(profile);
+      profileCopy = copy.userDataDir;
+      profileSource = { kind: 'managed', store: copy.store };
+      process.stderr.write(
+        `browser-voice-turn: managed profile "${profile.name}": copied the ${copy.store} session store\n`,
+      );
+    } catch (err) {
+      process.stderr.write(`browser-voice-turn: ${(err as Error).message}\n`);
+      return err instanceof ManagedProfileNotAuthenticated ? 3 : 2;
+    }
+  } else if (profileDir && args.copyProfile) {
+    profileCopy = createIsolatedProfileCopy(profileDir, 'ah-voice-profile-');
+  }
+  const loginCheck = args.service === 'local-test' ? undefined : voiceLoginCheckFor(args.service);
   const page = args.service === 'local-test' ? await startVoiceTestPage(args.replyWav!) : null;
-  const profileCopy =
-    args.profileDir && args.copyProfile
-      ? createIsolatedProfileCopy(args.profileDir, 'ah-voice-profile-')
-      : null;
   try {
+    if (args.probe) {
+      const probe = await probeProviderPage({
+        controls,
+        url: args.url,
+        loginCheck,
+        click: args.probeClick,
+        headless: !args.headed,
+        executablePath: args.executable,
+        userDataDir: profileCopy ?? profileDir,
+      });
+      mkdirSync(dirname(args.reportJson), { recursive: true });
+      writeFileSync(
+        args.reportJson,
+        `${JSON.stringify({ ...probe, profile_source: profileSource }, null, 1)}\n`,
+      );
+      for (const e of probe.errors) process.stderr.write(`browser-voice-turn: probe: ${e}\n`);
+      return probe.errors.length || probe.isolation.problems.length ? 1 : 0;
+    }
     const url =
       args.url ??
       page?.url({
@@ -169,14 +261,19 @@ export async function main(argv: string[]): Promise<number> {
       replyTimeoutMs: args.replyTimeoutMs,
       // The local page plays a known reply, so the capture can be checked.
       referenceReplyWav: args.service === 'local-test' ? args.replyWav : undefined,
+      loginCheck,
+      sideChannelText: args.sideChannelText,
       browser: {
         headless: !args.headed,
         executablePath: args.executable,
-        userDataDir: profileCopy ?? args.profileDir,
+        userDataDir: profileCopy ?? profileDir,
       },
     });
     mkdirSync(dirname(args.reportJson), { recursive: true });
-    writeFileSync(args.reportJson, `${JSON.stringify(report, null, 1)}\n`);
+    writeFileSync(
+      args.reportJson,
+      `${JSON.stringify({ ...report, profile_source: profileSource }, null, 1)}\n`,
+    );
     for (const p of report.problems) process.stderr.write(`browser-voice-turn: ${p}\n`);
     return report.ok ? 0 : 1;
   } catch (err) {

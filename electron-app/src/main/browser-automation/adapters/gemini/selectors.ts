@@ -382,6 +382,11 @@ export const geminiSettingsSelectors = {
  * web app itself, if the operator's account has one; `microphoneButton` above
  * is dictation (speech to text in the prompt box), not Live. A live probe
  * must confirm them before a benchmark run.
+ *
+ * Still unverified on 2026-11-03 (VMP-M7): the operator's managed profile was
+ * not signed in to Google in the voice browser (gemini.google.com redirected
+ * to accounts.google.com's account chooser, headless and headed), so whether
+ * the web app offers Live to this account could not be seen.
  */
 export const geminiVoiceModeSelectors = {
   /** Candidates for the button that starts Gemini Live, tried in order. */

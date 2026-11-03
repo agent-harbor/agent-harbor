@@ -297,14 +297,21 @@ class AcpAgent:
         self.cancel()
         return True
 
-    def open_turn(self, text):
+    def open_turn(self, text, listeners=()):
         """Send one prompt and return its Turn at once (the caller reads
-        turn.text_chunks()). Waits while another turn holds the session."""
+        turn.text_chunks()). Waits while another turn holds the session.
+
+        `listeners` (Turn.listeners) are attached before the prompt is sent:
+        the agent's first session/update can arrive, on the reader thread,
+        before this call returns, so a listener the caller attached
+        afterwards would miss it (a "working" event lost, and a client
+        waiting for it hangs)."""
         if self.current is not None:
             # Barge-in: the user spoke again before the last answer finished.
             self.cancel()
         self.turn_lock.acquire()
         turn = Turn(text)
+        turn.listeners.extend(listeners)
         self.current = turn
         turn.note("prompt_sent", chars=len(text))
         self.request_async(
@@ -685,8 +692,9 @@ class Brain:
                         return  # superseded or cancelled while it waited; finally reports it
                     req.state = "running"
                     prompt = self._prompt(req, name)
-                turn = self.agent.open_turn(prompt)
-                turn.listeners.append(lambda entry: self._progress(req, entry))
+                # The listener goes in with the prompt, not after it: the
+                # agent's tool_call can be recorded before open_turn returns.
+                turn = self.agent.open_turn(prompt, listeners=[lambda entry: self._progress(req, entry)])
                 with self.req_lock:
                     req.turn = turn
                     if req.state != "running":

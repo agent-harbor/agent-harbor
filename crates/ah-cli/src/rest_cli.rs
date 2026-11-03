@@ -1043,8 +1043,10 @@ fn force_kill_local_daemon_process(pid: u32) {
     }
 }
 
-/// Fleet Connect M2: the options `ah login` uses to spawn-or-find the per-user
-/// daemon before poking it with `ReconcileFleet`.
+/// The strict spawn-or-find recipe: a live daemon of another payload version
+/// is replaced by one of this build. `ah login` does not use it: its
+/// `ReconcileFleet` poke goes through [`observer_local_daemon_ensure_options`],
+/// because replacing the daemon would end the sessions it runs.
 ///
 /// Routed through the same builder every other on-demand client uses so a
 /// daemon spawned by `ah login` is byte-identical to one spawned by
@@ -1056,10 +1058,12 @@ pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_server::client::
     local_daemon_ensure_options(LocalDaemonEnsureMode::Strict)
 }
 
-/// The same spawn recipe for a read-only observer (`ah credentials status`,
-/// Account Limits AL4): a live daemon of another payload version is used as
-/// it is, never replaced, because reading must not restart a daemon that is
-/// serving sessions.
+/// The same spawn recipe for a client that must never end the running daemon:
+/// a live daemon of another payload version is used as it is, never replaced,
+/// because replacing it would end the sessions it serves. Used by read-only
+/// observers (`ah credentials status`, Account Limits AL4) and by the
+/// `ReconcileFleet` poke of `ah login` and `ah server remote-tasks`, whose
+/// reconcile any compatible daemon serves from the shared login store.
 pub(crate) fn observer_local_daemon_ensure_options()
 -> Result<ah_server::client::EnsureDaemonOptions> {
     local_daemon_ensure_options(LocalDaemonEnsureMode::Observer)

@@ -509,6 +509,53 @@ waits on it itself; once the handle is dropped, the reaper owns the pid and
 nothing else in the process may wait for it. On Windows there is no zombie
 state; dropping the handle only closes it.
 
+This is one instance of the rule below, which holds for every helper a
+long-lived `ah` process starts.
+
+#### Reaping what a long-lived process spawns
+
+The daemon is not the only helper an `ah` process starts and lets go. Others
+outlive the call that started them by design: the session viewer runs
+`sh -c <tmux switch-client …>` for the FocusDashboard key without waiting for
+it, so the viewer never blocks on tmux; a VM session launcher starts an
+`ah vm cleanup-watchdog` that must outlive the launch and exits once teardown
+writes its cancel file; `ah desktop session remote-view start` starts a
+remote-view host that a later `stop` — possibly from another process — ends
+through the pids in the session's registry entry. The processes that start
+them are long-lived too: the daemon, a session viewer, the desktop MCP
+server, an `ah claude` recorder. Each helper such a process started and
+dropped used to stay its zombie from the helper's exit until its own exit:
+one per key press, per VM session, per stopped remote-view host. The rule,
+for every `ah` process:
+
+- **A process reaps every child it spawns.** A child whose exit status the
+  caller needs is waited for through its handle. A child that is let go is
+  spawned into, or wrapped right after the spawn in, the shared reap-on-drop
+  handle (`ah_proc_contain::ReapOnDrop`; `ah_server::spawn::DetachedChild` is
+  the same type); dropping that handle is how it is let go. A bare
+  `std::process::Child` is never dropped unreaped, and a spawn never keeps
+  only the pid.
+- **Letting a child go changes nothing else about it.** Dropping the handle
+  neither kills the child nor blocks the caller: a child that is still
+  running is handed to a small reaper thread that waits for it. A helper
+  designed to outlive its caller still does, and the caller's exit still
+  re-parents it.
+- **Once the handle is dropped, the reaper owns the pid.** Nothing else in the
+  process may `waitpid` it, since that races the reaper and may find it
+  already reaped (`ECHILD`). Code that knows the child only by pid — a
+  registry entry, a pid file, a cancel sentinel — may signal it and probe it
+  with `kill(pid, 0)`, never wait for it. A remote-view teardown therefore
+  signals the host's recorded pids (SIGTERM, then SIGKILL) and leaves the
+  reaping to the reaper of the process that started it, or to `init` once
+  that process has exited; a provider that still holds its handle reaps
+  through it (`stop()`).
+
+A test proves the rule for a spawn site by starting the child through the
+real code path, letting it go or tearing it down, and checking that its pid
+is no longer listed as a child of the test process
+(`/proc/self/task/*/children`, `ah_test_process_tree::children`) — a check
+that never itself waits for the child.
+
 ### Activity and idle shutdown
 
 The daemon's main loop is the same accept-vs-idle-timer
@@ -1240,7 +1287,10 @@ What belongs here is the daemon-side lifecycle:
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —
-   logging in is precisely the moment the user asked to be reachable.
+   logging in is precisely the moment the user asked to be reachable. A
+   running daemon of another build is poked as it is and never replaced:
+   replacing it would end the sessions it runs (_Graceful shutdown_), and the
+   reconcile reads the shared login store, which any compatible daemon serves.
 3. **Failures never escalate.** A reconciliation error (offline, expired
    session, `executor.self_enroll` denied by tenant policy) is recorded on the
    row, logged, and surfaced by `ah enroll status` and in the GUI's connection

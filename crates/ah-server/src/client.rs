@@ -151,8 +151,12 @@ pub enum PayloadVersionMatch {
     AllowRuntimeToolDrift,
     /// Accept any live daemon version advertised by a reachable PID file.
     ///
-    /// This is intended for read-only monitoring clients. It must not be used
-    /// by launchers that create new sessions or mutate daemon-owned state.
+    /// For a client that must never end the running daemon (and with it the
+    /// sessions the daemon runs) and whose request any compatible daemon
+    /// serves from shared on-disk state: read-only monitoring clients, and
+    /// the `ReconcileFleet` poke of `ah login` and `ah server remote-tasks`.
+    /// It must not be used by launchers that create new sessions, which need
+    /// a daemon of their own build.
     AllowAny,
 }
 

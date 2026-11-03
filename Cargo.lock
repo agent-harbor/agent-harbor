@@ -786,6 +786,7 @@ name = "ah-account-limits-hub"
 version = "0.6.16"
 dependencies = [
  "ah-account-limits",
+ "ah-config-types",
  "ah-local-db",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -873,6 +874,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4069,12 +4071,14 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
  "ah-server",
+ "ah-test-process-tree",
  "ah-vault-sync-client",
  "anyhow",
  "async-trait",
@@ -4347,6 +4351,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
  "ah-workflows",

@@ -42,6 +42,7 @@ import {
   type ListChatsOptions,
   type ChatSummary,
   type LoginStatus,
+  type VerifyLoginOptions,
 } from '../types.js';
 import {
   grokSelectors,
@@ -300,12 +301,20 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
    * Checks for X (Twitter) authentication indicators (profile image) or
    * logged-out indicators (sign-in links).
    *
+   * With `options.readOnly` the Terms of Service update gate (`/tos-gate`)
+   * is not answered: the page is reported as `unknown` with gate
+   * `terms_gate` (types.ts `VerifyLoginOptions`).
+   *
    * @param frame - The Playwright Frame containing the Grok UI
+   * @param options - `readOnly`: click nothing
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
-  async verifyLogin(frame: Frame): Promise<LoginStatus> {
+  async verifyLogin(frame: Frame, options?: VerifyLoginOptions): Promise<LoginStatus> {
     const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
 
+    if (currentUrl.includes('/tos-gate') && options?.readOnly) {
+      return { status: 'unknown', gate: 'terms_gate' };
+    }
     // Dismiss Grok's Terms of Service update gate (/tos-gate) when present
     if (currentUrl.includes('/tos-gate') && typeof frame.evaluate === 'function') {
       await frame
@@ -359,7 +368,7 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
         if (hasGrokSession) {
           await frame.goto('https://grok.com', { waitUntil: 'domcontentloaded' });
           await new Promise(resolve => setTimeout(resolve, 2000));
-          return this.verifyLogin(frame);
+          return this.verifyLogin(frame, options);
         }
       } catch {
         // Ignore fallback navigation errors
