@@ -33,6 +33,11 @@
 //! - **`managed_executor_host` with `desired=stopped`** → drive to observed
 //!   `stopped` (NEVER terminated/reaped); a later `desired=running` (start)
 //!   returns it to `running`.
+//! - **`session_instance` past its hard deadline** (Executor-Enrollment
+//!   §3.1.1, K2, decision D5) → `desired=terminated` and every SVID issued for
+//!   the lease revoked, before any inventory, so the session's identity ends
+//!   even when the provider cannot be listed; the resource is then reaped by
+//!   the `desired=terminated` rule.
 //!
 //! # Unknown-resource quarantine (§3)
 //!
@@ -112,6 +117,12 @@ pub struct ReconcileConfig {
     /// the runbook drives the explicit inventory→compare→reconstruct→approve→
     /// resume sequence.
     pub restore: Option<RestoreMode>,
+    /// The maximum session lifetime (Executor-Enrollment §3.1.1, K2,
+    /// decision D5): the deadline of a `session_instance` lease recorded
+    /// without one is its `created_at` plus this. A lease that records its
+    /// `expires_at` is held to that. Defaults to
+    /// [`ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS`].
+    pub max_session_lifetime: Duration,
 }
 
 /// DB-restore runbook state (Durable-Execution-State-and-HA §3 / M8d).
@@ -219,7 +230,16 @@ impl ReconcileConfig {
             quarantine_min_scans: 2,
             quarantine_only: false,
             restore: None,
+            max_session_lifetime: Duration::from_secs(
+                ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
+            ),
         }
+    }
+
+    /// Set the maximum session lifetime ([`Self::max_session_lifetime`]).
+    pub fn with_max_session_lifetime(mut self, lifetime: Duration) -> Self {
+        self.max_session_lifetime = lifetime;
+        self
     }
 
     /// Enter the DB-restore runbook mode at the given restored DB horizon. This
@@ -332,6 +352,10 @@ pub struct ReconcileReport {
     pub reaped: Vec<String>,
     /// Leases renewed (resource present + session live).
     pub renewed: Vec<String>,
+    /// `session_instance` leases found past their hard deadline this pass
+    /// (K2, decision D5): their goal set to `terminated` and their SVIDs
+    /// revoked. Reaping the resource follows the `desired=terminated` rule.
+    pub deadline_expired: Vec<String>,
     /// `creating` leases marked `failed`.
     pub failed: Vec<String>,
     /// Hosts driven to observed `stopped`.
@@ -634,6 +658,7 @@ impl Reconciler {
             shard_id: None,
             region: None,
             attributes: None,
+            expires_at: None,
         };
         if let Err(e) = store.intend(&params).await {
             warn!(orchestrator = %orchestrator_id, lease_id = %lease_id, error = %e, "M8d: lease reconstruction (intend) failed");
@@ -713,6 +738,11 @@ impl Reconciler {
         // within this window is salvaged, not reaped, across the upgrade.
         let salvage_window = self.effective_salvage_window().await;
         report.salvage_window_secs = salvage_window.as_secs();
+
+        // --- K2, decision D5: a session instance ends. Past its deadline a
+        //     `session_instance` lease is torn down and its SVIDs revoked,
+        //     before (and whatever) the inventory below finds. ---
+        self.enforce_session_deadlines(&mut report).await;
 
         for (orchestrator_id, adapter) in &self.orchestrators {
             // --- Lease gate for an orchestrator nobody configured (§3). ---
@@ -939,6 +969,91 @@ impl Reconciler {
             "M3: reconcile pass complete"
         );
         report
+    }
+
+    /// Executor-Enrollment §3.1.1, K2, decision D5: end every
+    /// `session_instance` lease past its hard deadline
+    /// ([`ah_local_db::session_instance_deadline`], measured in database time).
+    ///
+    /// The lease's goal becomes `terminated`, so the per-orchestrator pass
+    /// deletes its resource and confirms it gone (I3), and every SVID issued
+    /// for the lease is revoked, which the gateway's live re-check turns into
+    /// a closed connection within seconds. Revocation does not wait for the
+    /// provider: an inventory that cannot be listed defers the delete, never
+    /// the end of the session's identity. Quarantine-only mode defers nothing
+    /// here: neither step deletes a resource.
+    async fn enforce_session_deadlines(&self, report: &mut ReconcileReport) {
+        let store = LeaseStore::new(&self.pool);
+        let leases = match store.list_active().await {
+            Ok(leases) => leases,
+            Err(error) => {
+                warn!(error = %error, "K2b: listing leases for the session deadline failed");
+                return;
+            }
+        };
+        let now = match ah_local_db::db_now(&self.pool).await.map(|now| {
+            chrono::DateTime::parse_from_rfc3339(&now).map(|at| at.with_timezone(&chrono::Utc))
+        }) {
+            Ok(Ok(now)) => now,
+            other => {
+                warn!(result = ?other.map(|r| r.map(|t| t.to_rfc3339())), "K2b: reading database time failed");
+                return;
+            }
+        };
+        let max_lifetime = self.config.max_session_lifetime.as_secs();
+        for lease in leases {
+            if lease.lease_kind != LeaseKind::SessionInstance {
+                continue;
+            }
+            let Some(deadline) = ah_local_db::session_instance_deadline(&lease, max_lifetime)
+            else {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    created_at = %lease.created_at,
+                    expires_at = ?lease.expires_at,
+                    "K2b: the session instance's deadline does not parse; not reaping on a guess"
+                );
+                continue;
+            };
+            if now < deadline {
+                continue;
+            }
+            let goal_was_set = lease.desired == DesiredState::Terminated;
+            if !goal_was_set {
+                if let Err(error) = store.mark_desired_terminated(&lease.lease_id).await {
+                    warn!(lease_id = %lease.lease_id, error = %error, "K2b: ending a session instance past its deadline failed");
+                    continue;
+                }
+            }
+            let revoked = match self.revoke_lease_identities(&lease.lease_id, now.timestamp()).await
+            {
+                Ok(revoked) => revoked,
+                Err(error) => {
+                    warn!(lease_id = %lease.lease_id, error = %error, "K2b: revoking a session instance's SVIDs failed");
+                    0
+                }
+            };
+            if !goal_was_set || revoked > 0 {
+                info!(
+                    lease_id = %lease.lease_id,
+                    session_id = ?lease.session_id,
+                    deadline = %deadline.to_rfc3339(),
+                    revoked_svids = revoked,
+                    "K2b: session instance reached its deadline; terminating it and revoking its SVIDs"
+                );
+                report.deadline_expired.push(lease.lease_id.clone());
+            }
+        }
+    }
+
+    /// Revoke every SVID issued for `lease_id`, in one transaction.
+    async fn revoke_lease_identities(&self, lease_id: &str, now_unix: i64) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let revoked =
+            ah_local_db::IssuedSvidStore::revoke_by_lease_on(&mut tx, None, lease_id, now_unix)
+                .await?;
+        tx.commit().await?;
+        Ok(revoked)
     }
 
     /// §4/§5 op-ledger resolution: close out lingering `uncertain` operation
@@ -1607,6 +1722,10 @@ impl SessionLiveness for PresenceLiveness {
 /// `NOMAD_ADDR` unset) is inventoried only once a lease has named it.
 /// Any resolved adapter that has no tagged-list wired returns `StateUnknown`
 /// (exit 47) and is deferred — never treated as "everything is gone".
+// The parameters are the daemon's independent knobs for the one reconciler it
+// runs; the single caller (`daemon::runtime`) passes each from its own source,
+// so a parameter struct would only restate them.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_reconciler(
     pool: AnyPool,
     deployment_id: String,
@@ -1615,10 +1734,14 @@ pub fn spawn_reconciler(
     interval: Duration,
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
     sandbox_jobs: Option<Arc<ah_rest_server::sandbox_jobs::SandboxJobManager>>,
+    max_session_lifetime: Duration,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
     Box::pin(async move {
         let reattach_window = presence.cfg().reattach_window;
-        let mut config = ReconcileConfig::new(deployment_id, reattach_window);
+        // K2, decision D5: the server's maximum session lifetime bounds every
+        // session instance recorded without its own deadline.
+        let mut config = ReconcileConfig::new(deployment_id, reattach_window)
+            .with_max_session_lifetime(max_session_lifetime);
         // M6 (§6): the `salvage_window` is a real config knob feeding the reconciler.
         // It defaults to the canonical presence `reattach_window` and is operator-
         // overridable; whatever is configured is clamped `>= reattach_window` so the
@@ -1849,6 +1972,7 @@ mod tests {
             attributes: None,
             created_at: ah_local_db::instance_leases::now_iso8601_pub(),
             updated_at: ah_local_db::instance_leases::now_iso8601_pub(),
+            expires_at: None,
         }
     }
 

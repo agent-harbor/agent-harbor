@@ -2164,6 +2164,22 @@ async fn issue_svid_for(
     .await
 }
 
+/// The lifetime of an SVID issued at `now_unix` for `session` (Executor-Enrollment
+/// §3.1.1, K2, decision D5): the ordinary `ttl_secs`, capped at the session's
+/// hard deadline. `None` when the deadline has been reached: no SVID, first or
+/// renewed, is issued for a session past it.
+fn svid_lifetime_secs(
+    ttl_secs: i64,
+    session: Option<&ah_local_db::SvidSessionScope>,
+    now_unix: i64,
+) -> Option<i64> {
+    match session.and_then(|session| session.deadline) {
+        None => Some(ttl_secs),
+        Some(deadline) if deadline <= now_unix => None,
+        Some(deadline) => Some(ttl_secs.min(deadline - now_unix)),
+    }
+}
+
 /// Why a new issuance was not recorded.
 enum IssuanceRefusal {
     /// The executor id already has a live issuance of the other scope in its
@@ -2224,7 +2240,28 @@ async fn issue_scoped_svid(
     session: Option<ah_local_db::SvidSessionScope>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
-    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], service.svid_ttl_secs) {
+    // Executor-Enrollment §3.1.1, K2, decision D5: a session-scoped SVID never
+    // outlives its session's deadline, and none is issued past it.
+    let Some(lifetime_secs) = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    ) else {
+        warn!(
+            target: "ah_audit",
+            event = "executor_enrollment_refused",
+            org_id = %org_id,
+            executor_id = %vm_id,
+            reason = "the session's deadline has passed",
+            "refused to issue a session-scoped SVID past its session's deadline"
+        );
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "session_deadline_passed",
+            "the session this token enrolls for has reached its deadline",
+        );
+    };
+    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], lifetime_secs) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "svid_issuer.issue_leaf failed");
@@ -2544,10 +2581,18 @@ async fn rotate_svid_for_identity(
             return Err(RotationError::SessionEnded);
         }
     }
+    // Executor-Enrollment §3.1.1, K2, decision D5: no renewal reaches past the
+    // session's hard deadline, and none is issued once it has passed.
+    let lifetime_secs = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        record.session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    )
+    .ok_or(RotationError::SessionDeadlinePassed)?;
 
     let svid = service
         .svid_issuer
-        .issue_leaf(&record.spiffe_id, &[], service.svid_ttl_secs)
+        .issue_leaf(&record.spiffe_id, &[], lifetime_secs)
         .map_err(|e| RotationError::Internal(e.to_string()))?;
 
     let svid = Arc::new(svid);
@@ -2588,6 +2633,8 @@ pub enum RotationError {
     Expired,
     #[error("the session the svid is bound to has ended")]
     SessionEnded,
+    #[error("the session the svid is bound to has reached its deadline")]
+    SessionDeadlinePassed,
     #[error("internal: {0}")]
     Internal(String),
 }

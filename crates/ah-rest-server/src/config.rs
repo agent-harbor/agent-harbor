@@ -245,6 +245,19 @@ pub struct PlatformConfig {
     /// mean "nobody may ever enroll" — a config default that fails closed in a
     /// way no operator asked for is a worse bug than one that fails open.
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// The maximum lifetime of a session instance, in seconds
+    /// (Executor-Enrollment §3.1.1, K2, decision D5). A per-session VM's
+    /// `session_instance` lease ends at its start plus this, its
+    /// session-scoped SVID never outlives that deadline, and the reaper
+    /// terminates the lease and revokes the session's SVIDs past it. `None` ⇒
+    /// [`ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS`] (24 hours). TOML
+    /// `max_session_lifetime_secs`, environment `AH_MAX_SESSION_LIFETIME_SECS`
+    /// (the NixOS fleet-hub module's `maxSessionLifetime`).
+    ///
+    /// An `Option` for the reason [`Self::self_enroll_mints_per_minute`] is
+    /// one: a derived `0` would end every session at its start.
+    pub max_session_lifetime_secs: Option<u64>,
 }
 
 /// Whether an environment flag spells "on".
@@ -305,6 +318,15 @@ impl PlatformConfig {
         {
             self.self_enroll_mints_per_minute = Some(budget);
         }
+        if let Ok(value) = std::env::var(MAX_SESSION_LIFETIME_ENV) {
+            match parse_max_session_lifetime(&value) {
+                Some(secs) => self.max_session_lifetime_secs = Some(secs),
+                None => tracing::warn!(
+                    value = %value,
+                    "{MAX_SESSION_LIFETIME_ENV} is not a positive number of seconds; ignoring it"
+                ),
+            }
+        }
     }
 
     /// The effective per-user self-enrollment mint budget.
@@ -312,6 +334,23 @@ impl PlatformConfig {
         self.self_enroll_mints_per_minute
             .unwrap_or(DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE)
     }
+
+    /// The effective maximum session lifetime in seconds
+    /// ([`Self::max_session_lifetime_secs`]; 24 hours by default). A
+    /// configured `0` is not a lifetime and reads as the default.
+    pub fn max_session_lifetime_secs(&self) -> u64 {
+        self.max_session_lifetime_secs
+            .filter(|secs| *secs > 0)
+            .unwrap_or(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS)
+    }
+}
+
+/// The environment override of [`PlatformConfig::max_session_lifetime_secs`].
+pub const MAX_SESSION_LIFETIME_ENV: &str = "AH_MAX_SESSION_LIFETIME_SECS";
+
+/// Parse a maximum session lifetime: a positive whole number of seconds.
+pub fn parse_max_session_lifetime(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
 }
 
 /// Environment keys that can carry a legacy migration/owner credential and are
@@ -2142,6 +2181,9 @@ pub struct TomlPlatformConfig {
 
     /// Per-user self-enrollment mint budget (Fleet Connect M1).
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// Maximum session-instance lifetime in seconds (K2, decision D5).
+    pub max_session_lifetime_secs: Option<u64>,
 }
 
 /// Rendezvous section of TOML config
@@ -2488,6 +2530,10 @@ impl ServerConfig {
 
         if let Some(budget) = toml.platform.self_enroll_mints_per_minute {
             config.platform.self_enroll_mints_per_minute = Some(budget);
+        }
+
+        if let Some(secs) = toml.platform.max_session_lifetime_secs {
+            config.platform.max_session_lifetime_secs = Some(secs);
         }
 
         if let Some(enabled) = toml.platform.managed_executor_enabled {

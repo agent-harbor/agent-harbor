@@ -733,6 +733,7 @@ impl Cell {
                 executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
                     &[0x6eu8; 32],
                 ),
+                max_session_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()

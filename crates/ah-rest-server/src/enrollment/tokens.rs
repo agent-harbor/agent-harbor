@@ -98,6 +98,11 @@ pub struct BootstrapTokenClaims {
     /// The session's instance lease, when one records the VM.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub lease_id: Option<String>,
+    /// The session's hard deadline (Unix seconds; K2, decision D5): the SVID
+    /// the token redeems never outlives it. Absent on a token minted before
+    /// the deadline existed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub session_deadline: Option<i64>,
     /// Opaque hint about expected capability set.
     #[serde(default)]
     pub feature_set_hint: Vec<String>,
@@ -119,6 +124,7 @@ impl BootstrapTokenClaims {
                 Ok(Some(ah_local_db::SvidSessionScope {
                     session_id: session_id.to_string(),
                     lease_id: self.lease_id.clone().filter(|lease| !lease.trim().is_empty()),
+                    deadline: self.session_deadline,
                 }))
             }
             (Some(scope), _) => Err(BootstrapTokenError::InvalidToken(format!(
@@ -128,17 +134,34 @@ impl BootstrapTokenClaims {
     }
 }
 
-/// The scope, session and lease claims of a token minted for `session`.
-fn session_claims(
-    session: Option<ah_local_db::SvidSessionScope>,
-) -> (Option<String>, Option<String>, Option<String>) {
-    match session {
-        None => (None, None, None),
+/// The claims of a token minted for `scope`, under `jti`, issued at `iat`
+/// and expiring at `exp`.
+fn claims_for(scope: BootstrapTokenScope, jti: String, iat: i64, exp: i64) -> BootstrapTokenClaims {
+    let (scope_claim, session_id, lease_id, session_deadline) = match scope.session {
+        None => (None, None, None, None),
         Some(session) => (
             Some(ah_local_db::SVID_SCOPE_SESSION.to_string()),
             Some(session.session_id),
             session.lease_id,
+            session.deadline,
         ),
+    };
+    BootstrapTokenClaims {
+        jti,
+        iss: ISS.to_string(),
+        aud: AUD.to_string(),
+        exp,
+        iat,
+        vm_id: scope.vm_id,
+        org_id: scope.org_id,
+        team_id: scope.team_id,
+        owner_user_id: scope.owner_user_id,
+        project_id: scope.project_id,
+        scope: scope_claim,
+        session_id,
+        lease_id,
+        session_deadline,
+        feature_set_hint: scope.feature_set_hint,
     }
 }
 
@@ -218,23 +241,7 @@ impl BootstrapTokenIssuer {
     ) -> Result<MintedToken, BootstrapTokenError> {
         let now = Utc::now().timestamp();
         let exp = scope.expires_at.map(|t| t.timestamp()).unwrap_or(now + self.default_ttl_secs);
-        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
-        let claims = BootstrapTokenClaims {
-            jti: jti.clone(),
-            iss: ISS.to_string(),
-            aud: AUD.to_string(),
-            exp,
-            iat: now,
-            vm_id: scope.vm_id,
-            org_id: scope.org_id,
-            team_id: scope.team_id,
-            owner_user_id: scope.owner_user_id,
-            project_id: scope.project_id,
-            scope: scope_claim,
-            session_id,
-            lease_id,
-            feature_set_hint: scope.feature_set_hint,
-        };
+        let claims = claims_for(scope, jti.clone(), now, exp);
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
@@ -257,23 +264,7 @@ impl BootstrapTokenIssuer {
     ) -> Result<MintedToken, BootstrapTokenError> {
         let jti = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
-        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
-        let claims = BootstrapTokenClaims {
-            jti: jti.clone(),
-            iss: ISS.to_string(),
-            aud: AUD.to_string(),
-            exp: exp_unix,
-            iat: now,
-            vm_id: scope.vm_id,
-            org_id: scope.org_id,
-            team_id: scope.team_id,
-            owner_user_id: scope.owner_user_id,
-            project_id: scope.project_id,
-            scope: scope_claim,
-            session_id,
-            lease_id,
-            feature_set_hint: scope.feature_set_hint,
-        };
+        let claims = claims_for(scope, jti.clone(), now, exp_unix);
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
@@ -347,6 +338,7 @@ mod tests {
         let session = ah_local_db::SvidSessionScope {
             session_id: "vm-session-1".to_string(),
             lease_id: Some("lease-1".to_string()),
+            deadline: None,
         };
         let minted = issuer
             .mint_with_jti(

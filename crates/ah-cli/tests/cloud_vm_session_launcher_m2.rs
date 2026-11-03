@@ -303,6 +303,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
         session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -688,6 +689,7 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
             shard_id: None,
             region: id.region.clone(),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend lease without vm_id");
@@ -1099,4 +1101,31 @@ async fn the_session_instance_lease_names_its_session_and_the_vm_keeps_its_name(
     cloud.launch(&launch).await.expect("launch under the reserved lease");
     let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
     assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
+}
+
+/// K2b (Executor-Enrollment §3.1.1, decision D5): the session instance's
+/// lease records the session's hard deadline the launch names, the instant
+/// its token carries, which the reaper enforces.
+#[tokio::test]
+async fn the_session_instance_lease_records_its_sessions_deadline() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-deadline-jti";
+    let lease_id = format!("lease-{jti}");
+    let deadline = chrono::Utc::now().timestamp() + 86_400;
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.session_deadline_unix = Some(deadline);
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.expires_at.as_deref(),
+        Some(ah_local_db::unix_to_lease_timestamp(deadline).as_str()),
+        "the lease records the session's hard deadline"
+    );
 }

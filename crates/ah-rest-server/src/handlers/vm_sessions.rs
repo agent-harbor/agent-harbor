@@ -417,6 +417,14 @@ pub async fn launch(
     // the session, so the `jti` is chosen first.
     let jti = uuid::Uuid::new_v4().to_string();
     let session_id = launch_session_id(&req.vm_name, &jti);
+    // Executor-Enrollment §3.1.1, K2, decision D5: the session ends at a hard
+    // deadline, its launch plus the deployment's maximum session lifetime.
+    // The token carries it (the VM's SVID never outlives it) and the
+    // launcher's instance lease records it (the reaper enforces it).
+    let session_deadline = session_deadline_from(
+        chrono::Utc::now().timestamp(),
+        state.config.platform.max_session_lifetime_secs(),
+    );
     // The launch, still without its token: the launcher sees everything it
     // records a lease from, and the token is filled in once minted.
     let mut spec = VmLaunchSpec {
@@ -437,6 +445,7 @@ pub async fn launch(
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
         session_id: Some(session_id.clone()),
+        session_deadline_unix: Some(session_deadline),
     };
     // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
     // that keeps a `session_instance` lease commits its intent here and names
@@ -460,6 +469,7 @@ pub async fn launch(
         project_id.clone(),
         &session_id,
         lease_id.clone(),
+        Some(session_deadline),
     );
     let minted = match service.token_issuer.mint_with_jti(scope, jti) {
         Ok(m) => m,
@@ -1519,12 +1529,16 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
 /// ([`crate::vm_session_launcher::VmSessionLauncher::reserve_instance_lease`]),
 /// so the token, and the `issued_svids` row its redemption writes, name a
 /// lease that already exists. `None` for a launcher that keeps no lease.
+///
+/// `deadline` is the session's hard deadline (Unix seconds; K2, decision D5):
+/// the SVID the token redeems, and every renewal of it, ends no later.
 pub fn vm_session_bootstrap_scope(
     vm_name: &str,
     org_id: &str,
     project_id: Option<String>,
     session_id: &str,
     lease_id: Option<String>,
+    deadline: Option<i64>,
 ) -> BootstrapTokenScope {
     BootstrapTokenScope {
         owner_user_id: None,
@@ -1535,10 +1549,17 @@ pub fn vm_session_bootstrap_scope(
         session: Some(ah_local_db::SvidSessionScope {
             session_id: session_id.to_string(),
             lease_id,
+            deadline,
         }),
         feature_set_hint: vec![],
         expires_at: None,
     }
+}
+
+/// The hard deadline of a session launched at `now_unix` (Executor-Enrollment
+/// §3.1.1, K2, decision D5): `now_unix` plus `max_lifetime_secs`, saturating.
+pub fn session_deadline_from(now_unix: i64, max_lifetime_secs: u64) -> i64 {
+    now_unix.saturating_add(i64::try_from(max_lifetime_secs).unwrap_or(i64::MAX))
 }
 
 /// The session id of a per-session VM launch: derived from the VM name and
@@ -4713,6 +4734,7 @@ mod tests {
             project_id: Some(DEFAULT_PROJECT_ID.to_string()),
             runtime_env: BTreeMap::new(),
             session_id: None,
+            session_deadline_unix: None,
         }
     }
 

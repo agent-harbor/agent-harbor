@@ -654,11 +654,16 @@ async fn rest_endpoint_launches_vm_session() {
         .validate(&launch_calls[0].bootstrap_jwt)
         .expect("the launcher's token is the live issuer's");
     assert_eq!(minted.jti, bootstrap_jti, "the token is the launch's");
+    assert!(
+        minted.session_deadline.is_some(),
+        "a per-session VM's token names its session's deadline (K2b)"
+    );
     assert_eq!(
         minted.session_scope().expect("a known scope"),
         Some(ah_local_db::SvidSessionScope {
             session_id: session_id.to_string(),
             lease_id: None,
+            deadline: minted.session_deadline,
         }),
         "a per-session VM's token must be scoped to its session"
     );
@@ -1766,6 +1771,7 @@ async fn stop_session_revokes_the_vm_sessions_identity() {
         session: session.map(|session_id| ah_local_db::SvidSessionScope {
             session_id: session_id.to_string(),
             lease_id: None,
+            deadline: None,
         }),
     };
     let store = ah_local_db::IssuedSvidStore::new(service.db.pool());
@@ -1878,6 +1884,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         project_id: Some("ah-local-default".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
         session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -2281,6 +2288,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
             session: Some(ah_local_db::SvidSessionScope {
                 session_id: session_id.clone(),
                 lease_id: None,
+                deadline: None,
             }),
         })
         .await
@@ -4186,11 +4194,26 @@ async fn rest_endpoint_names_the_reserved_instance_lease_in_the_token_and_the_sv
     assert_eq!(launches.len(), 1, "the launcher booted the VM once");
     let token = launches[0].bootstrap_jwt.clone();
     let claims = harness.issuer.validate(&token).expect("the live issuer's token");
+    // K2b (Executor-Enrollment §3.1.1, D5): the session's hard deadline is
+    // its launch plus the maximum session lifetime (24 hours by default). The
+    // launcher is handed the session and the same deadline, which it records
+    // on the lease, and the token carries it.
+    let deadline = claims.session_deadline.expect("the token names the session's deadline");
+    let expected = chrono::Utc::now().timestamp()
+        + i64::try_from(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS).expect("fits");
+    assert!(
+        (expected - 120..=expected).contains(&deadline),
+        "deadline {deadline} is not the launch plus 24 h ({expected}). log={}",
+        log.path().display()
+    );
+    assert_eq!(launches[0].session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(launches[0].session_deadline_unix, Some(deadline));
     assert_eq!(
         claims.session_scope().expect("a known scope"),
         Some(ah_local_db::SvidSessionScope {
             session_id: session_id.clone(),
             lease_id: Some(lease_id.clone()),
+            deadline: Some(deadline),
         }),
         "the per-session VM's token must name its session and its instance lease"
     );
@@ -4215,11 +4238,16 @@ async fn rest_endpoint_names_the_reserved_instance_lease_in_the_token_and_the_sv
         .await
         .expect("read the issuance")
         .expect("the VM's SVID is recorded");
+    assert!(
+        issued.expires_at <= deadline,
+        "the SVID ends no later than its session"
+    );
     assert_eq!(
         issued.session,
         Some(ah_local_db::SvidSessionScope {
             session_id,
             lease_id: Some(lease_id),
+            deadline: Some(deadline),
         }),
         "issued_svids must bind the per-session VM's SVID to its instance lease"
     );

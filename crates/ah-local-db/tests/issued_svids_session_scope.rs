@@ -49,6 +49,7 @@ fn row(serial: &str, vm_id: &str, session: Option<&str>) -> IssuedSvidRow {
         session: session.map(|session_id| SvidSessionScope {
             session_id: session_id.to_string(),
             lease_id: Some(format!("lease-{session_id}")),
+            deadline: None,
         }),
     }
 }
@@ -80,6 +81,7 @@ async fn a_session_scoped_issuance_round_trips_and_the_schema_refuses_a_bad_scop
         Some(SvidSessionScope {
             session_id: "session-1".to_string(),
             lease_id: Some("lease-session-1".to_string()),
+            deadline: None,
         })
     );
     assert_eq!(

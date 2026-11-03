@@ -968,6 +968,7 @@ impl SwitchOsOrchestrator {
                 attributes: Some(
                     account_plan.target_lease_attributes(request.target_os).to_string(),
                 ),
+                expires_at: None,
             })
             .await
             .map_err(|e| SwitchOsError::Lease(e.to_string()))?;

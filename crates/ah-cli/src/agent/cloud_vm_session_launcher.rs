@@ -864,6 +864,11 @@ impl CloudVmSessionLauncher {
             shard_id,
             region: self.identity.region.clone(),
             attributes: Some(attributes),
+            // Executor-Enrollment §3.1.1, K2, decision D5: the session's hard
+            // deadline, the same instant its token carries. A launch that
+            // names none is reaped at `created_at` plus the maximum session
+            // lifetime (`ah_local_db::session_instance_deadline`).
+            expires_at: spec.session_deadline_unix.map(ah_local_db::unix_to_lease_timestamp),
         };
         Ok((params, decision))
     }

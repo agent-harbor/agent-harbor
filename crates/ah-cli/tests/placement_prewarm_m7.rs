@@ -184,6 +184,7 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         project_id: Some("proj-1".to_string()),
         runtime_env: BTreeMap::new(),
         session_id: None,
+        session_deadline_unix: None,
     }
 }
 

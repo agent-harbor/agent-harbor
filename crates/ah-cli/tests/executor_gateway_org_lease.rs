@@ -1693,6 +1693,7 @@ async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
             session: Some(ah_local_db::SvidSessionScope {
                 session_id: "vm-own".to_string(),
                 lease_id: None,
+                deadline: None,
             }),
         })
         .await

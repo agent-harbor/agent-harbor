@@ -87,6 +87,12 @@ pub struct SvidSessionScope {
     /// The session's instance lease, when one records the VM
     /// (`issued_svids.lease_id`; `instance_leases.lease_id`).
     pub lease_id: Option<String>,
+    /// The session's hard deadline, Unix seconds
+    /// (`issued_svids.session_deadline`; Executor-Enrollment §3.1.1, K2,
+    /// decision D5): the SVID's `not_after` is never later, and no renewal is
+    /// issued at or past it. `None` only for a token minted before the
+    /// deadline existed.
+    pub deadline: Option<i64>,
 }
 
 /// `issued_svids.scope` of an executor of its organization's fleet.
@@ -118,7 +124,8 @@ async fn lock_issuance_on(conn: &mut sqlx::AnyConnection, key: String) -> Result
 /// Every `issued_svids` column, in the order [`issued_svid_from_row`] reads
 /// them.
 const ISSUED_SVID_COLUMNS: &str = "serial_hex, tenant, team_id, owner_user_id, project, vm_id, \
-     spiffe_id, issued_at, expires_at, revoked_at, scope, session_id, lease_id";
+     spiffe_id, issued_at, expires_at, revoked_at, scope, session_id, lease_id, \
+     session_deadline";
 
 /// CRUD for `issued_svids`.
 pub struct IssuedSvidStore<'a> {
@@ -133,12 +140,14 @@ fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
     let scope: String = r.try_get("scope").map_err(Error::Database)?;
     let session_id: Option<String> = r.try_get("session_id").map_err(Error::Database)?;
     let lease_id: Option<String> = r.try_get("lease_id").map_err(Error::Database)?;
+    let deadline: Option<i64> = r.try_get("session_deadline").map_err(Error::Database)?;
     let session = match (scope.as_str(), session_id) {
         (SVID_SCOPE_EXECUTOR, _) => None,
         (SVID_SCOPE_SESSION, Some(session_id)) if !session_id.is_empty() => {
             Some(SvidSessionScope {
                 session_id,
                 lease_id,
+                deadline,
             })
         }
         (other, _) => {
@@ -197,16 +206,17 @@ impl<'a> IssuedSvidStore<'a> {
             INSERT INTO issued_svids (
                 serial_hex, tenant, team_id, owner_user_id, project, vm_id,
                 spiffe_id, issued_at, expires_at, revoked_at, scope, session_id,
-                lease_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                lease_id, session_deadline
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         );
-        let (scope, session_id, lease_id) = match row.session.as_ref() {
-            None => (SVID_SCOPE_EXECUTOR, None, None),
+        let (scope, session_id, lease_id, deadline) = match row.session.as_ref() {
+            None => (SVID_SCOPE_EXECUTOR, None, None, None),
             Some(session) => (
                 SVID_SCOPE_SESSION,
                 Some(session.session_id.as_str()),
                 session.lease_id.as_deref(),
+                session.deadline,
             ),
         };
         sqlx::query(&sql)
@@ -223,6 +233,7 @@ impl<'a> IssuedSvidStore<'a> {
             .bind(scope)
             .bind(session_id)
             .bind(lease_id)
+            .bind(deadline)
             .execute(&mut *conn)
             .await?;
         Ok(())
@@ -565,6 +576,49 @@ impl<'a> IssuedSvidStore<'a> {
             .await?
             .try_get("live")?;
         Ok(live > 0)
+    }
+
+    /// Revoke every unrevoked SVID issued for the instance lease `lease_id`
+    /// (`issued_svids.lease_id`): the session-scoped identities of the
+    /// per-session VM the lease records, when the lease reaches its hard
+    /// deadline (Executor-Enrollment §3.1.1, K2, decision D5). On a
+    /// caller-owned connection; it writes only `revoked_at`.
+    ///
+    /// `tenant` qualifies the statement when the caller acts for one
+    /// organization. The local reaper passes `None`: it owns the daemon's own
+    /// database, and a lease id names one lease (`instance_leases.lease_id` is
+    /// the primary key), so its SVIDs are exactly the rows that name it.
+    ///
+    /// It takes no identity lock. The reaper runs it on the daemon's SQLite
+    /// database, where writers serialize: a renewal holds the write lock
+    /// ([`Self::lock_identity_on`]) from before it re-reads the row until it
+    /// commits, so it either commits first, and this statement then revokes
+    /// the renewed serial too, or it runs after and finds the row revoked. A
+    /// row that records its deadline is capped at it in any case. A caller on
+    /// PostgreSQL that must also exclude a renewal of a row recorded without
+    /// a deadline takes [`Self::lock_identity_on`] for each identity first.
+    pub async fn revoke_by_lease_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: Option<&str>,
+        lease_id: &str,
+        revoked_at_unix: i64,
+    ) -> Result<u64> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE lease_id = ? AND (? IS NULL OR tenant = ?) AND revoked_at IS NULL
+            "#,
+        );
+        let res = sqlx::query(&sql)
+            .bind(revoked_at_unix)
+            .bind(lease_id)
+            .bind(tenant)
+            .bind(tenant)
+            .execute(&mut *conn)
+            .await?;
+        Ok(res.rows_affected())
     }
 }
 

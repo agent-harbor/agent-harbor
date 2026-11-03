@@ -873,6 +873,7 @@ mod tests {
             project_id: Some("ah-local-default".to_string()),
             runtime_env: BTreeMap::new(),
             session_id: None,
+            session_deadline_unix: None,
         }
     }
 
