@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-03
   :observed_in: agent-harbor @ 2abe089055 (agents), by code reading during the Fleet-Observability logging fix
   :area: crates/ah-server/src/direct_upstream.rs (=pay_session=, step 3)
@@ -44,3 +44,41 @@
   =direct_upstream.rs=, step 3 of =pay_session=: the
   =Err(err) if status_of(&err) == Some(NOT_FOUND)= arm, compared with the
   append's arm of step 1.
+
+* Resolution
+
+  Fixed by 8c96ce90f8 (fix(direct-sessions): resend a session the server
+  lost at finalize), as proposed. Both 404 arms of =pay_session=, the
+  append's and the finalize's, now go through =server_lost_session=:
+  - it counts the loss in the outbox's persisted =reregistrations=, one
+    bound shared by both requests;
+  - past =max_reregistrations= it gives the upload up
+    (=upstream_session_abandoned=);
+  - otherwise it resets =acked= to 0 and drops the registration, so the
+    next pass registers the session and appends every record before it
+    finalizes again.
+
+  Each re-registration is logged at INFO, at most =max_reregistrations=
+  times per session. The =upstream_session_reregistering= row of
+  specs/Fleet-Observability.md says so.
+
+  Before the fix the loop also never resent the recording. A stand-in hub
+  that accepts any finalize sealed an empty one. The hub answers a finalize
+  whose sequence it does not hold with 409, which the daemon took as a
+  refusal and gave the upload up. Either way the server never got the
+  recording back. Two tests in =crates/ah-server/tests/direct_upstream_m20.rs=
+  cover a server that loses the session once and one that always loses it.
+  Both failed on the old code; the second made 155 registrations and 155
+  lost finalizes in 10 s.
+
+  Left open:
+  - If the outbox cannot be written when the loss is counted, the file
+    still says every record is acknowledged, and the unbounded finalize
+    returns, with a WARN every pass. This needs a broken recordings
+    directory.
+  - If the local =events.ahr= is gone, the resend finds no records and the
+    session is finalized empty. The append's 404 arm behaved the same way
+    before.
+  - The re-registration count is never reset, so a session that a hub loses
+    more than =max_reregistrations= times over its whole life is given up.
+    The append path was already bounded that way.
