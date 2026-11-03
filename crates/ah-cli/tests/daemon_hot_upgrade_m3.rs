@@ -1571,14 +1571,20 @@ async fn e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeove
     );
 
     daemon_n.wait_for_exit().await?;
-    let pid_after = wait_for_pid(&env, "N", Some(pid_n.pid)).await?;
+    // The restored generation is spawned by the activation like a successor,
+    // so it publishes the payload identity of the executable it runs (the
+    // value its clients compute), not the installed-version id "N"; which
+    // generation it is shows in the activation pointer, asserted below
+    // (issue 2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon).
+    let restored_identity = ah_cli::daemon::payload_version_for_executable(&env.ah_bin);
+    let pid_after = wait_for_pid(&env, &restored_identity, Some(pid_n.pid)).await?;
     assert_ne!(
         pid_after.pid,
         pid_n.pid,
         "post-takeover rollback should restore daemon generation N with a new process; evidence: {}",
         env.evidence_dir.display()
     );
-    assert_eq!(pid_after.version, "N");
+    assert_eq!(pid_after.version, restored_identity);
     assert!(
         is_pid_alive(pid_after.pid),
         "restored daemon N must be alive after rollback"

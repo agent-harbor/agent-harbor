@@ -148,3 +148,23 @@
   after the daemon restarts, the recorder reconnects, and the new daemon
   "adopts the session by reading SQLite + the partial =events.ahr= and
   resumes event aggregation. No agent state is lost."
+
+* Reproduced in an isolated lab, 2026-11-03
+
+  Fleet pin 7521d7f30 and agents 2abe08905 on nixos-ci-bare-003. Every
+  non-hand-over daemon start (a recorder respawning a daemon that was
+  stopped, and a strict launch replacing a daemon whose payload version
+  differed, issue
+  [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]])
+  logged both passes:
+
+  #+begin_example
+  INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=2
+  INFO ah_server::recorder: marked stale non-terminal recording sessions as stopped on daemon startup marked=2
+  #+end_example
+
+  Both agents kept running. Their next turns (=TURN-3=) executed and their
+  timeline events reached the new daemon after a =Status: stopped= moment,
+  while the session list kept reporting =stopped=. A hand-over
+  (=--upgrade-from=) skips both passes (=should_reconcile_stale_recordings_on_startup=)
+  and the sessions stayed =running=.

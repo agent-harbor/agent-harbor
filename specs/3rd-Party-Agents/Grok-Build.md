@@ -1509,3 +1509,25 @@ grok sessions list
 - [OpenCode.md](OpenCode.md) — reference ACP-first integration spec
 - Bundled docs: `~/.grok/docs/user-guide/{02-authentication,07-mcp-servers,10-hooks,14-headless-mode,17-sessions}.md`
 - xAI API keys: <https://console.x.ai>
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `grok --resume <id>`; the id is the session's UUIDv7 directory under `$GROK_HOME/sessions/` (§ Session continuation). Verified in code (`session_forker.rs`). |
+| `quit`             | assumption: `/exit`.                                                                                                                                          |
+| `idle_prompt`      | assumption.                                                                                                                                                   |
+| `turn_end_report`  | `Stop` / `StopFailure` / `StopCancelled` hooks → `ah agent turn-boundary ended` (in code; not observed in this work).                                         |
+| `sub_agent_report` | assumption: none.                                                                                                                                             |
+| `background_store` | assumption: none beyond the process tree.                                                                                                                     |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                       |
+| `rearm`            | the resume summary names background commands.                                                                                                                 |
+| `quirks`           | no `AH_GROK_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                             |
+| `tested_versions`  | none yet.                                                                                                                                                     |

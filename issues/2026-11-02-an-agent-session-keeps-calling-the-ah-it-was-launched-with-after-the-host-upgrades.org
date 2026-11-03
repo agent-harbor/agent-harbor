@@ -111,3 +111,19 @@
   =~/.local/share/agent-harbor/daemon.sqlite.bad-migrations-20261024-0812=,
   a database set aside by hand. Its newest migration is 20261015000002,
   applied 2026-10-15. Nothing on disk records which build applied it.
+
+* Reproduced in an isolated lab, 2026-11-03
+
+  After a successful hand-over from the fleet pin (7521d7f30) to agents
+  2abe08905, one =ah claude= launch with the fleet-pin binary terminated
+  the upgraded daemon and started a fleet-pin daemon in its place (a silent
+  downgrade), whose startup marked both live sessions stopped:
+
+  #+begin_example
+  WARN ah_server::client: live daemon PID file belongs to a different payload version;
+  terminating and respawning daemon pid=2486898 pid_version=iv-new expected_version=0.6.16-dev|bin:/nix/store/03fb...
+  #+end_example
+
+  =ah session list= from the old build did not replace it (it uses the
+  observer policy). The strict policy is symmetric: it cannot tell an older
+  client from a newer one.
