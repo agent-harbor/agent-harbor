@@ -679,6 +679,47 @@ platform-only. An OSS sign-in exchanges the API key for a session cookie (with
 CSRF), honoured by the tenant middleware in single-user mode; the terminal
 WebSocket and event stream then authenticate through the cookie.
 
+**Sign-in methods of the OSS single-user hub (PWL).** The hub's WebUI offers
+three sign-in methods. They all end in the same cookie session with CSRF; the
+session carries no more authority than the one the API key already grants.
+
+- **API key (kept).** The §3.9 exchange above. A deployment with
+  `auth_mode = "api_key"` keeps working unchanged, and the API key stays the
+  break-glass credential: the operator can always sign in with it, even after a
+  password or passkey is lost.
+- **Password.** One operator password for the single-user hub, set with
+  `ah server set-password` (or on first sign-in, once). The hub stores only a
+  memory-hard hash (Argon2id, per-password random salt, parameters recorded with
+  the hash so they can be raised later). The plaintext is never written to disk,
+  logged, or echoed, and the hash is not reversible into a usable credential.
+  Failed attempts are rate-limited per client address with a growing delay.
+- **Passkey (WebAuthn).** Registration and assertion use the hub's origin as the
+  relying party. The hub stores each credential's public key, credential id and
+  signature counter; it never stores a private key or a secret that a passkey
+  could be replayed with. A counter that goes backwards disables that credential
+  and is reported to the operator.
+
+**Secure-context constraint.** A browser runs WebAuthn only in a secure context:
+HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP on the home LAN,
+so a passkey cannot be registered or used there. Passkey sign-in therefore
+requires the WebUI to be reached over HTTPS (a TLS terminator in front of the hub,
+or a certificate the browser trusts) with the relying-party identifier set to that
+host name. Until such an origin exists, the password and the API key are the only
+methods, and the WebUI says so instead of offering a passkey it cannot use.
+
+**Scope.** The methods above sign a browser in to the hub. They do not unlock the
+credential vault (Platform-Login-and-Credential-Sync.md), and they are not the
+platform's user identity (Platform-Commercial.md). Nothing in this section puts a
+password or passkey into an executor, a daemon or the sync protocol.
+
+**Open questions.**
+
+- **OQ-PWL1 (operator):** the TLS origin for the hub's WebUI for passkeys (a
+  reverse proxy with a trusted certificate, or the hub's own TLS). Without one,
+  passkeys stay unavailable on the home LAN.
+- **OQ-PWL2 (operator):** whether a password is required alongside a passkey, or
+  either one alone signs in.
+
 ### 3.10 Server address resolution and fallback
 
 A `[servers.<name>]` entry names one hub by one URL, so a hub reached over
