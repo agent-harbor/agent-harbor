@@ -3150,6 +3150,7 @@ dependencies = [
  "ah-local-db",
  "ah-mcp-egress",
  "ah-platform-api",
+ "ah-third-party-sinks",
  "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
