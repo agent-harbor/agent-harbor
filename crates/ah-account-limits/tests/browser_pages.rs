@@ -372,6 +372,34 @@ fn test_al48_a_claude_page_without_its_current_session_bar_reads_as_no_five_hour
     assert_eq!(page_marker(&windows, FIVE_HOUR_LIMIT_PAGE_SCOPE), None);
 }
 
+/// Milestone AL48, signal (b), partial evidence: a page whose session bar
+/// is drawn with a length no window kind names (an invented `4 hours`
+/// meter, read as an `other` window) has not shown that it lacks the bar,
+/// so it is no evidence, never `absent`, beside its weekly meter.
+#[test]
+fn test_al48_a_claude_page_with_an_unclassified_meter_is_no_five_hour_evidence() {
+    let full = dom_fixture(BrowserService::Claude);
+    let mut meters: Vec<DomMeter> = full
+        .iter()
+        .filter(|meter| meter.label.as_deref() != Some("Current session"))
+        .cloned()
+        .collect();
+    let mut odd = full
+        .iter()
+        .find(|meter| meter.label.as_deref() == Some("Current session"))
+        .cloned()
+        .expect("the fixture's session meter");
+    odd.window_seconds = Some(json!(14_400));
+    meters.push(odd);
+    let (_, windows) = read_page(BrowserService::Claude, PageReading::Dom(&meters)).expect("reads");
+    assert!(
+        windows.iter().any(|window| window.window_kind == WindowKind::Other
+            && !is_five_hour_limit_marker(window.window_kind, &window.scope)),
+        "the odd meter is an `other` window: {windows:#?}"
+    );
+    assert_eq!(page_marker(&windows, FIVE_HOUR_LIMIT_PAGE_SCOPE), None);
+}
+
 /// Milestone AL48, signal (a) on the page's JSON route: `claude_json_v1`
 /// recognises a usage JSON with `seven_day` and no `five_hour` (as a verified
 /// account's may be), reads its weekly windows, and, when its `limits[]`

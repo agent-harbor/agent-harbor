@@ -1291,10 +1291,12 @@ JSON route is not there ([Rank 4: browser pages](#rank-4-browser-pages)). Its
 - **present**: a meter of the 5-hour length (the "Current session" bar, an account-wide
   `rolling_5h` window). The bar means the account is still 5-hour limited: a Pro or Max account,
   or an Ultra account under its temporary cap;
-- **absent**: no 5-hour meter, and at least one account-wide weekly meter (the page drew its
-  limits, and the session bar was not among them). Per the announcement, this is a verified
-  account;
-- **no verdict**: anything else. One example is a capture with only per-model meters.
+- **absent**: no 5-hour meter, at least one account-wide weekly meter, and no meter of a length no
+  window kind names (an `other` window). The page drew its limits, and the session bar was not
+  among them. Per the announcement, this is a verified account;
+- **no verdict**: anything else. One example is a capture with only per-model meters. Another is a
+  meter of an unrecognized length beside the weekly one: it could be the session bar drawn with
+  another length, so the capture has not shown that the bar is missing.
 
 The agent-screen collector's Claude `/usage` screen (titles `Current session`, …) is not a signal.
 A "Current session" line it reads is a 5-hour window, which counts as present evidence like any

@@ -791,7 +791,9 @@ fn claude_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
 /// account-wide `rolling_5h` window) is **present**: the account is still
 /// 5-hour limited. No such meter while the page drew an account-wide weekly
 /// meter is **absent**: per the provider's announcement, a verified account.
-/// Anything else (only per-model meters) is no evidence.
+/// Anything else is no evidence: only per-model meters, or a meter of a
+/// length no kind names (`other`), which could be the session bar drawn with
+/// another length, so the page cannot be said to lack it.
 fn claude_page_five_hour_verdict(windows: &[PageWindow]) -> Option<FiveHourVerdict> {
     let account_wide = |kind| {
         windows
@@ -800,7 +802,9 @@ fn claude_page_five_hour_verdict(windows: &[PageWindow]) -> Option<FiveHourVerdi
     };
     if account_wide(WindowKind::Rolling5h) {
         Some(FiveHourVerdict::Present)
-    } else if account_wide(WindowKind::Weekly) {
+    } else if account_wide(WindowKind::Weekly)
+        && !windows.iter().any(|window| window.window_kind == WindowKind::Other)
+    {
         Some(FiveHourVerdict::Absent)
     } else {
         None
