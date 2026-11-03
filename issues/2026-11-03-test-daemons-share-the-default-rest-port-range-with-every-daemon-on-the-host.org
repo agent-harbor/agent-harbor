@@ -1,0 +1,160 @@
+#+TITLE: Test daemons share the default REST port range 3001-3100 with every daemon on the host, and fail once leaked test daemons hold all of it
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-03) for the test runner; the product questions below are open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor bf918f933b (agents), a shared Linux development host running several agent sessions, =just test-rust-package-focused ah-cli=, cargo-nextest 0.9.143
+  :area: .config/nextest.toml (setup scripts), crates/ah-cli/src/daemon/serve.rs (=resolve_rest_port_pref=, =bind_rest_listener=), every test that starts a daemon directly or through a command that auto-starts one
+  :related: [[file:2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log.org][2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log]], [[file:2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database.org][2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database]]
+  :END:
+
+* Observed
+
+  Both tests of =crates/ah-cli/tests/recorder_relay_e2e.rs= failed with
+  "could not bind a REST port". They passed once =AH_REST_PORT=0= was added
+  to their environment by hand.
+
+  =ss -ltnp= showed every port of 3001-3100 held by an =ah= daemon. All of
+  them were =ah ... server start= processes started by test runs, from
+  per-worktree Cargo target directories (=~/.cache/ah/cargo-target/<hash>/debug/ah=):
+
+  - most had =--log-file= or =--acp-uds= in the harness's isolated homes
+    (=~/.aht-<hash>/run-<pid>/...=, =/var/tmp/.aht-<hash>/...=);
+  - most were about a day old and ran binaries that had since been deleted
+    (rebuilt), so they had outlived their runs;
+  - one group, from a =c9bdec4388f1b650-shimlog= target directory, wrote the
+    real =~/.local/share/agent-harbor/agent-harbor.log=, and their
+    =--acp-uds= was under =/tmp/nix-shell.<id>/.tmp<id>/ah-home/=: tests run
+    without =scripts/run-test-suite.sh=, which is what sets =AH_LOG_FILE=.
+
+  Fifteen of the hundred were this session's and were stopped. A second
+  survey later the same day, of the 86 that other sessions still held: 81
+  were older than 12 hours, 85 ran a deleted executable, 69 had an =.aht-=
+  path, 17 logged into the real =~/.local/share/agent-harbor/=, and 16 had
+  a =/tmp/nix-shell.*= home. Several were older than 24 hours (25-27 h).
+  None of them was stopped here.
+
+* Expected
+
+  A test daemon does not compete for the default range: a test that does
+  not choose a REST port gets one the operating system assigns, whether or
+  not it remembered to ask for it. Only a test about the default probe
+  uses the range, and says so.
+
+* Cause
+
+  With neither =--rest-port= nor =AH_REST_PORT=, the daemon probes
+  3001..=3100 in order and fails once all are taken
+  (=bind_rest_listener= in =crates/ah-cli/src/daemon/serve.rs=;
+  =specs/Agent-Harbor-GUI.md= § "Port Allocation Strategy";
+  =specs/Local-State-Channels.md=, the REST port probe row).
+
+  Port 0 was opt-in per test. Many tests set =AH_REST_PORT=0= or pass
+  =--rest-port 0= (=daemon_rest.rs=, =sandbox_jobs_rest.rs=,
+  =fleet_connect_m4.rs=, =common/private_daemon.rs=, ...). Many others do
+  not, among them every test that runs =ah <agent>= or =ah credentials
+  status= and lets it auto-start a daemon. =grep -rL AH_REST_PORT $(grep
+  -rl AH_SOCKET_DIR crates/*/tests)= lists candidates. (=ah agent record=
+  is not one of them: its own auto-start recipe passes =--rest-port 0=.)
+
+  The range fills because test daemons outlive their tests. A detached daemon
+  has a default idle timeout of 86400 s (=ServeArgs::idle_timeout=), and
+  some of the daemons above outlived even that.
+  =scripts/cleanup-test-processes.sh= reaps only daemons whose command
+  line points at the current worktree's =.aht-<hash>= run directory and
+  target directory, at the start and end of a wrapper run of that same
+  worktree. A daemon from a worktree that never runs the wrapper again, or
+  from a run that bypassed the wrapper, is never reaped. On this host the
+  reaper reaped nothing at all. Its candidate scan (=proc_source=, line 297)
+  passes every =/proc/[0-9]*/comm= to one =grep=. With about 176 000
+  entries under =/proc= that is about 3.3 MB of arguments, over
+  =ARG_MAX= (2 MiB), so the call fails with "Argument list too long" on
+  every wrapper run, and =|| true= hides the failure. The same failure
+  breaks =cargo-test-catalog='s
+  =cleanup_test_processes_uses_exact_live_argv_and_environment= and
+  =cleanup_test_processes_respects_live_suite_owner_identity= here. (The
+  leaks themselves are the subject of the related issues: one launcher
+  suite leaks a daemon per run, and daemons write the real log.)
+
+* Fix
+
+  The runner sets the default. A new setup script, =isolate-rest-port= in
+  =.config/nextest.toml= (=filter = 'all()'=, in the =default= profile,
+  which nextest merges into =single=), writes =AH_REST_PORT=0= to
+  =$NEXTEST_ENV=. Every test process, and every =ah= it starts that does
+  not clear its environment, inherits it. This is the same mechanism that
+  =resource-guard= uses for its logging variables.
+
+  Because =AH_REST_PORT= outranks =--rest-port= (=resolve_rest_port_pref=),
+  a test that names a non-zero port with the flag now removes the variable:
+
+  - =crates/ah-cli/tests/common/oss_hub_harness.rs=, whose hub listens on
+    a port it reserved;
+  - =crates/ah-cli/tests/daemon_hot_upgrade_m3.rs= (=M3Env::command=),
+    whose daemons take a reserved port, and whose hot-upgrade successor is
+    told the predecessor's port with =--rest-port=.
+
+  The two =daemon_rest.rs= tests that remove the variable keep doing so:
+  they run =ah agent record=, whose auto-start recipe passes =--rest-port
+  0=, so their daemon still takes an OS-assigned port. Tests that assert
+  on the variable itself (the =server_lifecycle= unit tests in =ah-core=,
+  =resident_autostart.rs=, =start_tests.rs='s =INTERNAL_ENV_VARS= check)
+  already set or restore it explicitly and are unaffected.
+
+  Regression test:
+  =crates/ah-cli/tests/daemon_rest_port_under_the_test_runner.rs=. It starts
+  a daemon in a =PrivateDaemon= namespace two ways: =ah server start=, and
+  an =ah credentials status= that finds no daemon and auto-starts one with
+  the on-demand spawn recipe (=rest_cli::local_daemon_ensure_options=, the
+  one =ah <agent>= launches use, which names no port). It passes the test
+  process's =AH_REST_PORT= through unchanged, as a forgetful test would,
+  and asserts that the port in the daemon's pid file is outside
+  3001..=3100. Without the setup script both cases fail on this host (each
+  daemon bound 3018, one of the 14 free ports in the range). With it, both
+  pass.
+
+  =ah agent record='s own auto-start recipe (=crates/ah-tui/src/record.rs=)
+  already passes =--rest-port 0=. That is why it was not used as the
+  auto-start case: it uses the range only when the variable it inherits
+  outranks that flag.
+
+  =specs/Local-State-Channels.md= § "Test processes" now says that the
+  runner exports =AH_REST_PORT=0=.
+
+* Left open
+
+  - *Product decision: what a daemon does when the range is full.* It
+    fails today. Falling back to an OS-assigned port, or giving a daemon
+    with an isolated =AH_HOME= port 0 by default, would make leaked
+    daemons harmless to every launcher and not only to nextest's. Either
+    one changes product behaviour (what the GUI and =ah webui= discover),
+    and nobody has decided it. Not implemented here.
+  - *Leaked test daemons.* A test daemon still lives for up to 86400 s
+    after its run unless that worktree's wrapper reaps it. Possible fixes:
+    a shorter idle timeout under a test process (=NEXTEST_RUN_ID= /
+    =AH_TEST_ISOLATION=), or a host-wide reaper of =.aht-*= daemons whose
+    run owner (=AH_TEST_SUITE_OWNER_PID=) is gone. The related issues
+    cover two of the leaking suites.
+  - *The reaper's =ARG_MAX= failure* (see Cause) is not fixed here. It
+    needs its own issue: the scan should read =/proc= without one argument
+    per process, for example with =find /proc -maxdepth 2 -name comm= and
+    =xargs grep=.
+  - *Runners other than nextest.* A plain =cargo test=, an e2e harness
+    script or Electron's Playwright tests do not run the setup script.
+    =electron-app/tests/helpers/ah-server.ts= sets port 0 itself;
+    =scripts/run-test-suite.sh= could export the variable too, for the
+    non-nextest commands it wraps.
+  - *Flag versus environment precedence.* =AH_REST_PORT= beats an explicit
+    =--rest-port= in =ah server start= / =ah daemon serve= and in the
+    access point. One result is that a hot upgrade started from a shell with
+    =AH_REST_PORT=0= gives the successor a new port, not the
+    predecessor's (=crates/ah-cli/src/daemon/upgrade.rs= passes the old
+    port only as the flag). =specs/CLI/server.md= says only "Honors
+    AH_REST_PORT".
+  - =ah_core::server_lifecycle::ensure_server_running= treats
+    =AH_REST_PORT=0= as the literal port 0: it launches =ah server start
+    --rest-port 0= and then polls port 0 for health, so it never succeeds.
+    The test paths that reach it set =AH_SERVER_PORT= and skip it.
+  - =specs/Local-State-Channels.md= gives a dev channel the probe range
+    3201-3300, but =bind_rest_listener= always starts at 3001.

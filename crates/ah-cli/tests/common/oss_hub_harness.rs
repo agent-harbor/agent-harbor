@@ -251,6 +251,9 @@ impl Hub {
                 )),
             )
             .env("RUST_LOG", "info")
+            // `AH_REST_PORT` outranks `--rest-port`, and the test runner
+            // exports it as 0; the hub must listen on the port reserved here.
+            .env_remove("AH_REST_PORT")
             .args(global_args)
             .args(["server", "start", "--rest-port"])
             .arg(self.rest_port.to_string())
