@@ -50,7 +50,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_account_limits::browser_pages::BrowserService;
-use ah_account_limits::{CollectorOutcome, LimitSource, WindowKind, WindowValues};
+use ah_account_limits::{
+    CollectorOutcome, FIVE_HOUR_LIMIT_API_SCOPE, FIVE_HOUR_LIMIT_PAGE_SCOPE, LimitSource,
+    WindowKind, WindowValues, is_five_hour_limit_marker,
+};
 use ah_cli::daemon::browser_page_collector::{
     AhBrowserRunner, BROWSER_PAGE_COLLECTOR, BrowserPacing, BrowserPageCollector, BrowserRunError,
     BrowserRunner,
@@ -343,11 +346,13 @@ fn called(outcome: &ManualRefreshOutcome) -> (CollectorOutcome, usize) {
     }
 }
 
-/// `(kind, scope, used percent ×100, reset)` of every browser window, sorted.
+/// `(kind, scope, used percent ×100, reset)` of every browser window, sorted;
+/// the 5-hour-limit markers (milestone AL48) left out ([`five_hour_markers`]).
 fn summary(windows: &[WindowValues]) -> Vec<(WindowKind, String, Option<i64>, Option<i64>)> {
     let mut rows: Vec<_> = windows
         .iter()
         .inspect(|window| assert_eq!(window.source, LimitSource::BrowserPage, "{window:?}"))
+        .filter(|window| !is_five_hour_limit_marker(window.window_kind, &window.scope))
         .map(|window| {
             (
                 window.window_kind,
@@ -359,6 +364,22 @@ fn summary(windows: &[WindowValues]) -> Vec<(WindowKind, String, Option<i64>, Op
         .collect();
     rows.sort_by(|a, b| (a.0.as_str(), &a.1).cmp(&(b.0.as_str(), &b.1)));
     rows
+}
+
+/// `(scope, verdict)` of every 5-hour-limit marker (milestone AL48), sorted.
+fn five_hour_markers(windows: &[WindowValues]) -> Vec<(String, String)> {
+    let mut markers: Vec<(String, String)> = windows
+        .iter()
+        .filter(|window| is_five_hour_limit_marker(window.window_kind, &window.scope))
+        .map(|window| {
+            (
+                window.scope.clone(),
+                window.label.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    markers.sort();
+    markers
 }
 
 fn source_details(windows: &[WindowValues]) -> Vec<String> {
@@ -400,9 +421,15 @@ async fn e2e_browser_collector_reads_claude_usage_page_windows() {
     ];
 
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    // Three windows and the 5-hour-limit marker (AL48).
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(summary(&windows), expected);
+    assert_eq!(
+        five_hour_markers(&windows),
+        vec![(FIVE_HOUR_LIMIT_API_SCOPE.to_string(), "present".to_string())],
+        "the page's JSON shows the 5-hour limit"
+    );
     assert_eq!(
         source_details(&windows),
         vec!["/api/organizations/{org}/usage".to_string()]
@@ -420,17 +447,29 @@ async fn e2e_browser_collector_reads_claude_usage_page_windows() {
     world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::NoJson));
     daemon.clock.advance(Duration::from_secs(16 * 60));
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    // Three windows and the 5-hour-limit marker (AL48).
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
     let windows = daemon.windows("claude:work-a").await;
     assert_eq!(
         summary(&windows),
         expected,
         "the DOM meters read the same windows"
     );
-    assert_eq!(
-        source_details(&windows),
-        vec!["/settings/usage".to_string()]
+    assert!(
+        five_hour_markers(&windows).contains(&(
+            FIVE_HOUR_LIMIT_PAGE_SCOPE.to_string(),
+            "present".to_string()
+        )),
+        "the page draws its Current session bar"
     );
+    // Every window the DOM read, its marker included, names the page; the
+    // JSON route's marker of the first run stays under its own signal.
+    let dom: Vec<WindowValues> = windows
+        .iter()
+        .filter(|window| window.scope != FIVE_HOUR_LIMIT_API_SCOPE)
+        .cloned()
+        .collect();
+    assert_eq!(source_details(&dom), vec!["/settings/usage".to_string()]);
     for window in &windows {
         let text = format!("{window:?}");
         for marker in BROWSER_PAGE_MARKERS {
@@ -440,6 +479,80 @@ async fn e2e_browser_collector_reads_claude_usage_page_windows() {
             );
         }
     }
+}
+
+/// Milestone AL48: the browser collector recognises a verified Claude
+/// account (the "live check" of the usage page, here against the invented
+/// fixture page; NEEDS-LIVE for a real one). Through the page's JSON, a body
+/// with no `five_hour` and no `session` entry in `limits[]` records the
+/// usage-API marker `absent` beside the weekly windows; through the DOM
+/// fallback, a page without its "Current session" bar records the page
+/// marker `absent`. No 5-hour window is invented by either route; a later
+/// normal page flips the API marker back to `present`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour_limit() {
+    require_automation_host!(
+        "e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour_limit"
+    );
+    let world = World::new(&[(AgentSoftware::Claude, "work-a", "work-a-profile")]).await;
+    let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
+    let weekly = vec![
+        (
+            WindowKind::Weekly,
+            String::new(),
+            Some(1200),
+            Some(ms(WEEK_RESET)),
+        ),
+        (
+            WindowKind::Weekly,
+            "opus".to_string(),
+            Some(500),
+            Some(ms(WEEK_RESET)),
+        ),
+    ];
+
+    world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::Verified));
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    let windows = daemon.windows("claude:work-a").await;
+    assert_eq!(
+        summary(&windows),
+        weekly,
+        "the weekly windows, no 5-hour window"
+    );
+    assert_eq!(
+        five_hour_markers(&windows),
+        vec![(FIVE_HOUR_LIMIT_API_SCOPE.to_string(), "absent".to_string())]
+    );
+
+    // The DOM fallback of the same page, 16 minutes later.
+    world.script(BrowserUsageScript::default().with(BrowserSite::Claude, PageMode::VerifiedNoJson));
+    daemon.clock.advance(Duration::from_secs(16 * 60));
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    let windows = daemon.windows("claude:work-a").await;
+    assert_eq!(summary(&windows), weekly);
+    assert_eq!(
+        five_hour_markers(&windows),
+        vec![
+            (FIVE_HOUR_LIMIT_API_SCOPE.to_string(), "absent".to_string()),
+            (FIVE_HOUR_LIMIT_PAGE_SCOPE.to_string(), "absent".to_string()),
+        ]
+    );
+
+    // The page shows its Current session bar again: the API marker flips
+    // back to `present`, and the 5-hour window is recorded.
+    world.script(BrowserUsageScript::default());
+    daemon.clock.advance(Duration::from_secs(16 * 60));
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    let windows = daemon.windows("claude:work-a").await;
+    assert!(
+        five_hour_markers(&windows)
+            .contains(&(FIVE_HOUR_LIMIT_API_SCOPE.to_string(), "present".to_string()))
+    );
+    assert!(summary(&windows).iter().any(|(kind, ..)| *kind == WindowKind::Rolling5h));
+    assert_eq!(world.instances_left(), 0, "every run's instance was killed");
 }
 
 /// The ChatGPT, Cursor and Grok fixture pages yield their windows through
@@ -622,10 +735,11 @@ async fn e2e_browser_collector_refuses_an_unknown_page_variant() {
     .await;
     let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
 
-    // The known variant: the page's usage JSON.
+    // The known variant: the page's usage JSON (three windows and the
+    // 5-hour-limit marker, AL48).
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
-    assert_eq!(daemon.windows("claude:work-a").await.len(), 3);
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
+    assert_eq!(daemon.windows("claude:work-a").await.len(), 4);
     assert_eq!(
         daemon.state("claude:work-a").await.last_variant.as_deref(),
         Some("claude_json_v1")
@@ -874,7 +988,8 @@ async fn test_browser_collector_paces_runs_per_device_and_account() {
     );
     std::fs::remove_file(lock).expect("release the lock");
     let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
-    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    // Three windows and the 5-hour-limit marker (AL48).
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 4), "{outcome:?}");
     assert_eq!(world.instances_left(), 0);
 }
 

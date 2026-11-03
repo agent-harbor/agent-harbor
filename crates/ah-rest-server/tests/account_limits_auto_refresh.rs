@@ -773,7 +773,8 @@ async fn test_manual_refresh_probes_a_setup_token_account_within_its_bounds() {
         ManualRefreshOutcome::Called {
             collector: "anthropic.oauth_usage",
             outcome: CollectorOutcome::Ok,
-            windows: 5,
+            // Five windows and the 5-hour-limit marker (AL48).
+            windows: 6,
         }
     );
     assert_eq!(

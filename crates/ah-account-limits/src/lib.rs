@@ -69,6 +69,7 @@ pub mod browser_pages;
 pub mod collector;
 pub mod coverage;
 pub mod exercise;
+pub mod five_hour_limit;
 pub mod freshness;
 pub mod headers;
 pub mod key_check;
@@ -115,6 +116,13 @@ pub use bodies::{
     parse_minimax_remains, parse_moonshot_balance, parse_openrouter_key, parse_usage_body,
     parse_zai_plan, parse_zai_quota_limit, read_usage_reading,
 };
+pub use five_hour_limit::{
+    ClaudePlanTier, FIVE_HOUR_LIMIT_API_SCOPE, FIVE_HOUR_LIMIT_PAGE_SCOPE,
+    FIVE_HOUR_LIMIT_SCOPE_PREFIX, FiveHourEvidence, FiveHourLimit, FiveHourLimitState,
+    FiveHourMarker, FiveHourSignal, FiveHourUnknownReason, FiveHourVerdict, five_hour_limit_state,
+    five_hour_marker_observation, is_five_hour_limit_marker, is_five_hour_limit_marker_str,
+    verified,
+};
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
     MIN_FRESHNESS_BUDGET_MS, WindowView, availability, availability_order, classify_freshness,
@@ -144,7 +152,8 @@ pub use model::{
 };
 pub use pacing::{
     DepletedGroup, DepletionKey, LimitEta, LimitEtaState, LimitEtas, MIN_PACING_ELAPSED_MS, Pacing,
-    PacingState, PacingWindow, depleted_order, depletion_key, expected_fraction, is_depleted,
-    limit_eta, limit_etas, nearest_reset_at_ms, pacing, pacing_order, provider_member_order,
+    PacingBasis, PacingState, PacingWindow, binding_windows, depleted_order, depletion_key,
+    depletion_key_with, expected_fraction, is_depleted, limit_eta, limit_etas, limit_etas_with,
+    nearest_reset_at_ms, pacing, pacing_order, pacing_with, provider_member_order,
     window_length_ms,
 };
