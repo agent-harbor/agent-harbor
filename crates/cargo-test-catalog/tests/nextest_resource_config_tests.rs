@@ -4353,11 +4353,17 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
 fn xvfb_cleanup_only_stops_wezterm_mux_servers_on_its_private_socket() {
     const FAKE_WEZTERM_MUX_SERVER: &str = r#"
 import ctypes
+import sys
 import time
 
 libc = ctypes.CDLL(None)
 if libc.prctl(15, b"wezterm-mux-ser", 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "prctl(PR_SET_NAME) failed")
+# Readiness, as an event: whoever started this reads the line, or EOF if the
+# interpreter died first. Polling the name with a 2s bound failed under load,
+# where python3's own start-up alone can take longer.
+sys.stdout.write("ready\n")
+sys.stdout.flush()
 time.sleep(60)
 "#;
 
@@ -4375,14 +4381,25 @@ time.sleep(60)
     let mut protected = Command::new("python3")
         .args(["-c", FAKE_WEZTERM_MUX_SERVER])
         .env("WEZTERM_UNIX_SOCKET", &protected_socket)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn protected fake WezTerm mux server");
-    if !wait_for_linux_process_name(protected.id(), "wezterm-mux-ser") {
+    let mut ready = String::new();
+    let readiness = protected
+        .stdout
+        .take()
+        .map(|stdout| io::BufRead::read_line(&mut io::BufReader::new(stdout), &mut ready));
+    if ready != "ready\n"
+        || !fs::read_to_string(format!("/proc/{}/comm", protected.id()))
+            .is_ok_and(|name| name.trim() == "wezterm-mux-ser")
+    {
         let _ = protected.kill();
-        let _ = protected.wait();
-        panic!("protected fake WezTerm mux server did not initialize");
+        let status = protected.wait();
+        panic!(
+            "protected fake WezTerm mux server did not initialize: read {readiness:?} \
+             {ready:?}, exit {status:?}"
+        );
     }
 
     // The wrapper command starts an identically named detached process. It
@@ -4393,25 +4410,23 @@ time.sleep(60)
             "bash",
             "-c",
             r#"
-python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >/dev/null 2>&1 &
+mkfifo "$3"
+python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >"$3" 2>/dev/null &
 owned_pid=$!
 printf '%s\n' "$owned_pid" >"$1"
 printf '%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" >"$2"
 printf 'wezterm-test-runtime-root=%s xdg-runtime=%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" "${XDG_RUNTIME_DIR:-}"
 test -d "$WEZTERM_TEST_RUNTIME_ROOT"
 test "$WEZTERM_TEST_RUNTIME_ROOT" != "${XDG_RUNTIME_DIR:-}"
-for _ in {1..100}; do
-  if [[ "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]; then
-    exit 0
-  fi
-  sleep 0.01
-done
-exit 1
+# The fake server's readiness line, or EOF if it died: no fixed clock.
+IFS= read -r ready <"$3" || exit 1
+[[ "$ready" == ready && "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]
 "#,
             "bash",
         ])
         .arg(&owned_pid_file)
         .arg(&runtime_evidence_file)
+        .arg(temp.path().join("owned-ready.fifo"))
         .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
         .output();
     let log = write_xvfb_cleanup_log(&root, &wrapper_output);
@@ -4466,27 +4481,40 @@ exit 1
     );
 }
 
-#[cfg(target_os = "linux")]
-fn wait_for_linux_process_name(pid: u32, expected: &str) -> bool {
-    for _ in 0..200 {
-        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == expected)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
+/// Wait for `pid` to exit, as an event: a pidfd becomes readable when the
+/// process terminates. The caller has already had the process signalled
+/// (`xvfb-run-test.sh` ends with SIGKILL for an owned server that ignored
+/// SIGTERM), so this does not wait on a clock; nextest bounds the test. A
+/// 2s polling bound used to fail here when the reaper of the orphaned fixture
+/// was not scheduled in time.
 #[cfg(target_os = "linux")]
 fn wait_for_linux_process_exit(pid: u32) -> bool {
-    for _ in 0..200 {
-        if !linux_process_is_running(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        // ESRCH: the process is already gone (and reaped).
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
-    false
+    let fd = fd as libc::c_int;
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let exited = loop {
+        // SAFETY: one valid pollfd; -1 waits for the event.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        if ready > 0 {
+            break true;
+        }
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break !linux_process_is_running(pid);
+    };
+    // SAFETY: `fd` is the descriptor pidfd_open returned above.
+    unsafe { libc::close(fd) };
+    exited
 }
 
 #[cfg(target_os = "linux")]
