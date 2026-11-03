@@ -31,6 +31,17 @@
 //! surface from the hub"). The relay resolves it with this module's resolver,
 //! so it presents the credential the worker presents, and never one a caller
 //! of the daemon's REST API brought.
+//!
+//! Milestone AL49: the catalog entry may name the hub by several addresses
+//! (`fallback_urls`, Self-Hosted-Fleet.md §3.10). The worker's pushes and
+//! pulls and the relay's reads walk them, each resolver ([`TargetResolver`];
+//! the worker and the relay have one each) with one
+//! [`ah_account_limits_hub::HubAddresses`] per resolved entry: each request
+//! is bounded by its own deadline (the worker's
+//! [`REQUEST_TIMEOUT`], the relay's `hub-timeout`), a transport failure or a
+//! `421` moves on, and an answer from any address is the hub's. The worker's
+//! failures keep their AL16 vocabulary: no address answering is
+//! `unreachable`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -41,7 +52,7 @@ use ah_rest_api_contract::{
     ACCOUNT_LIMITS_DEVICE_ID_HEADER, ACCOUNT_LIMITS_SYNC_WINDOWS_PATH, AccountLimitObservationsAck,
     AccountLimitObservationsBatch, AccountLimitObservationsConflict, AccountLimitsSyncWindows,
 };
-use ah_rest_client::{RestClient, RestClientError};
+use ah_rest_client::RestClientError;
 use ah_rest_server::account_limits::sync::{
     DaemonMembers, SyncError, SyncStatusHandle, SyncTarget, SyncTransport, SyncWorker,
     SyncWorkerDeps, SyncWorkerHandle, TargetResolution, spawn_sync_worker,
@@ -52,9 +63,6 @@ use tracing::warn;
 
 /// The user configuration key naming the sync server.
 pub const SYNC_SERVER_KEY: &str = "credentials.account-limits.sync-server";
-
-/// How long establishing a connection to the server may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest one request may take; a server that accepted the connection
 /// and never answers fails the round instead of holding it.
@@ -136,11 +144,11 @@ struct TargetResolver {
     cached: Mutex<Option<CachedTarget>>,
 }
 
-/// One resolved server: its name, its URL, and its two transports over the
-/// same client.
+/// One resolved server: its name, its addresses (`identity`, never shown),
+/// and its two transports over the same client and address resolver.
 struct CachedTarget {
     name: String,
-    url: String,
+    identity: String,
     sync: SyncTarget,
     hub: Arc<dyn ah_account_limits_hub::HubTransport>,
 }
@@ -223,35 +231,37 @@ impl TargetResolver {
         let access = match crate::server_access::resolve_server_access(&name, context) {
             Ok(access) => access,
             Err(error) => {
+                // The error can name the entry's addresses: debug only
+                // (Self-Hosted-Fleet.md §3.10, "Identity").
+                tracing::debug!(error = %format!("{error:#}"), server = %name, "account limits sync");
                 warn!(
-                    error = %format!("{error:#}"),
                     server = %name,
-                    "account limits sync: the sync server is not in the catalog"
+                    "account limits sync: the sync server is not in the catalog, or its entry is invalid"
                 );
                 return Resolved::Invalid { server_id: name };
             }
         };
+        let identity = access.identity(&name);
         let mut cached = self.cached.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(target) = cached.as_ref() {
-            if target.name == name && target.url == access.url {
+            if target.name == name && target.identity == identity {
                 return Resolved::Target {
                     sync: target.sync.clone(),
                     hub: hub_target(target),
                 };
             }
         }
-        let client = access
+        // One client and one address selector for both transports of this
+        // resolution (module docs).
+        let addresses = access
             .rest_client(ah_rest_client::AuthConfig::default())
-            .and_then(|client| Ok(client.with_connect_timeout(CONNECT_TIMEOUT)?));
-        let transports = client.and_then(|client| {
-            let hub = ah_account_limits_hub::RestHubTransport::new(client.clone())?;
-            Ok((client, hub))
-        });
-        let (client, hub) = match transports {
-            Ok(transports) => transports,
+            .and_then(|client| Ok(ah_account_limits_hub::RestHubTransport::prepare(client)?))
+            .map(|client| Arc::new(ah_account_limits_hub::HubAddresses::new(client)));
+        let addresses = match addresses {
+            Ok(addresses) => addresses,
             Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), server = %name, "account limits sync");
                 warn!(
-                    error = %format!("{error:#}"),
                     server = %name,
                     "account limits sync: no client for the sync server"
                 );
@@ -260,12 +270,16 @@ impl TargetResolver {
         };
         let target = CachedTarget {
             name: name.clone(),
-            url: access.url,
+            identity,
             sync: SyncTarget {
                 server_id: name,
-                transport: Arc::new(RestSyncTransport { client }),
+                transport: Arc::new(RestSyncTransport {
+                    addresses: Arc::clone(&addresses),
+                }),
             },
-            hub: Arc::new(hub),
+            hub: Arc::new(ah_account_limits_hub::RestHubTransport::with_addresses(
+                addresses,
+            )),
         };
         let resolved = Resolved::Target {
             sync: target.sync.clone(),
@@ -277,11 +291,11 @@ impl TargetResolver {
 }
 
 /// The reader's target of a resolved server: its catalog name (shown) and,
-/// for the outage state only, its name and URL (never shown).
+/// for the outage state only, its name and addresses (never shown).
 fn hub_target(target: &CachedTarget) -> ah_account_limits_hub::HubTarget {
     ah_account_limits_hub::HubTarget {
         name: target.name.clone(),
-        identity: format!("{}\n{}", target.name, target.url),
+        identity: target.identity.clone(),
         transport: Arc::clone(&target.hub),
     }
 }
@@ -361,9 +375,10 @@ pub fn configured_sync_server(user_config_path: &Path) -> Result<Option<String>>
     Ok(Some(name.to_string()))
 }
 
-/// The worker's transport over the REST client.
+/// The worker's transport over the REST client, at every address of the
+/// catalog entry (module docs).
 struct RestSyncTransport {
-    client: RestClient,
+    addresses: Arc<ah_account_limits_hub::HubAddresses>,
 }
 
 /// A failed call in the worker's vocabulary. Response text is dropped: the
@@ -409,10 +424,56 @@ fn sequence_conflict(status: reqwest::StatusCode, body: &str) -> Option<i64> {
         .map(|conflict| conflict.resume_after_seq)
 }
 
-async fn bounded<T>(
-    call: impl std::future::Future<Output = Result<T, RestClientError>>,
-) -> Result<T, SyncError> {
-    match tokio::time::timeout(REQUEST_TIMEOUT, call).await {
+/// One request of the worker, at the first address of the entry that
+/// answers within [`REQUEST_TIMEOUT`] (module docs). An attempt covers
+/// connecting up to the response headers, as the reader's do; the answer is
+/// then read and decoded within what is left of the bound. A transport
+/// failure, or a `421`, moves a multi-address entry on to its next address;
+/// any other answer is the hub's, a refusal included. No address answering
+/// is `unreachable`, as one unreachable address was before AL49.
+async fn walk<T, SendFn, Fut>(
+    addresses: &ah_account_limits_hub::HubAddresses,
+    send: SendFn,
+) -> Result<T, SyncError>
+where
+    T: serde::de::DeserializeOwned,
+    SendFn: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, RestClientError>>,
+{
+    use ah_account_limits_hub::{Attempt, WalkError};
+    let multi = addresses.is_multi();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let walked = addresses
+        .walk(deadline, |address| {
+            let request = send(address);
+            async move {
+                match request.await {
+                    Err(RestClientError::Http(_) | RestClientError::Timeout) if multi => {
+                        Attempt::Refused
+                    }
+                    Ok(response)
+                        if multi
+                            && response.status() == reqwest::StatusCode::MISDIRECTED_REQUEST =>
+                    {
+                        Attempt::Refused
+                    }
+                    Err(error) => Attempt::Stopped(sync_error(error)),
+                    Ok(response) => Attempt::Answered(response),
+                }
+            }
+        })
+        .await;
+    let response = match walked {
+        Ok((_, response)) => response,
+        Err(WalkError::Stopped(error)) => return Err(error),
+        Err(WalkError::Exhausted(_)) => return Err(SyncError::Unreachable),
+    };
+    match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        addresses.client().json_from_response(response),
+    )
+    .await
+    {
         Ok(result) => result.map_err(sync_error),
         Err(_) => Err(SyncError::Unreachable),
     }
@@ -433,12 +494,23 @@ impl SyncTransport for RestSyncTransport {
                 device_identity: true,
             })?,
         );
-        bounded(self.client.request_json_with_headers(
-            reqwest::Method::POST,
-            &format!("/api/v1{ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH}"),
-            headers,
-            Some(batch),
-        ))
+        let path = format!("/api/v1{ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH}");
+        let client = self.addresses.client();
+        walk(&self.addresses, |address| {
+            let headers = headers.clone();
+            let path = &path;
+            async move {
+                client
+                    .send_with_headers_via(
+                        &address,
+                        reqwest::Method::POST,
+                        path,
+                        headers,
+                        Some(batch),
+                    )
+                    .await
+            }
+        })
         .await
     }
 
@@ -452,12 +524,21 @@ impl SyncTransport for RestSyncTransport {
             }
             None => format!("/api/v1{ACCOUNT_LIMITS_SYNC_WINDOWS_PATH}"),
         };
-        bounded(self.client.request_json_with_headers::<_, ()>(
-            reqwest::Method::GET,
-            &path,
-            reqwest::header::HeaderMap::new(),
-            None,
-        ))
+        let client = self.addresses.client();
+        walk(&self.addresses, |address| {
+            let path = &path;
+            async move {
+                client
+                    .send_with_headers_via::<()>(
+                        &address,
+                        reqwest::Method::GET,
+                        path,
+                        reqwest::header::HeaderMap::new(),
+                        None,
+                    )
+                    .await
+            }
+        })
         .await
     }
 }
@@ -471,6 +552,101 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, text).expect("write");
         (dir, path)
+    }
+
+    /// Milestone AL49: the worker's pushes and pulls walk the catalog entry's
+    /// addresses. Against a real hub (`RestHarness`, named per-client keys)
+    /// reachable only through the entry's fallback (its `url`, a loopback
+    /// address on the hub's port, refuses the connection), a batch is
+    /// acknowledged and the pull returns the pushed window. No mock: the
+    /// refused primary is a loopback address nothing listens on.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn al49_the_sync_worker_pushes_and_pulls_through_the_fallback_address() {
+        use ah_rest_server::test_harness::rest_harness::RestHarness;
+        use ah_rest_server::test_harness::test_controller::TestTaskController;
+        const KEY: &str = "al49-invented-sync-key-8d2b";
+        const DEVICE: &str = "a49f0000000000000000000000000003";
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+            named_api_keys: Some(
+                ah_rest_server::auth::NamedApiKeys::new([(
+                    "workstation-a".to_string(),
+                    KEY.to_string(),
+                )])
+                .expect("named keys"),
+            ),
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().expect("ACP bind address"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hub = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        let port = hub.rest_url.rsplit(':').next().expect("a port").trim_end_matches('/');
+        let primary = format!("http://127.0.0.2:{port}");
+        let client = ah_rest_client::RestClient::from_url(
+            &primary,
+            ah_rest_client::AuthConfig::with_api_key(KEY),
+        )
+        .expect("client")
+        .with_alternate_bases(std::slice::from_ref(&hub.rest_url))
+        .expect("the fallback shares the url's scheme, port and path");
+        let transport = RestSyncTransport {
+            addresses: Arc::new(ah_account_limits_hub::HubAddresses::new(
+                ah_account_limits_hub::RestHubTransport::prepare(client).expect("client"),
+            )),
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let batch = AccountLimitObservationsBatch {
+            sent_at_ms: now,
+            observations: vec![ah_rest_api_contract::AccountLimitObservationUpload {
+                observation_id: ah_account_limits::ObservationId::generate(now)
+                    .as_str()
+                    .to_string(),
+                local_seq: 1,
+                account_id: "claude:al49-pushed".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: "anthropic".to_string(),
+                window_kind: "rolling_5h".to_string(),
+                scope: String::new(),
+                label: None,
+                used_percent: Some(41.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: "ok".to_string(),
+                reset_at_ms: Some(now + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_raw_ms: now,
+                reset_basis: "absolute".to_string(),
+                source: "proxy_header".to_string(),
+                source_detail: Some("anthropic-ratelimit-unified".to_string()),
+            }],
+            refreshed: Vec::new(),
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
+        };
+        let ack = transport
+            .post_batch(DEVICE, &batch)
+            .await
+            .unwrap_or_else(|error| panic!("pushed through the fallback: {error:?}"));
+        assert_eq!(ack.acked_through_seq, 1, "{ack:?}");
+        let pulled = transport
+            .pull(None)
+            .await
+            .unwrap_or_else(|error| panic!("pulled through the fallback: {error:?}"));
+        assert!(
+            pulled
+                .windows
+                .iter()
+                .any(|window| window.account_id == "claude:al49-pushed"
+                    && window.device_id == DEVICE),
+            "{pulled:?}"
+        );
+        hub.shutdown();
     }
 
     /// Only a `409` whose body is a `local_seq_conflict` asks for renumbering;

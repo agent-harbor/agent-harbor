@@ -199,11 +199,14 @@ impl HubPlan {
                 match transport {
                     Ok(transport) => HubChoice::Hub(HubTarget {
                         name: name.clone(),
-                        identity: format!("{name}\n{}", access.url),
+                        // Every address: an edited entry starts afresh.
+                        identity: access.identity(&name),
                         transport: Arc::new(transport),
                     }),
                     Err(error) => {
-                        tracing::warn!(error = %format!("{error:#}"), hub = %name, "account limits: no client for the hub");
+                        // The error can name an address: debug only.
+                        tracing::debug!(error = %format!("{error:#}"), hub = %name, "account limits");
+                        tracing::warn!(hub = %name, "account limits: no client for the hub");
                         HubChoice::Unusable { name: name.clone() }
                     }
                 }
@@ -216,7 +219,9 @@ impl HubPlan {
                 return Err(LimitsExit::new(EXIT_USAGE).into());
             }
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), hub = %name, "account limits: the sync-server is not in the catalog");
+                // The error can name an address: debug only.
+                tracing::debug!(error = %format!("{error:#}"), hub = %name, "account limits");
+                tracing::warn!(hub = %name, "account limits: the sync-server is not in the catalog, or its entry is invalid");
                 HubChoice::Unusable { name: name.clone() }
             }
         };
@@ -657,6 +662,8 @@ fn failure_words(reason: &str) -> &'static str {
         view_reason::REFUSED => "refused this device's credential",
         view_reason::UNAVAILABLE => "unavailable (server error)",
         view_reason::UNSUPPORTED => "does not serve account limits",
+        view_reason::ALL_ADDRESSES_UNREACHABLE => "unreachable at every address",
+        view_reason::ALL_ADDRESSES_TIMEOUT => "not answering at any address",
         _ => "could not be read",
     }
 }
@@ -713,6 +720,24 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("Fleet view"), "{line}");
+
+        // AL49: a hub named by several addresses has two reasons of its own.
+        for (reason, words) in [
+            (
+                view_reason::ALL_ADDRESSES_UNREACHABLE,
+                "Hub hub-a unreachable at every address since ",
+            ),
+            (
+                view_reason::ALL_ADDRESSES_TIMEOUT,
+                "Hub hub-a not answering at any address since ",
+            ),
+        ] {
+            let mut multi = view(view_origin::LOCAL_FALLBACK);
+            multi.reason = Some(reason.to_string());
+            let [line] =
+                view_lines(Some(&multi), NOW, day, Subject::Copy).try_into().expect("a line");
+            assert!(line.starts_with(words), "{line}");
+        }
 
         let mut own = view(view_origin::LOCAL_FALLBACK);
         own.scope = Some(view_scope::OWN_DEVICE.to_string());

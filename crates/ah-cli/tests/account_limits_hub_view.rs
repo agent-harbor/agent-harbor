@@ -1546,3 +1546,114 @@ async fn e2e_al40_credentials_status_refresh_prints_the_hubs_refreshed_view() {
         "another device's account is not asked for: {stderr}"
     );
 }
+
+// ===========================================================================
+// Milestone AL49: a hub named by several addresses
+// ===========================================================================
+
+/// AL49: workstation B's catalog entry names the hub by an address that
+/// refuses the connection (`url`: `127.0.0.2` on the hub's port, where
+/// nothing listens, the hub being bound to `127.0.0.1`) and by the hub's
+/// real address (`fallback_urls`). Through the fallback alone, B's sync
+/// worker pushes B's reading to the hub and pulls A's into B's copy, B's
+/// daemon relays the hub's view (`view.origin` `hub`, under the catalog
+/// name), and `ah credentials status --json`, which reads the hub itself,
+/// does too. No address reaches a view or B's daemon log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al49_a_hub_reachable_only_through_its_fallback_is_the_hub() {
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let a = start_workstation(
+        "al49-a-",
+        &hub.url(),
+        KEY_A,
+        DEVICE_A,
+        0,
+        account_limits_fleet::claude_accounts(&["work-a"]),
+        &[],
+    )
+    .await;
+    let unreachable = format!("http://127.0.0.2:{}", hub.port);
+    let config = format!(
+        "[servers.hub]\nurl = \"{unreachable}\"\nfallback_urls = [\"{}\"]\n\
+         auth_mode = \"api_key\"\napi_key = \"{KEY_B}\"\n\n\
+         [credentials.account-limits]\nsync-server = \"hub\"\n",
+        hub.url()
+    );
+    let mut b = Node::new(
+        "al49-b-",
+        &config,
+        account_limits_fleet::claude_accounts(&["work-a", "work-b"]),
+    )
+    .await;
+    start_as_workstation(&mut b, DEVICE_B, 0, &[]).await;
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.2", hub.port)).is_err(),
+        "the entry's url refuses the connection"
+    );
+    let api = b.daemon_api().await;
+    record(
+        &a,
+        &fresh_reading(DEVICE_A, "claude:work-a", 31.0, "al49-a"),
+        now_ms(),
+    )
+    .await;
+    record(
+        &b,
+        &fresh_reading(DEVICE_B, "claude:work-b", 27.0, "al49-b"),
+        now_ms(),
+    )
+    .await;
+
+    // The sync worker's push and pull, through the fallback.
+    wait_until(
+        "the hub holds B's reading and B's copy holds A's",
+        &[&hub.node, &a, &b],
+        || async {
+            lists_device_reading(&hub.list(KEY_A).await, DEVICE_B, "claude:work-b", 27.0)
+                && store_holds(&b, DEVICE_A, "claude:work-a", 31.0).await
+        },
+    )
+    .await;
+
+    // The daemon's relay, through the fallback: the hub's view, no banner.
+    wait_until(
+        "B's daemon answers the hub's view",
+        &[&hub.node, &a, &b],
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && lists_device_reading(&list, DEVICE_A, "claude:work-a", 31.0)
+                && lists_device_reading(&list, DEVICE_B, "claude:work-b", 27.0)
+        },
+    )
+    .await;
+    let relayed = api.list().await;
+    let view = relayed.view.clone().expect("a view");
+    assert_eq!(view.hub.as_deref(), Some(HUB_NAME), "the catalog name");
+    assert!(view.reason.is_none() && view.hub_unreachable_since_ms.is_none());
+    let encoded = serde_json::to_string(&view).expect("encode");
+    assert!(!encoded.contains("127.0.0"), "{encoded}");
+
+    // The CLI reads the hub itself, through the fallback.
+    let (stdout, stderr) = b.status(&["--json"]).await;
+    let direct: AccountLimitsList = serde_json::from_str(&stdout).expect("the JSON list");
+    assert_eq!(origin_of(&direct), Some("hub"), "{stderr}");
+    assert!(lists_device_reading(
+        &direct,
+        DEVICE_A,
+        "claude:work-a",
+        31.0
+    ));
+    assert!(!stderr.contains("127.0.0.2"), "{stderr}");
+
+    let logs = b.logs();
+    // The account-limits paths (the reader, the relay, the sync worker). The
+    // session federation's server pool (`ah_server::server_pool`), which also
+    // reads the catalog and logs an upstream's `url` at info, is not one of
+    // them; it is recorded as an issue of its own.
+    let leaked: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("127.0.0.2") && !line.contains("ah_server::server_pool"))
+        .collect();
+    assert!(leaked.is_empty(), "an address reached B's log: {leaked:#?}");
+}
