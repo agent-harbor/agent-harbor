@@ -1219,6 +1219,12 @@
         inherit
           agentVersions
           claude-code-versions
+          claude-code-default-package
+          # The one claude-agent-acp adapter (and its alias) every package
+          # installs; nix/packages.nix reuses these rather than wrapping its own.
+          claude-code-acp-upstream
+          claude-code-acp-package
+          claude-code-acp-alias
           codex-versions
           goose-versions
           goose-default-package
