@@ -41,7 +41,7 @@ status)
 download)
   # Runs in a throwaway container so nothing is installed on the host.
   exec ssh "$host" "mkdir -p ~/voice-poc/hf && docker run --rm -v \$HOME/voice-poc/hf:/hf -e HF_HOME=/hf python:3.12-slim \
-    sh -c 'pip install -q huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 hf download openbmb/MiniCPM-o-4_5 --exclude \"*.mp4\"'"
+    sh -c 'pip install -q huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 hf download openbmb/MiniCPM-o-4_5 --revision d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4 --exclude \"*.mp4\"'"
   ;;
 deploy) ;;
 *)

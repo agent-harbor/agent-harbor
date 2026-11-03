@@ -1,6 +1,6 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
-<!-- cspell:ignore resampler logits minicpm vocoder dBFS stepaudio preroll Zofia -->
+<!-- cspell:ignore resampler logits minicpm minicpmo vocoder dBFS stepaudio preroll Zofia -->
 
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
@@ -367,6 +367,18 @@ a parameter, and the chunk sizes are set by recompiling
 `streaming_generate` from its own source with that constant routed through
 `TALKER_FIRST_CHUNK` / `TALKER_WAV_CHUNK` (`minicpm.chunked_generate`; it
 refuses to start if the source no longer matches).
+
+That patch is written against one model revision, so the backend runs only
+that one: `snapshot_download` fetches `MODEL_REVISION`
+(`d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4`, the snapshot cached on
+gpu-server-002; `gpu/deploy.sh download` pins it too), and
+`chunked_generate` refuses to patch unless the loaded
+`modeling_minicpmo.py` has that revision's sha256 (`MODELING_SHA256`,
+`check_source`). The three edits alone are exact-count checks on single
+lines; a new revision that kept them but changed the loop around them would
+otherwise run unnoticed. To move to a new revision, re-read its
+`streaming_generate` against the edits, then update both constants
+(`../latency/tests/test_minicpm_pin.py`).
 
 The sweep, one deploy per setting, 20 or 30 replies each with the same
 prompts (`../latency/first_audio.py`; every result, with its deploy, its

@@ -14,6 +14,7 @@ is a valid barge-in: the next user prefill closes the cut-off turn with
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import os
@@ -56,6 +57,17 @@ DEFAULT_TTS_CHUNK = 1
 DEFAULT_FIRST_CHUNK = 14
 DEFAULT_WAV_CHUNK = 12
 
+# The model revision this backend was written and measured against, and the
+# sha256 of that revision's modeling_minicpmo.py (its Hugging Face git blob
+# is e9f61c093d6711793dfb629634cdca9fb900b2d0). snapshot_download fetches
+# exactly that revision, and chunked_generate refuses to patch any other
+# source: its three edits are exact-count checks on single lines, so a model
+# update that kept those lines but changed the loop around them would
+# otherwise run half-understood.
+MODEL_ID = "openbmb/MiniCPM-o-4_5"
+MODEL_REVISION = "d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4"
+MODELING_SHA256 = "25359f891d1aa81de16b51a24a97b8c8262b83ce3920c36b92be441fde8e4282"
+
 
 def env_int(name: str, default: int, low: int, high: int) -> int:
     """An integer setting from the environment, checked against its range."""
@@ -66,7 +78,25 @@ def env_int(name: str, default: int, low: int, high: int) -> int:
     return value
 
 
-def chunked_generate(model, first_chunk: int, wav_chunk: int):
+def check_source(fn, expected: str | None = None) -> str:
+    """Raise unless the file that defines `fn` (the remote code's
+    streaming_generate) is MODEL_REVISION's modeling_minicpmo.py, by sha256.
+    Returns the path checked."""
+    expected = expected or MODELING_SHA256
+    path = inspect.getsourcefile(inspect.unwrap(fn))
+    if path is None:
+        raise RuntimeError("cannot find the source file of streaming_generate to check its model revision")
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    if digest != expected:
+        raise RuntimeError(f"{path} (sha256 {digest[:12]}) is not {MODEL_ID} revision {MODEL_REVISION[:7]}'s "
+                           f"modeling_minicpmo.py (sha256 {expected[:12]}): the chunk-size patch "
+                           "(chunked_generate) was written against that revision only; refusing to run it on "
+                           "another")
+    return path
+
+
+def chunked_generate(model, first_chunk: int, wav_chunk: int, expected_sha256: str | None = None):
     """`model.streaming_generate` with a first token2wav chunk of
     `first_chunk` speech tokens and later chunks of `wav_chunk`, instead of
     the model's MODEL_CHUNK (25 tokens, 1 s) for every chunk.
@@ -75,10 +105,12 @@ def chunked_generate(model, first_chunk: int, wav_chunk: int):
     streaming_generate (modeling_minicpmo.py, snapshot d59117d: the
     token2wav loop's `CHUNK_SIZE = 25`), not a parameter, so the method is
     recompiled from its own source with the three uses of CHUNK_SIZE in that
-    loop routed through `_talker_chunk(chunk_idx, CHUNK_SIZE)`. Each edit must
-    match exactly once, or this raises instead of running a half-patched
-    model (a different model revision)."""
+    loop routed through `_talker_chunk(chunk_idx, CHUNK_SIZE)`. The source
+    must be MODEL_REVISION's (check_source; `expected_sha256` overrides the
+    digest for tests), and each edit must match exactly once, or this raises
+    instead of running a half-patched model."""
     fn = type(model).streaming_generate
+    check_source(fn, expected_sha256)
     src = textwrap.dedent(inspect.getsource(fn))
     edits = [
         ("if len(buffer) >= CHUNK_SIZE + pre_lookahead:",
@@ -100,7 +132,7 @@ def chunked_generate(model, first_chunk: int, wav_chunk: int):
 class MiniCpmTalker:
     name = "minicpm-o-4.5"
 
-    def __init__(self, model_id: str = "openbmb/MiniCPM-o-4_5", voice_ref: str | None = None,
+    def __init__(self, model_id: str = MODEL_ID, voice_ref: str | None = None,
                  max_new_tokens: int = 384):
         import librosa
         from huggingface_hub import snapshot_download
@@ -114,7 +146,9 @@ class MiniCpmTalker:
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
         t0 = time.monotonic()
-        path = model_id if os.path.isdir(model_id) else snapshot_download(model_id, allow_patterns=None)
+        # A local directory is used as is (chunked_generate still checks its source).
+        path = model_id if os.path.isdir(model_id) else snapshot_download(model_id, revision=MODEL_REVISION,
+                                                                            allow_patterns=None)
         model = AutoModel.from_pretrained(
             path,
             trust_remote_code=True,
