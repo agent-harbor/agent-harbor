@@ -363,7 +363,7 @@ impl GooseSessionWatcher {
     /// A line that is not a JSON object, or a message without a `role` or a
     /// `content` array, fails to parse (`specs/Native-Session-Migration.md`
     /// R2).
-    fn parse_entry(
+    pub fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
@@ -570,6 +570,9 @@ impl GooseSessionWatcher {
     ///
     /// A `user` row holding only goose's own `<turn-context>` envelope is not
     /// projected at all; see [`Self::is_turn_context_envelope`].
+    ///
+    /// [`Self::project_sqlite_block`] is the same projection for a block the
+    /// caller has not deserialized.
     fn content_block_to_entry(
         block: GooseStoredContentBlock,
         role: &str,
@@ -640,6 +643,24 @@ impl GooseSessionWatcher {
                 })
             }
             GooseStoredContentBlock::Unsupported => None,
+        }
+    }
+
+    /// Project one block of a Goose SQLite `messages.content_json` array, as
+    /// the SQLite watcher does: `None` for a block that maps to no entry (a
+    /// variant this projection does not model, or goose's own
+    /// `<turn-context>` row), and [`SessionEntryType::Unknown`] for a block
+    /// that does not deserialize.
+    ///
+    /// `ah session import` converts a stored session block by block with it,
+    /// and keeps a block that yields `None` or `Unknown` as a raw record
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn project_sqlite_block(block: &serde_json::Value, role: &str) -> Option<SessionEntryType> {
+        match serde_json::from_value::<GooseStoredContentBlock>(block.clone()) {
+            Ok(block) => Self::content_block_to_entry(block, role),
+            Err(error) => Some(SessionEntryType::Unknown {
+                description: format!("Malformed Goose SQLite content block: {error}"),
+            }),
         }
     }
 
@@ -1300,6 +1321,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/20250115_120000.jsonl");
         let watcher = GooseSessionWatcher::new(path.clone());
@@ -1310,6 +1332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_header() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_header("test-session-001");
@@ -1331,6 +1354,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_user_message("Hello, Goose!");
@@ -1346,6 +1370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_assistant_message("I'll help you!");
@@ -1365,6 +1390,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_request() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_request("developer__shell", "tc_abc123");
@@ -1386,6 +1412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_response() {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_response("tc_abc123", "file1.txt\\nfile2.txt");
@@ -1411,6 +1438,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1463,6 +1491,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1499,6 +1528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1548,6 +1578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_tool_request_and_response() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
@@ -1596,6 +1627,7 @@ mod tests {
     /// A store-wide reader lists every session of the shared store, most
     /// recently updated first, with its working directory and message count.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_sqlite_sessions_reports_cwd_and_message_count() -> anyhow::Result<()> {
         let temp_dir = TempDir::new()?;
         let db_path = temp_dir.path().join("sessions.db");
@@ -1644,6 +1676,7 @@ mod tests {
     /// still the header. A BOM before a later line is that line's own text,
     /// which keeps the file a session of its own.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_leading_bom_does_not_unhold_an_imported_legacy_session() -> anyhow::Result<()> {
         let temp_dir = TempDir::new()?;
         let db_path = temp_dir.path().join("sessions.db");
@@ -1691,6 +1724,7 @@ mod tests {
     /// `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_reads_create_and_write_no_file_beside_the_store() -> anyhow::Result<()> {
         let temp_dir = TempDir::new()?;
         let db_path = temp_dir.path().join("sessions.db");
@@ -1734,6 +1768,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_pins_session_across_concurrent_updates() -> anyhow::Result<()> {
         let log = GooseWatcherTestLog::new("sqlite-pinning-and-compaction-deduplication")?;
         let temp_dir = TempDir::new()
@@ -1893,6 +1928,7 @@ mod tests {
     /// watcher reads both committed WAL rows and later appends without relying
     /// on the removed per-session JSONL format.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_128_wal_store_is_discovered_and_captured() -> anyhow::Result<()> {
         let log = GooseWatcherTestLog::new("goose-1.28-wal-discovery-capture")?;
         let temp = TempDir::new().context("create Goose 1.28 fixture")?;
@@ -2174,6 +2210,7 @@ mod tests {
     /// (`live-goose-direct-pty-send-prompt-projects-events-2286024-*.log`),
     /// with the workspace path replaced.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_turn_context_row_is_not_projected_as_a_user_message() {
         let envelope = "<turn-context>\n                        <current-time>2026-10-02 07:24:00 +03:00</current-time>\n                        <working-directory>/workspace</working-directory>\n\n                        Current tasks and notes:\n                        Once given a task, immediately update your todo with all explicit and                         implicit requirements\n\n                        </turn-context>";
         assert!(
@@ -2220,6 +2257,7 @@ mod tests {
     /// shape is synthetic, built from Goose's `session/storage.rs` and
     /// `conversation/message.rs` (v1.7.0).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_jsonl_session_converts_header_and_enveloped_tool_calls() -> anyhow::Result<()> {
         let log = GooseWatcherTestLog::new(
             "legacy_jsonl_session_converts_header_and_enveloped_tool_calls",

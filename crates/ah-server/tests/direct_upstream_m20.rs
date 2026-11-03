@@ -1,0 +1,792 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Self-Hosted-Fleet M20: the refusal rules of the daemon's upstream
+//! (`ah_server::direct_upstream`), against a loopback stand-in that answers
+//! the way a server does when it lost a session or refuses one.
+//!
+//! The happy path, outages and restarts are measured against a real
+//! `ah server start` hub in `crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs`;
+//! what a real hub never does on purpose — forget a session on every append,
+//! or refuse one outright — is staged here.
+//!
+//! Each test writes its tracing output to its own log file and prints the path
+//! and size only on failure.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_config_types::server::{ServerAuthMode, ServerEntry};
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_api_contract::{
+    DaemonDiffAnswer, DirectSessionRegistration, SessionEvent, SessionStatus,
+};
+use ah_rest_server::daemon_channel::DaemonChannels;
+use ah_server::direct_upstream::{
+    DirectUpstream, DirectUpstreamConfig, LocalSessions, outbox_path, read_outbox,
+};
+use ah_server::server_pool::{CatalogOnlyResolver, ServerConnectionPool, ServerPoolConfig};
+use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post, put};
+
+struct TestLog {
+    path: PathBuf,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-server-direct-upstream-{name}-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        Self {
+            path,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// A session that is always running, with no terminal and no diff.
+struct RunningSessions;
+
+fn not_found() -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 404,
+        body: serde_json::Value::Null,
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for RunningSessions {
+    async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        Some(DirectSessionRegistration {
+            agent: Some("codex".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+    }
+    async fn diff(&self, _session_id: &str) -> DaemonDiffAnswer {
+        DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::Value::Null,
+        }
+    }
+    async fn logs(
+        &self,
+        _session_id: &str,
+        _query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::Value::Null,
+        }
+    }
+    async fn files(
+        &self,
+        _session_id: &str,
+        _query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_metadata(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_content(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn file_diff(
+        &self,
+        _session_id: &str,
+        _path: &str,
+        _query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        not_found()
+    }
+    async fn subscribe_pty(
+        &self,
+        _session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        Err("no terminal".to_string())
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+}
+
+#[derive(Default)]
+struct Counts {
+    registrations: AtomicUsize,
+    appends: AtomicUsize,
+}
+
+/// A stand-in server: healthy, a pool stream, a reverse stream that never
+/// sends anything, registrations accepted, and every append answered
+/// `append_status`.
+async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String {
+    let registrations = counts.clone();
+    let appends = counts;
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move || {
+                let counts = registrations.clone();
+                async move {
+                    counts.registrations.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(move || {
+                let counts = appends.clone();
+                async move {
+                    counts.appends.fetch_add(1, Ordering::SeqCst);
+                    append_status.into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A reverse stream or a pool stream that never sends anything.
+async fn idle_sse() -> impl IntoResponse {
+    let stream = futures_util::stream::pending::<Result<Event, Infallible>>();
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+}
+
+fn pool_for(url: Option<&str>) -> ServerConnectionPool {
+    pool_with_servers(&url.map(|url| vec![("hub", url)]).unwrap_or_default())
+}
+
+/// A pool whose catalog names each `(name, url)` server.
+fn pool_with_servers(servers: &[(&str, &str)]) -> ServerConnectionPool {
+    let config = ServerPoolConfig {
+        probe_interval: Duration::from_millis(200),
+        stability_window: Duration::from_millis(100),
+        ..ServerPoolConfig::default()
+    };
+    let pool = ServerConnectionPool::new(config, Arc::new(CatalogOnlyResolver));
+    let catalog: BTreeMap<String, ServerEntry> = servers
+        .iter()
+        .map(|(name, url)| {
+            (
+                name.to_string(),
+                ServerEntry {
+                    fallback_urls: Vec::new(),
+                    url: url.to_string(),
+                    auth_mode: ServerAuthMode::Header,
+                    api_key: None,
+                    api_key_file: None,
+                    user_id: None,
+                    enabled: true,
+                },
+            )
+        })
+        .collect();
+    pool.reconcile(&catalog);
+    pool
+}
+
+fn write_events(recordings: &Path, session_id: &str, count: u32) {
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    for i in 0..count {
+        let event = SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("line {i}"),
+            None,
+            1_700_000_000_000 + u64::from(i),
+        );
+        registry.write_event(session_id, &event, i).expect("write an event");
+    }
+    registry.flush_session(session_id);
+}
+
+fn fast_config() -> DirectUpstreamConfig {
+    DirectUpstreamConfig {
+        poll_interval: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        ..DirectUpstreamConfig::default()
+    }
+}
+
+async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    condition()
+}
+
+/// A server that answers every append `404` lost the session each time: the
+/// daemon registers it again, at most `max_reregistrations` times, then gives
+/// that session's upload up and sends nothing more.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_keeps_losing_is_registered_again_a_bounded_number_of_times() {
+    let _log = TestLog::new("bounded-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::NOT_FOUND, counts.clone()).await;
+    write_events(tmp.path(), "s-lost", 3);
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    // Wait for the pool to list the server, so the outbox is created for it.
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-lost");
+
+    let max = DirectUpstreamConfig::default().max_reregistrations as usize;
+    let given_up = wait_until(Duration::from_secs(20), || {
+        read_outbox(tmp.path(), "s-lost", "hub").is_some_and(|o| o.abandoned.is_some())
+    })
+    .await;
+    assert!(given_up, "the upload is given up after the bound");
+    assert_eq!(
+        counts.registrations.load(Ordering::SeqCst),
+        max + 1,
+        "the first registration and {max} more"
+    );
+    assert_eq!(counts.appends.load(Ordering::SeqCst), max + 1);
+    // Nothing more is sent for it.
+    let appends = counts.appends.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(counts.appends.load(Ordering::SeqCst), appends);
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A refusal other than "unknown session" (`403`: the server does not take
+/// this machine's upload of the session) ends the upload at once: no
+/// re-registration, no retry.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_upload_ends_at_once() {
+    let _log = TestLog::new("refused-upload");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::FORBIDDEN, counts.clone()).await;
+    write_events(tmp.path(), "s-refused", 2);
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-refused");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-refused", "hub").is_some_and(|o| o.abandoned.is_some())
+        })
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(counts.registrations.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.appends.load(Ordering::SeqCst), 1);
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A daemon with no connected server owes no server anything: a session that
+/// registers with it leaves no outbox, and nothing is uploaded anywhere.
+#[tokio::test(flavor = "current_thread")]
+async fn a_daemon_without_servers_owes_nothing() {
+    let _log = TestLog::new("no-servers");
+    let tmp = tempfile::tempdir().unwrap();
+    write_events(tmp.path(), "s-local", 2);
+    let pool = pool_for(None);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    upstream.session_started("s-local");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !outbox_path(tmp.path(), "s-local", "hub").parent().unwrap().exists(),
+        "no upstream state is written for a daemon with no server"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// How the stand-in hub answers a daemon's reverse stream.
+#[derive(Clone, Copy)]
+enum ChannelBehaviour {
+    /// The real registry: a newer stream of the origin replaces the older one,
+    /// which then ends with EOF, as `DaemonChannels::open` makes it.
+    Registry,
+    /// Ends the response as soon as it starts, with nothing sent.
+    ClosesAtOnce,
+    /// Sends one event after this long, then ends the response.
+    ClosesAfter(Duration),
+}
+
+fn channel_response(
+    behaviour: ChannelBehaviour,
+    channels: &Arc<DaemonChannels>,
+) -> axum::response::Response {
+    match behaviour {
+        ChannelBehaviour::Registry => {
+            let opened = channels.open("org", "device-a");
+            // Nothing is sent down the stream here, so it only ends when a newer
+            // stream of the origin replaces it.
+            let requests = futures_util::stream::unfold(opened, |mut opened| async move {
+                let _request = opened.requests.recv().await?;
+                Some((Ok::<Event, Infallible>(Event::default()), opened))
+            });
+            Sse::new(requests)
+                .keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+                .into_response()
+        }
+        ChannelBehaviour::ClosesAtOnce => {
+            ([(header::CONTENT_TYPE, "text/event-stream")], "").into_response()
+        }
+        ChannelBehaviour::ClosesAfter(after) => {
+            let once = futures_util::stream::once(async move {
+                tokio::time::sleep(after).await;
+                Ok::<Event, Infallible>(Event::default().data("end"))
+            });
+            Sse::new(once).into_response()
+        }
+    }
+}
+
+/// A stand-in hub: healthy, accepting registrations and appends, and serving
+/// the reverse stream as `behaviour` says. It counts the reverse streams opened.
+struct Hub {
+    url: String,
+    channel_opens: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
+}
+
+impl Hub {
+    async fn start(behaviour: ChannelBehaviour) -> Self {
+        let channels = Arc::new(DaemonChannels::default());
+        let channel_opens = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::new(Counts::default());
+        let opens = channel_opens.clone();
+        let registrations = counts.clone();
+        let appends = counts.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/healthz",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+            )
+            .route("/api/v1/metrics/tokens", get(idle_sse))
+            .route(
+                "/api/v1/daemon-channel",
+                get(move || {
+                    let channels = channels.clone();
+                    let opens = opens.clone();
+                    async move {
+                        opens.fetch_add(1, Ordering::SeqCst);
+                        channel_response(behaviour, &channels)
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sessions/:id/direct",
+                put(move || {
+                    let counts = registrations.clone();
+                    async move {
+                        counts.registrations.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sessions/:id/recording/append",
+                post(move || {
+                    let counts = appends.clone();
+                    async move {
+                        counts.appends.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url,
+            channel_opens,
+            counts,
+        }
+    }
+
+    fn opens(&self) -> usize {
+        self.channel_opens.load(Ordering::SeqCst)
+    }
+
+    fn registrations(&self) -> usize {
+        self.counts.registrations.load(Ordering::SeqCst)
+    }
+}
+
+/// A reverse stream the server closes as soon as it opens is reopened after a
+/// growing delay, not at wire speed. `fast_config` waits 100 ms, 200 ms, then
+/// 200 ms per reopening, so 1.5 s sees about eight opens; reopened at once it
+/// sees hundreds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reverse_stream_closed_at_once_is_reopened_after_a_growing_backoff() {
+    let _log = TestLog::new("channel-closes-at-once");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::ClosesAtOnce).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let opens = hub.opens();
+    assert!(
+        (2..=12).contains(&opens),
+        "the reverse stream was opened {opens} times in 1.5 s"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A reverse stream that lived past its stability window (a third of the idle
+/// timeout) is healthy, so the daemon reopens it at once rather than after a
+/// backoff: a stream that ends after 300 ms is reopened about every 300 ms.
+#[tokio::test(flavor = "current_thread")]
+async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
+    let _log = TestLog::new("channel-healthy-then-ends");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::ClosesAfter(Duration::from_millis(300))).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    // The stability window is channel_idle_timeout / 3: 200 ms here.
+    let config = DirectUpstreamConfig {
+        channel_idle_timeout: Duration::from_millis(600),
+        ..fast_config()
+    };
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        config,
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+    // About nine opens in 2.7 s. A backoff applied to every end would leave
+    // about five.
+    let opens = hub.opens();
+    assert!(
+        opens >= 8,
+        "healthy reverse streams were reopened only {opens} times in 2.7 s"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// Two catalog entries that name one server (here the same URL under two
+/// names) hold one reverse stream to it. Two would replace each other, each
+/// eviction ending the other stream, so the daemon would reconnect endlessly.
+#[tokio::test(flavor = "current_thread")]
+async fn two_catalog_entries_for_one_server_hold_one_reverse_stream() {
+    let _log = TestLog::new("channel-two-entries-one-server");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let pool = pool_with_servers(&[("hub", hub.url.as_str()), ("hub-alias", hub.url.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Nothing replaces the one stream, so exactly one was opened.
+    assert_eq!(hub.opens(), 1, "one server, one reverse stream");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A daemon that does not hold the machine's reverse stream (a secondary daemon
+/// on a custom ACP socket) opens none, and still uploads what it owes: its
+/// sessions reach the server, and the stream the primary daemon holds is not
+/// replaced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
+    let _log = TestLog::new("no-reverse-stream");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let pool = pool_for(Some(hub.url.as_str()));
+    let config = DirectUpstreamConfig {
+        reverse_stream: false,
+        ..fast_config()
+    };
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        config,
+    );
+    write_events(tmp.path(), "s-secondary", 2);
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-secondary");
+    assert!(wait_until(Duration::from_secs(10), || hub.registrations() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(hub.opens(), 0, "no reverse stream is opened");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A running session whose model becomes known after its first registration,
+/// as when the agent reports the model it selected.
+struct LearningSessions {
+    model: Mutex<String>,
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for LearningSessions {
+    async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        Some(DirectSessionRegistration {
+            agent: Some("claude".to_string()),
+            agent_version: Some("1.4.0".to_string()),
+            model: Some(self.model.lock().unwrap().clone()),
+            host: Some("build-07".to_string()),
+            description: Some("  nightly triage  ".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+}
+
+/// A stand-in server that keeps the body of every registration.
+async fn start_recording_server(bodies: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+    let idle_sse = || async {
+        let stream = futures_util::stream::pending::<Result<Event, Infallible>>();
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+    };
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let bodies = bodies.clone();
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The registration names the session's host, agent version and trimmed
+/// description, and leaves out a launch-time stand-in model (`default`); once
+/// the model is known the daemon registers the session again with it — an
+/// identity change re-registers, not only a status change — and an unchanged
+/// session is not registered again (`specs/Auto-Daemonization.md` § AHR
+/// streaming upstream, step 0; AD-AREQ6).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_is_registered_again_when_its_identity_changes() {
+    let _log = TestLog::new("identity-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let local = Arc::new(LearningSessions {
+        model: Mutex::new("default".to_string()),
+    });
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        local.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-identity");
+    assert!(
+        wait_until(Duration::from_secs(20), || !bodies
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "the session is registered"
+    );
+    let first = bodies.lock().unwrap()[0].clone();
+    assert_eq!(first["host"], "build-07", "{first}");
+    assert_eq!(first["agentVersion"], "1.4.0", "{first}");
+    assert_eq!(first["description"], "nightly triage", "{first}");
+    assert!(
+        first.get("model").is_none(),
+        "a stand-in model is not sent: {first}"
+    );
+
+    // Unchanged: no second registration.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        1,
+        "an unchanged session is not registered again"
+    );
+
+    *local.model.lock().unwrap() = "opus".to_string();
+    assert!(
+        wait_until(Duration::from_secs(20), || bodies.lock().unwrap().len()
+            >= 2)
+        .await,
+        "a model learned later registers the session again"
+    );
+    let second = bodies.lock().unwrap()[1].clone();
+    assert_eq!(second["model"], "opus", "{second}");
+    assert_eq!(second["host"], "build-07", "{second}");
+    upstream.shutdown();
+    pool.shutdown();
+}

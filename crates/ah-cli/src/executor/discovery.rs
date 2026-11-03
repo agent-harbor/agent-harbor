@@ -216,14 +216,27 @@ fn render_executor(executor: &Executor) -> String {
         (false, None) => "not usable".to_string(),
     };
     format!(
-        "{}\t{}/{}\tsnapshots={}\tsandbox={}\t{}",
+        "{}\t{}/{}\tsnapshots={}\tsandbox={}\t{}\t{}",
         executor.id,
         capabilities.os.as_ref().unwrap_or(&unknown),
         capabilities.arch.as_ref().unwrap_or(&unknown),
         providers,
         capabilities.sandbox_profiles.join(","),
         entitlement,
+        session_root_label(&executor.session_root),
     )
+}
+
+/// The `session-root=` column: whether the account the executor runs agent
+/// sessions as can become root (Executor-Enrollment §3.1.1), and how. An
+/// informational label: it changes nothing about where work is placed.
+fn session_root_label(
+    report: &ah_domain_types::executor_features::session_root::SessionRootReport,
+) -> String {
+    match report.via.as_deref() {
+        Some(via) => format!("session-root={}({via})", report.access.as_str()),
+        None => format!("session-root={}", report.access.as_str()),
+    }
 }
 
 /// The stable token for a per-executor denial, as the wire spells it.
@@ -456,12 +469,43 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
+    }
+
+    /// K2a: the listing says whether each executor's session account can
+    /// become root, and an executor that does not report it reads unknown.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_render_executor_reports_the_session_root_label() {
+        use ah_domain_types::executor_features::session_root::{
+            SessionRootAccess, SessionRootReport,
+        };
+        let capabilities = || ExecutorCapabilities {
+            os: Some("linux".to_string()),
+            arch: None,
+            snapshot_providers: Vec::new(),
+            sandbox_profiles: Vec::new(),
+            entitled: true,
+            entitlement_reason: None,
+        };
+        let mut reported = executor("exec-root", capabilities());
+        reported.session_root = SessionRootReport {
+            access: SessionRootAccess::Yes,
+            account: Some("agent".to_string()),
+            via: Some("sudo".to_string()),
+            detail: None,
+        };
+        let line = render_executor(&reported);
+        assert!(line.ends_with("\tsession-root=yes(sudo)"), "{line}");
+        let line = render_executor(&executor("exec-old", capabilities()));
+        assert!(line.ends_with("\tsession-root=unknown"), "{line}");
     }
 
     /// Self-Hosted-Fleet M4: `--requires` accepts a catalog name with an
     /// optional version requirement, and refuses anything else by value.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_required_features_accepts_names_and_version_requirements() {
         let parsed =
             parse_required_features(&["os.linux".to_string(), " gpu.cuda@>=12.0 ".to_string()])
@@ -510,6 +554,7 @@ mod tests {
     /// `crates/ah-cli/tests/executor_discovery.rs` drives the real binary;
     /// this pins the two wordings themselves, which is where the remedy lives.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_two_empty_answers_have_different_remedies() {
         let empty = inventory(Vec::new(), FleetEntitlement::Entitled);
         let empty_error = find_executor(&empty, "exec-1").unwrap_err().to_string();
@@ -545,6 +590,7 @@ mod tests {
     /// An unknown id in a non-empty fleet lists the ids that do exist, and an
     /// id missing from a PAGED view says so instead of claiming it is unknown.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_id_is_reported_against_what_is_visible() {
         let one = inventory(
             vec![executor("exec-linux", linux_zfs())],
@@ -573,6 +619,7 @@ mod tests {
     /// The `list` filters match against the projection's fields, and an
     /// executor whose OS the server does not know is not a wildcard.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_list_filters_read_the_projection() {
         let args = |os: Option<&str>, provider: Option<&str>, entitled: bool| ExecutorListArgs {
             rest: RestTargetArgs::default(),

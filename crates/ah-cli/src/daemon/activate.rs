@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Command as StdCommand;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -358,6 +358,18 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         return Ok(());
     }
 
+    // Published as soon as the successor commits (the predecessor is then
+    // shutting down and the activation is the successor's), so a coordinator
+    // that stops waiting cannot leave the running daemon and the pointer naming
+    // different versions. Published again below after the takeover; that
+    // second publish is idempotent and keeps the rollback on failure. The
+    // fault hook models a publication that fails, so it fails both.
+    let publish_on_commit = || -> Result<()> {
+        if should_fail_activation_after_successor_before_publication() {
+            bail!("activation fault injection: current pointer publication fails");
+        }
+        publication.publish(&store)
+    };
     spawn_activation_successor(ActivationSuccessor {
         runtime_root: &installed_version_dir,
         daemon_bin: &daemon_bin,
@@ -367,6 +379,7 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         pid_file_path: &pid_file_path,
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
+        publish_on_commit: Some(&publish_on_commit),
     })?;
     let activation_fault_triggered = should_fail_activation_after_successor_before_publication();
     let publish_result = if activation_fault_triggered {
@@ -394,9 +407,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         match (current_restore, rollback) {
             (Ok(current_restore), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Ok(current_restore), Err(rollback_error)) => {
@@ -406,9 +419,9 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
             }
             (Err(current_restore_error), Ok(rollback_pid)) => {
                 bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} and version {}",
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} from {}",
                     rollback_pid.pid,
-                    rollback_pid.version
+                    restored_root_display(previous_current_runtime.as_ref())
                 );
             }
             (Err(current_restore_error), Err(rollback_error)) => {
@@ -559,13 +572,15 @@ fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
             );
         }
     }
-    let output = StdCommand::new(daemon_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
+    let mut probe = StdCommand::new(daemon_bin);
+    probe.arg("--version");
+    // Bounded: a binary that never answers must fail the activation (and let
+    // the rollback proceed), not hang it.
+    let output = ah_proc_contain::bounded_output::probe_output(
+        probe,
+        crate::tool_probe::VERSION_PROBE_TIMEOUT,
+    )
+    .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -615,6 +630,7 @@ fn rollback_to_previous_daemon_generation(
         pid_file_path,
         existing: &current,
         control_sock_override: None,
+        publish_on_commit: None,
     })
     .with_context(|| {
         format!(
@@ -679,4 +695,15 @@ fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Op
         .get("runtime_gc_root")
         .or_else(|| current.metadata.get("runtime_pin"))
         .map(PathBuf::from)
+}
+
+/// The installed-version root a rollback restored, for its report. The PID
+/// file's `version` would not say which generation it is: it is the payload
+/// identity (`super::own_payload_version`), whose display version is often the
+/// same for both generations and whose rest is hundreds of characters.
+fn restored_root_display(previous_current: Option<&ah_activation_store::CurrentRuntime>) -> String {
+    previous_current.map_or_else(
+        || "an unknown root".to_string(),
+        |current| current.root.display().to_string(),
+    )
 }

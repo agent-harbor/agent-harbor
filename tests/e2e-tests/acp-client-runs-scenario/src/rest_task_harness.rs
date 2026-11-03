@@ -332,6 +332,12 @@ pub struct RestTaskHarness {
     /// variables for the specified LLM provider (base URL, API key, etc.).
     llm_provider: Option<LlmProviderConfig>,
 
+    /// See [`RestTaskHarnessBuilder::database_url`].
+    database_url: Option<String>,
+
+    /// See [`RestTaskHarnessBuilder::prepared_postgres`].
+    org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
+
     /// Server address (host:port)
     server_addr: Option<SocketAddr>,
 
@@ -392,6 +398,15 @@ pub struct RestTaskHarness {
     /// Explicit test-only structured-delivery backend. Production-path tests
     /// leave this unset and use the executor's real subscriber registry.
     task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+
+    /// The model the session runs, instead of the default (`test-model`, or
+    /// the LLM provider's model). The cache-warmth estimate identifies a
+    /// surface by the model, so a test of it names a real one.
+    model_override: Option<String>,
+
+    /// The server's injectable cache-warmth clock
+    /// (`ah_rest_server::cache_warmth`), installed before the server starts.
+    warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
 
     /// The session's provisioned workspace mount path, captured from
     /// `get_session` after task creation (the resolver's org.toml root).
@@ -856,6 +871,8 @@ impl RestTaskHarness {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            database_url: None,
+            org_context_signer: None,
             server_addr: None,
             abort_handles: Vec::new(),
             rest_client: None,
@@ -871,6 +888,8 @@ impl RestTaskHarness {
             participants: HashMap::new(),
             app_state: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
             mount_path: None,
         }
     }
@@ -904,6 +923,8 @@ impl RestTaskHarness {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            database_url: None,
+            org_context_signer: None,
             server_addr: None,
             abort_handles: Vec::new(),
             rest_client: None,
@@ -919,6 +940,8 @@ impl RestTaskHarness {
             participants: HashMap::new(),
             app_state: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
             mount_path: None,
         }
     }
@@ -993,7 +1016,8 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Create server config with port 0 for dynamic allocation and an
+        // Create server config with port 0 for dynamic allocation and, unless
+        // `RestTaskHarnessBuilder::database_url` named one, an
         // isolated in-memory database. `Database::open_in_memory()` gives each
         // server a unique named shared-memory cache, so the migration pool and
         // runtime pool share state within this server without leaking sessions
@@ -1008,10 +1032,29 @@ impl RestTaskHarness {
         }
         let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
             .context("resolve workspace ah binary")?;
+        // `database_url` overrides the in-memory default when a test needs the
+        // production store layer (TPWI M29 C1 runs against real PostgreSQL).
+        // It is passed through verbatim; `DefaultServerDependencies::build`
+        // dispatches on its scheme.
+        let database_path = self.database_url.clone().unwrap_or_else(|| ":memory:".to_string());
         let mut config = ServerConfig {
+            // `RestTaskHarnessBuilder::prepared_postgres` supplies the
+            // production org-context authority, which is what lets
+            // `DefaultServerDependencies::build` connect to the already-prepared
+            // PostgreSQL schema and attach the signed tenant transaction
+            // context. It is deliberately set on the otherwise-default
+            // `PlatformConfig`: `platform.enabled` stays false, so this is NOT
+            // the hosted plane — a hosted deployment never runs a tenant session
+            // on the server's own filesystem
+            // (`ah_rest_server::hosted_placement::local_execution_allowed`),
+            // which is precisely what a scenario with real tools needs.
+            platform: ah_rest_server::config::PlatformConfig {
+                org_context_signer: self.org_context_signer.clone(),
+                ..Default::default()
+            },
             bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
-            database_path: ":memory:".to_string(),
+            database_path,
             ..Default::default()
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());
@@ -1074,11 +1117,24 @@ impl RestTaskHarness {
         if let Some(controller) = &self.task_controller_override {
             state.task_controller = Some(controller.clone());
         }
+        if let Some(clock) = &self.warmth_clock {
+            state.cache_warmth.use_clock(Arc::clone(clock));
+        }
 
         // Retain a handle to the REAL AppState in multi-participant mode so the
         // runner can read the audit records the handlers actually wrote (via
         // `AuditEventStore::list_by_session`) — the audit store is never mocked.
-        if self.jwt_secret.is_some() {
+        // A cache-warmth test reads the server's tracker (to wait for it to
+        // settle) through it as well.
+        //
+        // It is also retained when the caller named an explicit
+        // `database_url`. A test that supplies its own database does so in
+        // order to assert against it, and the only reading of that database
+        // worth making is through THIS pool — the one the request path used.
+        // A second connection the test opens for itself could be to a
+        // different database than the server ended up on, which is exactly the
+        // fact such a test is trying to establish.
+        if self.jwt_secret.is_some() || self.warmth_clock.is_some() || self.database_url.is_some() {
             self.app_state = Some(state.clone());
         }
 
@@ -1145,9 +1201,9 @@ impl RestTaskHarness {
             .then(|| self.build_launch_command())
             .transpose()?;
         let model = self
-            .llm_provider
-            .as_ref()
-            .and_then(|provider| provider.model.clone())
+            .model_override
+            .clone()
+            .or_else(|| self.llm_provider.as_ref().and_then(|provider| provider.model.clone()))
             .or_else(|| acp_launch_cmd.as_ref().map(model_for_acp_launch_command))
             .unwrap_or_else(|| "test-model".to_string());
 
@@ -1245,6 +1301,8 @@ impl RestTaskHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
 
         // Create task via REST API
@@ -1648,6 +1706,8 @@ impl RestTaskHarness {
             SessionEvent::AgentQuestion { .. } => None,
             // Account-affinity lifecycle events carry no scenario-visible output.
             SessionEvent::SessionAccount { .. } => None,
+            // A user-set priority change is not agent activity.
+            SessionEvent::PriorityChanged { .. } => None,
         }
     }
 }
@@ -2030,6 +2090,12 @@ impl RestTaskHarness {
         Ok(())
     }
 
+    /// The REAL server state, retained in multi-participant mode and when a
+    /// cache-warmth clock is installed; `None` otherwise.
+    pub fn app_state(&self) -> Option<&AppState> {
+        self.app_state.as_ref()
+    }
+
     /// The session's provisioned workspace mount path (the resolver's org.toml
     /// root), captured from `get_session` after launch.
     pub fn mount_path(&self) -> Option<&PathBuf> {
@@ -2196,6 +2262,12 @@ pub struct RestTaskHarnessBuilder {
     /// variables for the specified LLM provider (base URL, API key, etc.).
     llm_provider: Option<LlmProviderConfig>,
 
+    /// See [`RestTaskHarnessBuilder::database_url`].
+    database_url: Option<String>,
+
+    /// See [`RestTaskHarnessBuilder::prepared_postgres`].
+    org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
+
     /// HS256 JWT secret. When set, the harness opts into multi-participant mode:
     /// the server boots in `MultiTenant` deployment mode and validates bearer
     /// tokens, so the REAL `DefaultGranteeResolver` resolves each participant's
@@ -2208,6 +2280,12 @@ pub struct RestTaskHarnessBuilder {
 
     /// Explicit test-only override for the live structured-delivery backend.
     task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+
+    /// See [`RestTaskHarnessBuilder::model`].
+    model_override: Option<String>,
+
+    /// See [`RestTaskHarnessBuilder::warmth_clock`].
+    warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -2228,9 +2306,13 @@ impl RestTaskHarnessBuilder {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            database_url: None,
+            org_context_signer: None,
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2267,9 +2349,13 @@ impl RestTaskHarnessBuilder {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            database_url: None,
+            org_context_signer: None,
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2288,9 +2374,13 @@ impl RestTaskHarnessBuilder {
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            database_url: None,
+            org_context_signer: None,
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2436,6 +2526,24 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Run the session on `model` instead of the default (the LLM provider's
+    /// model, else `test-model`). The cache-warmth estimate identifies a
+    /// cache surface by the model, so a test of it names a real one.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model_override = Some(model.into());
+        self
+    }
+
+    /// Install `clock` as the server's cache-warmth clock, so a test moves
+    /// time past a cache deadline instead of waiting it out.
+    pub fn warmth_clock(
+        mut self,
+        clock: Arc<dyn ah_rest_server::cache_warmth::WarmthClock>,
+    ) -> Self {
+        self.warmth_clock = Some(clock);
+        self
+    }
+
     /// Set LLM provider configuration for agent execution.
     ///
     /// When set, the REST server configures the agent with appropriate environment
@@ -2459,6 +2567,104 @@ impl RestTaskHarnessBuilder {
     /// ```
     pub fn llm_provider(mut self, config: LlmProviderConfig) -> Self {
         self.llm_provider = Some(config);
+        self
+    }
+
+    /// Run the harness's REST server against an explicit database URL instead
+    /// of the default isolated SQLite `:memory:` database.
+    ///
+    /// The value becomes `ServerConfig::database_path` verbatim, so it takes
+    /// any form that `Database::open` accepts — notably a
+    /// `postgres://`/`postgresql://` URL, which routes the server's product
+    /// catalogue through `recreate_and_migrate_postgres` and then serves every
+    /// store from a real PostgreSQL pool
+    /// (`crates/ah-local-db/src/connection.rs`, the non-SQLite branch of
+    /// `Database::open`).
+    ///
+    /// # Why this knob exists
+    ///
+    /// `:memory:` is the right default for the matrix: it is fast, needs no
+    /// external service and cannot leak rows between cells. But it also means
+    /// that *no* harness test exercised the SQL dialect, the pool behaviour or
+    /// the migration set that production actually runs on.
+    ///
+    /// # This is NOT the way to run a server on PostgreSQL
+    ///
+    /// A PostgreSQL URL passed here gives a server with **no** org-context
+    /// authority, and `Database::begin_tenant_tx` fails closed on PostgreSQL
+    /// without one, so every tenant-store operation is refused. That refusal is
+    /// a real contract and TPWI M29 C1's third arm is its tripwire — which is
+    /// the only reason this knob still accepts a PostgreSQL URL. A server meant
+    /// to *serve* from PostgreSQL is configured through
+    /// [`Self::prepared_postgres`].
+    ///
+    /// The caller owns the database's lifecycle. `Database::open` migrates the
+    /// schema it finds, and drops-and-recreates a database a *retired*
+    /// migration runner had migrated, so pass a database created for this one
+    /// test rather than a long-lived one.
+    pub fn database_url(mut self, url: impl Into<String>) -> Self {
+        self.database_url = Some(url.into());
+        self
+    }
+
+    /// Serve the harness's REST server from an **already-prepared PostgreSQL
+    /// database** under the production organization-context authority.
+    ///
+    /// `serving_url` is a PostgreSQL DSN whose login is the role the server
+    /// serves as, and choosing it is the caller's call rather than this
+    /// builder's. The restricted request role that
+    /// `ah_platform_api::test_support::prepare_request_login` provisions is what
+    /// makes the platform's forced-RLS policies bind — but a harness server
+    /// that runs the session ITSELF cannot serve under it, which TPWI M29 C1
+    /// measured and recorded in its own module header; it passes the
+    /// migration-capable identity instead, and that identity bypasses RLS. So
+    /// this knob does not deliver RLS scoping on its own: a caller that needs
+    /// the policies to bind must provision a restricted login and say so in its
+    /// own text. `signer` is the production
+    /// [`ah_platform_api::security::OrgContextSigner`], already bound to the
+    /// database's security schema (`test_support::org_context_signer_for_names`).
+    ///
+    /// # Why the two arguments travel together
+    ///
+    /// Either one without the other is a configuration that cannot serve, so
+    /// the builder refuses to let a caller name only one of them:
+    ///
+    /// - PostgreSQL without an authority: `Database::begin_tenant_tx` fails
+    ///   closed (`crates/ah-local-db/src/connection.rs`), so every tenant-store
+    ///   operation — including the `resolve_database_configuration` call that
+    ///   `POST /api/v1/tasks` makes before writing anything — is refused.
+    /// - an authority without PostgreSQL: on SQLite the signer's `establish` is
+    ///   a documented no-op (`ah_platform_api::security::set_org_context`), so
+    ///   it would assert nothing.
+    ///
+    /// Pass [`Self::database_url`] alone when the *refusal* is the subject under
+    /// test.
+    ///
+    /// # It is the production authority, not a test double
+    ///
+    /// The value becomes `ServerConfig`'s
+    /// `platform.org_context_signer`, which is the one field production reads
+    /// `AH_ORG_CONTEXT_HMAC_KEY` into (`crates/ah-rest-server/src/main.rs`), and
+    /// `DefaultServerDependencies::build` wraps it in the same
+    /// `PlatformTenantTransactionContext` a hosted deployment uses. Only the key
+    /// bytes and the schema name are the fixture's; the mechanism is the
+    /// product's.
+    ///
+    /// # The caller owns the database
+    ///
+    /// The server connects with `Database::connect_existing_postgres` and runs
+    /// no migration, so the schema — product catalog, security schema, roles and
+    /// grants — must already be installed by `ah_migrate::run_migration` with
+    /// `platform_names`. Pass a database created for one test: the
+    /// cluster-global roles that migration creates need the symmetric teardown
+    /// `ah_platform_api::test_support::HostedFixture` performs.
+    pub fn prepared_postgres(
+        mut self,
+        serving_url: impl Into<String>,
+        signer: ah_platform_api::security::OrgContextSigner,
+    ) -> Self {
+        self.database_url = Some(serving_url.into());
+        self.org_context_signer = Some(signer);
         self
     }
 
@@ -2558,6 +2764,8 @@ impl RestTaskHarnessBuilder {
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
                     llm_provider: self.llm_provider,
+                    database_url: self.database_url,
+                    org_context_signer: self.org_context_signer.clone(),
                     server_addr: None,
                     abort_handles: Vec::new(),
                     rest_client: None,
@@ -2573,6 +2781,8 @@ impl RestTaskHarnessBuilder {
                     participants: HashMap::new(),
                     app_state: None,
                     task_controller_override: self.task_controller_override,
+                    model_override: self.model_override.clone(),
+                    warmth_clock: self.warmth_clock.clone(),
                     mount_path: None,
                 })
             }
@@ -2604,6 +2814,8 @@ impl RestTaskHarnessBuilder {
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
                     llm_provider: self.llm_provider,
+                    database_url: self.database_url,
+                    org_context_signer: self.org_context_signer.clone(),
                     server_addr: None,
                     abort_handles: Vec::new(),
                     rest_client: None,
@@ -2619,6 +2831,8 @@ impl RestTaskHarnessBuilder {
                     participants: HashMap::new(),
                     app_state: None,
                     task_controller_override: self.task_controller_override,
+                    model_override: self.model_override.clone(),
+                    warmth_clock: self.warmth_clock.clone(),
                     mount_path: None,
                 })
             }

@@ -1,0 +1,122 @@
+#+TITLE: Account selection silently runs without limit data when the daemon database cannot be opened, and picks an account at its weekly limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor @ c56b25da9 (the installed pin on a fleet host); code as of 22b943767ca
+  :area: crates/ah-cli/src/agent/session_affinity.rs (LaunchAccountAffinity::open, LaunchAccountAffinity::limit_snapshots), crates/ah-cli/src/agent/credential_selection.rs (select_credential_with_load, select_via_policy), crates/ah-cli/src/agent/account_resolution.rs (resolve_account)
+  :END:
+
+* Observed
+
+  The first =ai --ah-lite= fleet matrix (2026-10-24, pin =c56b25da9=, one
+  fleet host; tabulated in the dotfiles plan's FC9 "Matrix results") ran
+  =ai --ah-lite -p "Reply with exactly the word: hi" claude </dev/null=, which
+  is =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host -- --dangerously-skip-permissions -p "…"=. The host has
+  many stored Claude accounts, so HL5's rule chose one without a prompt
+  (=resolve_account= with the =auto= strategy). The chosen account was at its
+  weekly limit, so the launch failed, while the same prompt with
+  =--no-ah-lite= (the host's own login) answered "hi".
+
+  The matrix records the cause as: account selection had no limit data,
+  because the pinned daemon could not open its database (its migrations had
+  been written by development builds; another workspace investigates that
+  half). The agent's exact output and the launch log were not kept with the
+  matrix; this record is from its table and findings, not re-measured.
+
+* Expected
+
+  Partly specified. specs/Credentials-Management.md § "Multi-Account Selection
+  Policy", goal 4 ("Robustness under partial information"), requires the
+  policy to "work usefully with zero telemetry" and to "never fail closed
+  because one signal is missing"; with no window data =Auto= reduces to
+  round-robin with the concurrency cap. Choosing an account without limit data
+  is therefore the designed degradation, not itself the defect.
+
+  Not specified. Proposed:
+
+  1. Losing *all* limit data because an unrelated part of the daemon database
+     failed is not "one signal missing". Since Account Limits Dashboard AL9
+     (=d2a8bc75dc5=) the daemon database's account limits store is the only
+     source of window data (the =telemetry.rate_limits= snapshot in
+     =accounts.toml= was retired as an input), so one migration mismatch
+     blinds every launch on the host. A launch that selects among several
+     accounts without any window data should say so where the operator sees
+     it (stderr, and the session's selection reason), not only in the log
+     file: today the only trace is a =warn!= ("Could not open the daemon
+     session registry; launching without live account counts or persisted
+     account affinity") in =LaunchAccountAffinity::open=.
+  2. A launch should not choose an account whose last *known* state is
+     "weekly limit reached" when another active account is not known to be
+     limited, even if the knowledge is only a cached reset time. Where that
+     knowledge lives so that it survives a database outage (or whether the
+     launcher may read the store read-only when the full open fails, as the
+     CLI's offline reading in specs/Account-Limits-Dashboard.md already does
+     for =ah credentials status=) is a design decision for the owning
+     campaign.
+
+* Evidence
+
+  Code path, by symbol:
+
+  - =LaunchAccountAffinity::open= returns =Self::detached()= (no database)
+    when =Database::open_sqlite_path= fails, logging only a warning.
+  - =LaunchAccountAffinity::limit_snapshots= then returns
+    =StoreLimitSnapshots::default()= (no windows), and
+    =AgentStartArgs::prepare_launch_affinity= stores that in
+    =launch_affinity.limit_snapshots=.
+  - =resolve_account= (host-home launches: =allow_interactive= off, =auto=
+    strategy) calls =select_credential_with_load=, whose =select_via_policy=
+    scores every candidate with all window components at their "no telemetry"
+    value, so the choice is the rotation order, blind to which accounts are at
+    a limit. Nothing reaches the launch's output.
+
+  Reproduction (not run here): a temporary =AH_HOME= with two active Claude
+  accounts, one of them recorded at 100 % of its =weekly= window in the
+  account limits store, and a daemon database whose
+  =ah_schema_migrations= lists a migration this =ah= does not embed (the
+  shape of issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org);
+  repeated host-home =ah claude -- -p hi= launches without =--account= are
+  expected (from the code above, not measured) to pick the limited account
+  whenever the rotation order reaches it, with no message on stderr.
+
+* Suggested direction
+
+  - Report a blind selection: when =limit_snapshots= is empty because the
+    store could not be read (as opposed to an empty store), add that to the
+    =SelectionReason= and print one line on stderr for a launch that chose
+    among several accounts. Cheap, and it would have explained this matrix
+    row at once.
+  - Fall back to a read-only open of the account limits tables when the full
+    open fails on a migration mismatch, the way the CLI's offline readers do.
+    Trade-off: reading tables whose schema this binary does not know must be
+    limited to the columns it does know, or it reintroduces the mismatch.
+  - Fixing the database lockout itself (the 2026-10-12 issue) removes this
+    trigger but not the blind spot.
+
+* Progress
+
+  Proposal 2 is specified and implemented by FC10 (decision Q98,
+  specs/Credentials-Management.md § "Accounts known to be at a limit" and
+  § "A limit met at start"): with the store readable, no strategy, default,
+  hint or affinity chooses an account whose plan window is at its limit with
+  the reset ahead while another is free, and a one-shot launch whose agent
+  meets a limit on its first request is made again on the next account. The
+  blind case this issue records (the store cannot be opened) is unchanged:
+  proposal 1 and the read-only fallback remain open, so the issue stays open.
+
+* Related
+
+  - issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org
+    (the database lockout that triggered it).
+  - issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org
+    (the opposite error: a window misread as exhausted).
+  - specs/Credentials-Management.md § "Multi-Account Selection Policy";
+    § "Stored accounts with the host HOME" (implicit selection, HL5).
+  - specs/Account-Limits-Dashboard.md (the store; AL9).
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL11
+    (the other findings of the same matrix).
+  - The dotfiles plan's FC10 (account selection and limit handling verified on
+    the fleet), whose =verify_fleet_limit_wait_out_or_switch= this blocks.

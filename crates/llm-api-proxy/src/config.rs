@@ -34,6 +34,18 @@ pub struct ProxyConfig {
     /// backends with health checking and optional session affinity.
     #[serde(default)]
     pub backends: Option<BackendsConfig>,
+
+    /// Provider overload absorption (`specs/Halt-Discovery.md` § "Provider
+    /// overload absorption"): the retry budget and stream hold-back the
+    /// proxy applies to OpenAI Responses traffic.
+    #[serde(default)]
+    pub overload: crate::overload::OverloadPolicy,
+
+    /// Who may read the admin surface (`/status`, `/metrics`;
+    /// `crate::admin`). Disabled unless configured. Separate from every
+    /// session credential: a session API key never opens it.
+    #[serde(default)]
+    pub admin: crate::admin::AdminAuthConfig,
 }
 
 impl Default for ProxyConfig {
@@ -127,6 +139,8 @@ impl Default for ProxyConfig {
             security: SecurityConfig::default(),
             scenario: ScenarioConfig::default(),
             backends: None,
+            overload: crate::overload::OverloadPolicy::default(),
+            admin: crate::admin::AdminAuthConfig::default(),
         }
     }
 }
@@ -149,6 +163,12 @@ pub struct ServerConfig {
 
     /// Enable CORS
     pub cors_enabled: bool,
+
+    /// A separate address serving only the admin surface (`--admin-listen`,
+    /// `crate::admin`): liveness, `/status` and `/metrics`. Needs an
+    /// enabled [`ProxyConfig::admin`].
+    #[serde(default)]
+    pub admin_listen: Option<std::net::SocketAddr>,
 }
 
 impl Default for ServerConfig {
@@ -159,6 +179,7 @@ impl Default for ServerConfig {
             timeout_seconds: 300,            // 5 minutes
             max_body_size: 10 * 1024 * 1024, // 10MB
             cors_enabled: true,
+            admin_listen: None,
         }
     }
 }

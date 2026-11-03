@@ -25,10 +25,15 @@ pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/t
 /// OAuth credentials inside this window must be refreshed before launch.
 pub const CLAUDE_OAUTH_REFRESH_BUFFER_SECS: i64 = 300;
 
-const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CLAUDE_OAUTH_SCOPES: &str =
+/// The OAuth client id Claude Code refreshes its claude.ai login with
+/// (Claude Code 2.1.300's production `CLIENT_ID`; it sends it in every
+/// refresh grant unless `CLAUDE_CODE_OAUTH_CLIENT_ID` overrides it).
+pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// The scopes Claude Code requests when a login records none.
+pub const CLAUDE_OAUTH_SCOPES: &str =
     "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
-const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.0";
+/// The `User-Agent` of a refresh grant.
+pub const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.0";
 const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REFRESH_RESPONSE_BYTES: usize = 64 * 1024;
@@ -452,7 +457,31 @@ fn refresh_scope(oauth: &Map<String, Value>) -> Result<String, ClaudeCredentialE
     Ok(validated.join(" "))
 }
 
-fn parse_response_scope(scope: &str) -> Vec<String> {
+/// The `scope` a refresh grant of `credentials` (a stored login holding
+/// `claudeAiOauth`) requests: its recorded `scopes`, else Claude Code's
+/// default set. `None` when the login is absent or its scopes are invalid.
+pub fn refresh_scope_of(credentials: &Value) -> Option<String> {
+    refresh_scope(credentials.get("claudeAiOauth")?.as_object()?).ok()
+}
+
+/// When the access token of `credentials` (a stored login holding
+/// `claudeAiOauth`) expires (`expiresAt`, in milliseconds or seconds), if it
+/// records it.
+pub fn access_expires_at_of(credentials: &Value) -> Option<DateTime<Utc>> {
+    let oauth = credentials.get("claudeAiOauth")?.as_object()?;
+    optional_credential_timestamp(
+        oauth,
+        "expiresAt",
+        "expires_at",
+        "Claude OAuth access-token expiry",
+    )
+    .ok()
+    .flatten()
+}
+
+/// The scopes of a token answer's `scope` field, as Claude Code stores them
+/// (space-separated, RFC 6749 §3.3).
+pub fn parse_response_scope(scope: &str) -> Vec<String> {
     scope.split_ascii_whitespace().map(str::to_string).collect()
 }
 

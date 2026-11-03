@@ -3,7 +3,8 @@
 
 //! A real self-hosted OSS hub and real daemon-enrolled executors, for the
 //! Self-Hosted-Fleet suites (`oss_hub_durable_identity_m3.rs`,
-//! `single_user_executor_placement_m4.rs`).
+//! `single_user_executor_placement_m4.rs`, `workstation_daemon_fleet_m13.rs`,
+//! `fleet_launch_m14.rs`).
 //!
 //! Nothing is faked. The hub is a real single-user `ah server start`
 //! **process**: REST and fleet QUIC over one SVID CA, `AH_API_KEY`
@@ -81,6 +82,11 @@ impl TestLog {
     pub fn record(&mut self, line: impl AsRef<str>) {
         use std::io::Write as _;
         let _ = writeln!(self.file, "{}", line.as_ref());
+    }
+
+    /// The log's path.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// The log's path and size, for a failure message.
@@ -204,9 +210,37 @@ impl Hub {
         log: &mut TestLog,
         phase: &str,
     ) -> Result<ChildGuard> {
+        self.start_with_global_args(&[], identity_args, log, phase).await
+    }
+
+    /// [`Self::start`] with `ah` global options (`--repo`, `--config`) before
+    /// `server start`.
+    pub async fn start_with_global_args(
+        &self,
+        global_args: &[String],
+        identity_args: &[String],
+        log: &mut TestLog,
+        phase: &str,
+    ) -> Result<ChildGuard> {
+        self.start_with_env(global_args, identity_args, &[], log, phase).await
+    }
+
+    /// [`Self::start_with_global_args`] with `extra_env` applied last, so a
+    /// test can steer what the hub's own sessions run (`PATH`) or where it
+    /// keeps their scratch workspaces (`AH_SCRATCH_WORKSPACES_DIR`).
+    pub async fn start_with_env(
+        &self,
+        global_args: &[String],
+        identity_args: &[String],
+        extra_env: &[(&str, OsString)],
+        log: &mut TestLog,
+        phase: &str,
+    ) -> Result<ChildGuard> {
         let pid_file = self.ah_home.join("daemon.pid");
         let _ = std::fs::remove_file(&pid_file);
-        log.record(format!("=== {phase}: ah server start {identity_args:?}"));
+        log.record(format!(
+            "=== {phase}: ah {global_args:?} server start {identity_args:?}"
+        ));
         let mut command = Command::new(ah_bin());
         command
             .env(
@@ -217,6 +251,7 @@ impl Hub {
                 )),
             )
             .env("RUST_LOG", "info")
+            .args(global_args)
             .args(["server", "start", "--rest-port"])
             .arg(self.rest_port.to_string())
             .arg("--fleet-listen")
@@ -249,6 +284,9 @@ impl Hub {
             .stdin(Stdio::null())
             .stdout(log.stdio()?)
             .stderr(log.stdio()?);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         let mut guard =
             ChildGuard(Some(command.spawn().with_context(|| {
                 format!("spawn ah server start; {}", log.context())

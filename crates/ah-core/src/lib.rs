@@ -23,6 +23,7 @@ pub mod child_working_dir;
 pub mod communication;
 pub mod control_plane_wire;
 pub mod db;
+pub mod desktop_input;
 pub mod devshell;
 pub mod editor;
 pub mod email_channel;
@@ -55,12 +56,15 @@ pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
+pub mod session_workspace_cleanup;
 pub mod structured_prompt;
 // Compiled on every platform: `ah review` resolves its subject checkout
 // through it everywhere; only the Linux sandbox binds what it discovers.
 pub mod repository_isolation;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
+pub mod fleet_target;
+pub mod scratch_workspace;
 pub mod session_identity;
 pub mod session_report_file;
 pub mod session_writer;
@@ -76,6 +80,8 @@ pub mod task_manager;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
 pub mod telegram_channel;
+#[cfg(test)]
+mod test_env;
 pub mod user_home;
 pub mod webui_channel;
 pub mod workspace;

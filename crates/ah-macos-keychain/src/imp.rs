@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 use crate::{
     ERR_SEC_AUTH_FAILED, ERR_SEC_DUPLICATE_ITEM, ERR_SEC_INTERACTION_NOT_ALLOWED,
     ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_NO_TRUST_SETTINGS, ERR_USER_CANCELED, ItemAccess,
-    KeychainError, SslTrust, TrustDomain,
+    KeychainError, SslTrust, TrustDomain, TrustedApplication,
 };
 
 /// `SecTrustedApplicationRef` and `SecACLRef` are CoreFoundation objects.
@@ -104,6 +104,212 @@ unsafe extern "C" {
     fn SecKeychainItemCopyAccess(item: SecKeychainItemRef, access: *mut SecAccessRef) -> OSStatus;
     fn SecKeychainDelete(keychain_or_array: CFTypeRef) -> OSStatus;
     static kSecACLAuthorizationDecrypt: CFStringRef;
+}
+
+/// `SecCodeRef`, `SecStaticCodeRef` and `SecRequirementRef` are
+/// CoreFoundation objects.
+type SecCodeRef = CFTypeRef;
+type SecStaticCodeRef = CFTypeRef;
+type SecRequirementRef = CFTypeRef;
+type SecCsFlags = u32;
+
+/// `kSecCSDefaultFlags`.
+const CS_DEFAULT_FLAGS: SecCsFlags = 0;
+/// `kSecCSSigningInformation` (SecCode.h).
+const CS_SIGNING_INFORMATION: SecCsFlags = 1 << 1;
+/// `kSecCSBasicValidateOnly` (SecStaticCode.h): `kSecCSDoNotValidateExecutable
+/// | kSecCSDoNotValidateResources`, the flags `securityd` checks a client's
+/// partition requirement with (`clientid.cpp`).
+const CS_BASIC_VALIDATE_ONLY: SecCsFlags = (1 << 1) | (1 << 2);
+/// `errSecCSUnsigned`: the code is not signed at all.
+const ERR_SEC_CS_UNSIGNED: OSStatus = -67062;
+/// `errSecCSReqFailed`: the code does not satisfy the requirement.
+const ERR_SEC_CS_REQ_FAILED: OSStatus = -67050;
+
+// The Code Signing Services calls (Security/SecCode.h, SecStaticCode.h,
+// SecRequirement.h), public API:
+// <https://developer.apple.com/documentation/security/code_signing_services>.
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecCodeCopySelf(flags: SecCsFlags, code: *mut SecCodeRef) -> OSStatus;
+    fn SecCodeCopyStaticCode(
+        code: SecCodeRef,
+        flags: SecCsFlags,
+        static_code: *mut SecStaticCodeRef,
+    ) -> OSStatus;
+    fn SecStaticCodeCreateWithPath(
+        path: core_foundation_sys::url::CFURLRef,
+        flags: SecCsFlags,
+        static_code: *mut SecStaticCodeRef,
+    ) -> OSStatus;
+    fn SecStaticCodeCheckValidity(
+        static_code: SecStaticCodeRef,
+        flags: SecCsFlags,
+        requirement: SecRequirementRef,
+    ) -> OSStatus;
+    fn SecRequirementCreateWithString(
+        text: CFStringRef,
+        flags: SecCsFlags,
+        requirement: *mut SecRequirementRef,
+    ) -> OSStatus;
+    fn SecCodeCopySigningInformation(
+        code: SecStaticCodeRef,
+        flags: SecCsFlags,
+        information: *mut core_foundation_sys::dictionary::CFDictionaryRef,
+    ) -> OSStatus;
+    static kSecCodeInfoTeamIdentifier: CFStringRef;
+}
+
+// `dlsym` from libSystem, to find `SecTrustedApplicationCopyRequirement`.
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// `RTLD_DEFAULT` on macOS (`<dlfcn.h>`: `((void *) -2)`).
+const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
+
+/// `SecTrustedApplicationCopyRequirement` (SecTrustedApplicationPriv.h,
+/// <https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecTrustedApplication.cpp>):
+/// the code requirement an access-list entry admits callers by. It is
+/// exported by Security.framework but declared in a private header, so it
+/// is looked up at run time rather than linked: if a macOS release drops
+/// it, entries are compared by path alone, as before decision Q108's
+/// signing follow-up.
+type CopyRequirementFn =
+    unsafe extern "C" fn(SecTrustedApplicationRef, *mut SecRequirementRef) -> OSStatus;
+
+fn copy_requirement_fn() -> Option<CopyRequirementFn> {
+    // SAFETY: `dlsym` with RTLD_DEFAULT and a NUL-terminated name; it
+    // returns NULL or the address of the exported function.
+    let symbol = unsafe {
+        dlsym(
+            RTLD_DEFAULT,
+            c"SecTrustedApplicationCopyRequirement".as_ptr(),
+        )
+    };
+    if symbol.is_null() {
+        None
+    } else {
+        // SAFETY: the symbol is the C function of the signature above.
+        Some(unsafe { std::mem::transmute::<*mut c_void, CopyRequirementFn>(symbol) })
+    }
+}
+
+/// The static code of the binary at `path`, or `None` when it has none
+/// (missing file, unreadable).
+fn static_code_at(path: &Path) -> Option<CFType> {
+    let url = core_foundation::url::CFURL::from_path(path, false)?;
+    let mut code: SecStaticCodeRef = ptr::null();
+    // SAFETY: `url` is a live CFURL; `code` receives a +1 reference.
+    let status = unsafe {
+        SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), CS_DEFAULT_FLAGS, &mut code)
+    };
+    if status != 0 || code.is_null() {
+        return None;
+    }
+    // SAFETY: a +1 reference returned by the call above.
+    Some(unsafe { CFType::wrap_under_create_rule(code) })
+}
+
+/// Whether `static_code` satisfies `requirement`, validated as `securityd`
+/// does for partitions (basic validation only).
+fn satisfies(static_code: &CFType, requirement: SecRequirementRef) -> bool {
+    // SAFETY: both are live CoreFoundation objects of the right types.
+    let status = unsafe {
+        SecStaticCodeCheckValidity(
+            static_code.as_CFTypeRef(),
+            CS_BASIC_VALIDATE_ONLY,
+            requirement,
+        )
+    };
+    status == 0
+}
+
+/// The Apple team in whose Keychain partition this process creates items
+/// (`teamid:<team>`), or `None` when it has no team partition: unsigned,
+/// ad-hoc-signed or signed with a certificate that is not an Apple
+/// development or Developer ID one, so that `securityd` gives it
+/// `cdhash:<cdhash>`, which changes with every build (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade).
+///
+/// The check is `securityd`'s own: this process's static code against
+/// [`crate::TEAM_PARTITION_REQUIREMENT`] with `kSecCSBasicValidateOnly`
+/// (`ClientIdentification::partitionIdForProcess`). The team is the code's
+/// `kSecCodeInfoTeamIdentifier`, which for an Apple-issued certificate is the
+/// certificate's OU, the value `securityd` uses.
+pub fn own_keychain_team() -> Result<Option<String>, KeychainError> {
+    let mut code: SecCodeRef = ptr::null();
+    // SAFETY: `code` receives a +1 reference.
+    check("read this process's code signature", unsafe {
+        SecCodeCopySelf(CS_DEFAULT_FLAGS, &mut code)
+    })?;
+    // SAFETY: a +1 reference returned by the call above.
+    let code = unsafe { CFType::wrap_under_create_rule(code) };
+    let mut static_code: SecStaticCodeRef = ptr::null();
+    // SAFETY: `code` is live; `static_code` receives a +1 reference.
+    check("read this process's code signature", unsafe {
+        SecCodeCopyStaticCode(code.as_CFTypeRef(), CS_DEFAULT_FLAGS, &mut static_code)
+    })?;
+    // SAFETY: a +1 reference returned by the call above.
+    let static_code = unsafe { CFType::wrap_under_create_rule(static_code) };
+    let text = CFString::new(crate::TEAM_PARTITION_REQUIREMENT);
+    let mut requirement: SecRequirementRef = ptr::null();
+    // SAFETY: `text` is live; `requirement` receives a +1 reference.
+    check("compile the team partition requirement", unsafe {
+        SecRequirementCreateWithString(
+            text.as_concrete_TypeRef(),
+            CS_DEFAULT_FLAGS,
+            &mut requirement,
+        )
+    })?;
+    // SAFETY: a +1 reference returned by the call above.
+    let requirement = unsafe { CFType::wrap_under_create_rule(requirement) };
+    // SAFETY: both are live objects of the right types.
+    match unsafe {
+        SecStaticCodeCheckValidity(
+            static_code.as_CFTypeRef(),
+            CS_BASIC_VALIDATE_ONLY,
+            requirement.as_CFTypeRef(),
+        )
+    } {
+        0 => {}
+        ERR_SEC_CS_UNSIGNED | ERR_SEC_CS_REQ_FAILED => return Ok(None),
+        status => return Err(status_error("check this process's code signature", status)),
+    }
+    let mut information: core_foundation_sys::dictionary::CFDictionaryRef = ptr::null();
+    // SAFETY: `static_code` is live; `information` receives a +1 reference.
+    check("read this process's signing information", unsafe {
+        SecCodeCopySigningInformation(
+            static_code.as_CFTypeRef(),
+            CS_SIGNING_INFORMATION,
+            &mut information,
+        )
+    })?;
+    if information.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: a +1 reference returned by the call above.
+    let information = unsafe { CFType::wrap_under_create_rule(information as CFTypeRef) };
+    // SAFETY: `information` is a live CFDictionary; the key is an Apple
+    // constant; the value (if any) is borrowed from the dictionary.
+    let team = unsafe {
+        core_foundation_sys::dictionary::CFDictionaryGetValue(
+            information.as_CFTypeRef() as core_foundation_sys::dictionary::CFDictionaryRef,
+            kSecCodeInfoTeamIdentifier as *const c_void,
+        )
+    };
+    if team.is_null() {
+        return Err(KeychainError::Invalid(
+            "this process is signed by an Apple team certificate but carries no team identifier"
+                .into(),
+        ));
+    }
+    // SAFETY: a borrowed reference that the dictionary keeps alive while
+    // `information` lives; retained by `wrap_under_get_rule`.
+    let team = unsafe { CFType::wrap_under_get_rule(team) };
+    team.downcast::<CFString>().map(|team| Some(team.to_string())).ok_or_else(|| {
+        KeychainError::Invalid("this process's team identifier is not a string".into())
+    })
 }
 
 /// Map an `OSStatus` to a [`KeychainError`].
@@ -334,11 +540,20 @@ impl Keychain {
     /// Who may read the item without a prompt. `Ok(None)` when there is no
     /// such item. Reading the access list decrypts nothing, so it never
     /// prompts.
+    ///
+    /// Each listed application also says which of `candidates` its code
+    /// requirement admits ([`TrustedApplication::admits`]): an entry of a
+    /// team-signed build admits the later builds of the same team at their
+    /// own paths, which a comparison of paths would call foreign.
     pub fn generic_password_access(
         &self,
         service: &str,
         account: &str,
+        candidates: &[PathBuf],
     ) -> Result<Option<ItemAccess>, KeychainError> {
+        let copy_requirement = copy_requirement_fn();
+        let candidate_codes: Vec<(PathBuf, Option<CFType>)> =
+            candidates.iter().map(|path| (path.clone(), static_code_at(path))).collect();
         let Some(item) = self.find_item(service, account)? else {
             return Ok(None);
         };
@@ -399,7 +614,30 @@ impl Keychain {
                 let bytes = data.bytes();
                 // The data is the application's path as a C string.
                 let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
-                trusted.push(PathBuf::from(OsStr::from_bytes(bytes)));
+                let mut admits = Vec::new();
+                if let Some(copy_requirement) = copy_requirement {
+                    let mut requirement: SecRequirementRef = ptr::null();
+                    // SAFETY: `app` is a live SecTrustedApplicationRef;
+                    // `requirement` receives a +1 reference or NULL (an
+                    // entry without a requirement is not an error).
+                    let status = unsafe { copy_requirement(app.as_CFTypeRef(), &mut requirement) };
+                    if status == 0 && !requirement.is_null() {
+                        // SAFETY: a +1 reference returned by the call above.
+                        let requirement = unsafe { CFType::wrap_under_create_rule(requirement) };
+                        for (path, code) in &candidate_codes {
+                            if code
+                                .as_ref()
+                                .is_some_and(|code| satisfies(code, requirement.as_CFTypeRef()))
+                            {
+                                admits.push(path.clone());
+                            }
+                        }
+                    }
+                }
+                trusted.push(TrustedApplication {
+                    path: PathBuf::from(OsStr::from_bytes(bytes)),
+                    admits,
+                });
             }
         }
         Ok(Some(ItemAccess::TrustedApplications(trusted)))
@@ -615,18 +853,38 @@ mod tests {
                 &[this_test_binary(), other.clone()],
             )
             .expect("add");
-        let Some(ItemAccess::TrustedApplications(apps)) =
-            keychain.generic_password_access(SERVICE, account).expect("access")
+        let Some(ItemAccess::TrustedApplications(apps)) = keychain
+            .generic_password_access(SERVICE, account, &[this_test_binary()])
+            .expect("access")
         else {
             panic!("a restricted access list");
         };
         let canonical =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let apps: Vec<PathBuf> = apps.iter().map(|path| canonical(path)).collect();
-        assert!(apps.contains(&canonical(&this_test_binary())), "{apps:?}");
-        assert!(apps.contains(&canonical(&other)), "{apps:?}");
-        assert_eq!(apps.len(), 2, "{apps:?}");
-        assert!(keychain.generic_password_access(SERVICE, "absent").expect("access").is_none());
+        let listed: Vec<PathBuf> = apps.iter().map(|app| canonical(&app.path)).collect();
+        assert!(listed.contains(&canonical(&this_test_binary())), "{apps:?}");
+        assert!(listed.contains(&canonical(&other)), "{apps:?}");
+        assert_eq!(listed.len(), 2, "{apps:?}");
+        // The test binary's entry records its designated requirement (its
+        // cdhash: the linker signs ad hoc), which the binary satisfies;
+        // `/usr/bin/true`'s does not admit it.
+        for app in &apps {
+            let ours = canonical(&app.path) == canonical(&this_test_binary());
+            assert_eq!(app.admits == vec![this_test_binary()], ours, "{apps:?}");
+        }
+        assert!(
+            keychain
+                .generic_password_access(SERVICE, "absent", &[])
+                .expect("access")
+                .is_none()
+        );
+    }
+
+    /// The test binary is signed ad hoc by the linker, so `securityd` gives
+    /// it a `cdhash:` partition, not a team's (decision Q108).
+    #[test]
+    fn an_ad_hoc_signed_binary_has_no_team_partition() {
+        assert_eq!(own_keychain_team().expect("own signature"), None);
     }
 
     /// A binary that is not on the access list does not get the secret
@@ -651,6 +909,55 @@ mod tests {
             matches!(outcome, Err(KeychainError::NotAuthorized { .. })),
             "{outcome:?}"
         );
+    }
+
+    /// Decision Q108 (`specs/Remote-LLM-Proxy-Trust.md` § Keychain access
+    /// after an upgrade): being on an item's access list is not enough. The
+    /// item is also in the partition of the binary that created it, here
+    /// `/usr/bin/security` (`apple-tool:`), so this test binary, which the
+    /// access list names, is still refused without a dialog. This is why
+    /// the device CA key is read by `ah`, which creates it, and handed to
+    /// `llm-api-proxy` rather than read by both.
+    #[test]
+    fn a_binary_on_the_access_list_is_refused_outside_the_items_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partition.keychain-db");
+        let keychain = Keychain::create_unlocked(&path, "test-only").expect("create a keychain");
+        let account = "outside_partition";
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                account,
+                "-w",
+                "k",
+                "-T",
+            ])
+            .arg(this_test_binary())
+            .arg(&path)
+            .status()
+            .expect("run security");
+        assert!(status.success(), "security add-generic-password: {status}");
+        let Some(ItemAccess::TrustedApplications(apps)) =
+            keychain.generic_password_access(SERVICE, account, &[]).expect("access")
+        else {
+            panic!("a restricted access list");
+        };
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        assert!(
+            apps.iter().any(|app| canonical(&app.path) == canonical(&this_test_binary())),
+            "{apps:?}"
+        );
+        let outcome = without_user_interaction(|| keychain.find_generic_password(SERVICE, account))
+            .expect("dialogs off");
+        assert!(
+            matches!(outcome, Err(KeychainError::NotAuthorized { .. })),
+            "{outcome:?}"
+        );
+        let _ = keychain.delete();
     }
 
     /// A freshly generated certificate has no trust setting in either

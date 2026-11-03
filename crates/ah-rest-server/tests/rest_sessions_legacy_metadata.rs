@@ -373,16 +373,17 @@ fn test_session_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     }
 }
 
 /// The agent the server projects for a session whose `agent_config` it cannot
-/// read: Claude with the Claude Code quality-first default model.
+/// read: Claude with the built-in Claude model name.
 ///
-/// The model comes from the shared policy, not a literal: the server takes it
-/// from `model_defaults::provider_model("claude")` (`specs/Configuration.md`
-/// §"Quality-first model defaults"), so a literal here goes stale whenever the
-/// policy moves — `"sonnet"` did when the default became `fable`.
+/// The model comes from `model_defaults::provider_model("claude")`, not a
+/// literal (`specs/Model-Selection.md` §"What remains of `model_defaults`"), so
+/// a literal here goes stale whenever the built-in name moves.
 fn persisted_default_agent_choice() -> AgentChoice {
     AgentChoice {
         agent: AgentSoftwareBuild {
@@ -832,6 +833,8 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");
@@ -992,6 +995,8 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");

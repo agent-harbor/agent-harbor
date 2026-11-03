@@ -628,6 +628,11 @@ type StreamKey = (BranchId, NodeId, String);
 /// Serializes writes to a single stream. See [`FsCore::stream_write_locks`].
 type StreamWriteLock = Arc<Mutex<()>>;
 
+thread_local! {
+    /// See [`FsCore::serve_vfs_paths_on_this_thread`].
+    static SERVES_VFS_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
@@ -883,12 +888,13 @@ impl FsCore {
             | crate::config::BackstoreMode::Persistent { root } => root,
             _ => return Err(FsError::InvalidArgument),
         };
-        // Interpose sessions still keep file content in a path-mirrored
-        // directory rather than in the store's blobs.
-        if config.interpose.enabled {
-            return Err(FsError::Unsupported);
-        }
         let root = root.clone();
+        // Interposed content is kept in the store's blobs, like every
+        // transport's (`AgentHarborFS-Persistence.md` § The interpose
+        // transport). What still needs a host directory (the session-local
+        // overlay-backed caches) lives beside the store's contents.
+        let mut config = config;
+        config.backstore = crate::config::BackstoreMode::Persistent { root: root.clone() };
         let fingerprint = format!(
             "case={:?};lower={:?};visible={:?}",
             config.case_sensitivity, config.overlay.lower_root, config.overlay.visible_subdir,
@@ -1549,7 +1555,7 @@ impl FsCore {
     /// node either way, never a copy of what it points to.
     fn copy_up_for_move(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
         let attrs = self.lower_stat_in_branch(branch, path)?;
-        let interposed = self.config.interpose.enabled
+        let interposed = self.interpose_upper()
             && !attrs.is_symlink
             && self.backstore.as_ref().is_some_and(|b| !b.root_path().as_os_str().is_empty());
         if !interposed {
@@ -1691,8 +1697,7 @@ impl FsCore {
         else {
             return Ok(());
         };
-        if !self.config.interpose.enabled
-            || !matches!(node.map(|n| &n.kind), Some(NodeKind::File { .. }))
+        if !self.interpose_upper() || !matches!(node.map(|n| &n.kind), Some(NodeKind::File { .. }))
         {
             return Ok(());
         }
@@ -1723,7 +1728,7 @@ impl FsCore {
     /// ([`crate::win_host_object::mark_for_delete`]).
     #[cfg(windows)]
     pub fn host_object_of(&self, pid: &PID, path: &Path) -> Option<PathBuf> {
-        if !self.config.interpose.enabled {
+        if !self.interpose_upper() {
             return None;
         }
         let expanded = self.expand_links_for(pid, path, false).ok()?;
@@ -1936,7 +1941,7 @@ impl FsCore {
         cached_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
         mode: u32,
     ) {
-        if !self.config.interpose.enabled {
+        if !self.interpose_upper() {
             return;
         }
 
@@ -2020,7 +2025,7 @@ impl FsCore {
         // `git init` leaves an empty `.git` in the lower workspace and its
         // `config`/objects in the backstore). Without this merge, readdir of
         // such a lower-only directory would omit the upper-only children.
-        if !self.config.interpose.enabled || self.backstore.is_none() {
+        if !self.interpose_upper() || self.backstore.is_none() {
             return;
         }
 
@@ -2085,7 +2090,7 @@ impl FsCore {
     }
 
     fn record_interpose_backstore_tombstone(&self, pid: &PID, path: &Path) {
-        if self.config.interpose.enabled && self.backstore.is_some() {
+        if self.interposed() && self.backstore.is_some() {
             self.record_whiteout(pid, path);
         }
     }
@@ -2161,7 +2166,7 @@ impl FsCore {
     fn copy_lower_attributes_to_upper(&self, vfs_path: &Path) {
         #[cfg(windows)]
         {
-            if !self.config.interpose.enabled {
+            if !self.interpose_upper() {
                 return;
             }
             let Some(lower) = self
@@ -2203,7 +2208,7 @@ impl FsCore {
     fn keeping_parent_times<T>(&self, upper: &Path, copy_up: impl FnOnce() -> T) -> T {
         #[cfg(windows)]
         {
-            if !self.config.interpose.enabled {
+            if !self.interpose_upper() {
                 return copy_up();
             }
             let parent = upper.ancestors().skip(1).find(|dir| dir.is_dir());
@@ -2257,7 +2262,7 @@ impl FsCore {
     /// ([`Self::copy_up_root`])? Only in interpose mode on Windows, where a
     /// copy is a host directory of its own, and once the root is copied up.
     fn root_record_is_its_copy(&self) -> bool {
-        cfg!(windows) && self.config.interpose.enabled && self.root_copy_up.is_completed()
+        cfg!(windows) && self.interpose_upper() && self.root_copy_up.is_completed()
     }
 
     /// Make the backstore copy of the branch directory `vfs_dir` and of each
@@ -2587,7 +2592,7 @@ impl FsCore {
         path: &Path,
     ) -> Option<crate::types::Attributes> {
         // Only meaningful in interpose mode with a backstore configured.
-        if !self.config.interpose.enabled {
+        if !self.interpose_upper() {
             return None;
         }
         if self.is_whiteout(pid, path) {
@@ -2855,10 +2860,13 @@ impl FsCore {
         // Falls through to the byte-copy path on every other
         // configuration (in-memory backstore, non-reflink FS,
         // cross-volume lower/upper, etc.).
-        let abs_lower_path = self.config.overlay.lower_root.as_ref().map(|root| {
-            let rel = path.strip_prefix("/").unwrap_or(path);
-            root.join(rel)
-        });
+        //
+        // The clone's source is the host file the byte copy below would
+        // read, so it comes from the lower layer's own path mapping: an
+        // interposed `path` is already the host path, and joining it onto
+        // `lower_root` named a file that does not exist, so no interposed
+        // copy-up ever took the fast path.
+        let abs_lower_path = lower_fs.host_path(path);
 
         let (content_id, file_len) = match abs_lower_path
             .as_deref()
@@ -3626,7 +3634,7 @@ impl FsCore {
         // shim refuses *creating* such a reparse point from inside the
         // sandbox; this covers whatever still reaches the volume (host-placed
         // reparse points, a future hook gap).
-        if self.config.interpose.enabled {
+        if self.interposed() {
             if let Ok(resolved) = std::fs::canonicalize(&path) {
                 let resolved =
                     Self::strip_verbatim_prefix(&Self::lexically_normalize_path(&resolved));
@@ -3650,7 +3658,7 @@ impl FsCore {
         // `mkdir csources_v3 && cd csources_v3` reach normal overlay logic.
         // Leading `..` is not classified here; later path resolution must
         // account for cwd/dirfd context before granting workspace access.
-        if self.config.interpose.enabled
+        if self.interposed()
             && path.is_relative()
             && !matches!(
                 path.components().next(),
@@ -3857,7 +3865,7 @@ impl FsCore {
     fn effective_vfs_path(&self, path: &Path) -> FsResult<PathBuf> {
         let normalized_path = Self::lexically_normalize_path(path);
 
-        if path.is_absolute() && self.config.interpose.enabled {
+        if path.is_absolute() && self.interposed() {
             if let Some(ref lower_root) = self.config.overlay.lower_root {
                 let normalized_lower_root = Self::lexically_normalize_path(lower_root);
                 if normalized_path == normalized_lower_root {
@@ -3875,8 +3883,44 @@ impl FsCore {
         }
     }
 
+    /// Whether interposed content lives in the path-mirrored upper
+    /// directory: only in a scratch interpose core. A persistent core keeps
+    /// it in the store like every transport, and routes every operation
+    /// through the core (`AgentHarborFS-Persistence.md` § The interpose
+    /// transport).
+    fn interpose_upper(&self) -> bool {
+        self.interposed() && self.persistence.is_none()
+    }
+
+    /// Whether the calling thread serves the interpose transport: an
+    /// interpose core, called by a thread that has not declared that it
+    /// names objects by VFS path ([`Self::serve_vfs_paths_on_this_thread`]).
+    /// Interposed paths are host paths, classified against the workspace and
+    /// the path policy; a FUSE branch view of the same core names objects
+    /// in the branch, as every FUSE host does.
+    fn interposed(&self) -> bool {
+        self.config.interpose.enabled && !SERVES_VFS_PATHS.with(|serves| serves.get())
+    }
+
+    /// Declare that the calling thread serves a transport that names
+    /// objects by VFS path (a FUSE branch view), in a core that also serves
+    /// interposed processes (`AgentHarborFS-Persistence.md` § The interpose
+    /// transport, item 2). For the thread's lifetime.
+    pub fn serve_vfs_paths_on_this_thread() {
+        SERVES_VFS_PATHS.with(|serves| serves.set(true));
+    }
+
+    /// Run `f` as a transport that names objects by VFS path
+    /// ([`Self::serve_vfs_paths_on_this_thread`]), on this thread only.
+    pub fn with_vfs_paths<T>(f: impl FnOnce() -> T) -> T {
+        let previous = SERVES_VFS_PATHS.with(|serves| serves.replace(true));
+        let out = f();
+        SERVES_VFS_PATHS.with(|serves| serves.set(previous));
+        out
+    }
+
     fn interpose_upper_path(&self, path: &Path) -> FsResult<Option<PathBuf>> {
-        if !self.config.interpose.enabled {
+        if !self.interpose_upper() {
             return Ok(None);
         }
 
@@ -3891,7 +3935,7 @@ impl FsCore {
     }
 
     fn lower_lookup_path_for_stat(&self, path: &Path) -> FsResult<PathBuf> {
-        if self.config.interpose.enabled {
+        if self.interposed() {
             self.effective_vfs_path(path)
         } else {
             Ok(path.to_path_buf())
@@ -4080,7 +4124,7 @@ impl FsCore {
                             // is released.  Elsewhere the kernel resolves
                             // links before FsCore sees a path, so this cannot
                             // be traversed.
-                            if !self.config.interpose.enabled {
+                            if !self.interposed() {
                                 return Err(FsError::NotADirectory);
                             }
                             crossed_link = true;
@@ -4173,7 +4217,11 @@ impl FsCore {
             let Some(rest) = target.strip_prefix(prefix) else {
                 continue;
             };
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            #[cfg(not(windows))]
+            if Path::new(rest).is_absolute() {
+                return rest.to_string();
+            }
+            if rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("UNC\\")) {
                 return format!(r"\\{}", &rest[4..]);
             }
             let bytes = rest.as_bytes();
@@ -4283,7 +4331,7 @@ impl FsCore {
         follow_final: bool,
     ) -> FsResult<(PathBuf, u32)> {
         use std::path::Component;
-        if !self.config.interpose.enabled || !path.is_absolute() {
+        if !self.interposed() || !path.is_absolute() {
             return Ok((path.to_path_buf(), 0));
         }
         let lower_links = self.lower_links_followed(branch_id);
@@ -4904,11 +4952,83 @@ impl FsCore {
 
     /// Update node timestamps
     fn update_node_times(&self, nscope: BranchId, node_id: NodeId, times: FileTimes) {
-        let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(nscope, &node_id) {
-            node.times = times;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
+                node.times = times;
+            }
         }
+        self.settle_blob_mtime(nscope, node_id);
     }
+
+    /// A persistent core reports a file's modification time from its blob
+    /// when the blob's is later than the node's: a process may have written
+    /// through a forwarded descriptor since the core last saw the stream
+    /// (`get_node_attributes` overlay; `AgentHarborFS-Persistence.md` § The
+    /// interpose transport). Times set through the core would then be lost
+    /// to the blob's own, so the blob is given the node's modification time
+    /// when it is later. A blob another version still shares is first
+    /// replaced by this branch's own (Eager Upperization), so the times
+    /// never reach a snapshot or another branch. Best effort: a blob that
+    /// cannot be updated leaves the blob's time reported.
+    #[cfg(unix)]
+    fn settle_blob_mtime(&self, nscope: BranchId, node_id: NodeId) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        if self.persistence.is_none() {
+            return;
+        }
+        let stream = |core: &Self| {
+            let nodes = core.nodes.lock().unwrap();
+            let node = nodes.get(nscope, &node_id)?;
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get("")
+                    .map(|s| (s.content_id, (node.times.mtime, node.times.mtime_nsec))),
+                _ => None,
+            }
+        };
+        let Some((content_id, mtime)) = stream(self) else {
+            return;
+        };
+        let later = |content_id| {
+            self.storage
+                .get_content_path(content_id)
+                .and_then(|p| fs::metadata(&p).ok().map(|m| (p, m)))
+                .filter(|(_, m)| (m.mtime(), m.mtime_nsec() as u32) > mtime)
+                .map(|(p, _)| p)
+        };
+        if later(content_id).is_none() {
+            return;
+        }
+        if self.eager_upperize_for_write(nscope, node_id).is_err() {
+            return;
+        }
+        let Some((content_id, mtime)) = stream(self) else {
+            return;
+        };
+        let Some(blob) = later(content_id) else {
+            return;
+        };
+        let Ok(blob) = std::ffi::CString::new(blob.as_os_str().as_bytes()) else {
+            return;
+        };
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: mtime.0 as libc::time_t,
+                tv_nsec: mtime.1 as _,
+            },
+        ];
+        // SAFETY: `blob` is a NUL-terminated path and `times` two timespecs.
+        unsafe { libc::utimensat(libc::AT_FDCWD, blob.as_ptr(), times.as_ptr(), 0) };
+    }
+
+    #[cfg(not(unix))]
+    fn settle_blob_mtime(&self, _nscope: BranchId, _node_id: NodeId) {}
 
     fn getattr_with_node_id(
         &self,
@@ -5290,7 +5410,7 @@ impl FsCore {
     fn upper_metadata(&self, vfs_path: &Path) -> Option<ObjectMetadata> {
         #[cfg(windows)]
         {
-            if !self.config.interpose.enabled {
+            if !self.interpose_upper() {
                 return None;
             }
             let upper = self.backstore_path_for_vfs_path(vfs_path)?;
@@ -5309,7 +5429,7 @@ impl FsCore {
     fn upper_dir_metadata(&self, vfs_dir: &Path) -> Vec<(String, ObjectMetadata)> {
         #[cfg(windows)]
         {
-            if !self.config.interpose.enabled {
+            if !self.interpose_upper() {
                 return Vec::new();
             }
             let Some(upper) = self.backstore_path_for_vfs_path(vfs_dir) else {
@@ -5363,7 +5483,7 @@ impl FsCore {
         expanded: &Path,
     ) -> Option<ObjectMetadata> {
         let branch = self.branch_for_process(pid);
-        if self.config.interpose.enabled {
+        if self.interposed() {
             match self.classify_path(branch, expanded) {
                 PathCategory::Blacklisted => return None,
                 PathCategory::Workspace => {}
@@ -5410,7 +5530,7 @@ impl FsCore {
         let file_index = self
             .workspace_object_identity(branch, pid, &expanded)
             .map_or(0, ObjectIdentity::file_index);
-        let category = if self.config.interpose.enabled {
+        let category = if self.interposed() {
             self.classify_path(branch, &expanded)
         } else {
             PathCategory::Workspace
@@ -6586,7 +6706,12 @@ impl FsCore {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
-        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
+        self.snapshot_delete_reclaiming(snapshot_id).map(|_| ())
+    }
+
+    /// [`Self::snapshot_delete`], returning the bytes of content reclaimed.
+    fn snapshot_delete_reclaiming(&self, snapshot_id: SnapshotId) -> FsResult<u64> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store_committed()).transpose()?;
         let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();
 
@@ -6598,16 +6723,18 @@ impl FsCore {
         }
 
         if !snapshots.contains_key(&snapshot_id) {
-            return Ok(());
+            return Ok(0);
         }
-        if let Some(store) = store.as_mut() {
-            store.delete_snapshot(snapshot_id)?;
-        }
+        let unreferenced = match store.as_mut() {
+            Some(store) => store.delete_snapshot(snapshot_id)?,
+            None => Vec::new(),
+        };
         snapshots.remove(&snapshot_id);
         drop(branches);
         drop(snapshots);
         self.nodes.lock().unwrap().drop_table(snapshot_id);
-        Ok(())
+        drop(store);
+        Ok(self.persistence.as_ref().map_or(0, |p| p.reclaim(&unreferenced)))
     }
 
     // Branch operations
@@ -6944,17 +7071,22 @@ impl FsCore {
     /// (`branch_create_from_current`) once no branch is created from it any
     /// more. The branch it was taken of keeps its state: a persistent store
     /// folds the snapshot's delta back into it.
-    fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) {
+    /// Returns the bytes of content reclaimed.
+    fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) -> u64 {
         let Some(snapshot) = parent else {
-            return;
+            return 0;
         };
         let implicit = self.snapshots.lock().unwrap().get(&snapshot).is_some_and(|s| s.implicit);
         if !implicit {
-            return;
+            return 0;
         }
-        if let Err(error) = self.snapshot_delete(snapshot) {
-            if !matches!(error, FsError::Busy) {
-                warn!(%snapshot, ?error, "could not delete an implicit snapshot");
+        match self.snapshot_delete_reclaiming(snapshot) {
+            Ok(freed) => freed,
+            Err(error) => {
+                if !matches!(error, FsError::Busy) {
+                    warn!(%snapshot, ?error, "could not delete an implicit snapshot");
+                }
+                0
             }
         }
     }
@@ -6998,7 +7130,7 @@ impl FsCore {
     /// * `force` - If true, delete even if processes are bound to this branch
     ///
     /// # Returns
-    /// * `Ok(bytes_reclaimed)` - Number of bytes of storage reclaimed (placeholder for now)
+    /// * `Ok(bytes_reclaimed)` - Bytes of content reclaimed (a persistent store; 0 for scratch cores)
     /// * `Err(FsError::Busy)` - Processes are still bound to this branch (and force=false)
     /// * `Err(FsError::NotFound)` - Branch does not exist
     ///
@@ -7048,23 +7180,38 @@ impl FsCore {
         }
 
         // Remove the branch and its object table. Versions no other table
-        // holds are freed with it; their content is reclaimed by the store's
-        // reclamation pass (AgentHarborFS-Persistence.md).
-        if let Some(persistence) = &self.persistence {
-            persistence.lock_store().delete_branch(branch_id)?;
-        }
-        let mut branches = self.branches.lock().unwrap();
-        let parent = branches.remove(&branch_id).and_then(|b| b.parent_snapshot);
-        drop(branches);
-        self.nodes.lock().unwrap().drop_table(branch_id);
-        self.release_implicit_snapshot(parent);
-        let bytes_reclaimed = 0u64;
+        // holds are freed with it; in a persistent store, so is the content
+        // only they named (AgentHarborFS-Persistence.md § Reclaiming space).
+        let (parent, unreferenced) = self.remove_branch_and_table(branch_id)?;
+        let mut bytes_reclaimed = self.persistence.as_ref().map_or(0, |p| p.reclaim(&unreferenced));
+        bytes_reclaimed += self.release_implicit_snapshot(parent);
 
         debug!(
             "Deleted branch {:?}, reclaimed {} bytes",
             branch_id, bytes_reclaimed
         );
         Ok(bytes_reclaimed)
+    }
+
+    /// Remove a branch's record and object table, and its delta from the
+    /// store, as one step under the store lock: the store first takes every
+    /// pending change (so it knows every version the core holds), and no
+    /// commit can write the branch's objects again after it is gone.
+    /// Returns the branch's parent snapshot and the blobs nothing references
+    /// any more, for the caller to remove.
+    fn remove_branch_and_table(
+        &self,
+        branch_id: BranchId,
+    ) -> FsResult<(Option<SnapshotId>, Vec<u64>)> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store_committed()).transpose()?;
+        let unreferenced = match store.as_mut() {
+            Some(store) => store.delete_branch(branch_id)?,
+            None => Vec::new(),
+        };
+        let parent =
+            self.branches.lock().unwrap().remove(&branch_id).and_then(|b| b.parent_snapshot);
+        self.nodes.lock().unwrap().drop_table(branch_id);
+        Ok((parent, unreferenced))
     }
 
     /// Walk every node reachable from `branch_id`'s root, invoking
@@ -7145,7 +7292,7 @@ impl FsCore {
     }
 
     fn remove_exclusive_interpose_backstore_paths(&self, paths: Vec<PathBuf>) {
-        if !self.config.interpose.enabled {
+        if !self.interpose_upper() {
             return;
         }
         let Some(backstore) = &self.backstore else {
@@ -7342,18 +7489,15 @@ impl FsCore {
             process_branches.retain(|_, bid| *bid != branch_id);
         }
 
-        // Drop the branch's object table: versions no other table holds
-        // are freed with it.
+        // Drop the branch, its object table and (in a persistent store) the
+        // content only it named.
+        let (parent, unreferenced) = self.remove_branch_and_table(branch_id)?;
         if let Some(persistence) = &self.persistence {
-            persistence.lock_store().delete_branch(branch_id)?;
+            persistence.reclaim(&unreferenced);
         }
-        self.nodes.lock().unwrap().drop_table(branch_id);
 
         self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
 
-        // Finally remove the branch entry.
-        let parent =
-            self.branches.lock().unwrap().remove(&branch_id).and_then(|b| b.parent_snapshot);
         self.release_implicit_snapshot(parent);
 
         debug!(?branch_id, "drop_branch_with_hook complete");
@@ -8030,8 +8174,17 @@ impl FsCore {
         }
     }
 
-    fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
-        let nscope = self.branch_for_process(pid);
+    /// Whether `pid` may create in directory `parent_id` of `branch`. The
+    /// branch is the one the operation is in, which a branch-explicit entry
+    /// point (a FUSE branch view) names rather than the process's binding:
+    /// each branch has its own object table.
+    fn ensure_parent_dir_allows_creation(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        parent_id: NodeId,
+    ) -> FsResult<()> {
+        let nscope = branch;
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
@@ -8401,7 +8554,7 @@ impl FsCore {
         let name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(self.branch_for_process(pid), pid, parent_id)?;
 
         {
             let nodes = self.nodes.lock().unwrap();
@@ -8472,7 +8625,7 @@ impl FsCore {
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission check for parent directory w+x access
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(nscope, pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
@@ -8554,7 +8707,7 @@ impl FsCore {
             self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory w+x access
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(branch, pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
@@ -8633,6 +8786,92 @@ impl FsCore {
             }
             _ => Err(FsError::Unsupported),
         }
+    }
+
+    /// [`Self::mknod`] in a specific branch — what a FUSE host's `MKNOD`
+    /// under `/branches/<id>/` makes.
+    ///
+    /// Like the other branch-explicit calls that make a name, the parent is
+    /// resolved in `branch` and copied up first when only the lower layer
+    /// has it ([`Self::resolve_dir_for_new_name_in_branch`]). Before
+    /// 2026-10-24 the FUSE host sent every `MKNOD` to [`Self::mknod`], which
+    /// resolves the path against the calling process's branch, so a `mkfifo`
+    /// (or a `mknod` of a regular file) through `/branches/<id>/` failed
+    /// `ENOENT` — the path, `branches/<id>/…`, names nothing there.
+    pub fn mknod_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+        dev: u64,
+    ) -> FsResult<()> {
+        let file_type = mode & platform::S_IFMT;
+        let kind = match file_type {
+            t if t == 0 || t == platform::S_IFREG => {
+                let opts = OpenOptions {
+                    create: true,
+                    write: true,
+                    ..Default::default()
+                };
+                let handle = self.create_in_branch(branch, pid, path, &opts)?;
+                let set_mode = self.set_mode_in_branch(branch, pid, path, mode & 0o7777);
+                self.close(pid, handle)?;
+                return set_mode;
+            }
+            t if t == platform::S_IFIFO => SpecialNodeKind::Fifo,
+            t if t == platform::S_IFCHR => SpecialNodeKind::CharDevice { dev },
+            t if t == platform::S_IFBLK => SpecialNodeKind::BlockDevice { dev },
+            t if t == platform::S_IFSOCK => SpecialNodeKind::Socket,
+            _ => return Err(FsError::Unsupported),
+        };
+
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
+        self.ensure_parent_dir_allows_creation(branch, pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
+            if let NodeKind::Directory { children } = &parent_node.kind {
+                if crate::casefold::contains_key(children, name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            } else {
+                return Err(FsError::NotADirectory);
+            }
+        }
+
+        let node_id = self.create_special_node(branch, kind)?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(branch, &node_id) {
+                node.mode = mode & 0o7777;
+                if let Some(user) = &user_opt {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+            }
+        }
+
+        self.link_child_into_parent(branch, parent_id, name, node_id)?;
+        // A name deleted from the lower layer earlier is visible again now.
+        self.clear_whiteout_in_branch(branch, path);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
     }
 
     /// Open `path` and return a handle.  When the path resolves
@@ -9046,7 +9285,114 @@ impl FsCore {
     /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
     #[cfg(unix)]
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
+        if self.persistence.is_some() && self.interposed() {
+            let branch = self.branch_for_process(&PID::new(pid));
+            if self.classify_path(branch, path) == PathCategory::Workspace {
+                return self.fd_open_from_store(pid, path, flags, _mode);
+            }
+        }
         self.fd_open_inner(pid, path, flags, _mode, 0)
+    }
+
+    /// An interposed open of a workspace object in a persistent core,
+    /// served as a FUSE passthrough open is: the object is resolved in the
+    /// process's branch, copied up from the lower layer when only it has
+    /// the object, its content is cloned when it is shared with another
+    /// branch or a snapshot and the open may write, and the caller gets a
+    /// descriptor onto the stream's blob (`AgentHarborFS-Persistence.md`
+    /// § The interpose transport, item 1). A directory has no blob: its open
+    /// is declined (`ForwardingUnavailable`), and the shim opens it on the
+    /// mounted branch view instead.
+    #[cfg(unix)]
+    fn fd_open_from_store(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        mode: u32,
+    ) -> Result<i64, String> {
+        use std::os::fd::IntoRawFd;
+        let err = |e: FsError| format!("{e:?}");
+        let pid = PID::new(pid);
+        let branch = self.branch_for_process(&pid);
+
+        let access = flags & (platform::O_WRONLY | platform::O_RDWR);
+        let write = access != 0;
+        let opts = OpenOptions {
+            read: access != platform::O_WRONLY,
+            write,
+            create: false,
+            truncate: (flags & platform::O_TRUNC) != 0 && write,
+            append: (flags & platform::O_APPEND) != 0,
+            share: Vec::new(),
+            stream: None,
+        };
+        let create = (flags & platform::O_CREAT) != 0;
+        let exclusive = create && (flags & platform::O_EXCL) != 0;
+        let nofollow = (flags & platform::O_NOFOLLOW) != 0 || exclusive;
+
+        // Interposed paths are host paths; the core's entry points map them
+        // into the branch themselves.
+        let vfs_path = self.expand_links_for(&pid, path, !nofollow).map_err(err)?;
+
+        let handle = match self.open_in_branch(branch, &pid, &vfs_path, &opts) {
+            Ok(handle) => {
+                if exclusive {
+                    let _ = self.close(&pid, handle);
+                    return Err("File exists".to_string());
+                }
+                handle
+            }
+            Err(FsError::NotFound) if create => {
+                let created = OpenOptions {
+                    create: true,
+                    ..opts.clone()
+                };
+                let handle =
+                    self.create_in_branch(branch, &pid, &vfs_path, &created).map_err(err)?;
+                let create_mode = if mode == 0 { 0o644 } else { mode & 0o7777 };
+                if let Err(e) = self.set_mode_in_branch(branch, &pid, &vfs_path, create_mode) {
+                    let _ = self.close(&pid, handle);
+                    return Err(err(e));
+                }
+                handle
+            }
+            Err(e) => return Err(err(e)),
+        };
+
+        let node_kind = self.handle_node(handle).ok().flatten().and_then(|node_id| {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(branch, &node_id).map(|node| match &node.kind {
+                NodeKind::File { .. } => 0u8,
+                NodeKind::Directory { .. } => 1,
+                NodeKind::Symlink { .. } => 2,
+            })
+        });
+        // The process gets an open of its own (its own file offset): a
+        // read-only open is not served from the backend's shared handles.
+        let backing = match node_kind {
+            Some(0) if write || opts.append => self
+                .open_passthrough_backing_file(handle, &opts)
+                .and_then(|backing| match backing {
+                    crate::storage::PassthroughBackingHandle::Owned(file) => Ok(file),
+                    crate::storage::PassthroughBackingHandle::Shared(_) => {
+                        Err(FsError::ForwardingUnavailable)
+                    }
+                }),
+            Some(0) => self
+                .handle_backing_path(handle)
+                .ok_or(FsError::ForwardingUnavailable)
+                .and_then(|blob| fs::File::open(blob).map_err(FsError::Io)),
+            Some(1) if write => Err(FsError::IsADirectory),
+            Some(2) => Err(FsError::TooManySymlinks),
+            _ => Err(FsError::ForwardingUnavailable),
+        };
+        let _ = self.close(&pid, handle);
+        let file = backing.map_err(err)?;
+        if opts.truncate {
+            file.set_len(0).map_err(|e| err(e.into()))?;
+        }
+        Ok(file.into_raw_fd() as i64)
     }
 
     #[cfg(unix)]
@@ -9065,7 +9411,7 @@ impl FsCore {
         }
 
         // Only support interpose mode
-        if !self.config.interpose.enabled {
+        if !self.interposed() {
             return Err("Interpose mode not enabled".to_string());
         }
 
@@ -10566,9 +10912,7 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> Option<ObjectIdentity> {
-        if self.config.interpose.enabled
-            && self.classify_path(branch, path) != PathCategory::Workspace
-        {
+        if self.interposed() && self.classify_path(branch, path) != PathCategory::Workspace {
             return None;
         }
         let vfs_path = self.effective_vfs_path(path).ok()?;
@@ -10602,7 +10946,7 @@ impl FsCore {
         }
 
         // 2. Only support interpose-mode opens.
-        if !self.config.interpose.enabled {
+        if !self.interposed() {
             return Err(FsError::Unsupported);
         }
 
@@ -11926,7 +12270,7 @@ impl FsCore {
         // nim's `mkdir($XDG_CACHE_HOME/nim/<proj>_d)`, cargo's
         // registry mkdir, etc. work the same as they do without
         // interpose.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -12164,7 +12508,7 @@ impl FsCore {
         // is routed back through the shim and finds the entry in the VFS
         // tree without ever touching the host.  Skip the host-side write.
         #[cfg(unix)]
-        if self.config.interpose.enabled {
+        if self.interpose_upper() {
             let host_path = self
                 .config
                 .overlay
@@ -12348,7 +12692,7 @@ impl FsCore {
             Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {}
             Err(e) => return Err(e),
         }
-        if self.config.interpose.enabled && self.backstore.is_some() {
+        if self.interpose_upper() && self.backstore.is_some() {
             if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
                 match std::fs::read_dir(&upper_path) {
                     Ok(read_dir) => {
@@ -12451,7 +12795,7 @@ impl FsCore {
         // tree the sandbox created under `/tmp` failed on every
         // directory. Symmetric with the `unlink`/`mkdir` carve-out
         // branches. Blacklisted/read-only paths stay denied.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -12871,7 +13215,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -14059,7 +14403,7 @@ impl FsCore {
         // parent are caller-owned. Route carve-out unlinks straight to the
         // host filesystem, mirroring the `WritableCarveout` branches in
         // `mkdir`/`rmdir`/`fd_open`. Blacklisted paths stay denied.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -14522,7 +14866,7 @@ impl FsCore {
             // the target is a directory AND we are in interpose mode;
             // direct POSIX callers (Unix tests, etc.) must still be able to
             // legitimately strip search bits for security-policy testing.
-            if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
+            if self.interposed() && matches!(node.kind, NodeKind::Directory { .. }) {
                 new_mode |= 0o111;
             }
             let old_mode = node.mode;
@@ -14675,7 +15019,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -14830,6 +15174,39 @@ impl FsCore {
         host_path: &Path,
         attrs: &mut Attributes,
     ) {
+        // A persistent core forwards descriptors onto blobs: a process may
+        // have written through one since the core last saw the stream, so
+        // the blob has its size, and its modification time when that is
+        // later than the one the node records.
+        #[cfg(unix)]
+        if self.persistence.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            self.refresh_node_backing_size_if_passthrough(nscope, node_id);
+            let content = {
+                let nodes = self.nodes.lock().unwrap();
+                match nodes.get(nscope, &node_id).map(|node| &node.kind) {
+                    Some(NodeKind::File { streams }) => {
+                        streams.get("").map(|s| (s.content_id, s.size))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((content_id, size)) = content {
+                attrs.len = size;
+                if let Some(meta) =
+                    self.storage.get_content_path(content_id).and_then(|p| fs::metadata(p).ok())
+                {
+                    let blob = (meta.mtime(), meta.mtime_nsec() as u32);
+                    if blob > (attrs.times.mtime, attrs.times.mtime_nsec) {
+                        attrs.times.mtime = blob.0;
+                        attrs.times.mtime_nsec = blob.1;
+                        attrs.times.ctime = meta.ctime().max(attrs.times.ctime);
+                    }
+                }
+            }
+            let _ = host_path;
+            return;
+        }
         // Milestone 2 (2026-06-01): cached `MetadataOnlyFd` answers
         // first if present.  Path-walk fallback below survives the
         // daemon-restart case where fd_open populated the fd but a
@@ -14977,7 +15354,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -15509,7 +15886,7 @@ impl FsCore {
         // update still recorded the intent, and the next time the file
         // materialises on disk we'll re-sync there.
         #[cfg(unix)]
-        if self.config.interpose.enabled {
+        if self.interpose_upper() {
             let mut handled_via_cached_fd = false;
             if !nofollow {
                 let cached = {
@@ -16026,6 +16403,10 @@ impl FsCore {
             node.times.ctime = now.0;
             node.times.ctime_nsec = now.1;
         }
+        drop(nodes);
+        if changed {
+            self.settle_blob_mtime(nscope, node_id);
+        }
 
         // On-disk propagation for interpose-mode workspace files is
         // handled by the public `utimensat()` entry point, which has
@@ -16384,7 +16765,7 @@ impl FsCore {
 
         // If using a host filesystem backstore, also rename the physical file.
         // This ensures that fd_open can find the file at its new path.
-        if self.config.interpose.enabled {
+        if self.interpose_upper() {
             if let (Some(old_upper), Some(new_upper)) = (
                 self.interpose_upper_path(old)?,
                 self.interpose_upper_path(new)?,
@@ -16510,7 +16891,7 @@ impl FsCore {
             return self.create_link_node_at(pid, target, linkpath, kind);
         }
         let linkpath = self.expand_links_for(pid, linkpath, false)?;
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, &linkpath) {
                 PathCategory::Workspace => {}
@@ -16623,7 +17004,7 @@ impl FsCore {
     pub fn delete_link(&self, pid: &PID, path: &Path) -> FsResult<LinkKind> {
         let nscope = self.branch_for_process(pid);
         let path = self.expand_links_for(pid, path, false)?;
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             if self.classify_path(branch_id, &path) != PathCategory::Workspace {
                 // Only the branch holds link nodes; a host link is the host's.
@@ -16634,7 +17015,7 @@ impl FsCore {
         self.ensure_overlay_copy_up(pid, &path)?;
         let (node_id, _) = self.resolve_path(pid, &path)?;
         let kind = self.clear_link_on_node(nscope, node_id)?;
-        if self.config.interpose.enabled {
+        if self.interpose_upper() {
             if let Some(backstore) = self.backstore.as_ref() {
                 let root = backstore.root_path();
                 if !root.as_os_str().is_empty() {
@@ -16870,7 +17251,7 @@ impl FsCore {
         // unlink takes the only on-disk copy and the next fd_open of
         // pack-HASH.pack falls into the backstore-miss-lower-miss path.
         #[cfg(unix)]
-        if self.config.interpose.enabled {
+        if self.interpose_upper() {
             if let Some(new_parent) = new_path.parent() {
                 let _ = std::fs::create_dir_all(new_parent);
             }
@@ -16878,7 +17259,7 @@ impl FsCore {
         }
         if let Some(backstore) = &self.backstore {
             let to_backstore = |p: &Path| -> PathBuf {
-                let vfs_path = if self.config.interpose.enabled {
+                let vfs_path = if self.interposed() {
                     if let Some(ref lower_root) = self.config.overlay.lower_root {
                         if let Ok(relative) = p.strip_prefix(lower_root) {
                             PathBuf::from("/").join(relative)

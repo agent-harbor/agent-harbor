@@ -36,6 +36,10 @@ pub struct LedgerRecord {
     pub owns_working_directory: bool,
     /// Resolved working directory.
     pub working_directory: PathBuf,
+    /// The job's starting-point branch (AH5) while it exists: set once
+    /// created, cleared once dropped.
+    #[serde(default)]
+    pub workspace_branch: Option<super::JobBranch>,
     /// Substrate-specific teardown payload (the decoded cleanup token body).
     pub cleanup_payload: serde_json::Value,
     pub job: SandboxJob,
@@ -137,6 +141,37 @@ impl Ledger {
         }
         Ok(out)
     }
+}
+
+/// Whether `record` holds `starting_point_id` in use: the job is live and
+/// starts (or runs) from it, or the job's branch of it is not dropped yet.
+pub fn holds_starting_point(record: &LedgerRecord, starting_point_id: &str) -> bool {
+    record
+        .job
+        .starting_point
+        .as_ref()
+        .is_some_and(|sp| sp.snapshot_id == starting_point_id)
+        && (!record.job.state.is_terminal() || record.workspace_branch.is_some())
+}
+
+/// Ids of the starting points the jobs recorded in the ledger at `dir` hold
+/// in use (see [`holds_starting_point`]). This reads the durable ledger, so a
+/// process other than the server (e.g. `ah gc`) can honour it. A missing
+/// ledger holds nothing.
+pub fn starting_points_in_use(dir: &Path) -> Result<std::collections::BTreeSet<String>> {
+    if !dir.exists() {
+        return Ok(Default::default());
+    }
+    Ok(Ledger {
+        dir: dir.to_path_buf(),
+    }
+    .load_all()?
+    .into_iter()
+    .filter_map(|r| {
+        let id = r.job.starting_point.as_ref()?.snapshot_id.clone();
+        holds_starting_point(&r, &id).then_some(id)
+    })
+    .collect())
 }
 
 /// `remove_dir_all` that treats a missing directory as success (R7).

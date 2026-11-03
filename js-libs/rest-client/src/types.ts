@@ -302,6 +302,14 @@ export interface CreateTaskRequest {
   /** Fleet assignment requirements for executor selection. */
   fleet?: FleetConfig;
   /**
+   * Capabilities the executor running this task must advertise
+   * (`specs/Self-Hosted-Fleet.md` §3.4): each entry an executor-feature
+   * catalog name (`os.linux`, `gpu.cuda`) with an optional semver
+   * requirement. A server with enrolled executors places the task on one that
+   * meets them all, or refuses it naming what is unmet.
+   */
+  requires?: RequiredFeatureRequest[];
+  /**
    * LLM provider configuration (API URL, key, style).
    *
    * When specified, spawned agents will use this provider instead of defaults.
@@ -373,6 +381,14 @@ export interface CreateTaskRequest {
    * by the profile without an override is refused as `ambiguous-field`.
    */
   executionProfile?: LaunchExecutionProfile;
+  /**
+   * The per-task tool allow-list (`specs/REST-Service/API.md` § "Per-task
+   * tool allow-list"): the agent CLI runs with exactly these tools, in its own
+   * vocabulary, and its permission prompts are not bypassed. Omitted: the
+   * agent holds every tool of its CLI. `[]`: no tool. Accepted only for an
+   * agent whose launcher enforces it (today `claude`); otherwise `400`.
+   */
+  allowedTools?: string[];
   /**
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
@@ -499,6 +515,74 @@ export interface CreateTaskResponse {
    * Undefined when the creation time is not available.
    */
   elapsed_ms?: number;
+  /**
+   * Where each session runs, for a task the local daemon created on one of
+   * its connected servers (Self-Hosted-Fleet M14). Absent otherwise.
+   */
+  origins?: SessionOrigin[];
+}
+
+/**
+ * One required executor feature of a task (`CreateTaskRequest.requires`).
+ */
+export interface RequiredFeatureRequest {
+  /** The executor-feature catalog name, e.g. `os.linux`. */
+  feature: string;
+  /** An optional semver requirement on the advertised version. */
+  versionReq?: string;
+}
+
+/**
+ * The task label naming the connected server (a `[servers.<name>]` catalog
+ * entry of the local daemon) to create the task on (Self-Hosted-Fleet M14).
+ */
+export const TASK_SERVER_LABEL = 'agentHarbor.server';
+
+/**
+ * The task label naming the enrolled executor the server places the task on
+ * (Self-Hosted-Fleet M4).
+ */
+export const TASK_EXECUTOR_LABEL = 'agentHarbor.executorId';
+
+/**
+ * One connected server of the local daemon (`GET /api/v1/fleet/servers`).
+ */
+export interface FleetServer {
+  /** The `[servers.<name>]` catalog name. */
+  name: string;
+  /** The server's base URL. */
+  url: string;
+  /** `connecting`, `online` or `offline`. */
+  state: string;
+}
+
+/** `GET /api/v1/fleet/servers`. */
+export interface FleetServersResponse {
+  servers: FleetServer[];
+}
+
+/** One executor of a connected server (`GET /api/v1/fleet/servers/{name}/executors`). */
+export interface FleetExecutor {
+  id: string;
+  os?: string;
+  health?: string;
+  capabilities?: { os?: string; arch?: string; entitled?: boolean };
+}
+
+/** `GET /api/v1/fleet/servers/{name}/executors`: the server's executor inventory. */
+export interface FleetExecutorsResponse {
+  items: FleetExecutor[];
+  total: number;
+}
+
+/**
+ * Where a session created through the local daemon runs: the connected
+ * server and the executor it placed the session on.
+ */
+export interface SessionOrigin {
+  sessionId: string;
+  server: string;
+  executorId?: string;
 }
 
 /**
@@ -4105,6 +4189,166 @@ export interface RevenueMetrics {
 }
 
 // =============================================================================
+// Breakage Triage Types (Breakage-Ingestion-API.md, milestone BI6)
+// =============================================================================
+//
+// The response and request bodies of the operator triage routes
+// `/operator/v1/breakage/*` (specs/Breakage-Ingestion-API.md § Operator REST).
+// They mirror the serde types of
+// `platform/crates/ah-breakage-ingest/src/triage/model.rs` member for member
+// (snake_case, as on the wire). Every string a group carries is either a
+// member of the report contract's closed vocabulary, a version, a time, a
+// maintainer's own note, or an `https://` issue link: reports hold no free
+// text, so nothing else exists to display.
+
+/** A group's triage status (spec § Lifecycle). */
+export type BreakageGroupStatus = 'open' | 'acknowledged' | 'resolved' | 'ignored' | 'regressed';
+
+/** The list orders; every order is descending, ties broken by the group id. */
+export type BreakageSortKey = 'last_seen' | 'first_seen' | 'reporters' | 'occurrences';
+
+/** One changed field of a group's shape. */
+export interface BreakageChangedField {
+  /** The field path (registry-closed grammar, dynamic positions as `*`). */
+  path: string;
+  /** What the parser expected. */
+  expected: string;
+  /** What it observed. */
+  observed: string;
+}
+
+/** A breakage group as the list and the detail show it. */
+export interface BreakageGroupSummary {
+  /** The group id (a UUID). */
+  id: string;
+  subsystem: string;
+  provider: string;
+  collection_path: string;
+  surface: string;
+  variant: string;
+  error_class: string;
+  /** 32 hex digits identifying the shape (computable from `changed_fields`). */
+  shape_fingerprint: string;
+  changed_fields: BreakageChangedField[];
+  status: BreakageGroupStatus;
+  /** When the status last changed (RFC 3339, UTC). */
+  status_changed_at: string;
+  /** The operator subject that changed it; `null` when the service did. */
+  status_changed_by: string | null;
+  /** The first version carrying the fix, when resolved with one. */
+  fixed_in_version: string | null;
+  /** When an ignored group may reopen (RFC 3339, UTC). */
+  ignored_until: string | null;
+  /** The linked issue (`https://`, no query or fragment). */
+  issue_url: string | null;
+  regression_count: number;
+  /** The earliest reported hour (RFC 3339, UTC, a whole hour). */
+  first_seen_at: string;
+  /** The latest reported hour (RFC 3339, UTC, a whole hour). */
+  last_seen_at: string;
+  /** A lower bound: each report contributes a power of ten. */
+  occurrences_at_least: number;
+  /** Accepted reports. */
+  reports: number;
+  /** Distinct reporters of the current and previous epoch. */
+  distinct_reporters: number;
+  /** Of those, the ones registered at least 72 hours before they reported. */
+  distinct_established_reporters: number;
+}
+
+/** A page of groups: `{ items, next_cursor }`. */
+export interface BreakageGroupList {
+  items: BreakageGroupSummary[];
+  /** Pass as `cursor` for the next page; `null` on the last page. */
+  next_cursor: string | null;
+}
+
+/** One row of a group's per-day, per-version breakdown. */
+export interface BreakageDailyBreakdown {
+  /** The UTC day (`YYYY-MM-DD`). */
+  day: string;
+  app_version: string;
+  component: string;
+  os_family: string;
+  component_version: string | null;
+  /** A lower bound of the occurrences that day. */
+  occurrences_at_least: number;
+  reports: number;
+}
+
+/** A maintainer's note on a group. */
+export interface BreakageNote {
+  id: number;
+  /** The operator subject that wrote it. */
+  author: string;
+  body: string;
+  /** RFC 3339, UTC. */
+  created_at: string;
+}
+
+/** One maintainer status change, from the audit log. */
+export interface BreakageStatusChange {
+  at: string;
+  operator_id: string;
+  old_status: BreakageGroupStatus;
+  new_status: BreakageGroupStatus;
+  reason: string | null;
+}
+
+/** A distinct reporter of the current or previous epoch (`breakage.revoke` only). */
+export interface BreakageReporter {
+  /** 32 lower-case hex digits. */
+  reporter_hash: string;
+  epoch: number;
+  established: boolean;
+  /** `YYYY-MM-DD`. */
+  first_seen_on: string;
+}
+
+/** One group with everything the triage detail shows. */
+export interface BreakageGroupDetail extends BreakageGroupSummary {
+  /** The latest day first. */
+  daily: BreakageDailyBreakdown[];
+  /** Oldest first. */
+  notes: BreakageNote[];
+  /** Oldest first. */
+  history: BreakageStatusChange[];
+  /** Present only for a caller holding `breakage.revoke`. */
+  reporters?: BreakageReporter[];
+}
+
+/** The filters, sort and page of `GET /operator/v1/breakage/groups`. */
+export interface BreakageGroupQuery {
+  /** Any of these statuses (empty or absent: all). */
+  status?: BreakageGroupStatus[];
+  subsystem?: string;
+  provider?: string;
+  collection_path?: string;
+  surface?: string;
+  error_class?: string;
+  /** Groups with a report from this version. */
+  app_version?: string;
+  /** RFC 3339: groups whose latest reported hour is at or after it. */
+  seen_since?: string;
+  sort?: BreakageSortKey;
+  cursor?: string;
+  /** 1 to 100 (server default 50). */
+  limit?: number;
+}
+
+/**
+ * The body of `PATCH /operator/v1/breakage/groups/{id}`. `fixed_in_version`
+ * only with `status: 'resolved'`, `ignored_until` only with `status: 'ignored'`.
+ */
+export interface BreakageGroupPatch {
+  status?: BreakageGroupStatus;
+  fixed_in_version?: string;
+  ignored_until?: string;
+  /** A URL to set the link, `null` to clear it, absent to leave it. */
+  issue_url?: string | null;
+}
+
+// =============================================================================
 // Memory Types
 // =============================================================================
 
@@ -6241,6 +6485,122 @@ export interface LoginCapabilitiesResponse {
   notice?: string;
   /** The autonomy level applied when "keep signed in" is checked. */
   defaultAutonomy: LoginAutonomy;
+  /**
+   * The ways to add an account, most preferred first. Absent from an older
+   * server: read absence as an empty list (specs/Account-Onboarding.md).
+   */
+  onboardingMethods?: OnboardingMethod[];
+}
+
+/**
+ * How an onboarding method obtains a credential. Mirrors the Rust
+ * `OnboardingMethodKind`; a kind the server does not know arrives as
+ * `unsupported`. A client must also treat any other string as unsupported,
+ * because a newer server may add kinds.
+ */
+export type OnboardingMethodKind =
+  | 'api_key'
+  | 'setup_token'
+  | 'oauth_device'
+  | 'cli_login'
+  | 'browser_session'
+  | 'unsupported';
+
+/** The credential kind a method produces. Mirrors `ah_credentials::CredentialKind`. */
+export type OnboardingCredentialKind =
+  | 'static-key'
+  | 'long-lived-issued-token'
+  | 'rotating-token'
+  | 'browser-session';
+
+/** Where the sealed credential lives; derived from the credential kind. */
+export type OnboardingCustody = 'shared' | 'executor-scoped';
+
+/** One input an onboarding method collects. */
+export interface OnboardingField {
+  /** Stable field name sent back in the submission (`api_key`, `group_id`). */
+  name: string;
+  /** Human label. */
+  label: string;
+  /** Whether the submission must carry a non-blank value. */
+  required: boolean;
+  /** A secret is never rendered, logged or returned. */
+  secret: boolean;
+  /** Advisory client-side sanity pattern; the server's probe is the real check. */
+  pattern?: string;
+  /** Where the user finds this value on the provider's dashboard. */
+  helpUrl?: string;
+}
+
+/** One provider the Add-account picker lists. Mirrors the Rust `LoginProviderSummary`. */
+export interface LoginProviderSummary {
+  /** The canonical provider key (`claude`, `minimax`, …). */
+  provider: string;
+  /** Human display name. */
+  displayName: string;
+  /** The kind of the provider's preferred onboarding method. */
+  preferredMethod?: OnboardingMethodKind;
+}
+
+/** `GET /api/v1/login-capabilities` response: every provider the server can onboard. */
+export interface LoginProvidersResponse {
+  providers: LoginProviderSummary[];
+}
+
+/**
+ * `POST /api/v1/accounts` request: add an account with a key-shaped method
+ * (specs/Account-Onboarding.md OB5). `fields` carries the method's declared
+ * fields by name, secrets included; the server never echoes them. Mirrors the
+ * Rust `CreateAccountRequest`.
+ */
+export interface CreateAccountRequest {
+  /** The provider (`kimi`, `kimi-platform`, `zai`, `minimax`). */
+  provider: string;
+  /** The method (`api_key`, or `setup_token` for Claude); the provider's preferred one when absent. `setup_token` stores a pasted `token` and never starts the provider CLI. */
+  method?: string;
+  /** The account label; the provider key when absent. */
+  label?: string;
+  /** The method's fields by name (`api_key`, `group_id`, `token`). */
+  fields: Record<string, string>;
+  /** Check the key with the provider first (default true). */
+  probe?: boolean;
+  /** Replace a different key already stored under the label. */
+  replace?: boolean;
+}
+
+/** How a submitted key was checked. Mirrors the Rust `AccountProbeView`. */
+export type AccountProbeView =
+  | { status: 'verified'; windows: number; limitsKnown: boolean }
+  | { status: 'unverified' }
+  | { status: 'unchanged' };
+
+/** `POST /api/v1/accounts` response; never contains a field value. */
+export interface CreateAccountResponse {
+  label: string;
+  provider: string;
+  accountId: string;
+  method: string;
+  credentialKind: string;
+  probe: AccountProbeView;
+  changed: boolean;
+}
+
+/** One way to add an account for a provider. Mirrors the Rust `OnboardingMethod`. */
+export interface OnboardingMethod {
+  /** How the credential is obtained. */
+  kind: OnboardingMethodKind;
+  /** The credential kind this method produces. */
+  credentialKind: OnboardingCredentialKind;
+  /** Where the credential is sealed. */
+  custody: OnboardingCustody;
+  /** Whether front ends default to this method (exactly one per provider). */
+  preferred?: boolean;
+  /** What the provider's dashboard calls the credential. */
+  label: string;
+  /** The page that mints the credential (re-mint and upgrade guidance). */
+  helpUrl?: string;
+  /** The inputs to collect, in display order. */
+  fields?: OnboardingField[];
 }
 
 /** Response body for `POST /api/v1/login-requests`. */
@@ -6980,6 +7340,8 @@ export interface ListSessionFsSnapshotsResponse {
   snapshots: SessionFsSnapshot[];
   total: number;
   footprint: SessionSnapshotFootprint;
+  /** The session runs with filesystem snapshots disabled, so it takes none. */
+  snapshotsDisabled?: boolean;
 }
 
 export interface ReclaimSessionFsSnapshotsRequest {
@@ -7830,10 +8192,27 @@ export interface RosterEntry extends Participant {
   state: ParticipantState;
 }
 
+/** What a terminal attached to a session may do. */
+export type AttachmentRole = 'viewer' | 'driver';
+
+/** One terminal attached to a session right now (live presence, never recorded). */
+export interface SessionAttachment {
+  attachment_id: string;
+  role: AttachmentRole;
+  /** Relayed by a server the session's machine is connected to. */
+  relayed: boolean;
+  /** The terminal a foreground launch runs in: the owner's own. */
+  launch_terminal: boolean;
+  connected_at: string;
+}
+
 /** Response body for `GET /api/v1/sessions/{id}/participants`. */
 export interface SessionParticipantsResponse {
   session_id: string;
+  /** The roster; the Owner is always among them. */
   participants: RosterEntry[];
+  /** The terminals attached while this was answered. */
+  attachments?: SessionAttachment[];
 }
 
 /**
@@ -7932,9 +8311,62 @@ export interface AccountLimitCollector {
   last_success_at_ms: number | null;
   next_due_at_ms: number | null;
   backoff_until_ms: number | null;
+  /**
+   * What the collector's last run refused locally (the agent-screen
+   * collector's collection mode, milestone AL19), by host and path template.
+   * Absent for every other collector.
+   */
+  refused_requests?: AccountLimitRefusedRequest[];
+  /**
+   * The id of the known variant the collector's last parsed answer matched
+   * (a breakage-registry variant id such as `v1` or `claude_dom_meters_v1`),
+   * or `unknown` when none did; `null` until a run parsed an answer
+   * (milestone AL24). Optional for servers that predate it.
+   */
+  last_variant?: string | null;
+  /**
+   * The outcome of the collector's last fallback exercise, `agree` or
+   * `disagree`; absent until an exercise read an answer (milestone AL23).
+   */
+  last_exercise_outcome?: string | null;
+  /** When the collector was last exercised (Unix milliseconds). */
+  last_exercise_at_ms?: number | null;
+  /**
+   * The primary collector this fallback disagreed with in its last three or
+   * more exercises in a row; absent otherwise (milestone AL23).
+   */
+  disagrees_with?: string | null;
+  /**
+   * The device whose collector this row is (AL39): a daemon fills its own,
+   * a hub serves every device's rows. Absent from an older server.
+   */
+  device_id?: string;
+}
+
+/** One request a collection refused locally instead of sending it upstream. */
+export interface AccountLimitRefusedRequest {
+  host: string;
+  /** The path template: no query string, identifiers replaced by `{id}`. */
+  path: string;
+  count: number;
 }
 
 /** One account's limits. */
+/**
+ * An account's plan read by the subscription model (AL31). Mirrors the Rust
+ * `AccountSubscriptionView`.
+ */
+export interface AccountSubscriptionView {
+  /** The family (`grok`, `cursor`, `google`, `moonshot` (the Kimi API Platform), `zai`, `minimax`). */
+  family: string;
+  /** The tier's canonical id when the model knows it (`x.premium_plus`). */
+  tier?: string;
+  /** The tier exactly as the provider stated it, kept even when unknown. */
+  raw_tier?: string;
+  /** The surfaces one subscription entitles, when observed. */
+  surfaces?: string[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
@@ -7942,6 +8374,8 @@ export interface AccountLimits {
   name: string;
   limit_provider: string;
   plan_tier: string | null;
+  /** `plan_tier` read by the subscription model (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   signed_in: string;
   availability: AccountAvailability;
   windows: AccountLimitWindow[];
@@ -7951,6 +8385,191 @@ export interface AccountLimits {
   no_limit_source: boolean;
   /** AL4b; absent from servers that predate it. */
   credential_summary?: AccountCredentialSummary;
+  /**
+   * A refresh of the account in flight (AL25): the stored reading is served
+   * at once and this says a newer one is being read. Absent when none runs.
+   */
+  refreshing?: AccountRefreshing;
+  /**
+   * The account's last refresh that called a path (AL26; spec § "The fallback
+   * chain of an active refresh"): which path served it and what the paths
+   * before it answered. Absent until one ran in this daemon, and on a server.
+   */
+  last_refresh?: AccountLastRefresh;
+  /** The account's most recent refresh that fell back (AL26), when one did. */
+  last_fallback?: AccountLastRefresh;
+  /**
+   * The rate-limit resets the provider holds banked for the account (AL27;
+   * spec § "Banked resets"): the `credits` / `reset_credits` row of
+   * `windows`. Absent for a provider or an account without the feature, and
+   * from a server that predates it; a count of 0 is served as 0.
+   */
+  reset_credits?: AccountResetCredits;
+  /**
+   * The account's pacing as of the list's `now_ms` (AL28; spec § "Pacing and
+   * the underutilization score"): the 5-hour underutilization score the
+   * dashboard sorts by default, its inputs and the nearest reset. Absent from
+   * a server that predates it; the view model evaluates the same rule over
+   * `windows` either way, so the order follows time and `window_updated`.
+   */
+  pacing?: AccountPacing;
+  /**
+   * When the account-wide 5-hour and weekly windows run out at the current
+   * burn rate, as of the list's `now_ms` (AL44; spec § "Pacing and the
+   * underutilization score", "The ETA to a limit"). Absent from a server that
+   * predates it; the view model evaluates the same rule over `windows`.
+   */
+  limit_eta?: AccountLimitEtas;
+  /**
+   * When the account was added to the credential registry (Unix ms; AL28,
+   * the "account age" order). Absent for an account known only from stored
+   * observations, and from a server that predates it.
+   */
+  created_at_ms?: number;
+  /**
+   * The credentials minted in the account, as the vault records them
+   * (specs/Vault-Account-Credentials-Operations.md § CLI presentation, Q90).
+   * Absent when the server reads no registry or the account has none.
+   */
+  vault_credentials?: AccountVaultCredential[];
+  /** Where the one-account answer comes from (AL40); set on `GET /account-limits/{account_id}` only. */
+  view?: AccountLimitsView;
+}
+
+/**
+ * An account's 5-hour pacing (AL28; `ah_account_limits::pacing`): how its use
+ * of the rolling 5-hour limit compares with linear pacing. Order: `paced` by
+ * `score` ascending, then `unknown`, then `depleted`; ties by account id.
+ */
+export interface AccountPacing {
+  /** `paced`, `unknown` or `depleted` (the +infinity of the order). */
+  state: 'paced' | 'unknown' | 'depleted' | (string & {});
+  /** `used_fraction / expected_fraction`, 0 when nothing is used; null unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; null without one. */
+  used_fraction: number | null;
+  /** The elapsed share of the 5-hour window, floored at one minute, clamped to 1. */
+  expected_fraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account; null otherwise. */
+  depleted_window: string | null;
+  /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
+  nearest_reset_at_ms: number | null;
+}
+
+/**
+ * One window's ETA to its limit (AL44; `ah_account_limits::limit_eta`): the
+ * burn since the window opened (`reset_at - length`) reaches the limit at
+ * `start + max(now - start, 1 min) / u`.
+ */
+export interface AccountLimitEta {
+  /** A state a later server adds reads as `unknown`. */
+  state: 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown' | (string & {});
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known. Unix ms. */
+  at_ms: number | null;
+}
+
+/** The ETAs of the account-wide `rolling_5h` and `weekly` windows (AL44); absent without one. */
+export interface AccountLimitEtas {
+  rolling_5h?: AccountLimitEta;
+  weekly?: AccountLimitEta;
+}
+
+/**
+ * An account's bankable rate-limit resets (AL27), one form for every provider:
+ * Codex's banked count, Claude's usable-now count and next availability. A
+ * fact to show, never a claim.
+ */
+export interface AccountResetCredits {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s). 0 is a reading. */
+  available_count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  next_available_at_ms?: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window?: string | null;
+  /** When it was last observed (Unix ms): its as-of time. */
+  observed_at_ms: number;
+  /** `fresh`, `stale`, or `rolled_over` once a stated next availability has passed unobserved. */
+  freshness: string;
+  /** `proxy_body`, `provider_api` or `browser_page`. */
+  source: string;
+  /** The device that observed it. */
+  device_id: string;
+  /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
+  confirmed?: boolean;
+}
+
+/** One credential minted in an account (Q90). Never a secret. */
+export interface AccountVaultCredential {
+  id: string;
+  label: string;
+  kind: 'non-reusable' | 'reusable' | (string & {});
+  credential_kind?: string | null;
+  state: 'active' | 'retired' | 'removed' | (string & {});
+  minted_at?: string | null;
+  minted_by?: string | null;
+  holder?: {
+    device: string;
+    device_name?: string | null;
+    this_device: boolean;
+    serves: 'llm-proxy' | 'device' | (string & {});
+    custody: 'held' | 'handover-pending' | (string & {});
+    since: string;
+    handover_from?: string | null;
+  } | null;
+  holder_state?: { state: string; since: string; reported_at: string } | null;
+  secret_here: boolean;
+  active_here: boolean;
+  local_copy?: string | null;
+  in_vault: boolean;
+  /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
+  conflict?: string | null;
+}
+
+/** A refresh in flight (AL25; spec § "In-flight refreshes"). */
+export interface AccountRefreshing {
+  /** When it started (Unix ms). */
+  started_at_ms: number;
+  /** The collector it runs; absent while a manual refresh waits its turn. */
+  collector?: string;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The device that runs it (AL39); absent from an older server. */
+  device_id?: string;
+}
+
+/** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
+export interface AccountRefreshAttempt {
+  /** The collector (`anthropic.oauth_usage`, `browser_page`, …). */
+  collector: string;
+  /** `provider_api`, `browser_page`, `agent_output`, or `proxy_header` (the setup-token probe). */
+  source: string;
+  /** `ok`, `error`, `drift`, `throttled`, `unsupported`, `signed_out` or `invalid`. */
+  outcome: string;
+  /** The failure's fixed code (`status_5xx`, `timeout`, …); never a message. */
+  error_code?: string;
+  /** False for a path passed over because its last run failed and it is backing off or stopped. */
+  called: boolean;
+}
+
+/** The record of an account's refresh (AL26). */
+export interface AccountLastRefresh {
+  /** When it ended (Unix ms). */
+  finished_at_ms: number;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The path that served the account; absent when none did. */
+  served_by?: string;
+  /** The source the serving path's readings carry. */
+  source?: string;
+  /** `ok` when a path served, otherwise the last path's outcome. */
+  outcome: string;
+  windows: number;
+  /** A path ran after another path failed, could not serve, or was passed over. */
+  fell_back: boolean;
+  /** The paths passed over, then the paths called, in order. */
+  attempts: AccountRefreshAttempt[];
+  /** The device whose refresh this was (AL39); absent from an older server. */
+  device_id?: string;
 }
 
 /**
@@ -7986,6 +8605,127 @@ export interface AccountLimitsList {
   /** The server time freshness and availability were computed at (Unix ms). */
   now_ms: number;
   accounts: AccountLimits[];
+  /** The device daemon's server synchronization (AL16); omitted by a server and by older daemons. */
+  sync_status?: AccountLimitsSyncStatus;
+  /** Where the answer comes from (AL40); omitted by an older daemon. */
+  view?: AccountLimitsView;
+}
+
+/**
+ * Where an account limits answer comes from (AL40;
+ * specs/Account-Limits-Dashboard.md § "The `view` object"): the hub's fleet
+ * view, or a marked local copy. On every list, one-account answer, history
+ * answer and SSE `snapshot`, and as the SSE `view` event when it changes (a
+ * fresh `snapshot` follows). An answer without it (an older daemon) reads as
+ * `local`.
+ */
+export interface AccountLimitsView {
+  /** `hub`, `local_fallback` (the hub could not be read), `local` (asked for), `local_only` (no hub configured). */
+  origin: 'hub' | 'local_fallback' | 'local' | 'local_only' | (string & {});
+  /** The hub's `[servers.<name>]` catalog name, when one is configured; never its URL. */
+  hub?: string;
+  /** `hub`: the hub's `now_ms`; otherwise the local copy's last merge with the hub, or `null` when it never merged (Unix ms). */
+  as_of_ms: number | null;
+  /** `local_fallback`: the first failure of the current outage (Unix ms). */
+  hub_unreachable_since_ms?: number;
+  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; never response text. */
+  reason?: string;
+  /** `fleet` (the merged copy) or `own_device` (this device's rows only: the copy is older than `fallback-max-age`). */
+  scope?: 'fleet' | 'own_device' | (string & {});
+}
+
+/** Where a device daemon's merged view comes from (AL16; SSE `sync_status`). */
+export interface AccountLimitsSyncStatus {
+  /** `local`, `connecting`, `connected` or `unreachable`. */
+  state: string;
+  /** The `[servers.<name>]` catalog name; omitted for `local`. */
+  server?: string;
+  /** The last successful exchange (Unix ms). */
+  last_sync_at_ms?: number;
+  /** Since when the server has failed (Unix ms); `unreachable` only. */
+  unreachable_since_ms?: number;
+  /** `unreachable`, `refused`, `device_identity_required`, `not_configured`, `local_store`. */
+  reason?: string;
+}
+
+/** One stored latest-window row for a pulling device (`GET /account-limits/sync/windows`, AL16). */
+export interface AccountLimitSyncWindow {
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope: string;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  observed_at_ms: number;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  local_seq: number | null;
+  updated_at_ms: number;
+}
+
+/** `GET /account-limits/sync/windows` (AL16). */
+export interface AccountLimitsSyncWindows {
+  now_ms: number;
+  windows: AccountLimitSyncWindow[];
+}
+
+/** Query of `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistoryQuery {
+  /** The window's period (`rolling_5h`, `weekly`, …). Required. */
+  window_kind: string;
+  /** The window's scope; the account-wide window (`''`) when omitted. */
+  scope?: string;
+  /** Only rows observed at or after this time (Unix ms). */
+  since_ms?: number;
+  /** Only rows observed before this time (Unix ms). */
+  until_ms?: number;
+  /** With `until_ms`: also the rows observed at `until_ms` whose `observation_id` sorts before this one (page with the first row's `observed_at_ms` and `observation_id`). */
+  before_observation_id?: string;
+  /** At most this many rows, the newest of the range, 1-5000 (default 1000). Larger is refused (`400`). */
+  limit?: number;
+}
+
+/** One stored history row of a window (AL18): a reading at its observation time. */
+export interface AccountLimitHistoryRow {
+  observed_at_ms: number;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  /** It lay in the future of the storing database and never became the latest row. */
+  future_skew: boolean;
+}
+
+/** `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistory {
+  now_ms: number;
+  account_id: string;
+  window_kind: string;
+  scope: string;
+  limit: number;
+  /** Older rows of the range were left out; read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`. */
+  truncated: boolean;
+  /** Oldest first. */
+  rows: AccountLimitHistoryRow[];
+  /** Where the answer comes from (AL40); omitted by an older server. */
+  view?: AccountLimitsView;
 }
 
 /** SSE `window_updated`. */
@@ -8001,6 +8741,8 @@ export interface AccountCredentialsUpdated {
   account_id: string;
   signed_in: string;
   plan_tier: string | null;
+  /** The subscription view after the change (AL31); absent from an older server. */
+  subscription?: AccountSubscriptionView;
   availability: AccountAvailability;
   credentials: AccountCredentialFacts[];
   /** AL4b; absent from servers that predate it. */
@@ -8008,11 +8750,89 @@ export interface AccountCredentialsUpdated {
   now_ms: number;
 }
 
+/**
+ * Body of the manual-refresh POSTs (AL11). Every field is optional.
+ * `allow_browser` is reserved until the browser collectors (AL13).
+ */
+export interface AccountLimitsRefreshRequest {
+  collectors?: string[];
+  allow_browser?: boolean;
+}
+
+/** An account a refresh of all accounts did not start, and why. */
+export interface AccountLimitsRefreshSkipped {
+  account_id: string;
+  /** `backoff`, `host_cap`, `no_collector`, `credential_unavailable`, … */
+  reason: string;
+  until_ms?: number;
+  detail?: string;
+}
+
+/** `202` reply to a refresh POST. */
+export interface AccountLimitsRefreshAccepted {
+  refresh_id: string;
+  accounts: string[];
+  skipped?: AccountLimitsRefreshSkipped[];
+}
+
+/** `409` reply to `POST /account-limits/{account_id}/refresh`. */
+export interface AccountLimitsRefreshRefused {
+  reason: string;
+  until_ms: number | null;
+  detail?: string;
+}
+
+/** What `refreshAccountLimits` resolves to: accepted (`202`) or refused (`409`). */
+export type AccountLimitsRefreshResult =
+  | { status: 'accepted'; accepted: AccountLimitsRefreshAccepted }
+  | { status: 'refused'; refused: AccountLimitsRefreshRefused };
+
+/** SSE `refresh_started` (AL11). */
+export interface AccountLimitsRefreshStarted {
+  refresh_id: string;
+  account_id: string;
+  now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
+  /** The collector an unattended run calls (AL26); absent on a manual refresh's events. */
+  collector?: string;
+}
+
+/** SSE `refresh_finished` (AL11). */
+export interface AccountLimitsRefreshFinished {
+  refresh_id: string;
+  account_id: string;
+  /** `ok`, or why no reading was made (the refusal reasons, `throttled`, `drift`, …). */
+  outcome: string;
+  collector?: string;
+  windows: number;
+  until_ms?: number;
+  detail?: string;
+  now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
+}
+
+/** SSE `refresh_recorded` (AL26): an account's refresh record changed. */
+export interface AccountLimitsRefreshRecorded {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+  now_ms: number;
+}
+
 /** One event of `GET /api/v1/account-limits/events`. */
 export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
-  | { type: 'credentials_updated'; data: AccountCredentialsUpdated };
+  | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
+  | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
+  | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus }
+  | { type: 'device_status_updated'; data: AccountLimitsDeviceStatusUpdated }
+  | { type: 'view'; data: AccountLimitsView }
+  | { type: 'refresh_pushed'; data: AccountLimitsRefreshPushed };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8045,10 +8865,120 @@ export interface AccountLimitObservationUpload {
 export interface AccountLimitObservationsBatch {
   sent_at_ms: number;
   observations: AccountLimitObservationUpload[];
+  /**
+   * A synchronizing device's own latest rows that a repeated reading
+   * refreshed without a history row, on the server's clock (AL16 review).
+   */
+  refreshed?: AccountLimitObservationUpload[];
+  /** The sender's own credential facts the hub has not acknowledged (AL39). */
+  facts?: AccountCredentialFactsUpload[];
+  /** A device daemon's registry accounts (AL39). */
+  roster?: AccountLimitsRoster;
+  /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+  device_status?: AccountLimitsDeviceStatus;
+}
+
+/**
+ * One credential-facts row of a batch (AL39): the facts without `device_id`,
+ * which the hub takes from the credential. Never a token, cookie or seed.
+ */
+export interface AccountCredentialFactsUpload {
+  account_id: string;
+  observation_id: string;
+  signed_in: string;
+  credential_kind?: string;
+  access_expires_at_ms?: number;
+  refresh_expires_at_ms?: number;
+  issued_token_expires_at_ms?: number;
+  session_expires_at_ms?: number;
+  plan_tier?: string;
+  last_verified_at_ms?: number;
+  last_verify_result?: string;
+  refresh_urgency?: string;
+  factors?: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** A device daemon's registry accounts (AL39): names and agents only. */
+export interface AccountLimitsRoster {
+  accounts: AccountLimitsRosterAccount[];
+}
+
+/** One account of a roster (AL39). */
+export interface AccountLimitsRosterAccount {
+  account_id: string;
+  agent: string;
+  name: string;
+  created_at_ms?: number;
+}
+
+/** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
+export interface AccountLimitsDeviceStatus {
+  collectors: AccountLimitsDeviceCollector[];
+  refreshing: AccountLimitsDeviceRefreshing[];
+  last_refresh: AccountLimitsDeviceRefreshRecord[];
+}
+
+/** One collector row of a device status (AL39). */
+export interface AccountLimitsDeviceCollector extends AccountLimitCollector {
+  account_id: string;
+}
+
+/** One in-flight refresh of a device status (AL39). */
+export interface AccountLimitsDeviceRefreshing extends AccountRefreshing {
+  account_id: string;
+}
+
+/** One account's refresh records in a device status (AL39). */
+export interface AccountLimitsDeviceRefreshRecord {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+}
+
+/**
+ * SSE `device_status_updated` (AL39): a device's collector state, in-flight
+ * refreshes or refresh records changed on the hub; re-read those accounts.
+ */
+export interface AccountLimitsDeviceStatusUpdated {
+  device_id: string;
+  accounts: string[];
+  now_ms: number;
+}
+
+/**
+ * SSE `refresh_pushed` (AL40): after a manual refresh, the daemon pushed its
+ * rows to the hub; `acked` says whether the hub acknowledged them. Sent only
+ * by a daemon with a hub; the reading then arrives as the hub's
+ * `window_updated`.
+ */
+export interface AccountLimitsRefreshPushed {
+  refresh_id: string;
+  account_id: string;
+  acked: boolean;
+  now_ms: number;
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+  /**
+   * The optional members the hub stored (`facts`, `roster`,
+   * `device_status`; AL39). Absent for a batch that carried none, and from a
+   * hub older than AL39.
+   */
+  accepted?: string[];
+}
+
+/**
+ * `409` answer to `POST /api/v1/account-limits/observations:batch`: another
+ * observation of the device is stored under one of the batch's `local_seq`
+ * numbers (the device lost or restored its database). The device renumbers
+ * its unacknowledged observations above `resume_after_seq` (AL16 review).
+ */
+export interface AccountLimitObservationsConflict {
+  reason: 'local_seq_conflict';
+  resume_after_seq: number;
 }

@@ -116,6 +116,16 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session migrate",
         argv: &["session", "migrate"],
     },
+    // Fleet-Session-Archive FSA7: resuming an archived session, from the
+    // server (`--agent`) and from a local AHR.
+    DocumentedCommand {
+        heading: "ah session resume",
+        argv: &["session", "resume"],
+    },
+    DocumentedCommand {
+        heading: "ah session resume-ahr",
+        argv: &["session", "resume-ahr"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],
@@ -185,12 +195,19 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
-    // Account Limits AL4. Pinned so the documented read-only flags are the
-    // ones the binary accepts, and the block's NOT IMPLEMENTED `--refresh`
-    // (AL11) and `--history` (AL18) stay refused until those milestones land.
+    // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
+    // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
+    // `--scope` and `--limit`) are the ones the binary accepts.
     DocumentedCommand {
         heading: "ah credentials status",
         argv: &["credentials", "status"],
+    },
+    // Account Limits AL11: the `status --refresh` alias. Its hidden
+    // `--fixture-json` test hook is not documented (hidden flags are not
+    // part of the reference).
+    DocumentedCommand {
+        heading: "ah credentials refresh-usage",
+        argv: &["credentials", "refresh-usage"],
     },
 ];
 
@@ -497,10 +514,27 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
     // Planned (milestone HBR7, f1df01b517) and not implemented yet.
     "ah chat-history reattribute",
-    // The privileged proxy-CA repair command, specified in specs/CLI/repo.md
-    // as Planned (RLP-AREQ4 of specs/Remote-LLM-Proxy.md, 6f06c05e32) and
-    // not implemented yet.
-    "ah health fix-proxy-trust",
+    // Local-database maintenance, specified in specs/CLI/db.md (approved
+    // 2026-10-25, Local-State-Isolation.md) and not implemented yet; the
+    // Local-State-Isolation milestones build it.
+    "ah db repair",
+    "ah db import",
+    // Scripted and streaming access to the inbox, specified in
+    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23). Nothing here is
+    // implemented.") and not implemented yet; FM9 of
+    // milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org builds
+    // all four verbs.
+    "ah inbox list",
+    "ah inbox watch",
+    "ah inbox next",
+    "ah inbox prev",
+    // Manager visibility, specified under specs/CLI/session.md § "Planned
+    // Changes: Manager Visibility" ("☐ Proposed (2026-10-21)") and not
+    // implemented yet. FM7 of the Fleet-and-Campaign-Manager milestones
+    // builds `ah session status`; no milestone builds `ah session
+    // transcript`, whose only owner is that spec section.
+    "ah session status",
+    "ah session transcript",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
@@ -528,27 +562,38 @@ fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
                 continue;
             };
             let rest = rest.trim();
-            // Only plain `ah <word> [<word>...]` headings. A heading carrying
-            // prose, a slash, or parentheses is describing a topic rather than
-            // naming one command, and guessing at its argv would invent
-            // subjects the specs never claimed.
-            if !rest.starts_with("ah ") {
+            // Only plain `ah <word> [<word>...]` headings, or several of them
+            // joined with ` / ` (`ah inbox next / ah inbox prev`,
+            // `ah server autostart / ah server remote-tasks`): one block that
+            // documents two full commands documents each of them. A heading
+            // carrying prose or parentheses is describing a topic rather than
+            // naming a command, and the short joined form
+            // (`ah credentials add / import`) is not expanded either: which
+            // words the second part shares with the first is a guess, and
+            // guessing at an argv would invent subjects the specs never
+            // claimed.
+            let commands: Vec<&str> = rest.split(" / ").map(str::trim).collect();
+            if !commands.iter().all(|command| command.starts_with("ah ")) {
                 continue;
             }
             // Every word must be a subcommand word: lowercase, digits and
             // inner dashes. A word starting with `-` is a FLAG the heading is
             // about (`ah task --schedule`), not a command to look up.
-            let words_are_subcommands = rest.split_whitespace().all(|word| {
-                word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                    && word
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            let words_are_subcommands = commands.iter().all(|command| {
+                command.split_whitespace().all(|word| {
+                    word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        && word
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
             });
             if !words_are_subcommands {
                 continue;
             }
-            if !headings.contains(&rest.to_string()) {
-                headings.push(rest.to_string());
+            for command in commands {
+                if !headings.contains(&command.to_string()) {
+                    headings.push(command.to_string());
+                }
             }
         }
     }

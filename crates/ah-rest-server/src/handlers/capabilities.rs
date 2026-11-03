@@ -15,6 +15,7 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use crate::{ServerError, ServerResult};
 use ah_domain_types::executor_features::FeatureDescriptor;
+use ah_domain_types::executor_features::session_root::SessionRootReport;
 use ah_local_db::{
     DEFAULT_CELL_ID, ExecutorFeaturesStore, ExecutorGatewayStore, TeamContext, TenantContext,
 };
@@ -299,6 +300,9 @@ pub(crate) async fn list_executors_legacy(
                 // holds no evidence either way; saying nothing is the honest
                 // answer, and Fleet Connect M2 does not invent one.
                 source: None,
+                // The registry holds no advertised features either: unknown,
+                // unless a gateway row below fills it in.
+                session_root: Default::default(),
             }
         })
         .collect();
@@ -465,6 +469,7 @@ pub(crate) async fn list_executors_legacy(
                     existing.capabilities.arch = projected.arch;
                     existing.capabilities.snapshot_providers = projected.snapshot_providers;
                     existing.capabilities.sandbox_profiles = projected.sandbox_profiles;
+                    existing.session_root = SessionRootReport::from_features(&features);
                 }
                 continue;
             }
@@ -495,6 +500,10 @@ pub(crate) async fn list_executors_legacy(
                 // of this signed organization.
                 org_id: Some(org_id.to_string()),
                 source,
+                // Executor-Enrollment §3.1.1: what the executor reported in
+                // its Hello's feature inventory, read in the same signed
+                // transaction; unknown when it reports nothing.
+                session_root: SessionRootReport::from_features(&features),
             });
         }
         tx.commit().await.map_err(|err| inventory_unavailable(err.to_string()))?;
@@ -513,6 +522,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_catalog_includes_codex_for_webui_byo_tasks() {
         let Json(response) = list_agents().await.expect("list agent capabilities");
         assert!(
@@ -541,6 +551,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @tag fleet-connect
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_unentitled_caller_receives_no_inventory_from_either_arm_of_the_route() {
         use ah_domain_types::executor_features::{
             FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,

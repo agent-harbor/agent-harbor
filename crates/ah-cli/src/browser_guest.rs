@@ -294,6 +294,7 @@ mod tests {
     use ah_vm::mock::MockVmOrchestrator;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guest_dispatch_target_none_and_host_route_local() {
         // `--os` omitted -> local path.
         assert_eq!(guest_dispatch_target(None), None);
@@ -303,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guest_dispatch_target_foreign_os_dispatches() {
         // Pick an OS that is guaranteed to differ from the host.
         let host = host_operating_system();
@@ -315,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ensure_linux_vm_reuses_named_guest() {
         let mock = MockVmOrchestrator::new().with_image(LINUX_GUEST_BASE_IMAGE);
 
@@ -352,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ensure_linux_vm_starts_stopped_guest() {
         let mock = MockVmOrchestrator::new().with_image(LINUX_GUEST_BASE_IMAGE);
         // Pre-create a named-but-stopped guest.
@@ -384,7 +388,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_ensure_guest_materializes_on_miss() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // A fixture qcow2 so `resolve_guest_qcow2_source` succeeds without any
         // real build or boot. The mock's `import_image` ignores file content.
         let fixture = std::env::temp_dir().join(format!(

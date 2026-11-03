@@ -365,7 +365,14 @@ async fn supervise(
         let mut child = match build_command(&config).spawn() {
             Ok(child) => child,
             Err(err) => {
-                warn!(error = %err, "plugin-host: failed to spawn child; backing off");
+                // Name the runner: a missing one (the JavaScript
+                // dependencies not installed) is the usual cause.
+                warn!(
+                    error = %err,
+                    tsx_bin = %config.tsx_bin.display(),
+                    serve_entry = %config.serve_entry.display(),
+                    "plugin-host: failed to spawn child; backing off"
+                );
                 attempt += 1;
                 restarts.store(attempt, Ordering::SeqCst);
                 if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {
@@ -702,6 +709,7 @@ mod tests {
     /// real SSE events that reach hub subscribers — a dedicated unit test for the
     /// routing that X8a/X8b previously only had end-to-end coverage for.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pump_stdout_routes_protocol_lines_to_the_hub() {
         // Subscribe before pumping so this test exercises the live broadcast path;
         // late-join replay is covered independently by `plugin_frames` tests.
@@ -748,6 +756,7 @@ mod tests {
     /// A commercial `activity/item` line is routed only when the deployment is
     /// commercial; on OSS the pump drops it (the activity channel stays silent).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pump_stdout_gates_activity_on_commercial() {
         let t = crate::plugin_frames::DEFAULT_TENANT;
         let mut activity_oss = plugin_frame_hub().subscribe_activity(t);

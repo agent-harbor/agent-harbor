@@ -957,6 +957,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_metadata_header() {
         let entries = GeminiSessionWatcher::parse_line(&metadata_line("sess-1"), true);
         assert_eq!(entries.len(), 1);
@@ -969,6 +970,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message_string_content() {
         let line = r#"{"id":"m1","type":"user","content":"Hello Gemini","timestamp":"t"}"#;
         let entries = GeminiSessionWatcher::parse_line(line, false);
@@ -979,6 +981,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message_part_array_content() {
         let line = r#"{"id":"m1","type":"user","content":[{"text":"Hello "},{"text":"world"}],"timestamp":"t"}"#;
         let entries = GeminiSessionWatcher::parse_line(line, false);
@@ -989,6 +992,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_gemini_message_with_tool_call() {
         let line = r#"{"id":"m2","type":"gemini","content":"Running command","toolCalls":[{"id":"call_1","name":"run_shell_command","args":{"command":"ls -la"},"result":"file1.txt\nfile2.txt","status":"success","timestamp":"t"}],"timestamp":"t"}"#;
         let entries = GeminiSessionWatcher::parse_line(line, false);
@@ -1012,6 +1016,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_gemini_tool_call_error_status() {
         let line = r#"{"id":"m2","type":"gemini","content":"","toolCalls":[{"id":"c1","name":"run_shell_command","args":{},"result":"boom","status":"error","timestamp":"t"}],"timestamp":"t"}"#;
         let entries = GeminiSessionWatcher::parse_line(line, false);
@@ -1022,6 +1027,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_gemini_structured_result() {
         let line = r#"{"id":"m2","type":"gemini","content":"x","toolCalls":[{"id":"c1","name":"read_file","args":{},"result":{"response":{"output":"fn main() {}"}},"status":"success","timestamp":"t"}],"timestamp":"t"}"#;
         let entries = GeminiSessionWatcher::parse_line(line, false);
@@ -1032,12 +1038,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_info_records_are_skipped() {
         let line = r#"{"id":"i1","type":"info","content":"Imported session","timestamp":"t"}"#;
         assert!(GeminiSessionWatcher::parse_line(line, false).is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/session-1.jsonl");
         let watcher = GeminiSessionWatcher::new(path.clone());
@@ -1047,6 +1055,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_reads_full_session() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("session-123.jsonl");
@@ -1093,6 +1102,7 @@ mod tests {
     /// nothing for the bookkeeping. The shapes are synthetic, from
     /// `chatRecordingTypes.ts` / `chatRecordingService.ts` (0.64.0).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn appended_again_messages_and_bookkeeping_convert_once() {
         let log = test_log("appended_again_messages_and_bookkeeping_convert_once");
         let temp = TempDir::new().unwrap();
@@ -1186,6 +1196,7 @@ mod tests {
     /// (`ConversationRecord`, pretty-printed), reads as its JSONL successor
     /// does.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_session_document_reads_as_a_session() {
         let log = test_log("legacy_session_document_reads_as_a_session");
         let temp = TempDir::new().unwrap();
@@ -1254,6 +1265,7 @@ mod tests {
     /// the new text. Nothing the log holds is left unconverted. Synthetic,
     /// from `loadConversationRecord` (0.64.0).
     #[test]
+    #[serial_test::parallel(env)]
     fn rewinds_and_rewrites_drop_messages_from_the_resumed_history() {
         let log = test_log("rewinds_and_rewrites_drop_messages_from_the_resumed_history");
         let lines = [

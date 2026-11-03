@@ -104,7 +104,7 @@ pub fn refuse_direct_read_under_step_up(policy: &DataAccessPolicy, command: &str
 /// let a script that calls these commands in a loop exhaust the daemon's UI
 /// credentials. A step-up grant is bound to the token, so the step-up and the
 /// change it authorizes go through the same client.
-struct DaemonUiClient {
+pub(crate) struct DaemonUiClient {
     base: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
@@ -112,7 +112,7 @@ struct DaemonUiClient {
 }
 
 impl DaemonUiClient {
-    async fn connect() -> Result<Self> {
+    pub(crate) async fn connect() -> Result<Self> {
         let (base, token, control) =
             crate::webui::cli_ui_credential(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await?;
         let http = reqwest::Client::builder()
@@ -127,7 +127,7 @@ impl DaemonUiClient {
         })
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -312,6 +312,36 @@ pub fn render_audit(body: &Value) -> String {
         }
         if let Some(method) = detail.get("method").and_then(Value::as_str) {
             line.push_str(&format!("  method={method}"));
+        }
+        // SDS10: an endpoint record names its kind, the operation's shape
+        // (literals masked), the approval and the rows and bytes returned.
+        if field("verb") == "data-source.endpoint" {
+            if let Some(kind) = detail.get("kind").and_then(Value::as_str) {
+                line.push_str(&format!("  {kind}"));
+            }
+            if let Some(shape) = detail.get("shape").and_then(Value::as_str) {
+                line.push_str(&format!("  {shape:?}"));
+            }
+            if let Some(approval) = detail.get("approval").and_then(Value::as_str) {
+                line.push_str(&format!("  approval={approval}"));
+            }
+            for name in ["rows", "bytes"] {
+                if let Some(count) = detail.get(name).and_then(Value::as_u64) {
+                    line.push_str(&format!("  {name}={count}"));
+                }
+            }
+        }
+        // SDS9: a sync record names the account, its adapter and what it
+        // wrote.
+        if field("verb") == "data-source.sync" {
+            for name in ["account", "platform", "status"] {
+                if let Some(value) = detail.get(name).and_then(Value::as_str) {
+                    line.push_str(&format!("  {name}={value}"));
+                }
+            }
+            if let Some(written) = detail.get("written").and_then(Value::as_u64) {
+                line.push_str(&format!("  written={written}"));
+            }
         }
         text.push_str(&line);
         text.push('\n');
@@ -624,6 +654,7 @@ mod tests {
     use ah_config_types::policy_floor::ConfigScopeTier;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_step_up_policy_refuses_direct_store_reads() {
         let open = DataAccessPolicy::default();
         assert!(refuse_direct_read_under_step_up(&open, "show").is_ok());
@@ -639,6 +670,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_policy_is_resolved_from_layers_with_the_repository_only_narrowing() {
         let user = json!({"data-sources": {"llm-chat-history": {"human-access": "step-up"}}});
         let repo = json!({"data-sources": {"llm-chat-history": {"human-access": "open"}}});
@@ -651,6 +683,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_audit_listing_renders_reads_step_ups_and_the_chain() {
         let body = json!({
             "records": [
@@ -682,7 +715,36 @@ mod tests {
         );
     }
 
+    /// SDS10: an endpoint record shows its kind, the operation's shape, the
+    /// approval and the counts.
     #[test]
+    #[serial_test::parallel(env)]
+    fn the_audit_listing_renders_endpoint_records() {
+        let body = json!({
+            "records": [{
+                "seq": 9, "decidedAt": "2026-10-24T10:00:00+00:00", "verb": "data-source.endpoint",
+                "decision": "deny", "reason": "approval-timed-out",
+                "resource": "endpoint:analytics-db",
+                "detail": {"principal": {"kind": "agent-session", "sessionId": "s-9"},
+                           "kind": "operation", "shape": "SELECT * FROM t WHERE id = ?",
+                           "approval": "timed-out", "rows": 3, "bytes": 120}
+            }],
+            "chain": {"verified": true}
+        });
+        let text = render_audit(&body);
+        assert!(text.contains("agent-session:s-9"), "{text}");
+        assert!(
+            text.contains("endpoint:analytics-db  operation  \"SELECT * FROM t WHERE id = ?\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("approval=timed-out  rows=3  bytes=120"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn the_step_up_status_names_each_method_state() {
         let body = json!({
             "humanAccess": "step-up",
@@ -703,6 +765,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn passphrase_files_yield_their_first_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p");

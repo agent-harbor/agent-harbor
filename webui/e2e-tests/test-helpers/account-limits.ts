@@ -15,6 +15,12 @@
  *
  * The mock server holds a credential registry of its own, as a daemon does
  * (AL7): seeding adds accounts to it, and a reset empties it.
+ *
+ * Manual refresh (AL11b): a seed's `refresh` script installs the daemon's real
+ * refresh scheduler in the mock, with one scripted collector in place of the
+ * provider's usage API (`ScriptedUsageCollector`). The refresh routes, their
+ * `202` / `409` decisions and the `refresh_started` / `refresh_finished`
+ * events are the real ones; a reset removes the scheduler again.
  */
 
 import type { BrowserContext } from '@playwright/test';
@@ -65,6 +71,49 @@ export interface RegistryAccountSeed {
   name: string;
 }
 
+/** One collector's bookkeeping for an account. */
+export interface CollectorSeed {
+  account_id: string;
+  /** `mock.usage_api` is the scripted collector ({@link SCRIPTED_COLLECTOR_ID}). */
+  collector: string;
+  next_due_at_ms?: number | null;
+  last_attempt_at_ms?: number | null;
+  last_success_at_ms?: number | null;
+  consecutive_failures?: number;
+  backoff_until_ms?: number | null;
+  last_outcome?: string | null;
+}
+
+/** The scripted collector's id (`SCRIPTED_COLLECTOR_ID` in `mock_account_limits.rs`). */
+export const SCRIPTED_COLLECTOR_ID = 'mock.usage_api';
+
+/** One scripted answer of the mock's collector, by `outcome`. */
+export type ScriptedAnswer =
+  | {
+      outcome: 'ok';
+      windows: Array<{
+        window_kind: string;
+        scope?: string;
+        used_percent: number;
+        status?: 'ok' | 'warning' | 'limited' | 'unknown';
+        reset_in_seconds: number;
+      }>;
+    }
+  | { outcome: 'throttled'; retry_after_seconds?: number }
+  | { outcome: 'signed_out' | 'invalid' | 'no_usage_scope' | 'drift' | 'error' };
+
+/**
+ * The mock's refresh script: per registry account id (Claude accounts only),
+ * the collector's answers in order, the last one repeating. A registry
+ * account that is not scripted has no stored credential, so a refresh of it
+ * is refused as a daemon refuses one (`credential_unavailable`).
+ */
+export interface RefreshScriptSeed {
+  answers: Record<string, ScriptedAnswer[]>;
+  /** How long each call takes (at most 10 s), so the page sees it running. */
+  call_delay_ms?: number;
+}
+
 export interface AccountLimitsSeed {
   windows?: WindowSeed[];
   credentials?: CredentialFactsSeed[];
@@ -74,6 +123,10 @@ export interface AccountLimitsSeed {
    * be here; rows of any other account are stored but not shown.
    */
   registry?: RegistryAccountSeed[];
+  /** Collector bookkeeping (`account_limit_collector_state`), e.g. a backoff. */
+  collectors?: CollectorSeed[];
+  /** Script manual refresh (AL11b); see {@link RefreshScriptSeed}. */
+  refresh?: RefreshScriptSeed;
 }
 
 async function check(response: Response, what: string): Promise<Response> {
@@ -85,24 +138,33 @@ async function check(response: Response, what: string): Promise<Response> {
 
 /**
  * Remove every account limits row of the mock's default organization, and every
- * registry account.
+ * registry account. `baseUrl` names another mock server (AL41: the hub); the
+ * page's mock daemon by default.
  */
-export async function resetAccountLimits(): Promise<void> {
+export async function resetAccountLimits(baseUrl: string = getMockApiBaseUrl()): Promise<void> {
   await check(
-    await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, { method: 'DELETE' }),
+    await fetch(`${baseUrl}/__mock__/account-limits`, { method: 'DELETE' }),
     'reset account limits',
   );
 }
 
-/** Add registry accounts, then store observations and facts, as the proxy and collectors would. */
-export async function seedAccountLimits(seed: AccountLimitsSeed): Promise<void> {
+/**
+ * Add registry accounts, then store observations and facts, as the proxy and
+ * collectors would. `baseUrl` as for {@link resetAccountLimits}.
+ */
+export async function seedAccountLimits(
+  seed: AccountLimitsSeed,
+  baseUrl: string = getMockApiBaseUrl(),
+): Promise<void> {
   const body = {
     windows: (seed.windows ?? []).map(window => ({ scope: '', ...window })),
     credentials: (seed.credentials ?? []).map(facts => ({ factors: [], ...facts })),
     registry: seed.registry ?? [],
+    collectors: seed.collectors ?? [],
+    ...(seed.refresh === undefined ? {} : { refresh: seed.refresh }),
   };
   await check(
-    await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, {
+    await fetch(`${baseUrl}/__mock__/account-limits`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),

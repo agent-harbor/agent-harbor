@@ -12,6 +12,7 @@
 //! See `specs/CLI/sandbox.md` and `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specifications.
 
 use crate::SubcommandOverrides;
+use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
 use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
@@ -30,7 +31,7 @@ use sandbox_core::{
 };
 #[cfg(target_os = "macos")]
 use signal_hook::{
-    consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
+    consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
     iterator::Signals,
 };
 #[cfg(target_os = "macos")]
@@ -81,6 +82,62 @@ impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
     }
 }
 
+/// `AH_TEST_WORKSPACE_CLEANUP_DELAY_MS`: a debug-build-only seam that makes
+/// the sandbox's workspace removal take at least that long, standing in for
+/// `git worktree remove --force` of a large checkout in the test of a stop
+/// signal reaching the delegated-scope supervisor
+/// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). How long the
+/// real removal takes depends on the checkout and on the host — where the
+/// supervisor's former 250 ms grace was measured, a 10 000-file checkout was
+/// removed in time and a 30 000-file one was not — so a test sized to a real
+/// checkout would be flaky where this is not. A release build never reads it.
+#[cfg(debug_assertions)]
+const WORKSPACE_CLEANUP_DELAY_ENV: &str = "AH_TEST_WORKSPACE_CLEANUP_DELAY_MS";
+
+/// Delay the workspace cleanup when a test asks for it
+/// ([`WORKSPACE_CLEANUP_DELAY_ENV`]); nothing otherwise.
+async fn delay_workspace_cleanup_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let delay = std::env::var(WORKSPACE_CLEANUP_DELAY_ENV)
+            .ok()
+            .and_then(|millis| millis.parse::<u64>().ok());
+        if let Some(delay_ms) = delay {
+            tracing::warn!(
+                delay_ms,
+                "delaying the workspace cleanup, for a test ({WORKSPACE_CLEANUP_DELAY_ENV})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+}
+
+/// `AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION`: a debug-build-only seam that
+/// fails the launch right after its workspace is prepared and before the
+/// platform's sandbox is built, for the test of a launch that fails there
+/// (`crates/ah-cli/tests/sandbox_git_worktree_cleanup.rs`). The macOS and
+/// Windows launches have steps there that fail on their own (the session
+/// server, the launch outcome); the Linux launch has none a test can trip
+/// from outside (`directory_exposure` refuses only a granted source, which
+/// `ah sandbox` never grants; `create_sandbox` only assembles a
+/// configuration). A release build never reads it.
+#[cfg(debug_assertions)]
+const FAIL_AFTER_WORKSPACE_PREPARATION_ENV: &str = "AH_TEST_FAIL_AFTER_WORKSPACE_PREPARATION";
+
+/// Fail the launch after its workspace is prepared when a test asks for it
+/// ([`FAIL_AFTER_WORKSPACE_PREPARATION_ENV`]); nothing otherwise.
+fn fail_after_workspace_preparation_for_tests() -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(FAIL_AFTER_WORKSPACE_PREPARATION_ENV).is_some_and(|value| !value.is_empty())
+    {
+        anyhow::bail!(
+            "the launch failed after preparing its workspace, for a test \
+             ({FAIL_AFTER_WORKSPACE_PREPARATION_ENV})"
+        );
+    }
+    Ok(())
+}
+
 struct SandboxPreparedWorkspace {
     workspace: PreparedWorkspace,
     cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
@@ -108,18 +165,48 @@ impl SandboxPreparedWorkspace {
         self.workspace
     }
 
+    /// Release a workspace the sandbox never ran in (a refused or failed
+    /// launch). A busy ZFS target is reported at once: nothing of this launch
+    /// holds it, so waiting cannot cure it.
+    ///
+    /// Every caller is inside a `linux` or `windows` launch path, so on macOS
+    /// the method is dead and `-D warnings` makes that a build failure -- it
+    /// broke the clippy hook, and so every `.rs` commit, on an
+    /// aarch64-darwin workstation. Spelled as "wherever neither launch path
+    /// is compiled" rather than "on macOS" so a fourth platform inherits the
+    /// right answer. Same shape as `InSandbox` in
+    /// `transparent_capture_ahr.rs` (`020a0955df`).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     async fn cleanup(&mut self, workspace_path: &Path) -> Result<()> {
+        self.cleanup_with(workspace_path, false).await
+    }
+
+    /// Release the workspace right after the sandboxed command ended. The
+    /// sandbox's mount namespace releases the clone's mounts asynchronously
+    /// once its last process exits, so a ZFS destroy or unmount that finds the
+    /// dataset busy is retried for a few seconds
+    /// (`specs/Task-Resource-Management.md` § "Processes a session leaves
+    /// behind"; [`crate::agent::workspace::WorkspaceCleanupArgs::run_after_session`]).
+    async fn cleanup_after_session(&mut self, workspace_path: &Path) -> Result<()> {
+        self.cleanup_with(workspace_path, true).await
+    }
+
+    async fn cleanup_with(&mut self, workspace_path: &Path, after_session: bool) -> Result<()> {
         if self.workspace.provider == SnapshotProviderKind::Disable {
             return Ok(());
         }
+        delay_workspace_cleanup_for_tests().await;
 
         if self.workspace.provider == SnapshotProviderKind::Zfs {
-            (crate::agent::workspace::WorkspaceCleanupArgs {
+            let cleanup = crate::agent::workspace::WorkspaceCleanupArgs {
                 cleanup_token: self.workspace.cleanup_token.clone(),
                 exec_path: self.workspace.exec_path.clone(),
-            })
-            .run(None)
-            .await
+            };
+            if after_session {
+                cleanup.run_after_session().await
+            } else {
+                cleanup.run(None).await
+            }
             .context("failed to clean up durable sandbox ZFS workspace")?;
             return Ok(());
         }
@@ -128,6 +215,9 @@ impl SandboxPreparedWorkspace {
             provider
                 .cleanup(&self.workspace.cleanup_token)
                 .context("failed to clean up sandbox workspace")?;
+            // A launch-owned Git worktree is gone: nothing is left for the
+            // guard of `SandboxRunArgs::run`, or for the stop path, to do.
+            crate::agent::launch_worktree::forget_removed_worktree(&self.workspace);
             return Ok(());
         }
 
@@ -136,8 +226,45 @@ impl SandboxPreparedWorkspace {
             self.workspace.provider.clone(),
             &self.workspace.cleanup_token,
         );
+        crate::agent::launch_worktree::forget_removed_worktree(&self.workspace);
         Ok(())
     }
+}
+
+/// A stop signal reached the launch while it prepared its workspace, before
+/// there was a sandbox to pass it on to: the run is over before it began.
+/// What was prepared is released — a Git worktree the launch owns through
+/// the guard it would have armed, so that a failed explicit cleanup is
+/// retried once from the same slot — and the launch ends by the signal, as
+/// it would have without the forwarding, without running the command.
+#[cfg(target_os = "linux")]
+async fn stop_before_sandbox(
+    signal: libc::c_int,
+    prepared: Result<SandboxPreparedWorkspace>,
+    workspace_path: &Path,
+) -> ! {
+    match prepared {
+        Ok(mut prepared_workspace) => {
+            let git_worktree_guard = GitWorktreeRemovedOnReturn::new(Some(&prepared_workspace));
+            if let Err(error) = prepared_workspace.cleanup(workspace_path).await {
+                tracing::warn!(
+                    error = %ErrorChain(&error),
+                    "could not release the workspace of a launch told to stop"
+                );
+            }
+            drop(git_worktree_guard);
+        }
+        Err(error) => tracing::warn!(
+            error = %ErrorChain(&error),
+            "the workspace of a launch told to stop was not prepared"
+        ),
+    }
+    tracing::warn!(
+        signal,
+        "the launch was told to stop while its workspace was prepared; ending by the signal \
+         without running the command"
+    );
+    crate::agent::launch_wait::die_by(signal)
 }
 
 fn combine_sandbox_execution_and_workspace_cleanup<T>(
@@ -175,8 +302,113 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// argv, environment, current directory, standard streams, signals, and
 /// command status. The private marker is consumed by the inner invocation, so
 /// it cannot recurse and is never inherited by the sandboxed workload.
+///
+/// A process that relaunches itself does not return from here: it exits with
+/// the relaunched command's status ([`DelegatedRelaunchEnd::exit`]). A caller
+/// that must act on how the relaunch ended first uses
+/// [`acquire_delegated_scope`].
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+    match acquire_delegated_scope(None, &[])? {
+        DelegatedScope::Entered(root) => Ok(root),
+        DelegatedScope::Relaunched(end) => end.exit(),
+    }
+}
+
+/// Whether [`acquire_delegated_scope`] will relaunch this process into a new
+/// scope rather than enter the one it already runs in.
+#[cfg(target_os = "linux")]
+pub(crate) fn relaunches_into_delegated_scope() -> bool {
+    std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+}
+
+/// What [`acquire_delegated_scope`] did.
+#[cfg(target_os = "linux")]
+pub(crate) enum DelegatedScope {
+    /// This process runs in its delegated scope, whose root this is.
+    Entered(PathBuf),
+    /// This process relaunched itself into a scope, and the relaunch has
+    /// ended; the process ends as it did ([`DelegatedRelaunchEnd::exit`]).
+    Relaunched(DelegatedRelaunchEnd),
+}
+
+/// How a relaunch into a delegated scope ended, and what this process must
+/// reproduce (`relaunch_in_delegated_scope`).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelaunchEnded {
+    /// The relaunched command exited with this code.
+    Exited(i32),
+    /// It died by this signal without this process being told to stop.
+    Signalled(libc::c_int),
+    /// This process received this stop signal and terminated the scope with
+    /// it.
+    Stopped(libc::c_int),
+}
+
+/// The end of a relaunch, with this process's delegation signal handlers,
+/// which stay registered until it exits ([`Self::exit`]).
+#[cfg(target_os = "linux")]
+pub(crate) struct DelegatedRelaunchEnd {
+    pub(crate) ended: RelaunchEnded,
+    handlers: Vec<signal_hook::SigId>,
+}
+
+#[cfg(target_os = "linux")]
+impl DelegatedRelaunchEnd {
+    /// How the relaunch ended, as the rule every re-run site settles a
+    /// session row by reads it (`crate::agent::launch_wait::RerunOutcome`):
+    /// its wait status — the relaunched command's code or signal, or for a
+    /// stop the signal this process terminated the scope with — and that stop
+    /// signal.
+    pub(crate) fn outcome(&self) -> crate::agent::launch_wait::RerunOutcome {
+        use std::os::unix::process::ExitStatusExt as _;
+        let (status, stop_signal) = match self.ended {
+            RelaunchEnded::Exited(code) => (std::process::ExitStatus::from_raw(code << 8), None),
+            RelaunchEnded::Signalled(signal) => (std::process::ExitStatus::from_raw(signal), None),
+            RelaunchEnded::Stopped(signal) => {
+                (std::process::ExitStatus::from_raw(signal), Some(signal))
+            }
+        };
+        crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal,
+        }
+    }
+
+    /// End this process as the relaunch did ([`Self::outcome`]): with its
+    /// exit code, or by its signal (the relaunched command's, or the stop
+    /// signal this process was sent) under the default action, a core-dumping
+    /// one without a core of this process's own
+    /// (`crate::agent::launch_wait::exit_like`).
+    pub(crate) fn exit(self) -> ! {
+        let status = self.outcome().status;
+        for handler in self.handlers {
+            signal_hook::low_level::unregister(handler);
+        }
+        crate::agent::launch_wait::exit_like(status)
+    }
+}
+
+/// [`acquire_delegated_cgroup_root`], returning how a relaunch ended instead
+/// of exiting like it. `early` holds stop signals this process received
+/// before the relaunch installed its own handlers (a launch with an adopted
+/// session row handles them from before it registered the row); one waiting
+/// there is acted on as if it had arrived during the relaunch.
+///
+/// `handover` is handed to the relaunched invocation as extra environment
+/// entries when this is the outer one: state the outer invocation already
+/// computed that the inner one must not compute again (the session's
+/// assembled prompt,
+/// `crate::agent::prompt_assembly::PROMPT_SNAPSHOT_HANDOFF_ENV`). The entries
+/// are set on the relaunch command only, never in this process's environment.
+#[cfg(target_os = "linux")]
+pub(crate) fn acquire_delegated_scope(
+    early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<DelegatedScope> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -184,7 +416,9 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
-        None => return relaunch_in_delegated_scope(),
+        None => {
+            return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
+        }
     };
 
     validate_scope_leaf(&expected_scope)?;
@@ -194,11 +428,11 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
             anyhow::anyhow!("cgroup {} has no delegated parent", current.display())
         })?;
         require_scope_leaf(root, &expected_scope)?;
-        return Ok(root.to_path_buf());
+        return Ok(DelegatedScope::Entered(root.to_path_buf()));
     }
 
     require_scope_leaf(&current, &expected_scope)?;
-    move_only_self_to_supervisor(&current)
+    move_only_self_to_supervisor(&current).map(DelegatedScope::Entered)
 }
 
 /// Let a launcher that this process re-runs (inside a path-preserving branch
@@ -243,16 +477,20 @@ fn parse_systemd_major_version(version_output: &str) -> Option<u32> {
 /// silently rewriting the sandboxed command.
 #[cfg(target_os = "linux")]
 fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
-    std::process::Command::new(systemd_run)
-        .arg("--version")
-        .output()
-        .ok()
+    let mut probe = std::process::Command::new(systemd_run);
+    probe.arg("--version");
+    crate::tool_probe::probe_tool(probe)
         .and_then(|out| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
         .is_none_or(|major| major >= SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE)
 }
 
 #[cfg(target_os = "linux")]
-fn relaunch_in_delegated_scope() -> Result<PathBuf> {
+fn relaunch_in_delegated_scope(
+    mut early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<DelegatedRelaunchEnd> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use std::os::unix::process::ExitStatusExt as _;
     use std::sync::Arc;
@@ -299,6 +537,20 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
     if systemd_run_needs_expand_environment_off(&systemd_run) {
         command.arg("--expand-environment=no");
     }
+    // `systemd-run --scope` execs the relaunched `ah` in place, so this child
+    // *is* the inner launcher. It dies with this supervisor: a `SIGKILL`ed
+    // outer `ah` (which cannot forward anything) must not leave the inner one
+    // running the sandbox in its scope with nobody waiting for it. The inner
+    // launcher's own death then takes the sandbox down (its setup helper and
+    // namespace init carry the same death signal), and a ZFS workspace's
+    // owner-liveness worker, which runs outside the scope, tears the
+    // workspace down (a Git worktree has no such worker: it is left to be
+    // reclaimed, which is why a *forwarded* signal waits for the inner
+    // launcher's teardown, `terminate_delegated_scope`). `PR_SET_PDEATHSIG`
+    // survives the exec of a non-set-ID binary and fires when the forking
+    // *thread* exits; this thread waits in the loop below for as long as the
+    // child runs.
+    arm_death_signal(&mut command);
     let mut child = command
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
@@ -307,6 +559,7 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         .arg(&current_exe)
         .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
+        .envs(handover.iter().map(|(key, value)| (key, value)))
         .spawn()
         .with_context(|| {
             format!(
@@ -316,9 +569,18 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         })?;
 
     loop {
-        let signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        let mut signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        if signal == 0 {
+            if let Some(Ok(received)) = early.as_mut().map(|early| early.try_recv()) {
+                signal = received.signal;
+            }
+        }
         if signal != 0 {
-            terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
+            // The child is the inner launcher; its exit is the end of the
+            // teardown the signal set off, which the scope must outlive.
+            terminate_delegated_scope(&systemctl, &scope_leaf, signal, || {
+                Ok(child.try_wait().context("failed to wait for systemd-run")?.is_some())
+            })?;
 
             // systemd-run normally observes the collected scope immediately;
             // retain a small bound so a broken client cannot strand the outer
@@ -331,40 +593,68 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
                 child.kill().context("failed to stop delegated systemd-run client")?;
                 child.wait().context("failed to reap delegated systemd-run client")?;
             }
-            for &handler in &signal_handlers {
-                signal_hook::low_level::unregister(handler);
-            }
-            signal_hook::low_level::emulate_default_handler(signal)
-                .with_context(|| format!("failed to reproduce signal {signal}"))?;
-            unreachable!("terminating default signal handler returned");
+            return Ok(DelegatedRelaunchEnd {
+                ended: RelaunchEnded::Stopped(signal),
+                handlers: signal_handlers,
+            });
         }
 
         if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
             if delegated_scope_is_active(&systemctl, &scope_leaf)? {
+                // The inner launcher is gone already: only its scope's
+                // leftovers are stopped, with the short grace.
                 terminate_delegated_scope(
                     &systemctl,
                     &scope_leaf,
                     status.signal().unwrap_or(SIGTERM),
+                    || Ok(true),
                 )?;
             } else {
                 wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
             }
+            let ended = match (status.code(), status.signal()) {
+                (Some(code), _) => Some(RelaunchEnded::Exited(code)),
+                (None, Some(signal)) => Some(RelaunchEnded::Signalled(signal)),
+                (None, None) => None,
+            };
+            if let Some(ended) = ended {
+                return Ok(DelegatedRelaunchEnd {
+                    ended,
+                    handlers: signal_handlers,
+                });
+            }
             for &handler in &signal_handlers {
                 signal_hook::low_level::unregister(handler);
-            }
-            if let Some(code) = status.code() {
-                std::process::exit(code);
-            }
-            if let Some(signal) = status.signal() {
-                signal_hook::low_level::emulate_default_handler(signal)
-                    .with_context(|| format!("failed to reproduce systemd-run signal {signal}"))?;
-                unreachable!("terminating default signal handler returned");
             }
             return Err(anyhow::anyhow!(
                 "systemd-run returned an unclassifiable process status {status}"
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Give the child `command` spawns `PR_SET_PDEATHSIG(SIGKILL)`, closing the
+/// race with this process dying between `fork` and the `prctl`
+/// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>).
+#[cfg(target_os = "linux")]
+pub(crate) fn arm_death_signal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `getpid` is async-signal-safe.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure runs between fork and exec and calls only the
+    // async-signal-safe `prctl`, `getppid` and `raise`.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                // The parent died before the death signal was armed.
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -409,8 +699,78 @@ fn resolve_systemctl(systemd_run: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// How long the supervisor waits for the inner launcher's own exit after it
+/// forwarded a stop signal to the scope, before it kills the scope. The inner
+/// launcher's teardown runs in this time: it stops its sandbox and removes
+/// the workspace it prepared, and a Git worktree of a large checkout takes
+/// seconds to remove (`git worktree remove --force`, `git worktree prune`)
+/// and, unlike a ZFS clone, has no reaper that would remove it later
+/// (`specs/Task-Resource-Management.md` § "Processes", "Git worktrees").
 #[cfg(target_os = "linux")]
-fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int) -> Result<()> {
+const INNER_LAUNCHER_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the scope may stay active after the inner launcher exited. A
+/// process that is PID 1 in AH's PID namespace ignores a terminating signal
+/// with its default disposition, and once the launcher is gone nothing of
+/// its teardown is left to wait for; `SIGKILL` then, before `systemctl stop`,
+/// which otherwise waits for the user manager's much longer stop timeout.
+#[cfg(target_os = "linux")]
+const SCOPE_AFTER_INNER_EXIT_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the supervisor stopping its delegated scope does next.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeStopStep {
+    /// The scope is no longer active: nothing left to kill.
+    Inactive,
+    /// Keep waiting: the inner launcher is still tearing down within its
+    /// bound, or has just exited and its scope has a moment to follow.
+    Wait,
+    /// Kill the scope: the inner launcher has not exited within its bound,
+    /// or exited and left the scope active beyond the grace after it.
+    Kill,
+}
+
+/// The decision of [`terminate_delegated_scope`]'s wait, from what the
+/// supervisor sees at `now`: whether the scope is still active, when it
+/// forwarded the signal (`signalled_at`), and when the inner launcher — the
+/// `systemd-run` child, which `--scope` exec'd into it — exited, if it has
+/// (`inner_exited_at`). The inner launcher's own exit, not the scope's state,
+/// is what marks the end of the teardown that must not be cut short
+/// ([`INNER_LAUNCHER_EXIT_BOUND`]); only after it does the short grace for a
+/// scope its PID-namespace init keeps alive apply
+/// ([`SCOPE_AFTER_INNER_EXIT_BOUND`]).
+#[cfg(target_os = "linux")]
+fn scope_stop_step(
+    now: std::time::Instant,
+    signalled_at: std::time::Instant,
+    inner_exited_at: Option<std::time::Instant>,
+    scope_active: bool,
+) -> ScopeStopStep {
+    if !scope_active {
+        return ScopeStopStep::Inactive;
+    }
+    let kill_at = match inner_exited_at {
+        Some(exited_at) => exited_at + SCOPE_AFTER_INNER_EXIT_BOUND,
+        None => signalled_at + INNER_LAUNCHER_EXIT_BOUND,
+    };
+    if now >= kill_at {
+        ScopeStopStep::Kill
+    } else {
+        ScopeStopStep::Wait
+    }
+}
+
+/// Stop the delegated scope with `signal`, giving the inner launcher's
+/// teardown time to finish: `inner_launcher_exited` reports whether the inner
+/// launcher has exited, which [`scope_stop_step`] decides from.
+#[cfg(target_os = "linux")]
+fn terminate_delegated_scope(
+    systemctl: &Path,
+    scope: &str,
+    signal: libc::c_int,
+    mut inner_launcher_exited: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     use std::time::{Duration, Instant};
 
     // First deliver the user's exact signal to every process in the delegated
@@ -422,24 +782,32 @@ fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int)
         .arg(scope)
         .status()
         .with_context(|| format!("failed to signal delegated scope {scope}"))?;
+    let signalled_at = Instant::now();
 
-    // A process that is PID 1 in AH's PID namespace ignores terminating
-    // signals with their default disposition. Give handlers a short chance to
-    // perform normal shutdown, then use SIGKILL before `systemctl stop`; the
-    // latter otherwise waits for the user manager's much longer stop timeout.
-    let graceful_deadline = Instant::now() + Duration::from_millis(250);
-    while delegated_scope_is_active(systemctl, scope)? && Instant::now() < graceful_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let kill_status = if delegated_scope_is_active(systemctl, scope)? {
-        Some(
-            std::process::Command::new(systemctl)
-                .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
-                .status()
-                .with_context(|| format!("failed to kill delegated scope {scope}"))?,
-        )
-    } else {
-        None
+    let mut inner_exited_at = None;
+    let kill_status = loop {
+        if inner_exited_at.is_none() && inner_launcher_exited()? {
+            inner_exited_at = Some(Instant::now());
+        }
+        let scope_active = delegated_scope_is_active(systemctl, scope)?;
+        match scope_stop_step(Instant::now(), signalled_at, inner_exited_at, scope_active) {
+            ScopeStopStep::Inactive => break None,
+            ScopeStopStep::Wait => std::thread::sleep(Duration::from_millis(10)),
+            ScopeStopStep::Kill => {
+                tracing::warn!(
+                    scope,
+                    signal,
+                    inner_launcher_exited = inner_exited_at.is_some(),
+                    "killing the delegated scope still active after the stop signal"
+                );
+                break Some(
+                    std::process::Command::new(systemctl)
+                        .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
+                        .status()
+                        .with_context(|| format!("failed to kill delegated scope {scope}"))?,
+                );
+            }
+        }
     };
     let stop_status = if delegated_scope_is_active(systemctl, scope)? {
         Some(
@@ -541,6 +909,55 @@ fn resolve_systemd_run() -> Result<PathBuf> {
     Err(anyhow::anyhow!(
         "cgroup enforcement requires an executable systemd-run and a running user systemd manager"
     ))
+}
+
+/// Whether the unified-hierarchy cgroup path `cgroup` (as `/proc/<pid>/cgroup`
+/// spells it after `0::`) lies inside an `ah sandbox` delegated scope.
+#[cfg(target_os = "linux")]
+pub(crate) fn cgroup_path_is_in_delegated_scope(cgroup: &str) -> bool {
+    cgroup
+        .split('/')
+        .any(|part| part.starts_with("ah-sandbox-") && part.ends_with(".scope"))
+}
+
+/// The command prefix that starts a process **outside** this process's
+/// delegated `ah sandbox` scope, in a transient scope of its own, or `None`
+/// when this process is not in one (or no `systemd-run` is available, in
+/// which case the caller starts it directly).
+///
+/// Why: stopping a delegated scope signals and then `SIGKILL`s every process
+/// in it (`terminate_delegated_scope`, `KillMode=control-group`). A process
+/// whose job is to clean up *after* that — the workspace owner-liveness worker
+/// — must not be among them, or the scope stop kills both the owner and the
+/// thing that tears its workspace down
+/// (`issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org`).
+/// `systemd-run --scope` registers its own pid as a new scope and then execs
+/// the command, so the command keeps this process as its parent (it is still
+/// reaped here) but lives in another cgroup.
+#[cfg(target_os = "linux")]
+pub(crate) fn escape_delegated_scope_prefix(unit_prefix: &str) -> Option<Vec<std::ffi::OsString>> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cgroup = raw.lines().find_map(|line| line.strip_prefix("0::"))?;
+    if !cgroup_path_is_in_delegated_scope(cgroup) {
+        return None;
+    }
+    let systemd_run = resolve_systemd_run().ok()?;
+    let expand_off = systemd_run_needs_expand_environment_off(&systemd_run);
+    let mut prefix: Vec<std::ffi::OsString> = vec![
+        systemd_run.into_os_string(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        format!("--unit={unit_prefix}-{}", uuid::Uuid::new_v4().simple()).into(),
+    ];
+    if expand_off {
+        // Pass the worker's argv through byte-identical (see
+        // `relaunch_in_delegated_scope`).
+        prefix.push("--expand-environment=no".into());
+    }
+    prefix.push("--".into());
+    Some(prefix)
 }
 
 #[cfg(target_os = "linux")]
@@ -891,6 +1308,14 @@ pub struct SandboxRunArgs {
     #[arg(long = "detach")]
     #[serde(skip)]
     pub detach: bool,
+
+    /// Start the job's workspace as a writable branch of this starting point
+    /// instead of the current directory (implies `--via-daemon`; the same id
+    /// `ah task --from-snapshot` takes). The daemon needs a snapshot provider
+    /// that can branch (AgentHarborFS, ZFS, Btrfs).
+    #[arg(long = "from-snapshot", value_name = "STARTING_POINT_ID")]
+    #[serde(skip)]
+    pub from_snapshot: Option<String>,
 
     /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
     /// when omitted); the job is destroyed when it elapses.
@@ -1287,6 +1712,16 @@ impl SandboxRunArgs {
             &effective_config.effective_limits(),
         )?;
 
+        // Before starting another sandbox, end any of this user's sandboxes
+        // whose launcher died without taking them along (a pre-fix `ah` or
+        // `sbx-helper` killed by `SIGKILL`): their workloads can spin a core
+        // for days and their mount namespaces keep ZFS clones busy. A few
+        // milliseconds of `/proc`; never fails the launch.
+        #[cfg(target_os = "linux")]
+        if crate::leak_sweeper::enabled() {
+            crate::leak_sweeper::sweep_orphaned_sandboxes();
+        }
+
         let SandboxRunArgs {
             sandbox_type,
             agentharborfs_socket,
@@ -1549,7 +1984,24 @@ impl SandboxRunArgs {
             builder.build()
         };
 
-        let mut prepared_workspace = prepare_workspace_with_fallback_owned(
+        // A stop signal (`SIGHUP`, `SIGINT`, `SIGTERM`) that arrives while
+        // the workspace is prepared, or after that and before the sandbox
+        // installs its own forwarding when it runs the command, must not end
+        // this process by the signal's default action: nothing would then
+        // remove a Git worktree the launch prepared for itself. The
+        // forwarding holds such a signal (there is no command to pass it on
+        // to yet) and the launch acts on it once the workspace is prepared
+        // (`stop_before_sandbox`). The sandbox's forwarding nests in this
+        // one for as long as the command runs; a signal during the teardown
+        // that follows is held likewise, so the teardown completes. (A
+        // signal held between the check below and the sandbox's own
+        // installation is dropped by that installation: the window is the
+        // sandbox's assembly, milliseconds, and the command then runs.)
+        #[cfg(target_os = "linux")]
+        let _stop_signals_held = ah_proc_contain::forward_signals::Forwarding::install()
+            .context("failed to install the launch's stop-signal handling")?;
+
+        let prepared = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
             agentharborfs_socket.as_deref(),
@@ -1558,7 +2010,24 @@ impl SandboxRunArgs {
             native_source.as_deref(),
         )
         .await
-        .context("Failed to prepare writable workspace with any provider")?;
+        .context("Failed to prepare writable workspace with any provider");
+        #[cfg(target_os = "linux")]
+        let prepared =
+            match ah_proc_contain::forward_signals::termination_signal_received_while_forwarding() {
+                None => prepared,
+                Some(signal) => stop_before_sandbox(signal, prepared, &workspace_path).await,
+            };
+        let mut prepared_workspace = prepared?;
+
+        // A Git worktree the launch prepared for itself must be removed
+        // however the launch ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+        // § "Launch-owned worktrees"). Every platform's launch below removes
+        // it itself after the command ends, and reports a failed removal in
+        // its exit status; this guard removes it when `run` returns before
+        // that, on an error between the preparation and the command's exit,
+        // and registers it for the stop path. Nothing else would: unlike a
+        // ZFS clone, a Git worktree has no owner-liveness reaper.
+        let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(Some(&prepared_workspace));
 
         // Native providers use the same workspace boundary as other providers.
         let workspace_path = match native_source {
@@ -1804,6 +2273,20 @@ impl SandboxRunArgs {
                 env_vars.push((key.to_string(), val));
             }
         }
+        // The branch view of a store-backed session; a session without one
+        // must not inherit a stale value. On Linux the sandbox binds the
+        // branch view over the workspace, so inside it the workspace path is
+        // the branch view (the view's own mount point is not visible there).
+        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+        if let Ok(view) = std::env::var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW") {
+            #[cfg(target_os = "linux")]
+            let view = std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").unwrap_or(view);
+            env_vars.push(("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW".to_string(), view));
+        }
+
+        // Where a platform's launch fails after the preparation and before
+        // its sandbox runs the command, for the test of that failure.
+        fail_after_workspace_preparation_for_tests()?;
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
@@ -2037,6 +2520,14 @@ impl SandboxRunArgs {
                 }
             }
 
+            // SDS7: `ah sandbox run` grants no data source, so every configured
+            // directory source is hidden from what it runs.
+            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+                &crate::data_access_cmd::configured_data_access_policy(),
+                &[],
+                &[],
+            )?
+            .hidden;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2052,6 +2543,16 @@ impl SandboxRunArgs {
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
+                data_source_hidden: &data_source_hidden,
+                data_source_read_only: &[],
+                // A sandbox job: the daemon names its own database here, as
+                // it does for the drain, because the launcher's environment
+                // is the REST caller's. An interactive launch resolves its
+                // daemon from its own environment.
+                agent_harbor_daemon_dir: notification_drain_database
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|dir| dir.is_absolute()),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -2109,7 +2610,17 @@ impl SandboxRunArgs {
                     dns_min_ttl_secs: None,
                     resolver_control_fd: None,
                 }
-            });
+            })
+            // This process is the sandbox's stand-in: `SIGHUP`/`SIGINT`/
+            // `SIGTERM` are passed on to the sandbox so this process survives
+            // them and still tears the workspace down below, and the sandbox
+            // dies with this process even when it is `SIGKILL`ed (the setup
+            // helper and the PID-namespace init carry `PR_SET_PDEATHSIG`; the
+            // init's death kills the whole namespace). Without it a killed
+            // `ah sandbox` left its setup helper reparented to init and the
+            // workload running for days
+            // (`issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org`).
+            .with_launcher_lifecycle();
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -2170,7 +2681,7 @@ impl SandboxRunArgs {
                 tracing::info!("Sandbox command completed successfully");
             });
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -2184,8 +2695,6 @@ impl SandboxRunArgs {
 
         #[cfg(target_os = "macos")]
         let result: Result<()> = {
-            use ah_macos_launcher::launch_in_sandbox;
-
             let exec_dir = prepared_workspace.exec_path.clone();
             let is_agentharborfs_interpose = provider_kind == SnapshotProviderKind::AgentHarborFs
                 && matches!(
@@ -2716,9 +3225,15 @@ impl SandboxRunArgs {
                 elapsed_ms = phase_clock.elapsed().as_millis() as u64,
                 "Executing command in sandbox"
             );
+            // A launch that owns a Git worktree must outlive the command to
+            // remove it, so the local launcher runs the command as this
+            // process's stand-in for it, instead of `exec`ing the command
+            // over this process as it does for every other workspace.
+            let owns_git_worktree =
+                crate::agent::launch_worktree::is_launch_owned_git_worktree(&prepared_workspace);
             let result = if use_approach_2 {
                 tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
-                launch_in_sandbox(fallback_launcher_config)
+                launch_locally(fallback_launcher_config, owns_git_worktree).await
             } else {
                 // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
                 // causing the request to hang. Guard the daemon path with a short timeout so tests remain
@@ -2761,7 +3276,7 @@ impl SandboxRunArgs {
                     Ok(()) => Ok(()),
                     Err(err) => {
                         tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
-                        launch_in_sandbox(fallback_launcher_config)
+                        launch_locally(fallback_launcher_config, owns_git_worktree).await
                     }
                 }
             };
@@ -2774,7 +3289,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -3618,7 +4133,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
+            let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -4662,6 +5177,19 @@ pub struct SandboxArgs<'a> {
     /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
     /// sealed read-only in every posture.
     pub ipc_endpoint_dirs: &'a [PathBuf],
+    /// SDS7: the directory data sources the session is not granted, hidden in
+    /// every posture (`sandbox_fs::FilesystemConfig::hidden_paths`).
+    pub data_source_hidden: &'a [PathBuf],
+    /// SDS7: the granted directory data sources exposed read-only, bound
+    /// read-only onto themselves so a writable area around them cannot
+    /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
+    pub data_source_read_only: &'a [PathBuf],
+    /// The directory of the Agent Harbor daemon this launch belongs to, for a
+    /// launcher whose environment no longer names it: that daemon's state is
+    /// hidden and its step-up factor file protected
+    /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
+    /// resolves it from this process's environment.
+    pub agent_harbor_daemon_dir: Option<&'a Path>,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -4677,6 +5205,24 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     // only the endpoint directories named here stay visible in its directory.
     "AH_RECORDER_IPC_SOCKET",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's notification sink
+    // (`ah_core::expected_events_client::NOTIFICATION_SINK_ENV`): the
+    // recorder listens there, outside the sandbox, and the request capture
+    // inside connects to it, because it cannot bind the notification socket
+    // in a read-only endpoint directory (specs/LLM-Request-Capture.md § "The
+    // notification sink").
+    "AH_NOTIFICATION_SINK_SOCKET",
+    // The headless safety-prompt gate (milestone S4 of
+    // specs/Agent-Safety-Prompts.md § "The headless surface cannot be a server
+    // inside the sandbox"). The party that answers a headless safety prompt
+    // runs OUTSIDE the sandbox, because the evidence it reads lives at a path
+    // the sandboxed agent must never learn; what runs inside is a relay that
+    // copies bytes, and this is the endpoint it copies them to. The variable
+    // itself crosses because `crate::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS`
+    // names it; this list is
+    // what makes its DIRECTORY visible, read-only, so `connect(2)` can reach
+    // the socket inode while nothing inside can bind one in its place.
+    "AH_SAFETY_PROMPT_SOCKET",
 ];
 
 /// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
@@ -4901,6 +5447,15 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     fs_config.ipc_endpoint_dirs =
         args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    fs_config.hidden_paths = args
+        .data_source_hidden
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    for path in args.data_source_read_only {
+        let path = path.to_string_lossy().to_string();
+        fs_config.readonly_bind_mounts.push((path.clone(), path));
+    }
     // Every posture hides the host's `/run`, where the fs-snapshots daemon
     // listens. An agent's snapshot hooks run `ah agent fs snapshot` inside
     // its dynamic-posture sandbox, so that posture carries the daemon's
@@ -4934,7 +5489,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    sandbox = sandbox.with_filesystem(fs_config);
+    sandbox = sandbox
+        .with_filesystem(fs_config)
+        .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)
 }
@@ -4963,7 +5520,18 @@ pub fn create_sandbox_from_args(
         overlay,
         working_dir,
         &ah_endpoint_dirs_from_env(),
+        // The deprecated entry point has no grant: every directory source
+        // is hidden.
+        &crate::agent::data_source_grant::directory_exposure(
+            &crate::data_access_cmd::configured_data_access_policy(),
+            &[],
+            &[],
+        )?
+        .hidden,
+        &[],
         acquire_delegated_cgroup_root()?,
+        SandboxMode::Dynamic,
+        None,
     )
 }
 
@@ -4990,7 +5558,9 @@ fn host_default_resources(
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
 /// environment variables. Passing the root through avoids re-executing the
 /// command after those values have been removed while retaining the same
-/// mandatory cgroup policy as [`create_sandbox_from_args`].
+/// mandatory cgroup policy as [`create_sandbox_from_args`]. For the same
+/// reason it passes `agent_harbor_daemon_dir`, the daemon directory it
+/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_sandbox_from_args_with_cgroup_root(
@@ -5003,7 +5573,11 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
     ipc_endpoint_dirs: &[PathBuf],
+    data_source_hidden: &[PathBuf],
+    data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
+    mode: SandboxMode,
+    agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
         host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
@@ -5018,11 +5592,25 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         working_dir,
         tmpfs_size: Some(&tmpfs_size),
         cgroup,
-        // `ah agent start` runs interactive agents that keep state under
-        // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
-        static_mode: false,
+        // The posture `ah agent start` builds. It defaults to DYNAMIC, and
+        // for the reason this comment carried before it was a parameter:
+        // interactive agents keep state under `$HOME`, and the dynamic
+        // posture lets them (spec §5.4.1, last paragraph).
+        //
+        // Milestone S4 of specs/Agent-Safety-Prompts.md made it a parameter
+        // because the dynamic posture does NOT remount the host's root
+        // read-only, which makes the safety-prompt gate's third condition not
+        // merely unmet but *unsatisfiable* there — the probe reports a
+        // writable host view and every prompt parks, correctly. A session that
+        // wants Agent Harbor to answer those prompts has to ask for the
+        // static posture (`--sandbox-mode static`), and then live with a
+        // sealed `$HOME`.
+        static_mode: mode == SandboxMode::Static,
         blacklist: &[],
         ipc_endpoint_dirs,
+        data_source_hidden,
+        data_source_read_only,
+        agent_harbor_daemon_dir,
     })
 }
 
@@ -5479,6 +6067,65 @@ fn current_winsize() -> Option<(u16, u16)> {
     None
 }
 
+/// Run the sandboxed command with the local launcher. The launcher applies
+/// the Seatbelt profile and `exec`s the command over this process
+/// (`ah_macos_launcher::launch_in_sandbox`, which does not return on
+/// success); a launch that owns the Git worktree it prepared
+/// (`owns_git_worktree`) must outlive the command to remove it, so it runs
+/// the command as its stand-in instead, under the same profile
+/// (`ah_macos_launcher::stand_in_command`): it forwards a `SIGHUP` or
+/// `SIGTERM` addressed to it to the command, survives a `SIGINT` (Ctrl-C
+/// reaches the command through the terminal's foreground process group,
+/// which the command shares with this process; a second copy would turn one
+/// Ctrl-C into two), waits for the command, and reports its failure the way
+/// the Linux launch reports a failed command — the same trade `ah agent
+/// start` made for its plain launch (`run_prepared_command_and_exit`).
+///
+/// A configuration with a root (the privileged launcher's chroot) cannot be
+/// run as a child; it keeps the `exec`, and its worktree, like every other
+/// provider's workspace, is removed by the explicit cleanup only when the
+/// launcher returns.
+#[cfg(target_os = "macos")]
+async fn launch_locally(
+    config: ah_macos_launcher::LauncherConfig,
+    owns_git_worktree: bool,
+) -> Result<()> {
+    if !owns_git_worktree || config.root.is_some() {
+        return ah_macos_launcher::launch_in_sandbox(config);
+    }
+    let command = ah_macos_launcher::stand_in_command(config)
+        .context("failed to prepare the sandboxed command")?;
+    let mut child = tokio::process::Command::from(command)
+        .spawn()
+        .context("failed to spawn the sandboxed command")?;
+    let pid = child.id().map(|pid| pid as libc::pid_t);
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])
+        .context("failed to install the stand-in's signal handlers")?;
+    let handle = signals.handle();
+    let forwarder = std::thread::spawn(move || {
+        for signal in signals.forever() {
+            if signal == SIGINT {
+                continue;
+            }
+            if let Some(pid) = pid {
+                // SAFETY: a plain signal to the child this launch spawned.
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+    });
+    let status = child.wait().await.context("failed to wait for the sandboxed command");
+    handle.close();
+    let _ = forwarder.join();
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Failed to execute command inside sandbox: the command ended with {status}"
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn spawn_signal_forwarder(sender: SessionSender) {
     std::thread::spawn(move || {
@@ -5835,6 +6482,7 @@ fn external_pty_relay_recorder_config(
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),
+        env_remove: Vec::new(),
         // External-PTY mode spawns no child, so there is no launch to apply
         // the non-interactive defaults to: the snapshots daemon created the
         // agent process and owns its environment.
@@ -7996,6 +8644,162 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    /// What the delegated-scope supervisor does after forwarding a stop
+    /// signal, step by step: it waits for the inner launcher's own exit for
+    /// up to [`INNER_LAUNCHER_EXIT_BOUND`] (the teardown that removes the
+    /// workspace runs in that time), kills the scope only when that bound
+    /// passes without the exit, or when the scope outlives the exit by more
+    /// than [`SCOPE_AFTER_INNER_EXIT_BOUND`] (a PID-namespace init ignoring
+    /// the signal), and does nothing once the scope is inactive — whichever
+    /// of the two the supervisor saw.
+    ///
+    /// @tag sandbox
+    /// @tag unit
+    /// @spec specs/Task-Resource-Management.md
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_supervisor_waits_for_the_inner_launcher_before_it_kills_the_scope() {
+        use std::time::{Duration, Instant};
+
+        let signalled_at = Instant::now();
+        let at = |after: Duration| signalled_at + after;
+
+        // An inactive scope ends the wait, whatever the clocks say.
+        for inner_exited_at in [None, Some(at(Duration::from_secs(1)))] {
+            assert_eq!(
+                scope_stop_step(
+                    at(Duration::from_secs(60)),
+                    signalled_at,
+                    inner_exited_at,
+                    false
+                ),
+                ScopeStopStep::Inactive
+            );
+        }
+
+        // The inner launcher still runs: its teardown (a `git worktree remove`
+        // of a large checkout, say) is waited for up to its bound, which used
+        // to be 250 ms.
+        for after in [
+            Duration::ZERO,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            INNER_LAUNCHER_EXIT_BOUND - Duration::from_millis(1),
+        ] {
+            assert_eq!(
+                scope_stop_step(at(after), signalled_at, None, true),
+                ScopeStopStep::Wait,
+                "{after:?} after the signal, with the inner launcher still running"
+            );
+        }
+        assert_eq!(
+            scope_stop_step(at(INNER_LAUNCHER_EXIT_BOUND), signalled_at, None, true),
+            ScopeStopStep::Kill,
+            "the inner launcher's bound passed"
+        );
+
+        // The inner launcher exited: a scope still active gets the short
+        // grace after that exit, counted from the exit, not from the signal.
+        let exited_at = at(Duration::from_secs(3));
+        assert_eq!(
+            scope_stop_step(exited_at, signalled_at, Some(exited_at), true),
+            ScopeStopStep::Wait
+        );
+        assert_eq!(
+            scope_stop_step(
+                exited_at + SCOPE_AFTER_INNER_EXIT_BOUND - Duration::from_millis(1),
+                signalled_at,
+                Some(exited_at),
+                true
+            ),
+            ScopeStopStep::Wait
+        );
+        assert_eq!(
+            scope_stop_step(
+                exited_at + SCOPE_AFTER_INNER_EXIT_BOUND,
+                signalled_at,
+                Some(exited_at),
+                true
+            ),
+            ScopeStopStep::Kill
+        );
+        // An exit right at the end of its bound still gets the grace.
+        let late_exit = at(INNER_LAUNCHER_EXIT_BOUND - Duration::from_millis(1));
+        assert_eq!(
+            scope_stop_step(
+                at(INNER_LAUNCHER_EXIT_BOUND),
+                signalled_at,
+                Some(late_exit),
+                true
+            ),
+            ScopeStopStep::Wait
+        );
+    }
+
+    /// How the Linux `--sandbox` relaunch ended reads, for the session row
+    /// its launch registered, by the rule every re-run site shares
+    /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
+    /// code or signal is the wait status the launch ends by, and only a stop
+    /// this launch was sent (and terminated the scope with) is a stop — the
+    /// relaunched copy dying by a signal of its own is `failed`.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_sandbox_relaunch_reads_as_a_rerun_outcome() {
+        use crate::session_priority::AdoptedRunEnd;
+        use std::os::unix::process::ExitStatusExt as _;
+        for (ended, signal, code, stop, end) in [
+            (
+                RelaunchEnded::Exited(0),
+                None,
+                Some(0),
+                None,
+                AdoptedRunEnd::Succeeded,
+            ),
+            (
+                RelaunchEnded::Exited(3),
+                None,
+                Some(3),
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Signalled(libc::SIGKILL),
+                Some(libc::SIGKILL),
+                None,
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGTERM),
+                Some(libc::SIGTERM),
+                None,
+                Some(libc::SIGTERM),
+                AdoptedRunEnd::Stopped,
+            ),
+        ] {
+            let outcome = DelegatedRelaunchEnd {
+                ended,
+                handlers: Vec::new(),
+            }
+            .outcome();
+            assert_eq!(
+                (
+                    outcome.status.signal(),
+                    outcome.status.code(),
+                    outcome.stop_signal
+                ),
+                (signal, code, stop),
+                "{ended:?}"
+            );
+            assert_eq!(outcome.run_end(), end, "{ended:?}");
+        }
+    }
+
     struct FailureLog(PathBuf);
 
     impl Drop for FailureLog {
@@ -8038,6 +8842,7 @@ mod tests {
             branch_id: None,
             via_daemon: false,
             detach: false,
+            from_snapshot: None,
             ttl: None,
             job_name: None,
             labels: Vec::new(),
@@ -8055,6 +8860,7 @@ mod tests {
     /// the release correctly from real `--version` output.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn systemd_major_version_parses_real_version_banners() {
         for (banner, expected) in [
             ("systemd 258 (258.7)\n+PAM +AUDIT", Some(258)),
@@ -8075,6 +8881,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_macos_chroot_staging_dir_is_stable_for_launch_daemon() {
         assert_eq!(
             default_macos_chroot_staging_dir(),
@@ -8099,6 +8906,7 @@ mod tests {
     /// than an owner, since "compiles" is not the same as "correct", and then
     /// the remaining transport-tuning values, so every field is pinned.
     #[test]
+    #[serial_test::parallel(env)]
     fn external_pty_relay_config_is_a_relay_not_an_owner() {
         let socket = PathBuf::from("/tmp/ah-sandbox-session-relay.sock");
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
@@ -8220,6 +9028,7 @@ mod tests {
     /// ablation measurement).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn env_value_is_disabled_accepts_exactly_the_documented_off_spellings() {
         for off in [
             "0", "false", "off", "no", "disabled", "FALSE", " Off ", "DISABLED",
@@ -8252,6 +9061,7 @@ mod tests {
     /// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn every_redirected_drive_is_pointed_at_a_view_of_itself() {
         let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs");
         let id = "00000000000000ab";
@@ -8308,6 +9118,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
         // `cleanup_token` from ah-fs-snapshots agentharborfs paths on Windows commonly
         // contains `:` and `\` (e.g. `agentharborfs:fuse:branch-xyz:D:\Users\...`).
@@ -8335,6 +9146,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_interpose_shim_lookup_accepts_package_lib_dir() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8354,6 +9166,7 @@ mod tests {
     /// resolve through the same package layout as the AgentHarborFS shim, and must
     /// NOT be confused with it — they are separate DLLs with disjoint hooks.
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_interpose_shim_lookup_is_distinct_from_agentharborfs_shim() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8385,6 +9198,7 @@ mod tests {
     /// variable is spelled `Path` — the Windows default outside MSYS — must
     /// not hand the child a second, `PATH=<ah dir>`-only entry.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_updates_the_parents_own_spelling_once() {
         let mut env_vars = vec![
             (
@@ -8420,6 +9234,7 @@ mod tests {
     /// spelling), the sandbox must not lengthen `PATH` with a duplicate — it
     /// moves the entry to the front instead.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_moves_an_existing_entry_instead_of_duplicating_it() {
         let host = r"C:/ah-targets/t\debug\deps;C:/ah-targets/t\debug\;C:\WINDOWS\system32";
         let mut env_vars = vec![("PATH".to_string(), host.to_string())];
@@ -8438,6 +9253,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_prepend_keeps_unix_semantics() {
         // Case matters on Unix, an empty entry (current directory) is kept,
         // and a `Path` variable is a different variable.
@@ -8465,6 +9281,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_entry_identity_keeps_drive_roots_distinct_from_drive_relative() {
         assert_eq!(path_list_entry_key(r"C:\", true), r"c:\");
         assert_ne!(
@@ -8478,6 +9295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn child_pwd_tracks_sandbox_working_dir() {
         let mut env_vars = vec![
             ("PATH".to_string(), "/bin".to_string()),
@@ -8499,6 +9317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_defaults_enable_containers_and_host_kvm_policy() {
         let args = sandbox_run_args_for_test();
         let effective = args.build_effective_config(None);
@@ -8527,6 +9346,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
         args.allow_containers = Some("no".to_string());
@@ -8541,6 +9361,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_allow_vms_false_prevents_default_kvm() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8556,6 +9377,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8572,6 +9394,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_clap_accepts_documented_allow_vms_flag() {
         #[derive(clap::Parser)]
         struct Wrapper {
@@ -8665,6 +9488,7 @@ mod tests {
     /// Ablation: change `ErrorChain`'s `write!(f, "{:#}", …)` back to `"{}"` and
     /// the `wrapped.contains(...)` assertions below fail immediately.
     #[test]
+    #[serial_test::parallel(env)]
     fn error_chain_renders_every_cause_that_plain_display_drops() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-error-chain-{}-{}.log",
@@ -8735,6 +9559,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-provider-lifetime-{}-{}.log",
@@ -8785,6 +9610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_completion_reports_retryable_workspace_cleanup_failure() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-cleanup-composition-{}-{}.log",
@@ -8827,6 +9653,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_rw_paths_are_handed_to_the_view_planner() {
         use crate::branch_context::MountEntry;
         let mount = |point: &str, source: &str| MountEntry {
@@ -8867,6 +9694,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());
         assert!(parse_bool_flag("true").unwrap());
@@ -8879,6 +9707,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_limit_translation_is_exact_and_disables_swap() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-limit-translation-{}-{}.log",
@@ -8922,6 +9751,7 @@ mod tests {
     /// budget instead of 256 MiB.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let (cgroup, tmpfs_size) =
             host_default_resources(PathBuf::from("/delegated"), &incident_host())
@@ -8939,6 +9769,7 @@ mod tests {
     /// the configuration file or from flags — win over them.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
         let args = sandbox_run_args_for_test();
         let resolved = args.resolved_config(None, &incident_host());
@@ -8978,6 +9809,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_delegation_marker_rejects_forged_paths() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-marker-validation-{}-{}.log",
@@ -9002,6 +9834,7 @@ mod tests {
     /// Tests session server forwards PTY resize and signal frames.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_server_forwards_control_frames() {
         use ah_core::task_manager_wire::TaskManagerMessage;
         use std::os::unix::net::UnixStream;
@@ -9049,6 +9882,7 @@ mod tests {
     /// Tests command rewrite substitutes sandbox tools for SIP binaries.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_uses_sandbox_tools_for_sip_binary() {
         let temp = tempfile::tempdir().unwrap();
         let tools_bin = temp.path().join("bin");
@@ -9068,6 +9902,7 @@ mod tests {
     /// Tests command rewrite preserves non-SIP binaries unchanged.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_leaves_non_sip_binary_intact() {
         let temp = tempfile::tempdir().unwrap();
         let homebrew_bin = temp.path().join("homebrew").join("bin");
@@ -9086,6 +9921,7 @@ mod tests {
     /// Tests sandbox tools discovery finds bundle in nix store.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_sandbox_tools_dir_finds_nix_store_bundle() {
         // Skip if no sandbox-tools package is present (e.g., CI without nix store)
         if !std::path::Path::new("/nix/store").exists() {
@@ -9108,6 +9944,7 @@ mod tests {
     /// sandbox-tools directory placed adjacent to the binary, as in a macOS
     /// app bundle layout (Contents/Resources/cli/ah-arm64 + Contents/Resources/sandbox-tools/).
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn discover_sandbox_tools_dir_via_relative_path() {
         // Create a temp directory mimicking the macOS app bundle layout:
@@ -9153,6 +9990,7 @@ mod tests {
     /// already had an actionable sentence. Which of the two an operator saw
     /// depended on an internal detail they cannot observe.
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agentharborfs_request_failure_reports_the_unavailable_sentence() {
         let cause = ah_fs_snapshots::Error::provider(
             "start a new AgentHarborFS daemon: failed to launch AgentHarborFS interpose \
@@ -9183,6 +10021,7 @@ mod tests {
     /// crate source dir.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
@@ -9332,6 +10171,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
             DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,

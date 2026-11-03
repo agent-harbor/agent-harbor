@@ -608,6 +608,7 @@ mod tests {
                     },
                     "secretShielding": { "mode": "strict", "patterns": true },
                     "sudo": { "allow-dynamic": true, "allowed-commands": "apt-get *", "run-as": "root" },
+                    "allowedTools": ["Read", "Edit(./report/**)"],
                     "agents": [
                         {
                             "agent": { "software": "claude", "version": "1.2" },
@@ -654,6 +655,8 @@ mod tests {
                     "withDesktop": "auto",
                     "allowDesktopSharing": true,
                     "parentSessionId": "sess-parent",
+                    // Caller-owned: how the caller ranks the work.
+                    "priority": "high",
                     // The launch's selection: not a profile field, carried
                     // through as launch input so the request round-trips.
                     "executionProfile": {
@@ -735,6 +738,7 @@ mod tests {
             &workspace,
             &agents,
             &[("owner".to_string(), "cli".to_string())],
+            ah_domain_types::SessionPriority::default(),
         )
     }
 
@@ -773,6 +777,7 @@ mod tests {
     /// `ah task --executor` sends, asserted against the published contract's
     /// field list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_launch_fields_normalize_to_anonymous_profile() {
         let mut requests: Vec<(String, CreateTaskRequest)> = corpus()
             .into_iter()
@@ -1009,6 +1014,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_assignments_build_an_override_table() {
         let table = overrides_table(&[
             "max-runtime=20m".to_string(),

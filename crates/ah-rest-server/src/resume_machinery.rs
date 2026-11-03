@@ -55,7 +55,10 @@ use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
 };
-use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
+use ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER;
+#[cfg(any(all(feature = "zfs", unix), test))]
+use ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_owning_branch;
+use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef, WorkingCopyMode};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
 use ah_rest_api_contract::SessionLogLevel;
@@ -87,6 +90,11 @@ pub struct ResumeContext {
     /// Absolute path to the session's workspace (the filesystem the fork
     /// snapshot is branched from).
     pub workspace_path: PathBuf,
+    /// The snapshot provider the session's workspace was made with, when its
+    /// recorded working-copy mode names one ([`workspace_provider_for_mode`]):
+    /// a Git worktree is branched by the Git provider whatever file system it
+    /// is on. `None` lets the provider be detected from the workspace's path.
+    pub workspace_provider: Option<SnapshotProviderKind>,
     /// The persisted AHR event stream, in order — the canonical history the
     /// resumed process continues from.
     pub history: Vec<RestSessionEvent>,
@@ -115,17 +123,103 @@ impl ResumeContext {
         let agent_name = software.cli_arg().to_string();
         let agent_type = agent_type_for_name(&agent_name);
         let workspace_path = PathBuf::from(&internal.session.workspace.mount_path);
+        let workspace_provider =
+            workspace_provider_for_mode(&internal.session.workspace.snapshot_provider);
         Self {
             session_id: session_id.to_string(),
             resume_generation,
             agent_type,
             agent_name: Some(agent_name),
             workspace_path,
+            workspace_provider,
             history,
             observed_timeline: internal.observed_timeline.clone(),
             queued_messages,
         }
     }
+}
+
+/// The snapshot provider a session's recorded working-copy mode
+/// (`WorkspaceInfo::snapshot_provider`) says its workspace was made with, when
+/// it says one: `git_worktree` (the CLI's `worktree`) is the Git provider's
+/// (`provision_workspace` passes `--fs-snapshots git` for it). Every other mode
+/// leaves the provider to detection.
+pub fn workspace_provider_for_mode(mode: &str) -> Option<SnapshotProviderKind> {
+    match mode {
+        "git_worktree" | "worktree" => Some(SnapshotProviderKind::Git),
+        _ => None,
+    }
+}
+
+/// The working-copy mode a provider branches a resumed session's workspace
+/// in: a Git worktree for Git, a copy-on-write clone for Btrfs.
+fn resume_branch_mode(kind: &SnapshotProviderKind) -> WorkingCopyMode {
+    match kind {
+        SnapshotProviderKind::Git => WorkingCopyMode::Worktree,
+        _ => WorkingCopyMode::CowOverlay,
+    }
+}
+
+/// The brancher a resume on the Git or Btrfs provider uses: it snapshots the
+/// dormant session's own workspace with that provider, which records what
+/// the provider needs to branch from it (`shadow_repo`, `snapshot_path`), and
+/// branches the resumed workspace from that snapshot. The reference the
+/// forker passes in names no snapshot ([`starting_snapshot_ref`]); before
+/// this brancher it reached these providers as is, and the Btrfs provider
+/// panicked on it while the Git provider refused it, so no dormant session on
+/// either could be woken. A workspace that is gone, or that the provider
+/// cannot snapshot, refuses the resume with the provider's reason.
+fn own_workspace_brancher(
+    provider: Arc<dyn FsSnapshotProvider>,
+    workspace: PathBuf,
+    session_id: String,
+) -> ah_core::session_forker::SessionWorkspaceBrancher {
+    Arc::new(move |_unused_reference, _requested_mode| {
+        let provider = Arc::clone(&provider);
+        let workspace = workspace.clone();
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let kind = provider.kind();
+                let mode = resume_branch_mode(&kind);
+                if !workspace.is_dir() {
+                    return Err(ah_fs_snapshots::Error::provider(format!(
+                        "the dormant session's workspace {} no longer exists",
+                        workspace.display()
+                    )));
+                }
+                let own = ah_fs_snapshots::PreparedWorkspace {
+                    exec_path: workspace,
+                    working_copy: mode,
+                    provider: kind,
+                    cleanup_token: String::new(),
+                };
+                let label = format!("resume {session_id}");
+                let snapshot = provider.snapshot_now(&own, Some(&label))?;
+                provider.branch_from_snapshot(&snapshot, mode)
+            })
+            .await
+            .map_err(|error| {
+                ah_fs_snapshots::Error::provider(format!(
+                    "the resume branch worker failed: {error}"
+                ))
+            })?
+        })
+    })
+}
+
+/// The production [`KindProviderFactory`]: [`ah_fs_snapshots::provider_for_kind`].
+pub fn production_kind_provider_factory() -> KindProviderFactory {
+    Arc::new(|workspace: &std::path::Path, kind: SnapshotProviderKind| {
+        ah_fs_snapshots::provider_for_kind(workspace, kind.clone())
+            .map(Arc::from)
+            .map_err(|e| {
+                RunningAgentError::Transport(format!(
+                    "no {kind:?} snapshot provider for workspace {}: {e}",
+                    workspace.display()
+                ))
+            })
+    })
 }
 
 /// The `kind` of the `Orchestration` event that records how a restore
@@ -240,6 +334,19 @@ pub trait ResumeLauncher: Send + Sync {
 /// provider that branches into a real temp workspace.
 pub type ProviderFactory =
     Arc<dyn Fn(&std::path::Path) -> RunningAgentResult<Arc<dyn FsSnapshotProvider>> + Send + Sync>;
+
+/// Factory that resolves the snapshot provider of a given kind for a session's
+/// workspace ([`ResumeContext::workspace_provider`]). Production uses
+/// [`ah_fs_snapshots::provider_for_kind`]; without one the
+/// [`ProviderFactory`] is used for every workspace.
+pub type KindProviderFactory = Arc<
+    dyn Fn(
+            &std::path::Path,
+            SnapshotProviderKind,
+        ) -> RunningAgentResult<Arc<dyn FsSnapshotProvider>>
+        + Send
+        + Sync,
+>;
 
 /// Factory that resolves an [`AgentExecutor`] by name for the `import_session`
 /// step. Defaults to [`ah_agents::agent_by_name`] in production; tests inject a
@@ -370,6 +477,80 @@ impl ZfsResumeSubstrate for ProductionZfsResumeSubstrate {
         _branch_id: &str,
         _lease_id: &str,
     ) -> anyhow::Result<bool> {
+        anyhow::bail!("ZFS resume support is not compiled into this REST server")
+    }
+}
+
+/// The read-only inventory and the single privileged action a dormant resume
+/// needs to bring back a surviving but unmounted AH ZFS clone. Production
+/// shells out to `zfs list` and re-adopts the clone through the daemon; tests
+/// inject an inventory and record the remount.
+trait ZfsCloneRemounter: Send + Sync {
+    /// `zfs list -H -o name,mountpoint,mounted`; empty on any failure.
+    fn list_rows(&self) -> Vec<ZfsListRow>;
+    /// Re-adopt the existing clone through the daemon so it is mounted again,
+    /// returning its mountpoint. Never creates or destroys state.
+    fn remount(&self, clone: &str) -> anyhow::Result<PathBuf>;
+}
+
+struct ProductionZfsCloneRemounter;
+
+#[cfg(all(feature = "zfs", unix))]
+impl ZfsCloneRemounter for ProductionZfsCloneRemounter {
+    fn list_rows(&self) -> Vec<ZfsListRow> {
+        read_zfs_list_rows()
+    }
+
+    /// Re-issue the clone's own `clone_zfs_owned` request. The daemon adopts
+    /// an existing clone only when its stable AH identity and its origin match
+    /// the request, and then runs `ensure_zfs_dataset_mounted_at` (`zfs set
+    /// canmount=on` + `zfs mount`) on it. The identity is therefore read back
+    /// from the dataset's own properties rather than re-derived, so the
+    /// request matches exactly what was recorded at creation.
+    fn remount(&self, clone: &str) -> anyhow::Result<PathBuf> {
+        let output = std::process::Command::new("zfs")
+            .args([
+                "get",
+                "-H",
+                "-o",
+                "property,value,source",
+                ZFS_CLONE_IDENTITY_PROPERTIES,
+                clone,
+            ])
+            .output()
+            .map_err(|error| {
+                anyhow::anyhow!("failed to run `zfs get` for clone {clone}: {error}")
+            })?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`zfs get` failed for clone {clone}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let identity = parse_zfs_clone_identity(clone, &String::from_utf8_lossy(&output.stdout))?;
+        let daemon_identity = ah_fs_snapshots_daemon::types::ZfsResourceIdentity {
+            owner: identity.owner.into_bytes(),
+            branch: identity.branch.into_bytes(),
+            lease_id: identity.lease_id.into_bytes(),
+            lease_expires_epoch: identity.lease_expires_epoch,
+            lifecycle: identity.lifecycle.into_bytes(),
+        };
+        let mountpoint = ah_fs_snapshots_daemon::client::DaemonClient::new()
+            .clone_zfs_owned(&identity.origin, clone, daemon_identity)
+            .map_err(|error| {
+                anyhow::anyhow!("the fs-snapshots daemon did not re-adopt clone {clone}: {error}")
+            })?;
+        adopted_clone_mountpoint(clone, mountpoint.as_deref())
+    }
+}
+
+#[cfg(not(all(feature = "zfs", unix)))]
+impl ZfsCloneRemounter for ProductionZfsCloneRemounter {
+    fn list_rows(&self) -> Vec<ZfsListRow> {
+        read_zfs_list_rows()
+    }
+
+    fn remount(&self, _clone: &str) -> anyhow::Result<PathBuf> {
         anyhow::bail!("ZFS resume support is not compiled into this REST server")
     }
 }
@@ -595,9 +776,11 @@ impl RunningAgent for ZfsOwnedRunningAgent {
 /// runs the full recipe and returns the adopted handle.
 pub struct ProductionResumeMachinery {
     provider_factory: ProviderFactory,
+    kind_provider_factory: Option<KindProviderFactory>,
     launcher: Arc<dyn ResumeLauncher>,
     zfs_allocator: Arc<dyn ZfsResumeAllocator>,
     zfs_substrate: Arc<dyn ZfsResumeSubstrate>,
+    zfs_remounter: Arc<dyn ZfsCloneRemounter>,
     owner_liveness: Option<Arc<dyn ResumeOwnerLiveness>>,
     zfs_heartbeat_interval: Duration,
     zfs_store_override: Option<ResourceIntentStore>,
@@ -617,9 +800,11 @@ impl ProductionResumeMachinery {
     pub fn new(provider_factory: ProviderFactory, launcher: Arc<dyn ResumeLauncher>) -> Self {
         Self {
             provider_factory,
+            kind_provider_factory: None,
             launcher,
             zfs_allocator: Arc::new(ProductionZfsResumeAllocator),
             zfs_substrate: Arc::new(ProductionZfsResumeSubstrate),
+            zfs_remounter: Arc::new(ProductionZfsCloneRemounter),
             owner_liveness: None,
             zfs_heartbeat_interval: Duration::from_secs(5),
             zfs_store_override: None,
@@ -648,11 +833,19 @@ impl ProductionResumeMachinery {
         let mut machinery = Self::new(
             provider_factory,
             Arc::new(crate::session_delivery::BridgeLauncher::new(controller)),
-        );
+        )
+        .with_kind_provider_factory(production_kind_provider_factory());
         machinery.owner_liveness = Some(Arc::new(PersistedSessionLiveness {
             store: session_store,
         }));
         machinery
+    }
+
+    /// Resolve a workspace's provider by the kind its session recorded
+    /// ([`ResumeContext::workspace_provider`]) through `factory`.
+    pub fn with_kind_provider_factory(mut self, factory: KindProviderFactory) -> Self {
+        self.kind_provider_factory = Some(factory);
+        self
     }
 
     /// Override the executor factory used for the `import_session` step. Tests
@@ -672,15 +865,77 @@ impl ProductionResumeMachinery {
         self.extra_writers.push((agent_type, writer));
     }
 
+    /// Bring back a dormant session's workspace when it is an AH ZFS branch
+    /// clone whose dataset survived but is not mounted: clones mount under
+    /// `/tmp`, so a reboot or a cleared `/tmp` loses the mount while the
+    /// dataset, and the session's work in it, survives. The clone is
+    /// re-adopted through the daemon, which re-mounts it; nothing is created
+    /// or destroyed. Returns the workspace path to resume from, unchanged when
+    /// it exists or when no unmounted AH clone backs it. See
+    /// `issues/2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org`.
+    async fn remount_unmounted_clone(&self, workspace: PathBuf) -> RunningAgentResult<PathBuf> {
+        if workspace.exists() {
+            return Ok(workspace);
+        }
+        let remounter = Arc::clone(&self.zfs_remounter);
+        tokio::task::spawn_blocking(move || {
+            let rows = remounter.list_rows();
+            let Some(row) = unmounted_clone_backing(&workspace, &rows) else {
+                return Ok(workspace);
+            };
+            tracing::info!(
+                workspace = %workspace.display(),
+                clone = %row.name,
+                "resume workspace is an unmounted ZFS clone; re-mounting it through the daemon"
+            );
+            let mountpoint = remounter.remount(&row.name).map_err(|error| {
+                RunningAgentError::Transport(format!(
+                    "workspace {} is backed by ZFS clone '{}', which exists but is not mounted, \
+                     and re-mounting it failed: {error}. The clone, and the session's work, still \
+                     exists; mount it with `zfs mount {}` and resume again",
+                    workspace.display(),
+                    row.name,
+                    row.name
+                ))
+            })?;
+            let remounted =
+                remounted_workspace_path(&workspace, Path::new(&row.mountpoint), &mountpoint);
+            if !remounted.is_dir() {
+                return Err(RunningAgentError::Transport(format!(
+                    "ZFS clone '{}' was re-mounted at {} but the workspace path {} is not a \
+                     directory there",
+                    row.name,
+                    mountpoint.display(),
+                    remounted.display()
+                )));
+            }
+            tracing::info!(
+                clone = %row.name,
+                mountpoint = %mountpoint.display(),
+                workspace = %remounted.display(),
+                "re-mounted the dormant session's ZFS clone"
+            );
+            Ok(remounted)
+        })
+        .await
+        .map_err(|error| {
+            RunningAgentError::Transport(format!("ZFS clone remount worker failed: {error}"))
+        })?
+    }
+
     /// Build a forker for a resume against `workspace`, with all writers
     /// registered.
     fn build_forker(
         &self,
         workspace: &std::path::Path,
+        workspace_provider: Option<SnapshotProviderKind>,
         session_id: &str,
         resume_generation: &str,
     ) -> RunningAgentResult<(SessionForker, Arc<Mutex<Option<ZfsResumeOwnership>>>)> {
-        let provider = (self.provider_factory)(workspace)?;
+        let provider = match (workspace_provider, &self.kind_provider_factory) {
+            (Some(kind), Some(factory)) => factory(workspace, kind)?,
+            _ => (self.provider_factory)(workspace)?,
+        };
         let ownership = Arc::new(Mutex::new(None));
         let mut forker = SessionForker::new(provider.clone());
         if provider.kind() == SnapshotProviderKind::Zfs {
@@ -750,6 +1005,15 @@ impl ProductionResumeMachinery {
                     })
                 });
             forker = forker.with_workspace_brancher(brancher);
+        } else if matches!(
+            provider.kind(),
+            SnapshotProviderKind::Git | SnapshotProviderKind::Btrfs
+        ) {
+            forker = forker.with_workspace_brancher(own_workspace_brancher(
+                provider.clone(),
+                workspace.to_path_buf(),
+                session_id.to_string(),
+            ));
         }
         register_default_writers(&mut forker);
         for (ty, writer) in &self.extra_writers {
@@ -803,11 +1067,18 @@ impl ProductionResumeMachinery {
     /// returned here so the caller records it on the session.
     pub async fn resume_reserved_with_restore(
         &self,
-        ctx: ResumeContext,
+        mut ctx: ResumeContext,
         _reservation: crate::dependencies::ResumeTaskReservation,
     ) -> RunningAgentResult<ResumeOutcome> {
-        let (forker, zfs_ownership) =
-            self.build_forker(&ctx.workspace_path, &ctx.session_id, &ctx.resume_generation)?;
+        // 0. A surviving-but-unmounted ZFS clone is durable state; re-mount it
+        //    before resolving the provider against its path.
+        ctx.workspace_path = self.remount_unmounted_clone(ctx.workspace_path).await?;
+        let (forker, zfs_ownership) = self.build_forker(
+            &ctx.workspace_path,
+            ctx.workspace_provider.clone(),
+            &ctx.session_id,
+            &ctx.resume_generation,
+        )?;
 
         // 1. Reconstruct the canonical history the resumed process continues from.
         let timeline = reconstruct_timeline(&ctx);
@@ -1040,6 +1311,181 @@ pub(crate) fn zfs_resume_branch_id(session_id: &str, resume_generation: &str) ->
     )
 }
 
+/// One row of `zfs list -H -o name,mountpoint,mounted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZfsListRow {
+    name: String,
+    mountpoint: String,
+    mounted: bool,
+}
+
+/// Parse a tab-separated `zfs list -H -o name,mountpoint,mounted` row.
+fn parse_zfs_list_row(line: &str) -> Option<ZfsListRow> {
+    let mut columns = line.split('\t');
+    let name = columns.next()?.trim().to_string();
+    let mountpoint = columns.next()?.trim().to_string();
+    let mounted = columns.next()?.trim() == "yes";
+    if name.is_empty() {
+        return None;
+    }
+    Some(ZfsListRow {
+        name,
+        mountpoint,
+        mounted,
+    })
+}
+
+/// Read the host's ZFS datasets. Returns an empty list on any failure so the
+/// diagnostic below never turns a probe error into a hard failure.
+fn read_zfs_list_rows() -> Vec<ZfsListRow> {
+    let output = std::process::Command::new("zfs")
+        .args(["list", "-H", "-o", "name,mountpoint,mounted"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_zfs_list_row)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The unmounted AH branch clone whose recorded mountpoint contains
+/// `workspace`, if any. A clone's `mountpoint` property is the clone root (a
+/// prefix of the session's recorded workspace path), so a read-only
+/// `zfs list` locates the dataset behind an absent workspace. Pure over
+/// `rows` so the matching is unit-testable without a pool.
+fn unmounted_clone_backing<'a>(workspace: &Path, rows: &'a [ZfsListRow]) -> Option<&'a ZfsListRow> {
+    rows.iter().find(|row| {
+        row.name.contains(ZFS_BRANCH_MARKER)
+            && !row.mounted
+            && !row.mountpoint.is_empty()
+            && !matches!(row.mountpoint.as_str(), "-" | "none" | "legacy")
+            && workspace.starts_with(&row.mountpoint)
+    })
+}
+
+/// The properties a re-adoption request must echo: the clone's origin
+/// snapshot plus the AH identity the daemon compares before adopting an
+/// existing clone (`ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lifecycle`;
+/// `ah:lease-expires` must be locally set and positive).
+// Read by the ZFS re-adoption path (`zfs` feature, Unix) only.
+#[cfg(all(feature = "zfs", unix))]
+const ZFS_CLONE_IDENTITY_PROPERTIES: &str =
+    "origin,ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle";
+
+/// The identity a surviving AH ZFS clone carries in its own properties, read
+/// back so the re-adoption request matches the dataset exactly.
+#[cfg(any(all(feature = "zfs", unix), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZfsCloneIdentity {
+    origin: String,
+    owner: String,
+    branch: String,
+    lease_id: String,
+    lease_expires_epoch: u64,
+    lifecycle: String,
+}
+
+/// Parse `zfs get -H -o property,value,source <ZFS_CLONE_IDENTITY_PROPERTIES>
+/// <clone>`. Every AH property must be locally set: an inherited value belongs
+/// to a parent dataset, and the daemon rightly refuses to adopt on it. The
+/// `ah:branch` must agree with the branch id in the clone's name, so a
+/// mislabelled dataset is never adopted on the strength of its name alone.
+#[cfg(any(all(feature = "zfs", unix), test))]
+fn parse_zfs_clone_identity(clone: &str, output: &str) -> anyhow::Result<ZfsCloneIdentity> {
+    let mut values: std::collections::HashMap<&str, (&str, &str)> =
+        std::collections::HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let (Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if values.insert(property.trim(), (value.trim(), source.trim())).is_some() {
+            anyhow::bail!("duplicate property {property} in the identity of ZFS clone {clone}");
+        }
+    }
+    let local = |property: &str| -> anyhow::Result<String> {
+        match values.get(property) {
+            Some((value, "local")) if !value.is_empty() && *value != "-" => {
+                Ok((*value).to_string())
+            }
+            Some((_, source)) => anyhow::bail!(
+                "ZFS clone {clone} has {property} from source {source:?}, not locally set; \
+                 refusing to re-adopt it"
+            ),
+            None => anyhow::bail!(
+                "ZFS clone {clone} has no {property} property; it is not an AH-owned clone"
+            ),
+        }
+    };
+    let origin = match values.get("origin") {
+        Some((value, _)) if value.contains('@') => (*value).to_string(),
+        _ => anyhow::bail!("ZFS dataset {clone} has no origin snapshot; it is not a clone"),
+    };
+    let branch = local("ah:branch")?;
+    match zfs_clone_owning_branch(clone) {
+        Some(named) if named == branch => {}
+        Some(named) => anyhow::bail!(
+            "ZFS clone {clone} is named for branch {named} but carries ah:branch={branch}; \
+             refusing to re-adopt it"
+        ),
+        None => anyhow::bail!("ZFS dataset {clone} is not an AH branch clone"),
+    }
+    let lease_expires_epoch = local("ah:lease-expires")?
+        .parse::<u64>()
+        .ok()
+        .filter(|expiry| *expiry > 0)
+        .ok_or_else(|| anyhow::anyhow!("ZFS clone {clone} has an invalid ah:lease-expires"))?;
+    Ok(ZfsCloneIdentity {
+        origin,
+        owner: local("ah:owner")?,
+        branch,
+        lease_id: local("ah:lease-id")?,
+        lease_expires_epoch,
+        lifecycle: local("ah:lifecycle")?,
+    })
+}
+
+/// The daemon's reply to a clone adoption: the clone's mountpoint, which must
+/// be a usable absolute path (never `-`, `none` or `legacy`).
+#[cfg(any(all(feature = "zfs", unix), test))]
+fn adopted_clone_mountpoint(clone: &str, mountpoint: Option<&str>) -> anyhow::Result<PathBuf> {
+    mountpoint
+        .map(str::trim)
+        .filter(|path| {
+            !path.is_empty()
+                && !matches!(*path, "-" | "none" | "legacy")
+                && Path::new(path).is_absolute()
+        })
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the fs-snapshots daemon re-adopted ZFS clone {clone} but returned no usable \
+                 mountpoint ({mountpoint:?})"
+            )
+        })
+}
+
+/// Where `workspace` lives once its clone, previously at `old_mountpoint`, is
+/// mounted at `new_mountpoint`. Normally the same path: re-adoption keeps the
+/// clone's recorded mountpoint. The daemon mounts a clone that lost its
+/// mountpoint property at a fresh temporary mountpoint instead, in which case
+/// the workspace's dataset-relative path is carried over.
+fn remounted_workspace_path(
+    workspace: &Path,
+    old_mountpoint: &Path,
+    new_mountpoint: &Path,
+) -> PathBuf {
+    match workspace.strip_prefix(old_mountpoint) {
+        Ok(relative) => new_mountpoint.join(relative),
+        Err(_) => workspace.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1495,347 @@ mod tests {
     use std::fs::File;
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_list_row_parses_and_skips_malformed() {
+        assert_eq!(
+            parse_zfs_list_row("pool/home-ah_branch_branch-abc\t/tmp/ah-zfs-clones/x\tno"),
+            Some(ZfsListRow {
+                name: "pool/home-ah_branch_branch-abc".into(),
+                mountpoint: "/tmp/ah-zfs-clones/x".into(),
+                mounted: false,
+            })
+        );
+        assert_eq!(
+            parse_zfs_list_row("pool/x\t/mnt\tyes").map(|row| row.mounted),
+            Some(true)
+        );
+        assert_eq!(parse_zfs_list_row("only-one-column"), None);
+        assert_eq!(parse_zfs_list_row("\t/mnt\tyes"), None);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn unmounted_clone_backing_targets_the_dormant_clone() {
+        let rows = vec![
+            ZfsListRow {
+                name: "zfs_root/root/home-ah_branch_branch-49c5".into(),
+                mountpoint: "/tmp/ah-zfs-clones/clone-49c5".into(),
+                mounted: false,
+            },
+            ZfsListRow {
+                name: "zfs_root/root/home-ah_branch_branch-e99a".into(),
+                mountpoint: "/tmp/ah-zfs-clones/clone-e99a".into(),
+                mounted: true,
+            },
+            ZfsListRow {
+                name: "zfs_root/root/home-ah_branch_branch-lost".into(),
+                mountpoint: "none".into(),
+                mounted: false,
+            },
+        ];
+        // A workspace under the unmounted clone's mountpoint resolves to it.
+        let missing = Path::new("/tmp/ah-zfs-clones/clone-49c5/home/user/repo");
+        assert_eq!(
+            unmounted_clone_backing(missing, &rows).map(|row| row.name.as_str()),
+            Some("zfs_root/root/home-ah_branch_branch-49c5")
+        );
+        // A path under the *mounted* clone is not matched (it resolves as is).
+        assert!(
+            unmounted_clone_backing(Path::new("/tmp/ah-zfs-clones/clone-e99a/x"), &rows).is_none()
+        );
+        // A path under no known clone, and a clone with no usable mountpoint,
+        // are not matched.
+        assert!(unmounted_clone_backing(Path::new("/tmp/ah-zfs-clones/other/x"), &rows).is_none());
+        assert!(unmounted_clone_backing(Path::new("/none/x"), &rows).is_none());
+    }
+
+    const CLONE_49C5: &str = "zfs_root/root/home-ah_branch_branch-49c5";
+
+    fn identity_output(branch: &str, source: &str) -> String {
+        [
+            format!("origin\tzfs_root/root/home@ah_snapshot_{branch}\t-"),
+            format!("ah:owner\tah-local\t{source}"),
+            format!("ah:branch\t{branch}\t{source}"),
+            format!("ah:lease-id\tzfs-workspace:{branch}\t{source}"),
+            format!("ah:lease-expires\t1761300000\t{source}"),
+            format!("ah:lifecycle\tephemeral-workspace\t{source}"),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_clone_identity_is_read_back_from_the_dataset() {
+        let identity =
+            parse_zfs_clone_identity(CLONE_49C5, &identity_output("branch-49c5", "local"))
+                .expect("a locally identified AH clone parses");
+        assert_eq!(
+            identity,
+            ZfsCloneIdentity {
+                origin: "zfs_root/root/home@ah_snapshot_branch-49c5".into(),
+                owner: "ah-local".into(),
+                branch: "branch-49c5".into(),
+                lease_id: "zfs-workspace:branch-49c5".into(),
+                lease_expires_epoch: 1_761_300_000,
+                lifecycle: "ephemeral-workspace".into(),
+            }
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_clone_identity_refuses_inherited_mismatched_or_non_clone_datasets() {
+        // Inherited identity belongs to a parent dataset; the daemon would not
+        // adopt on it either.
+        let inherited = parse_zfs_clone_identity(
+            CLONE_49C5,
+            &identity_output("branch-49c5", "inherited from zfs_root/root/home"),
+        )
+        .expect_err("inherited identity must be refused");
+        assert!(
+            inherited.to_string().contains("not locally set"),
+            "{inherited}"
+        );
+
+        // The name's branch id and the ah:branch property must agree.
+        let mismatched =
+            parse_zfs_clone_identity(CLONE_49C5, &identity_output("branch-other", "local"))
+                .expect_err("a mislabelled clone must be refused");
+        assert!(
+            mismatched.to_string().contains("branch-other"),
+            "{mismatched}"
+        );
+
+        // A dataset without an origin is not a clone at all.
+        let no_origin = identity_output("branch-49c5", "local")
+            .replace("zfs_root/root/home@ah_snapshot_branch-49c5", "-");
+        let not_a_clone = parse_zfs_clone_identity(CLONE_49C5, &no_origin)
+            .expect_err("a non-clone must be refused");
+        assert!(
+            not_a_clone.to_string().contains("no origin"),
+            "{not_a_clone}"
+        );
+
+        // A dataset that is not an AH branch clone by name is refused.
+        assert!(
+            parse_zfs_clone_identity(
+                "zfs_root/root/home",
+                &identity_output("branch-49c5", "local")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn adopted_clone_mountpoint_accepts_only_usable_absolute_paths() {
+        assert_eq!(
+            adopted_clone_mountpoint("pool/x", Some(" /tmp/ah-zfs-clones/x \n")).unwrap(),
+            PathBuf::from("/tmp/ah-zfs-clones/x")
+        );
+        for reply in [
+            None,
+            Some(""),
+            Some("-"),
+            Some("none"),
+            Some("legacy"),
+            Some("relative/x"),
+        ] {
+            assert!(
+                adopted_clone_mountpoint("pool/x", reply).is_err(),
+                "{reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn remounted_workspace_path_carries_the_dataset_relative_path() {
+        let workspace = Path::new("/tmp/ah-zfs-clones/old/home/user/repo");
+        // Re-adoption normally keeps the recorded mountpoint.
+        assert_eq!(
+            remounted_workspace_path(
+                workspace,
+                Path::new("/tmp/ah-zfs-clones/old"),
+                Path::new("/tmp/ah-zfs-clones/old")
+            ),
+            workspace
+        );
+        // A fresh temporary mountpoint carries the relative path over.
+        assert_eq!(
+            remounted_workspace_path(
+                workspace,
+                Path::new("/tmp/ah-zfs-clones/old"),
+                Path::new("/tmp/ah-zfs-clones/new")
+            ),
+            Path::new("/tmp/ah-zfs-clones/new/home/user/repo")
+        );
+    }
+
+    /// A remounter over an injected inventory that "mounts" by creating the
+    /// clone's workspace directory under a temp root, recording each call.
+    struct FakeRemounter {
+        rows: Vec<ZfsListRow>,
+        mount_at: PathBuf,
+        workspace_relpath: &'static str,
+        fail: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ZfsCloneRemounter for FakeRemounter {
+        fn list_rows(&self) -> Vec<ZfsListRow> {
+            self.rows.clone()
+        }
+
+        fn remount(&self, clone: &str) -> anyhow::Result<PathBuf> {
+            self.calls.lock().expect("remount calls").push(clone.to_string());
+            if self.fail {
+                anyhow::bail!("daemon unreachable");
+            }
+            std::fs::create_dir_all(self.mount_at.join(self.workspace_relpath))
+                .expect("create fake remounted workspace");
+            Ok(self.mount_at.clone())
+        }
+    }
+
+    struct NeverLaunches;
+
+    #[async_trait]
+    impl ResumeLauncher for NeverLaunches {
+        async fn launch(
+            &self,
+            _session_id: &str,
+            _launch_config: &AgentLaunchConfig,
+        ) -> RunningAgentResult<SharedRunningAgent> {
+            unreachable!("the remount tests never launch")
+        }
+    }
+
+    fn machinery_with_remounter(remounter: Arc<FakeRemounter>) -> ProductionResumeMachinery {
+        let mut machinery = ProductionResumeMachinery::new(
+            Arc::new(|_: &Path| unreachable!("the remount tests never resolve a provider")),
+            Arc::new(NeverLaunches),
+        );
+        machinery.zfs_remounter = remounter;
+        machinery
+    }
+
+    fn gone_clone_rows(gone_root: &Path) -> Vec<ZfsListRow> {
+        vec![ZfsListRow {
+            name: CLONE_49C5.into(),
+            mountpoint: gone_root.to_string_lossy().into_owned(),
+            mounted: false,
+        }]
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn resume_remounts_a_surviving_unmounted_clone_before_resolving_the_provider() {
+        let mut log = TestLog::new("resume-remounts-a-surviving-unmounted-clone");
+        let root = tempfile::tempdir().expect("tempdir");
+        // The clone's recorded mountpoint is gone (a cleared /tmp)...
+        let gone_root = root.path().join("gone");
+        let workspace = gone_root.join("home/user/repo");
+        // ...and the daemon brings it back at the same mountpoint.
+        let remounter = Arc::new(FakeRemounter {
+            rows: gone_clone_rows(&gone_root),
+            mount_at: gone_root.clone(),
+            workspace_relpath: "home/user/repo",
+            fail: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let machinery = machinery_with_remounter(remounter.clone());
+
+        let resumed = machinery
+            .remount_unmounted_clone(workspace.clone())
+            .await
+            .expect("an unmounted surviving clone is re-mounted, not rejected");
+        let calls = remounter.calls.lock().expect("calls").clone();
+        writeln!(log.file, "resumed={} calls={calls:?}", resumed.display())
+            .expect("write test log");
+        assert_eq!(resumed, workspace);
+        assert!(resumed.is_dir());
+        assert_eq!(calls, vec![CLONE_49C5.to_string()]);
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn resume_follows_a_clone_remounted_at_a_fresh_mountpoint() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let gone_root = root.path().join("gone");
+        let fresh_root = root.path().join("fresh");
+        let remounter = Arc::new(FakeRemounter {
+            rows: gone_clone_rows(&gone_root),
+            mount_at: fresh_root.clone(),
+            workspace_relpath: "home/user/repo",
+            fail: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let machinery = machinery_with_remounter(remounter);
+        let resumed = machinery
+            .remount_unmounted_clone(gone_root.join("home/user/repo"))
+            .await
+            .expect("remount at a fresh mountpoint");
+        assert_eq!(resumed, fresh_root.join("home/user/repo"));
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn resume_leaves_present_and_unbacked_workspaces_alone() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let gone_root = root.path().join("gone");
+        let remounter = Arc::new(FakeRemounter {
+            rows: gone_clone_rows(&gone_root),
+            mount_at: gone_root.clone(),
+            workspace_relpath: "home/user/repo",
+            fail: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        let machinery = machinery_with_remounter(remounter.clone());
+
+        // A workspace that exists is never touched, even if a row would match.
+        let present = root.path().to_path_buf();
+        assert_eq!(
+            machinery.remount_unmounted_clone(present.clone()).await.unwrap(),
+            present
+        );
+        // An absent workspace under no unmounted clone passes through unchanged
+        // (the provider resolution reports it, as before).
+        let unbacked = root.path().join("elsewhere/repo");
+        assert_eq!(
+            machinery.remount_unmounted_clone(unbacked.clone()).await.unwrap(),
+            unbacked
+        );
+        assert!(remounter.calls.lock().expect("calls").is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_failed_remount_names_the_clone_and_the_recovery_command() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let gone_root = root.path().join("gone");
+        let remounter = Arc::new(FakeRemounter {
+            rows: gone_clone_rows(&gone_root),
+            mount_at: gone_root.clone(),
+            workspace_relpath: "home/user/repo",
+            fail: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        let machinery = machinery_with_remounter(remounter);
+        let error = machinery
+            .remount_unmounted_clone(gone_root.join("home/user/repo"))
+            .await
+            .expect_err("a failed remount is an error, not a silent pass-through");
+        let message = error.to_string();
+        assert!(message.contains(CLONE_49C5), "{message}");
+        assert!(message.contains("daemon unreachable"), "{message}");
+        assert!(
+            message.contains(&format!("zfs mount {CLONE_49C5}")),
+            "{message}"
+        );
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -1265,6 +2052,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_lifetime_survives_transient_handle_until_session_stops() {
         let mut log =
             TestLog::new("rest-zfs-resume-lifetime-survives-transient-handle-until-session-stops");
@@ -1329,6 +2117,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_cleanup_remains_retryable_without_absence_confirmation() {
         let mut log =
             TestLog::new("rest-zfs-resume-cleanup-remains-retryable-without-absence-confirmation");
@@ -1359,6 +2148,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_terminal_replay_requires_confirmed_absence_without_redelete() {
         let mut log = TestLog::new("rest-zfs-resume-terminal-replay-confirms-absence");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1419,6 +2209,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_wait_failure_still_cleans_confirmed_stopped_runtime() {
         let mut log = TestLog::new("rest-zfs-resume-wait-failure-cleans-stopped-runtime");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1462,6 +2253,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prelaunch_resume_failure_retains_exact_zfs_identity_for_retry() {
         let mut log = TestLog::new("prelaunch-resume-failure-retains-exact-zfs-identity");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1486,6 +2278,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_zfs_resume_identity_is_stable_per_durable_generation() {
         let mut log = TestLog::new("rest-zfs-resume-identity-is-stable-per-durable-generation");
         let first = zfs_resume_branch_id("session-1", "generation-1");
@@ -1554,6 +2347,7 @@ mod tests {
     /// type, so a dormant session of it resumes, including Gemini, Qwen and
     /// Grok.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agent_with_a_session_writer_is_mapped_by_its_cli_name() {
         for (name, expected) in [
             ("claude", AgentType::ClaudeCode),

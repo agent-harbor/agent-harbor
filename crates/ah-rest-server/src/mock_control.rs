@@ -1397,6 +1397,7 @@ mod tests {
     /// SELECTOR_NOT_FOUND. Spec: `specs/Mock-Server-Design.md`
     /// principle 5 ("Parallel Safety").
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn owner_scoped_reset_leaves_a_peers_fixtures_in_a_shared_tenant() {
         let log_path = test_log_path("owner_scoped_reset_leaves_a_peers_fixtures");
         let state = MockControlState::new();
@@ -1555,6 +1556,8 @@ mod tests {
                 mount_path: "/tmp".to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: ah_rest_api_contract::VcsInfo {
                 repo_url: None,
@@ -1577,11 +1580,15 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -1590,6 +1597,7 @@ mod tests {
     /// Verifies that the DashMap-based implementation handles 100+ concurrent
     /// tasks operating on unique tenants without deadlocks or data corruption.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_tenant_stress() {
         let state = MockControlState::new();
         let num_tasks = 100;
@@ -1673,6 +1681,7 @@ mod tests {
     /// `SessionEvent::LinkSpans` on the session's event stream (server-produced,
     /// not hand-authored). This guards the WebUI E2E's real-emission requirement.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn emit_link_spans_produces_real_resolver_spans() {
         let state = MockControlState::new();
         let key = TenantKey::new("t".to_string(), Some("p".to_string()));
@@ -1724,6 +1733,7 @@ mod tests {
 
     /// Test that global session index provides O(1) lookups.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_index_lookup() {
         let state = MockControlState::new();
 
@@ -1757,6 +1767,7 @@ mod tests {
 
     /// Test tenant removal cleans up session index.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn tenant_removal_cleans_session_index() {
         let state = MockControlState::new();
         let tenant_key = TenantKey::new("test-tenant".to_string(), None);
@@ -1792,6 +1803,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn expectation_overlay_serves_registered_api_response_and_captures_request() {
         let log_path = test_log_path(
             "expectation_overlay_serves_registered_api_response_and_captures_request",

@@ -39,15 +39,27 @@ use ah_domain_types::convergence::{
 use ah_domain_types::executor_features::RequiredFeature;
 use ah_local_db::placement::UnmetFeatureReason;
 use ah_rest_api_contract::SessionStatus;
+use ah_rest_api_contract::workflow::{
+    ContractError, ContractErrorCode, FailedBranchPolicy, JoinPolicy, OperationKind,
+    OperationStatus,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-/// `GET /sdk` reports this as `limits.graphNodes`.
-pub const MAX_GRAPH_NODES: usize = 512;
+/// `GET /sdk` reports this as `limits.graphNodes`. One advertised ceiling
+/// bounds both graphs a task can submit: this session graph and a workflow
+/// graph definition ([`WORKFLOW_GRAPH_MAX_NODES`]).
+///
+/// [`WORKFLOW_GRAPH_MAX_NODES`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES
+pub const MAX_GRAPH_NODES: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES;
 /// `GET /sdk` reports this as `limits.graphDepth`. Depth is the node count of
-/// the longest dependency chain, so a single node is depth 1.
-pub const MAX_GRAPH_DEPTH: usize = 32;
+/// the longest dependency chain, so a single node is depth 1; for a workflow
+/// graph definition it is the nesting depth of its nodes
+/// ([`WORKFLOW_GRAPH_MAX_DEPTH`]), under the same advertised number.
+///
+/// [`WORKFLOW_GRAPH_MAX_DEPTH`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH
+pub const MAX_GRAPH_DEPTH: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH;
 
 /// Fields a node may NOT carry.
 ///
@@ -107,7 +119,7 @@ pub enum OnExhausted {
 /// Manager unable to escalate to hardware the user did not authorize. The
 /// refusal is enforced in [`validate`] against [`FORBIDDEN_NODE_FIELDS`], not
 /// merely implied by this struct's shape.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphNode {
     pub id: String,
@@ -140,6 +152,14 @@ pub struct GraphNode {
     /// `agents[]` — `heavy`, not `o3`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// The versioned node union (graph schema version 2,
+    /// [`EXTENDED_GRAPH_SCHEMA_VERSION`]): what a node is when it is NOT a
+    /// legacy session node — a durable operation of another kind, a router
+    /// or a join. Absent on every node of a legacy graph, which is the only
+    /// kind `putGraph` accepts ([`parse_and_validate`] refuses the field), so
+    /// a legacy graph reads back in exactly its legacy shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended: Option<ExtendedNode>,
 }
 
 impl GraphNode {
@@ -169,6 +189,13 @@ pub struct TaskGraph {
 /// admitted-but-unfunded — it exists here rather than in M17 because the
 /// convergence gate has to exclude it, and a status the gate names but the type
 /// system does not have is a status somebody will later add as a string.
+///
+/// `Blocked` and `Cancelled` exist for extended nodes only (graph schema
+/// version 2): a node whose operation is blocked or deferred through its own
+/// lifecycle, or whose input is unknown, is `blocked` (not terminal: it moves
+/// once what blocks it changes); a node whose operation was cancelled, or a
+/// join stopped because its outcome no longer mattered, is `cancelled`
+/// (terminal). No legacy node ever reaches either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeStatus {
@@ -178,13 +205,15 @@ pub enum NodeStatus {
     Failed,
     Skipped,
     Deferred,
+    Blocked,
+    Cancelled,
 }
 
 impl NodeStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Succeeded | Self::Failed | Self::Skipped | Self::Deferred
+            Self::Succeeded | Self::Failed | Self::Skipped | Self::Deferred | Self::Cancelled
         )
     }
 }
@@ -195,7 +224,7 @@ impl NodeStatus {
 /// literal implementation of "a `skipped` node's result is ABSENT, not empty or
 /// `null`-shaped". A `null` would be a value a dependent could read; absence is
 /// the only reading that makes [`render_prompt`] able to refuse.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeState {
     pub id: String,
@@ -220,6 +249,28 @@ pub struct NodeState {
     /// still names the features too, for a human reading the document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmet: Vec<UnmetFeatureReason>,
+    /// An extended operation node's operation: its id is derived from the
+    /// node's key and scope, so it is recorded the moment the node is
+    /// admitted — before the operation exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// What that operation itself reports while it is not running: `blocked`
+    /// (placement, an ambiguous effect) or `deferred` (the task's spend
+    /// ceiling). Both leave the node `blocked`; this says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_status: Option<OperationStatus>,
+    /// An extended node's typed error: why it failed, was skipped or
+    /// cancelled, or is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ContractError>,
+    /// What an extended router decided, or how a join resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Value>,
+    /// The scheduler stopped needing this extended node while its operation
+    /// may be live: the operation is being cancelled (or, if it was never
+    /// created, preempted), and the node settles when the operation does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_requested: bool,
 }
 
 /// The durable document: the plan, where every node has got to, and whether
@@ -227,6 +278,11 @@ pub struct NodeState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphDocument {
+    /// `None` for a legacy graph (schema version 1, the only one `putGraph`
+    /// writes, which therefore reads back in its legacy shape);
+    /// [`EXTENDED_GRAPH_SCHEMA_VERSION`] for a document of extended nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     #[serde(default)]
     pub graph: TaskGraph,
     #[serde(default)]
@@ -234,6 +290,12 @@ pub struct GraphDocument {
     /// Why nothing new is being admitted. `None` means the graph is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halted: Option<String>,
+    /// The most extended OPERATION nodes in flight at once — admitted and not
+    /// settled, blocked and deferred ones included, since each can resume —
+    /// across every fan-out of the document. `None` is unbounded; further
+    /// admissions PAUSE at the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<u32>,
 }
 
 impl GraphDocument {
@@ -252,12 +314,19 @@ impl GraphDocument {
                 result: None,
                 reason: None,
                 unmet: Vec::new(),
+                operation_id: None,
+                operation_status: None,
+                error: None,
+                decision: None,
+                cancel_requested: false,
             })
             .collect();
         Self {
+            schema_version: None,
             graph,
             nodes,
             halted: None,
+            max_in_flight: None,
         }
     }
 
@@ -309,6 +378,7 @@ pub enum GraphError {
     InvalidOutputSchema { node: String, detail: String },
     NamesInfrastructure { node: String, field: String },
     UnresolvedSchemaRef { node: String, reference: String },
+    UnsupportedKind { node: String },
 }
 
 impl GraphError {
@@ -398,6 +468,16 @@ impl GraphError {
                 cycle: None,
                 node: Some(node),
             },
+            Self::UnsupportedKind { node } => GraphRejection {
+                error: "graph_unsupported_node_kind",
+                detail: format!(
+                    "node '{node}' is an extended node (graph schema version \
+                     {EXTENDED_GRAPH_SCHEMA_VERSION}); putGraph schedules session nodes, and other \
+                     operation kinds run as workflow runs (startWorkflowRun)"
+                ),
+                cycle: None,
+                node: Some(node),
+            },
             Self::UnresolvedSchemaRef { node, reference } => GraphRejection {
                 error: "graph_unresolved_schema_ref",
                 detail: format!(
@@ -441,6 +521,14 @@ pub fn parse_and_validate(body: &Value) -> Result<TaskGraph, GraphError> {
                     field: (*field).to_string(),
                 });
             }
+        }
+        // A graph a Manager submits is a SESSION-only round (schema version
+        // 1). The versioned node union is what a workflow run lowers its
+        // other operation kinds into, through this same scheduler; refusing
+        // it here, before anything launches, keeps `readGraph` of a submitted
+        // graph in its legacy shape.
+        if object.contains_key("extended") {
+            return Err(GraphError::UnsupportedKind { node: id });
         }
     }
 
@@ -844,12 +932,70 @@ pub fn reconcile(
     document: &mut GraphDocument,
     observed: &HashMap<String, ObservedSession>,
 ) -> Vec<Admission> {
-    settle_running_nodes(document, observed);
-    propagate_exclusions(document);
-    if document.halted.is_some() {
-        return Vec::new();
+    let operations = HashMap::new();
+    let refusals = HashMap::new();
+    reconcile_with(
+        document,
+        &Observations {
+            sessions: observed,
+            operations: &operations,
+            refusals: &refusals,
+        },
+        &mut LegacyOnly,
+    )
+    .admissions
+}
+
+/// The scheduler's one pass over a document of legacy AND extended nodes:
+/// fold what the bound sessions and operations got to into the node states,
+/// propagate exclusions and resolve joins (cancelling what a resolved join no
+/// longer needs), then admit what became ready — legacy session nodes by
+/// rendering their prompts, extended nodes through `binder`, at most
+/// [`GraphDocument::max_in_flight`] operations in flight.
+///
+/// A router decides the moment it is admitted, and what it decided can make
+/// further nodes ready (or skip a branch), so a document with extended nodes
+/// is driven to a fixed point here; a legacy document makes exactly the one
+/// admission pass it always made. Returns the admissions and the effects the
+/// document now owes ([`Reconciliation`]).
+pub fn reconcile_with(
+    document: &mut GraphDocument,
+    observed: &Observations<'_>,
+    binder: &mut dyn NodeBinder,
+) -> Reconciliation {
+    settle_running_nodes(document, observed.sessions);
+    settle_operations(document, observed);
+    let mut admissions = Vec::new();
+    let mut extended_admitted = Vec::new();
+    // Bounded: every round that continues decided at least one router, and
+    // a router decides once.
+    for _ in 0..=document.nodes.len() {
+        propagate_exclusions(document);
+        resolve_extended(document);
+        if document.halted.is_some() {
+            break;
+        }
+        if admissions.is_empty() {
+            admissions = admit_ready_nodes(document);
+        }
+        let pass = admit_extended(document, binder);
+        extended_admitted.extend(pass.admitted);
+        if !pass.decided {
+            break;
+        }
     }
-    admit_ready_nodes(document)
+    // A halt (or a refusal) mid-pass still owes the resolution of what the
+    // pass settled. A legacy document keeps its one pass: what this one
+    // excluded propagates on the next.
+    if document.schema_version.is_some() {
+        resolve_extended(document);
+    }
+    let effects = owed_effects(document, observed);
+    Reconciliation {
+        admissions,
+        admitted: extended_admitted,
+        effects,
+    }
 }
 
 fn settle_running_nodes(document: &mut GraphDocument, observed: &HashMap<String, ObservedSession>) {
@@ -857,6 +1003,7 @@ fn settle_running_nodes(document: &mut GraphDocument, observed: &HashMap<String,
         .nodes
         .iter()
         .filter(|node| node.status == NodeStatus::Running)
+        .filter(|node| document.spec(&node.id).is_some_and(|spec| spec.extended.is_none()))
         .map(|node| node.id.clone())
         .collect();
 
@@ -1025,12 +1172,15 @@ fn propagate_exclusions(document: &mut GraphDocument) {
             NodeStatus::Deferred => "deferred",
             _ => "skipped",
         };
+        // Extended dependents follow their own rules ([`resolve_extended`]):
+        // a join absorbs an excluded branch by its policy.
         let dependents: Vec<String> = document
             .nodes
             .iter()
             .filter(|node| {
                 !node.status.is_terminal() && node.depends_on.iter().any(|dep| dep == &blocker)
             })
+            .filter(|node| document.spec(&node.id).is_some_and(|spec| spec.extended.is_none()))
             .map(|node| node.id.clone())
             .collect();
         for dependent in dependents {
@@ -1052,6 +1202,7 @@ fn admit_ready_nodes(document: &mut GraphDocument) -> Vec<Admission> {
         .nodes
         .iter()
         .filter(|node| node.status == NodeStatus::Pending)
+        .filter(|node| document.spec(&node.id).is_some_and(|spec| spec.extended.is_none()))
         .filter(|node| {
             node.depends_on.iter().all(|dependency| {
                 document.node(dependency).is_some_and(|dep| dep.status == NodeStatus::Succeeded)
@@ -1168,6 +1319,925 @@ pub fn mark_deferred(document: &mut GraphDocument, node_id: &str, reason: &str) 
 }
 
 // ---------------------------------------------------------------------------
+// The versioned node union (graph schema version 2)
+// ---------------------------------------------------------------------------
+//
+// `specs/Graph-Workflows.md` §"Lowering and durable execution": session-only
+// rounds use `putGraph`; other operation kinds go through THIS scheduler as a
+// versioned node union. A workflow run (`crate::workflow_run`) lowers its
+// structured control into documents of these nodes, round by round, and this
+// scheduler — the same `reconcile` — decides everything a schedule decides:
+// which node is ready (its dependencies, its guard, the in-flight limit), how
+// a join resolves, what a resolved join or a stopped run no longer needs
+// (cancelled), and what is owed to the operations the nodes run as. The run
+// layer only materializes rounds (a for-each's items, a repeat's next
+// iteration) and keeps run-level records; it schedules nothing.
+
+/// The schema version of a legacy graph: session nodes only, the shape
+/// `putGraph` accepts and `readGraph` returns.
+pub const LEGACY_GRAPH_SCHEMA_VERSION: u32 = 1;
+
+/// The schema version of a document whose nodes use the versioned node
+/// union ([`ExtendedNode`]). Projections of such documents declare it.
+pub const EXTENDED_GRAPH_SCHEMA_VERSION: u32 =
+    ah_rest_api_contract::workflow_run::WORKFLOW_RUN_GRAPH_SCHEMA_VERSION;
+
+/// What an extended node is, beyond its `id` and `dependsOn`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedNode {
+    #[serde(flatten)]
+    pub kind: ExtendedKind,
+    /// The name decisions and reasons use for the node (a workflow's logical
+    /// node id); its `id` is its unique identity in the document.
+    pub label: String,
+    /// Admit the node only if the router named here decided `branch`
+    /// (its decision's `test`); otherwise the node is skipped — the branch a
+    /// condition did not take never runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Guard>,
+}
+
+/// The kinds of the versioned node union.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExtendedKind {
+    /// A durable operation of the task (`session`, `script`, `workflow`,
+    /// `integration`, `wait`): admitted by recording its derived operation id,
+    /// settled by what that operation reports.
+    Operation { operation: OperationKind },
+    /// Decides, without running anything, when it is admitted: its decision
+    /// (rendered by the [`NodeBinder`]) is its result. An unknown input
+    /// BLOCKS it — it never decides on a guess.
+    Router,
+    /// Joins its dependencies by `join`. Never admitted: it resolves as soon
+    /// as its dependencies decide it. `expanding` holds it open while the run
+    /// that owns the document is still materializing the dependencies it
+    /// joins (a for-each's items, a repeat's iterations).
+    Join {
+        join: JoinPolicy,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        expanding: bool,
+    },
+}
+
+/// A node's admission condition on a router's decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Guard {
+    pub router: String,
+    pub branch: bool,
+}
+
+/// What one durable operation has got to, as the scheduler reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObservedOperation {
+    pub status: OperationStatus,
+    pub result: Option<Value>,
+    pub error: Option<ContractError>,
+    pub attempts: u32,
+    pub session_id: Option<String>,
+}
+
+/// Everything one pass observes: the sessions legacy nodes are bound to, the
+/// operations extended nodes are bound to (by operation id), and the
+/// creations the operation API refused (by node id).
+#[derive(Debug, Clone, Copy)]
+pub struct Observations<'a> {
+    pub sessions: &'a HashMap<String, ObservedSession>,
+    pub operations: &'a HashMap<String, ObservedOperation>,
+    pub refusals: &'a HashMap<String, ContractError>,
+}
+
+/// What admitting an extended node means right now, as the document's owner
+/// renders it ([`NodeBinder::bind`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Binding {
+    /// An operation node is admitted: this is its derived operation id, which
+    /// the scheduler records before the operation exists.
+    Admit { operation_id: String },
+    /// A router decided this.
+    Decided(Value),
+    /// Not yet: something the node needs does not exist yet. It stays
+    /// pending.
+    NotYet,
+    /// An input is unknown: the node is BLOCKED (re-evaluated every pass).
+    Unknown(ContractError),
+    /// The node can never run: it fails.
+    Invalid(ContractError),
+    /// A budget refuses the node: admission halts with this reason, and the
+    /// node stays pending.
+    Refused(ContractError),
+}
+
+/// Renders the extended nodes of a document: an operation node's request
+/// (and derived id), a router's decision. The scheduler decides WHEN a node
+/// is admitted; the binder only says what admitting it means.
+pub trait NodeBinder {
+    fn bind(&mut self, document: &GraphDocument, node: &GraphNode) -> Binding;
+}
+
+/// The binder of a legacy document, which has no extended nodes to bind.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LegacyOnly;
+
+impl NodeBinder for LegacyOnly {
+    fn bind(&mut self, _document: &GraphDocument, node: &GraphNode) -> Binding {
+        Binding::Invalid(ContractError::new(
+            ContractErrorCode::UnsupportedOperationKind,
+            format!(
+                "node '{}' is an extended node and this document has no binder for it",
+                node.id
+            ),
+        ))
+    }
+}
+
+/// What a document owes the operations its extended nodes run as, after a
+/// pass: create (or replay) the operations of admitted nodes that do not
+/// exist yet (`ensure`, node ids), cancel live operations nothing needs any
+/// more (`cancel`, operation ids), and make sure the operation of a node
+/// that was admitted, then stopped before its operation was seen, ends
+/// cancelled without starting (`preempt`, node ids).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwedEffects {
+    pub ensure: Vec<String>,
+    pub cancel: Vec<String>,
+    pub preempt: Vec<String>,
+}
+
+/// What one [`reconcile_with`] pass did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reconciliation {
+    /// Legacy session nodes to spawn.
+    pub admissions: Vec<Admission>,
+    /// Extended operation nodes admitted by this pass.
+    pub admitted: Vec<String>,
+    pub effects: OwedEffects,
+}
+
+impl GraphDocument {
+    /// An empty document of extended nodes.
+    pub fn extended(max_in_flight: Option<u32>) -> Self {
+        Self {
+            schema_version: Some(EXTENDED_GRAPH_SCHEMA_VERSION),
+            max_in_flight,
+            ..Self::default()
+        }
+    }
+
+    /// Append a node and its state (the two lists stay parallel).
+    pub fn push(&mut self, spec: GraphNode, state: NodeState) {
+        self.graph.nodes.push(spec);
+        self.nodes.push(state);
+    }
+
+    pub fn node_state_mut(&mut self, id: &str) -> Option<&mut NodeState> {
+        self.node_mut(id)
+    }
+
+    pub fn spec_of(&self, id: &str) -> Option<&GraphNode> {
+        self.spec(id)
+    }
+
+    pub fn spec_mut(&mut self, id: &str) -> Option<&mut GraphNode> {
+        self.graph.nodes.iter_mut().find(|node| node.id == id)
+    }
+}
+
+impl GraphNode {
+    /// An extended node of `kind` named `label`, depending on `depends_on`.
+    /// `role` is the role of a session operation (what the review count
+    /// reads), and the kind's name otherwise.
+    pub fn extended(
+        id: String,
+        label: String,
+        role: String,
+        kind: ExtendedKind,
+        depends_on: Vec<String>,
+        guard: Option<Guard>,
+    ) -> Self {
+        Self {
+            id,
+            role,
+            prompt: String::new(),
+            depends_on,
+            output_schema: None,
+            on_failure: OnFailure::Fail,
+            max_attempts: None,
+            on_exhausted: OnExhausted::Fail,
+            requires: Vec::new(),
+            tier: None,
+            extended: Some(ExtendedNode { kind, label, guard }),
+        }
+    }
+}
+
+impl NodeState {
+    /// The initial state of `spec`: a join is `running` from the start (it
+    /// is in progress as soon as it exists), anything else `pending`.
+    pub fn initial(spec: &GraphNode) -> Self {
+        let joins = matches!(
+            spec.extended.as_ref().map(|ext| &ext.kind),
+            Some(ExtendedKind::Join { .. })
+        );
+        Self {
+            id: spec.id.clone(),
+            role: spec.role.clone(),
+            status: if joins {
+                NodeStatus::Running
+            } else {
+                NodeStatus::Pending
+            },
+            depends_on: spec.depends_on.clone(),
+            attempts: 0,
+            session_id: None,
+            result: None,
+            reason: None,
+            unmet: Vec::new(),
+            operation_id: None,
+            operation_status: None,
+            error: None,
+            decision: None,
+            cancel_requested: false,
+        }
+    }
+}
+
+/// Indexes of a document's states and specs by id.
+struct Index {
+    state: HashMap<String, usize>,
+    spec: HashMap<String, usize>,
+}
+
+impl Index {
+    fn of(document: &GraphDocument) -> Self {
+        Self {
+            state: document
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, node)| (node.id.clone(), i))
+                .collect(),
+            spec: document
+                .graph
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, node)| (node.id.clone(), i))
+                .collect(),
+        }
+    }
+
+    fn ext<'d>(&self, document: &'d GraphDocument, id: &str) -> Option<&'d ExtendedNode> {
+        self.spec
+            .get(id)
+            .and_then(|i| document.graph.nodes.get(*i))
+            .and_then(|spec| spec.extended.as_ref())
+    }
+
+    fn status(&self, document: &GraphDocument, id: &str) -> Option<NodeStatus> {
+        self.state.get(id).map(|i| document.nodes[*i].status)
+    }
+}
+
+/// Set an extended node's status: only `succeeded` carries a result.
+fn set_status(
+    state: &mut NodeState,
+    status: NodeStatus,
+    error: Option<ContractError>,
+    result: Option<Value>,
+) {
+    state.result = if status == NodeStatus::Succeeded {
+        result
+    } else {
+        None
+    };
+    state.status = status;
+    state.error = error;
+}
+
+fn is_operation(ext: &ExtendedNode) -> bool {
+    matches!(ext.kind, ExtendedKind::Operation { .. })
+}
+
+/// Fold what every admitted extended operation got to into its node.
+fn settle_operations(document: &mut GraphDocument, observed: &Observations<'_>) {
+    let index = Index::of(document);
+    for i in 0..document.nodes.len() {
+        let id = document.nodes[i].id.clone();
+        if !index.ext(document, &id).is_some_and(is_operation) {
+            continue;
+        }
+        let state = &document.nodes[i];
+        let Some(operation_id) = state.operation_id.clone() else {
+            continue;
+        };
+        if state.status.is_terminal() {
+            continue;
+        }
+        let cancel_requested = state.cancel_requested;
+        let state = &mut document.nodes[i];
+        match observed.operations.get(&operation_id) {
+            Some(view) => {
+                state.attempts = view.attempts;
+                state.session_id = view.session_id.clone();
+                state.operation_status = None;
+                match view.status {
+                    OperationStatus::Pending | OperationStatus::Running => {
+                        set_status(state, NodeStatus::Running, None, None)
+                    }
+                    OperationStatus::Succeeded => {
+                        set_status(state, NodeStatus::Succeeded, None, view.result.clone())
+                    }
+                    OperationStatus::Failed => {
+                        set_status(state, NodeStatus::Failed, view.error.clone(), None)
+                    }
+                    OperationStatus::Cancelled => {
+                        set_status(state, NodeStatus::Cancelled, view.error.clone(), None)
+                    }
+                    OperationStatus::Blocked | OperationStatus::Deferred => {
+                        set_status(state, NodeStatus::Blocked, view.error.clone(), None);
+                        state.operation_status = Some(view.status);
+                    }
+                }
+            }
+            None => {
+                let Some(refusal) = observed.refusals.get(&id).cloned() else {
+                    continue;
+                };
+                // The operation API refused to create it. A refusal that
+                // depends on what is connected right now blocks the node (and
+                // creation is retried every pass); any other is final.
+                let retryable = matches!(
+                    refusal.error,
+                    ContractErrorCode::UnsupportedOperationKind | ContractErrorCode::NotRegistered
+                );
+                if cancel_requested {
+                    set_status(state, NodeStatus::Skipped, Some(refusal), None);
+                } else if retryable {
+                    set_status(state, NodeStatus::Blocked, Some(refusal), None);
+                } else {
+                    set_status(state, NodeStatus::Failed, Some(refusal), None);
+                }
+            }
+        }
+    }
+}
+
+/// How a join stands over its dependencies, if it is decided.
+fn evaluate_join(
+    document: &GraphDocument,
+    index: &Index,
+    join: &JoinPolicy,
+    depends_on: &[String],
+) -> Option<(NodeStatus, Option<ContractError>, Option<Value>)> {
+    let mut succeeded: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, Option<ContractError>, NodeStatus)> = Vec::new();
+    let mut skipped = 0usize;
+    let mut open = 0usize;
+    for dependency in depends_on {
+        let Some(i) = index.state.get(dependency) else {
+            open += 1;
+            continue;
+        };
+        let state = &document.nodes[*i];
+        let label = index
+            .ext(document, dependency)
+            .map(|ext| ext.label.clone())
+            .unwrap_or_else(|| dependency.clone());
+        match state.status {
+            NodeStatus::Succeeded => succeeded.push(label),
+            NodeStatus::Failed | NodeStatus::Cancelled => {
+                failed.push((label, state.error.clone(), state.status))
+            }
+            NodeStatus::Skipped => skipped += 1,
+            _ => open += 1,
+        }
+    }
+    if !depends_on.is_empty() && open == 0 && succeeded.is_empty() && failed.is_empty() {
+        // Nothing it joins ran: a branch a condition did not take, or a
+        // region that never started. The join did not run either.
+        let _ = skipped;
+        return Some((NodeStatus::Skipped, None, None));
+    }
+    let (mode, required, on_failed) = match join {
+        JoinPolicy::All { on_failed } => ("all", depends_on.len(), *on_failed),
+        JoinPolicy::Any => ("any", 1, FailedBranchPolicy::Exclude),
+        JoinPolicy::Quorum { count, on_failed } => ("quorum", *count as usize, *on_failed),
+    };
+    let first_failure = || {
+        failed.first().map(|(label, error, status)| {
+            error.clone().unwrap_or_else(|| {
+                let word = serde_json::to_value(status)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                ContractError::new(
+                    ContractErrorCode::ExecutionFailed,
+                    format!("'{label}' ended {word}"),
+                )
+            })
+        })
+    };
+    // The join FAILS as soon as its outcome can no longer be a success: a
+    // failed dependency under `onFailed: fail`, or too few left to reach the
+    // count. It SUCCEEDS once enough succeeded — for `all`, every dependency
+    // that ran (with `exclude`, every one that did not fail, and at least
+    // one: an excluded failure is never read as success). A skipped
+    // dependency never ran, so `all` neither waits for nor counts it.
+    let verdict: Option<Result<(), ContractError>> =
+        if on_failed == FailedBranchPolicy::Fail && !failed.is_empty() {
+            first_failure().map(Err)
+        } else if mode == "all" {
+            if open > 0 {
+                None
+            } else if succeeded.is_empty() {
+                Some(Err(ContractError::new(
+                    ContractErrorCode::ExecutionFailed,
+                    "every branch of the join failed; an excluded branch is not a success",
+                )))
+            } else {
+                Some(Ok(()))
+            }
+        } else if succeeded.len() >= required {
+            Some(Ok(()))
+        } else if succeeded.len() + open < required {
+            Some(Err(first_failure().unwrap_or_else(|| {
+                ContractError::new(
+                    ContractErrorCode::ExecutionFailed,
+                    format!(
+                        "the {mode} join needs {required} successful branch(es) and can no longer \
+                         reach it"
+                    ),
+                )
+            })))
+        } else {
+            None
+        };
+    let verdict = verdict?;
+    let decision = json!({
+        "join": mode,
+        "outcome": if verdict.is_ok() { "succeeded" } else { "failed" },
+        "succeeded": succeeded,
+        "failed": failed.iter().map(|(label, _, _)| label.clone()).collect::<Vec<_>>(),
+    });
+    Some(match verdict {
+        Ok(()) => (NodeStatus::Succeeded, None, Some(decision)),
+        Err(error) => (NodeStatus::Failed, Some(error), Some(decision)),
+    })
+}
+
+/// Resolve every extended node whose outcome its neighbours now decide, to a
+/// fixed point: a node behind a branch its guard's router did not take is
+/// skipped; a node (not yet admitted) behind a dependency that ended other
+/// than `succeeded` is skipped; a join whose dependencies decide it resolves,
+/// and what it no longer needs is cancelled ([`cancel_region`]).
+fn resolve_extended(document: &mut GraphDocument) {
+    loop {
+        let index = Index::of(document);
+        let mut changed = false;
+        // Nodes before joins: a node behind a failed dependency is skipped
+        // for THAT reason before a join resolving over it would cancel it.
+        let is_join = |i: &usize| {
+            matches!(
+                index.ext(document, &document.nodes[*i].id).map(|ext| &ext.kind),
+                Some(ExtendedKind::Join { .. })
+            )
+        };
+        let mut order: Vec<usize> = (0..document.nodes.len()).filter(|i| !is_join(i)).collect();
+        order.extend((0..document.nodes.len()).filter(|i| is_join(i)));
+        for i in order {
+            let id = document.nodes[i].id.clone();
+            let Some(ext) = index.ext(document, &id).cloned() else {
+                continue;
+            };
+            let state = &document.nodes[i];
+            if state.status.is_terminal() {
+                continue;
+            }
+            match &ext.kind {
+                ExtendedKind::Join { join, expanding } => {
+                    if *expanding {
+                        continue;
+                    }
+                    let depends_on = state.depends_on.clone();
+                    let Some((status, error, decision)) =
+                        evaluate_join(document, &index, join, &depends_on)
+                    else {
+                        continue;
+                    };
+                    let open: Vec<String> = depends_on
+                        .iter()
+                        .filter(|dep| {
+                            index.status(document, dep).is_some_and(|status| !status.is_terminal())
+                        })
+                        .cloned()
+                        .collect();
+                    let state = &mut document.nodes[i];
+                    state.decision = decision;
+                    set_status(state, status, error, None);
+                    if !open.is_empty() {
+                        let why = if status == NodeStatus::Succeeded {
+                            format!("join '{}' was satisfied without it", ext.label)
+                        } else {
+                            format!("join '{}' failed without it", ext.label)
+                        };
+                        cancel_region(document, &open, &why);
+                    }
+                    changed = true;
+                }
+                ExtendedKind::Operation { .. } if state.operation_id.is_some() => {
+                    // Its operation decides it.
+                }
+                _ => {
+                    if let Some(guard) = &ext.guard {
+                        if let Some(router) = index.state.get(&guard.router) {
+                            let router = &document.nodes[*router];
+                            if router.status.is_terminal() {
+                                let taken = router.status == NodeStatus::Succeeded
+                                    && router
+                                        .decision
+                                        .as_ref()
+                                        .and_then(|decision| decision.get("test"))
+                                        .and_then(Value::as_bool)
+                                        == Some(guard.branch);
+                                if !taken {
+                                    set_status(
+                                        &mut document.nodes[i],
+                                        NodeStatus::Skipped,
+                                        None,
+                                        None,
+                                    );
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let blocker = state.depends_on.iter().find_map(|dep| {
+                        let status = index.status(document, dep)?;
+                        (status.is_terminal() && status != NodeStatus::Succeeded)
+                            .then(|| (dep.clone(), status))
+                    });
+                    if let Some((dep, status)) = blocker {
+                        let label =
+                            index.ext(document, &dep).map(|ext| ext.label.clone()).unwrap_or(dep);
+                        let word = serde_json::to_value(status)
+                            .ok()
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let error = ContractError::new(
+                            ContractErrorCode::ExecutionFailed,
+                            format!("dependency '{label}' ended {word}, so this never ran"),
+                        )
+                        .with_node(ext.label.clone());
+                        set_status(
+                            &mut document.nodes[i],
+                            NodeStatus::Skipped,
+                            Some(error),
+                            None,
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// Stop `start` and everything that only feeds it: every node not yet ended
+/// whose dependents are ALL being stopped, transitively. A node feeding
+/// anything still needed is left alone.
+///
+/// An extended operation node whose operation may be live is marked
+/// `cancel_requested` (the operation is cancelled, or preempted, and the node
+/// settles when it reports); one never admitted is skipped; a router is
+/// skipped; a join is cancelled.
+fn cancel_region(document: &mut GraphDocument, start: &[String], why: &str) {
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+    for node in &document.nodes {
+        for dep in &node.depends_on {
+            dependents.entry(dep.clone()).or_default().push(node.id.clone());
+        }
+    }
+    let index = Index::of(document);
+    let mut region: HashSet<String> = start.iter().cloned().collect();
+    loop {
+        let mut grew = false;
+        for node in &document.nodes {
+            if region.contains(&node.id) || node.status.is_terminal() {
+                continue;
+            }
+            let Some(mine) = dependents.get(&node.id) else {
+                continue;
+            };
+            if mine.iter().all(|dependent| region.contains(dependent)) {
+                region.insert(node.id.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    stop_nodes(document, &index, &region, why);
+}
+
+/// [`cancel_region`] over every node of the document: the owner is stopping
+/// (its run failed or was cancelled).
+pub fn cancel_all(document: &mut GraphDocument, why: &str) {
+    let index = Index::of(document);
+    let region: HashSet<String> = document
+        .nodes
+        .iter()
+        .filter(|node| !node.status.is_terminal())
+        .map(|node| node.id.clone())
+        .collect();
+    stop_nodes(document, &index, &region, why);
+}
+
+fn stop_nodes(document: &mut GraphDocument, index: &Index, region: &HashSet<String>, why: &str) {
+    for i in 0..document.nodes.len() {
+        let id = document.nodes[i].id.clone();
+        if !region.contains(&id) || document.nodes[i].status.is_terminal() {
+            continue;
+        }
+        let Some(ext) = index.ext(document, &id).cloned() else {
+            continue;
+        };
+        let error = ContractError::new(ContractErrorCode::Cancelled, why.to_string())
+            .with_node(ext.label.clone());
+        let state = &mut document.nodes[i];
+        match ext.kind {
+            ExtendedKind::Operation { .. } if state.operation_id.is_some() => {
+                state.cancel_requested = true;
+            }
+            ExtendedKind::Join { .. } => {
+                set_status(state, NodeStatus::Cancelled, Some(error), None)
+            }
+            _ => set_status(state, NodeStatus::Skipped, Some(error), None),
+        }
+    }
+}
+
+/// Block an extended node with `error` (its owner decided it cannot move:
+/// an exhausted budget). It stays blocked until its owner decides otherwise.
+pub fn block_node(document: &mut GraphDocument, id: &str, error: ContractError) {
+    if let Some(state) = document.node_mut(id) {
+        if !state.status.is_terminal() {
+            set_status(state, NodeStatus::Blocked, Some(error), None);
+        }
+    }
+}
+
+/// Extended operation nodes in flight: admitted and not ended — running,
+/// blocked or deferred (each can resume), or being cancelled.
+pub fn operations_in_flight(document: &GraphDocument) -> u32 {
+    let index = Index::of(document);
+    document
+        .nodes
+        .iter()
+        .filter(|node| index.ext(document, &node.id).is_some_and(is_operation))
+        .filter(|node| node.operation_id.is_some() && !node.status.is_terminal())
+        .count() as u32
+}
+
+/// Whether `node`'s dependencies and guard admit it now.
+fn ready(document: &GraphDocument, index: &Index, node: &NodeState) -> bool {
+    let deps = node
+        .depends_on
+        .iter()
+        .all(|dep| index.status(document, dep) == Some(NodeStatus::Succeeded));
+    let guard = index.ext(document, &node.id).and_then(|ext| ext.guard.as_ref());
+    let guarded = guard.is_none_or(|guard| {
+        index.state.get(&guard.router).is_some_and(|router| {
+            let router = &document.nodes[*router];
+            router.status == NodeStatus::Succeeded
+                && router.decision.as_ref().and_then(|decision| decision.get("test"))
+                    == Some(&Value::Bool(guard.branch))
+        })
+    });
+    deps && guarded
+}
+
+/// What one extended admission pass did.
+struct AdmissionPass {
+    admitted: Vec<String>,
+    /// A router decided: what it decided may make more nodes ready.
+    decided: bool,
+}
+
+/// Admit every ready extended node, in document order: a router decides; an
+/// operation node is admitted while the in-flight limit allows (further
+/// admissions PAUSE at it — the node simply stays pending).
+fn admit_extended(document: &mut GraphDocument, binder: &mut dyn NodeBinder) -> AdmissionPass {
+    let mut pass = AdmissionPass {
+        admitted: Vec::new(),
+        decided: false,
+    };
+    if document.halted.is_some() {
+        return pass;
+    }
+    let mut in_flight = operations_in_flight(document);
+    let index = Index::of(document);
+    let candidates: Vec<usize> = (0..document.nodes.len())
+        .filter(|i| {
+            let node = &document.nodes[*i];
+            let Some(ext) = index.ext(document, &node.id) else {
+                return false;
+            };
+            let waiting = node.status == NodeStatus::Pending
+                || (node.status == NodeStatus::Blocked && node.operation_id.is_none());
+            !matches!(ext.kind, ExtendedKind::Join { .. })
+                && waiting
+                && !node.cancel_requested
+                && ready(document, &index, node)
+        })
+        .collect();
+    for i in candidates {
+        let id = document.nodes[i].id.clone();
+        let Some(spec) = document.spec(&id).cloned() else {
+            continue;
+        };
+        let operation = spec.extended.as_ref().is_some_and(is_operation);
+        if operation && document.max_in_flight.is_some_and(|max| in_flight >= max) {
+            continue;
+        }
+        let binding = binder.bind(document, &spec);
+        let state = &mut document.nodes[i];
+        match binding {
+            Binding::Admit { operation_id } => {
+                set_status(state, NodeStatus::Running, None, None);
+                state.operation_id = Some(operation_id);
+                state.operation_status = None;
+                in_flight += 1;
+                pass.admitted.push(id);
+            }
+            Binding::Decided(decision) => {
+                set_status(state, NodeStatus::Succeeded, None, Some(decision.clone()));
+                state.decision = Some(decision);
+                pass.decided = true;
+            }
+            Binding::NotYet => {
+                if state.status == NodeStatus::Blocked {
+                    set_status(state, NodeStatus::Pending, None, None);
+                }
+            }
+            Binding::Unknown(error) => set_status(state, NodeStatus::Blocked, Some(error), None),
+            Binding::Invalid(error) => {
+                set_status(state, NodeStatus::Failed, Some(error), None);
+                pass.decided = true;
+            }
+            Binding::Refused(error) => {
+                document.halted = Some(error.detail.clone());
+                break;
+            }
+        }
+    }
+    pass
+}
+
+/// The effects a document owes its operations, given what they report.
+fn owed_effects(document: &GraphDocument, observed: &Observations<'_>) -> OwedEffects {
+    let index = Index::of(document);
+    let mut effects = OwedEffects::default();
+    for node in &document.nodes {
+        if !index.ext(document, &node.id).is_some_and(is_operation) {
+            continue;
+        }
+        let Some(operation_id) = node.operation_id.as_ref() else {
+            continue;
+        };
+        match observed.operations.get(operation_id) {
+            Some(view) => {
+                // A live operation nothing needs any more is stopped: one
+                // being cancelled (until it ends), or one created late — by a
+                // replica that stalled past the decision — for a node that
+                // already ended otherwise.
+                let stray = node.status.is_terminal()
+                    && node.status != NodeStatus::Succeeded
+                    && !view.status.is_settled();
+                let cancelling = node.cancel_requested
+                    && !node.status.is_terminal()
+                    && !view.status.is_terminal();
+                if stray || cancelling {
+                    effects.cancel.push(operation_id.clone());
+                }
+            }
+            // Ended without its operation (a final refusal): nothing owed.
+            None if node.status.is_terminal() => {}
+            None if node.cancel_requested => effects.preempt.push(node.id.clone()),
+            None => effects.ensure.push(node.id.clone()),
+        }
+    }
+    effects
+}
+
+/// Whether anything in an extended document can still move by itself: an
+/// operation is running, or a node is ready to admit (and admission is not
+/// halted). A document that cannot is waiting on what blocks it.
+pub fn can_progress(document: &GraphDocument) -> bool {
+    let index = Index::of(document);
+    let in_flight = operations_in_flight(document);
+    document.nodes.iter().any(|node| {
+        let Some(ext) = index.ext(document, &node.id) else {
+            return false;
+        };
+        match ext.kind {
+            ExtendedKind::Join { .. } => false,
+            ExtendedKind::Operation { .. } if node.operation_id.is_some() => {
+                node.status == NodeStatus::Running
+            }
+            ExtendedKind::Operation { .. } => {
+                document.halted.is_none()
+                    && node.status == NodeStatus::Pending
+                    && ready(document, &index, node)
+                    && document.max_in_flight.is_none_or(|max| in_flight < max)
+            }
+            ExtendedKind::Router => {
+                document.halted.is_none()
+                    && node.status == NodeStatus::Pending
+                    && ready(document, &index, node)
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Counting reviews
+// ---------------------------------------------------------------------------
+
+/// How a set of reviewer nodes reads: the ONE reading of review results,
+/// shared by the session graph's gate ([`convergence`]) and a workflow run's
+/// `review` completion gate (`crate::workflow_run`), so the two cannot
+/// disagree about what counts as clean.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewCount {
+    /// Distinct reviewer nodes that SUCCEEDED and reported no findings.
+    pub clean: Vec<String>,
+    /// Reviewer nodes that succeeded and reported findings.
+    pub dirty: Vec<String>,
+    /// Neither: skipped, failed, cancelled, blocked, deferred, or succeeded
+    /// without a readable verdict.
+    pub uncounted: Vec<UncountedReviewer>,
+}
+
+impl ReviewCount {
+    /// At least the shared floor of distinct clean reviewers, and none dirty.
+    pub fn passes(&self) -> bool {
+        meets_reviewer_floor(self.clean.len()) && self.dirty.is_empty()
+    }
+}
+
+/// Count `reviewers` ([`reviewer_verdict`] each).
+pub fn count_reviews<'a>(reviewers: impl IntoIterator<Item = &'a NodeState>) -> ReviewCount {
+    let reviewers: Vec<&NodeState> = reviewers.into_iter().collect();
+    let verdicts: Vec<(&str, ReviewerVerdict)> = reviewers
+        .iter()
+        .map(|node| (node.id.as_str(), reviewer_verdict(node)))
+        .collect();
+    let clean_count = count_clean_reviewers(verdicts.iter().copied());
+    let mut clean: Vec<String> = Vec::new();
+    for (id, verdict) in &verdicts {
+        if verdict.is_clean() && !clean.iter().any(|seen| seen == id) {
+            clean.push(id.to_string());
+        }
+    }
+    debug_assert_eq!(clean.len(), clean_count);
+    let dirty = verdicts
+        .iter()
+        .filter(|(_, verdict)| verdict.is_dirty())
+        .map(|(id, _)| id.to_string())
+        .collect();
+    let uncounted = reviewers
+        .iter()
+        .zip(verdicts.iter())
+        .filter(|(_, (_, verdict))| verdict.is_uncounted())
+        .map(|(node, _)| UncountedReviewer {
+            id: node.id.clone(),
+            status: node.status,
+            reason: node
+                .reason
+                .clone()
+                .or_else(|| node.error.as_ref().map(|error| error.detail.clone()))
+                .or_else(|| {
+                    (node.status == NodeStatus::Succeeded)
+                        .then(|| "succeeded without a readable verdict".to_string())
+                }),
+        })
+        .collect();
+    ReviewCount {
+        clean,
+        dirty,
+        uncounted,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The convergence gate over a graph
 // ---------------------------------------------------------------------------
 
@@ -1274,10 +2344,20 @@ fn blocked_nodes(document: &GraphDocument) -> Vec<BlockedNode> {
 /// verdict that cannot be READ is a third outcome beside clean and dirty. A
 /// `succeeded` reviewer that recorded no result has certified nothing.
 pub fn reviewer_verdict(node: &NodeState) -> ReviewerVerdict {
-    if node.status != NodeStatus::Succeeded {
+    verdict_of_result(node.status == NodeStatus::Succeeded, node.result.as_ref())
+}
+
+/// The verdict a reviewer's validated result reports — the ONE reading of a
+/// review result, shared by the session task graph's gate ([`convergence`])
+/// and a workflow run's `review` completion gate
+/// (`crate::workflow_run`), so the two cannot disagree about what counts as
+/// clean. A reviewer that did not succeed, or succeeded without a readable
+/// verdict, is [`ReviewerVerdict::Uncounted`].
+pub fn verdict_of_result(succeeded: bool, result: Option<&Value>) -> ReviewerVerdict {
+    if !succeeded {
         return ReviewerVerdict::Uncounted;
     }
-    let Some(result) = node.result.as_ref().and_then(Value::as_object) else {
+    let Some(result) = result.and_then(Value::as_object) else {
         return ReviewerVerdict::Uncounted;
     };
     if let Some(findings) = result.get("findings").and_then(Value::as_array) {
@@ -1303,31 +2383,12 @@ pub fn reviewer_verdict(node: &NodeState) -> ReviewerVerdict {
 /// skips its way to two "clean" rounds and declares the work done. With it,
 /// skipping can only ever FAIL TO ADVANCE the gate.
 pub fn convergence(document: &GraphDocument) -> GraphConvergence {
-    let reviewers: Vec<&NodeState> =
-        document.nodes.iter().filter(|node| node.role == "reviewer").collect();
+    let count = count_reviews(document.nodes.iter().filter(|node| node.role == "reviewer"));
+    let converged = count.passes();
+    let clean = count.clean.len();
+    let dirty = count.dirty.len();
+    let uncounted = count.uncounted;
 
-    let verdicts: Vec<(&str, ReviewerVerdict)> = reviewers
-        .iter()
-        .map(|node| (node.id.as_str(), reviewer_verdict(node)))
-        .collect();
-
-    let clean = count_clean_reviewers(verdicts.iter().copied());
-    let dirty = verdicts.iter().filter(|(_, verdict)| verdict.is_dirty()).count();
-    let uncounted: Vec<UncountedReviewer> = reviewers
-        .iter()
-        .zip(verdicts.iter())
-        .filter(|(_, (_, verdict))| verdict.is_uncounted())
-        .map(|(node, _)| UncountedReviewer {
-            id: node.id.clone(),
-            status: node.status,
-            reason: node.reason.clone().or_else(|| {
-                (node.status == NodeStatus::Succeeded)
-                    .then(|| "succeeded without a readable verdict".to_string())
-            }),
-        })
-        .collect();
-
-    let converged = meets_reviewer_floor(clean) && dirty == 0;
     let outstanding = document.nodes.iter().any(|node| !node.status.is_terminal());
     // Runnable: something is in flight, or something `pending` has every
     // dependency `succeeded` and could therefore be admitted on the next pass.
@@ -1432,6 +2493,7 @@ mod tests {
             on_exhausted: OnExhausted::Fail,
             requires: Vec::new(),
             tier: None,
+            extended: None,
         }
     }
 
@@ -1443,6 +2505,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_on_failure_is_fail() {
         // Load-bearing: a node that acts on the world (pushes a commit, opens a
         // PR) must not be retried, because the retry does not undo the effect.
@@ -1456,6 +2519,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_cycle_is_named_not_merely_detected() {
         let err = validate(&graph(vec![
             node("a", "implementation", &["c"]),
@@ -1480,6 +2544,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_self_edge_is_a_cycle() {
         let err = validate(&graph(vec![node("a", "implementation", &["a"])]))
             .expect_err("a self-edge is a cycle");
@@ -1487,6 +2552,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_node_may_not_name_its_agent() {
         let err = parse_and_validate(&json!({
             "nodes": [{
@@ -1501,6 +2567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_template_may_only_read_its_own_dependencies() {
         let mut reviewer = node("review", "reviewer", &[]);
         reviewer.prompt = "Review {{ inputs.impl.summary }}".to_string();
@@ -1510,6 +2577,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn depth_is_bounded() {
         let mut nodes = vec![node("n0", "implementation", &[])];
         for index in 1..=MAX_GRAPH_DEPTH {
@@ -1525,6 +2593,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absent_result_is_an_error_not_an_empty_string() {
         let mut reviewer = node("review", "reviewer", &["impl"]);
         reviewer.prompt = "Review {{ inputs.impl.summary }} carefully".to_string();
@@ -1539,6 +2608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_present_result_interpolates_by_path() {
         let mut reviewer = node("review", "reviewer", &["impl"]);
         reviewer.prompt = "Review {{ inputs.impl.summary }} / {{inputs.impl.count}}".to_string();
@@ -1554,6 +2624,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn skip_propagates_transitively() {
         let mut document = GraphDocument::initial(graph(vec![
             node("a", "implementation", &[]),
@@ -1586,6 +2657,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_skipped_node_serializes_without_a_result_key() {
         let state = NodeState {
             id: "review".to_string(),
@@ -1597,6 +2669,11 @@ mod tests {
             result: None,
             reason: Some("skipped".to_string()),
             unmet: Vec::new(),
+            operation_id: None,
+            operation_status: None,
+            error: None,
+            decision: None,
+            cancel_requested: false,
         };
         let value = serde_json::to_value(&state).expect("serializes");
         assert!(
@@ -1606,6 +2683,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failing_node_halts_admission_by_default() {
         let mut document = GraphDocument::initial(graph(vec![
             node("a", "implementation", &[]),
@@ -1632,6 +2710,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn retry_re_admits_until_the_budget_is_spent() {
         let mut spec = node("flaky", "reviewer", &[]);
         spec.on_failure = OnFailure::Retry;
@@ -1663,6 +2742,7 @@ mod tests {
 
     /// The milestone's load-bearing assertion, at the level of the gate itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn skipped_reviewers_cannot_manufacture_convergence() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1683,6 +2763,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn failed_and_deferred_reviewers_are_excluded_too() {
         for status in [NodeStatus::Failed, NodeStatus::Deferred] {
             let mut document = GraphDocument::initial(graph(vec![
@@ -1702,6 +2783,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_succeeded_reviewer_without_a_readable_verdict_is_uncounted() {
         let mut document = GraphDocument::initial(graph(vec![node("review-a", "reviewer", &[])]));
         document.nodes[0].status = NodeStatus::Succeeded;
@@ -1724,6 +2806,7 @@ mod tests {
     /// `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor from
     /// the GENERATED view of this same module.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_graph_gate_enforces_the_shared_reviewer_floor() {
         let accepts = |clean: usize| {
             let nodes: Vec<GraphNode> = (0..clean)
@@ -1761,6 +2844,7 @@ mod tests {
     /// `converged=false stalled=false` — permanently, which reads to a Manager
     /// as "still working".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deferred_node_reaches_its_dependents() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1820,6 +2904,7 @@ mod tests {
     /// blocking node — so a future terminal status that nobody remembers to
     /// propagate degrades to a reported stall rather than to silence.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_wedged_graph_reports_itself_wedged_and_names_the_blocker() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1855,6 +2940,7 @@ mod tests {
     /// The control for the wedge report: a graph that is merely still working
     /// must not be called wedged.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_graph_with_work_left_to_do_is_not_wedged() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1873,6 +2959,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn two_clean_reviewers_do_converge() {
         // The control: without this the gate could pass merely by never
         // converging, which is not a gate.
@@ -1888,5 +2975,398 @@ mod tests {
         assert_eq!(gate.clean_reviewers, 2);
         assert!(gate.converged);
         assert!(!gate.stalled);
+    }
+
+    // -- the versioned node union (graph schema version 2) -------------------
+
+    /// A binder that admits every operation node as operation `op-<id>` and
+    /// decides routers from a fixed table — the run layer's job, reduced to
+    /// what these scheduler tests need.
+    #[derive(Default)]
+    struct TableBinder {
+        decisions: HashMap<String, Binding>,
+        bound: Vec<String>,
+    }
+
+    impl NodeBinder for TableBinder {
+        fn bind(&mut self, _document: &GraphDocument, node: &GraphNode) -> Binding {
+            self.bound.push(node.id.clone());
+            match self.decisions.get(&node.id) {
+                Some(binding) => binding.clone(),
+                None => Binding::Admit {
+                    operation_id: format!("op-{}", node.id),
+                },
+            }
+        }
+    }
+
+    fn op(id: &str, deps: &[&str]) -> GraphNode {
+        GraphNode::extended(
+            id.into(),
+            id.into(),
+            "wait".into(),
+            ExtendedKind::Operation {
+                operation: OperationKind::Wait,
+            },
+            deps.iter().map(|dep| dep.to_string()).collect(),
+            None,
+        )
+    }
+
+    fn join(id: &str, policy: JoinPolicy, deps: &[&str]) -> GraphNode {
+        GraphNode::extended(
+            id.into(),
+            id.into(),
+            "parallel".into(),
+            ExtendedKind::Join {
+                join: policy,
+                expanding: false,
+            },
+            deps.iter().map(|dep| dep.to_string()).collect(),
+            None,
+        )
+    }
+
+    fn extended_document(max_in_flight: Option<u32>, nodes: Vec<GraphNode>) -> GraphDocument {
+        let mut document = GraphDocument::extended(max_in_flight);
+        for node in nodes {
+            let state = NodeState::initial(&node);
+            document.push(node, state);
+        }
+        document
+    }
+
+    fn observed(status: OperationStatus, result: Option<Value>) -> ObservedOperation {
+        ObservedOperation {
+            status,
+            result,
+            error: (status != OperationStatus::Succeeded && status != OperationStatus::Running)
+                .then(|| ContractError::new(ContractErrorCode::ExecutionFailed, "it ended")),
+            attempts: 1,
+            session_id: None,
+        }
+    }
+
+    fn pass(
+        document: &mut GraphDocument,
+        binder: &mut TableBinder,
+        operations: &HashMap<String, ObservedOperation>,
+    ) -> Reconciliation {
+        let sessions = HashMap::new();
+        let refusals = HashMap::new();
+        reconcile_with(
+            document,
+            &Observations {
+                sessions: &sessions,
+                operations,
+                refusals: &refusals,
+            },
+            binder,
+        )
+    }
+
+    fn status_of(document: &GraphDocument, id: &str) -> NodeStatus {
+        document.node(id).unwrap().status
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn put_graph_refuses_extended_nodes_and_a_legacy_graph_keeps_its_shape() {
+        let err = parse_and_validate(&json!({"nodes": [{
+            "id": "x", "role": "implementation", "prompt": "go",
+            "extended": {"kind": "router", "label": "x"}
+        }]}))
+        .expect_err("putGraph schedules session nodes only");
+        assert_eq!(err.into_rejection().error, "graph_unsupported_node_kind");
+        // A legacy document serializes exactly as it did before the union.
+        let document = GraphDocument::initial(graph(vec![node("impl", "implementation", &[])]));
+        let text = serde_json::to_string(&document).unwrap();
+        for absent in [
+            "schemaVersion",
+            "extended",
+            "operationId",
+            "maxInFlight",
+            "cancelRequested",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_scheduler_admits_operations_in_dependency_order_and_records_their_ids() {
+        let mut document = extended_document(
+            None,
+            vec![
+                op("a", &[]),
+                op("b", &["a"]),
+                join(
+                    "seq",
+                    JoinPolicy::All {
+                        on_failed: FailedBranchPolicy::Fail,
+                    },
+                    &["a", "b"],
+                ),
+            ],
+        );
+        let mut binder = TableBinder::default();
+        let mut operations = HashMap::new();
+        let first = pass(&mut document, &mut binder, &operations);
+        assert_eq!(first.admitted, vec!["a".to_string()]);
+        assert_eq!(
+            document.node("a").unwrap().operation_id.as_deref(),
+            Some("op-a")
+        );
+        // The operation does not exist yet: the document owes its creation.
+        assert_eq!(first.effects.ensure, vec!["a".to_string()]);
+        assert_eq!(status_of(&document, "b"), NodeStatus::Pending);
+        assert_eq!(status_of(&document, "seq"), NodeStatus::Running);
+        operations.insert(
+            "op-a".to_string(),
+            observed(OperationStatus::Succeeded, Some(json!(1))),
+        );
+        let second = pass(&mut document, &mut binder, &operations);
+        assert_eq!(second.admitted, vec!["b".to_string()]);
+        assert_eq!(document.node("a").unwrap().result, Some(json!(1)));
+        operations.insert(
+            "op-b".to_string(),
+            observed(OperationStatus::Succeeded, None),
+        );
+        pass(&mut document, &mut binder, &operations);
+        assert_eq!(status_of(&document, "seq"), NodeStatus::Succeeded);
+        assert_eq!(binder.bound, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_resolved_join_cancels_only_what_feeds_nothing_else() {
+        // `any` over two branches; `shared` feeds both the slow branch and a
+        // node outside the join, so it is not the join's to cancel.
+        let mut document = extended_document(
+            None,
+            vec![
+                op("shared", &[]),
+                op("fast", &[]),
+                op("slow", &["shared"]),
+                join("race", JoinPolicy::Any, &["fast", "slow"]),
+                op("after", &["shared"]),
+            ],
+        );
+        let mut binder = TableBinder::default();
+        let mut operations = HashMap::new();
+        pass(&mut document, &mut binder, &operations);
+        operations.insert("op-shared".into(), observed(OperationStatus::Running, None));
+        operations.insert("op-fast".into(), observed(OperationStatus::Succeeded, None));
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(status_of(&document, "race"), NodeStatus::Succeeded);
+        // `slow` never started: skipped. `shared` still runs: `after` needs it.
+        assert_eq!(status_of(&document, "slow"), NodeStatus::Skipped);
+        assert!(!document.node("shared").unwrap().cancel_requested);
+        assert!(reconciled.effects.cancel.is_empty());
+        assert_eq!(
+            document.node("race").unwrap().decision.as_ref().unwrap()["succeeded"],
+            json!(["fast"])
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn cancelling_a_live_operation_is_owed_until_it_reports_and_an_unseen_one_is_preempted() {
+        let mut document = extended_document(
+            None,
+            vec![
+                op("a", &[]),
+                op("b", &[]),
+                join(
+                    "all",
+                    JoinPolicy::All {
+                        on_failed: FailedBranchPolicy::Fail,
+                    },
+                    &["a", "b"],
+                ),
+            ],
+        );
+        let mut binder = TableBinder::default();
+        let mut operations = HashMap::new();
+        pass(&mut document, &mut binder, &operations);
+        // `a` exists and runs; `b` was admitted but never created.
+        operations.insert("op-a".into(), observed(OperationStatus::Running, None));
+        cancel_all(&mut document, "the run was cancelled");
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(reconciled.effects.cancel, vec!["op-a".to_string()]);
+        assert_eq!(reconciled.effects.preempt, vec!["b".to_string()]);
+        assert_eq!(status_of(&document, "all"), NodeStatus::Cancelled);
+        assert_eq!(operations_in_flight(&document), 2, "both can still act");
+        operations.insert("op-a".into(), observed(OperationStatus::Cancelled, None));
+        operations.insert("op-b".into(), observed(OperationStatus::Cancelled, None));
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(reconciled.effects, OwedEffects::default());
+        assert_eq!(status_of(&document, "a"), NodeStatus::Cancelled);
+        assert_eq!(operations_in_flight(&document), 0);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_router_guard_skips_the_branch_not_taken_and_an_unknown_decision_blocks() {
+        let guarded = |id: &str, branch: bool| {
+            GraphNode::extended(
+                id.into(),
+                id.into(),
+                "wait".into(),
+                ExtendedKind::Operation {
+                    operation: OperationKind::Wait,
+                },
+                vec!["test".into()],
+                Some(Guard {
+                    router: "test".into(),
+                    branch,
+                }),
+            )
+        };
+        let router = GraphNode::extended(
+            "test".into(),
+            "cond".into(),
+            "router".into(),
+            ExtendedKind::Router,
+            Vec::new(),
+            None,
+        );
+        let nodes = || {
+            vec![
+                router.clone(),
+                guarded("yes", true),
+                guarded("no", false),
+                join(
+                    "cond",
+                    JoinPolicy::All {
+                        on_failed: FailedBranchPolicy::Fail,
+                    },
+                    &["test", "yes", "no"],
+                ),
+            ]
+        };
+        let mut document = extended_document(None, nodes());
+        let mut binder = TableBinder::default();
+        binder.decisions.insert("test".into(), Binding::Decided(json!({"test": false})));
+        let operations = HashMap::new();
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(reconciled.admitted, vec!["no".to_string()]);
+        assert_eq!(status_of(&document, "yes"), NodeStatus::Skipped);
+        assert!(!binder.bound.contains(&"yes".to_string()), "never bound");
+
+        let mut document = extended_document(None, nodes());
+        let mut binder = TableBinder::default();
+        binder.decisions.insert(
+            "test".into(),
+            Binding::Unknown(ContractError::new(
+                ContractErrorCode::ConditionUnknown,
+                "nothing to read",
+            )),
+        );
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert!(reconciled.admitted.is_empty());
+        assert_eq!(status_of(&document, "test"), NodeStatus::Blocked);
+        assert_eq!(status_of(&document, "yes"), NodeStatus::Pending);
+        assert_eq!(status_of(&document, "no"), NodeStatus::Pending);
+        assert!(
+            !can_progress(&document),
+            "an unknown router waits for nothing"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn blocked_and_deferred_operations_hold_their_in_flight_slots() {
+        let mut document =
+            extended_document(Some(2), vec![op("a", &[]), op("b", &[]), op("c", &[])]);
+        let mut binder = TableBinder::default();
+        let mut operations = HashMap::new();
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(reconciled.admitted, vec!["a".to_string(), "b".to_string()]);
+        operations.insert("op-a".into(), observed(OperationStatus::Blocked, None));
+        operations.insert("op-b".into(), observed(OperationStatus::Deferred, None));
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert!(
+            reconciled.admitted.is_empty(),
+            "both can resume: no slot is free"
+        );
+        assert_eq!(status_of(&document, "a"), NodeStatus::Blocked);
+        assert_eq!(
+            document.node("b").unwrap().operation_status,
+            Some(OperationStatus::Deferred)
+        );
+        assert_eq!(operations_in_flight(&document), 2);
+        operations.insert("op-a".into(), observed(OperationStatus::Failed, None));
+        let reconciled = pass(&mut document, &mut binder, &operations);
+        assert_eq!(reconciled.admitted, vec!["c".to_string()]);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_failure_skips_dependents_and_only_joins_decide_what_it_means() {
+        let mut document = extended_document(
+            None,
+            vec![
+                op("a", &[]),
+                op("b", &["a"]),
+                join(
+                    "left",
+                    JoinPolicy::All {
+                        on_failed: FailedBranchPolicy::Fail,
+                    },
+                    &["a", "b"],
+                ),
+                op("c", &[]),
+                join(
+                    "fan",
+                    JoinPolicy::All {
+                        on_failed: FailedBranchPolicy::Exclude,
+                    },
+                    &["left", "c"],
+                ),
+            ],
+        );
+        let mut binder = TableBinder::default();
+        let mut operations = HashMap::new();
+        pass(&mut document, &mut binder, &operations);
+        operations.insert("op-a".into(), observed(OperationStatus::Failed, None));
+        pass(&mut document, &mut binder, &operations);
+        assert_eq!(status_of(&document, "b"), NodeStatus::Skipped);
+        assert_eq!(status_of(&document, "left"), NodeStatus::Failed);
+        assert_eq!(status_of(&document, "fan"), NodeStatus::Running);
+        operations.insert("op-c".into(), observed(OperationStatus::Succeeded, None));
+        pass(&mut document, &mut binder, &operations);
+        assert_eq!(status_of(&document, "fan"), NodeStatus::Succeeded);
+        assert_eq!(
+            document.node("fan").unwrap().decision.as_ref().unwrap()["failed"],
+            json!(["left"])
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn review_counts_are_one_reading_for_both_gates() {
+        let reviewer = |id: &str, status: NodeStatus, result: Option<Value>| NodeState {
+            status,
+            result,
+            ..NodeState::initial(&node(id, "reviewer", &[]))
+        };
+        let reviewers = [
+            reviewer(
+                "r1",
+                NodeStatus::Succeeded,
+                Some(json!({"verdict": "clean"})),
+            ),
+            reviewer("r2", NodeStatus::Succeeded, Some(json!({"findings": []}))),
+            reviewer("r3", NodeStatus::Cancelled, None),
+            reviewer("r4", NodeStatus::Blocked, None),
+        ];
+        let count = count_reviews(reviewers.iter());
+        assert_eq!(count.clean, vec!["r1".to_string(), "r2".to_string()]);
+        assert!(count.dirty.is_empty());
+        assert_eq!(count.uncounted.len(), 2);
+        assert!(count.passes());
+        let count = count_reviews(reviewers[..1].iter().chain(&reviewers[2..]));
+        assert!(!count.passes(), "one clean reviewer is not the floor");
     }
 }

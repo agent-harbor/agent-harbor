@@ -654,6 +654,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_local_working_directory_is_a_cwd() {
         assert_eq!(session_cwd("file:///work/project"), "/work/project");
         // A Windows session's directory, read on any host.

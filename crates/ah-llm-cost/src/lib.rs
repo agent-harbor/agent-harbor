@@ -18,14 +18,20 @@
 //! - [`classify`]: hit / partial / miss classification with the reason for
 //!   each miss, per-prefix last write/read and predicted expiry;
 //! - [`prices`]: the versioned price table and per-request cost;
-//! - [`quota`]: the plan-quota line of a subscription report.
+//! - [`quota`]: the plan-quota line of a subscription report;
+//! - [`surfaces`]: the versioned prompt-cache surface catalog (one row per
+//!   row of the lifetime table in `specs/3rd-Party-Agents/Prompt-Caching.md`);
+//! - [`warmth`]: a stopped session's cache-warmth estimate
+//!   (`specs/Inbox-Prioritization.md` § "Cache Warmth").
 
 pub mod classify;
 pub mod observation;
 pub mod prices;
 pub mod prompt;
 pub mod quota;
+pub mod surfaces;
 pub mod usage;
+pub mod warmth;
 
 pub use classify::{CacheClassifier, CacheOutcome, MissReason, PrefixState, RequestCacheClass};
 pub use observation::{
@@ -35,7 +41,17 @@ pub use observation::{
 pub use prices::{CostBreakdown, PriceTable, ResolvedRates};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
+pub use surfaces::{
+    AuthMode, DEFAULT_ACTIVITY_MARGIN_SECS, Expiry, ForkKeepWarm, Mechanism, PlanState,
+    RequestCaching, SurfaceCatalog, SurfaceCatalogError, SurfaceCost, SurfaceId, SurfaceKey,
+    SurfaceRow, TimerClass,
+};
 pub use usage::{
     UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported, response_usage,
     usage_object,
+};
+pub use warmth::{
+    ActivityAnchor, CacheWarmth, GapSample, ObservedRequest, ReachMargin, RequestShape,
+    SessionChange, SessionChangeKind, SessionContext, SessionObservations, Stake, WarmthConfidence,
+    WarmthSource, WarmthState, fit_learned_lifetime, warmth,
 };

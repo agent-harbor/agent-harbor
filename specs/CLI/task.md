@@ -450,6 +450,12 @@ OPTIONS
                                      engine-derived (see note). Maps to the Manager's
                                      ConsentBoundary; see Configuration.md and
                                      Agent-Question-Automation.md.
+  --priority <LEVEL>                 Priority of the sessions this task creates: urgent,
+                                     high, normal or low. Precedence-participating:
+                                     --priority > AH_PRIORITY > [inbox] default-priority
+                                     > normal (applied after the layers merge). Sent as
+                                     `priority` on CreateTaskRequest. See
+                                     Inbox-Prioritization.md.
 ```
 
 Notes:

@@ -30,9 +30,12 @@
 #     standalone `ah` package built from the same revision, the one other
 #     CLI its ad-hoc-signed daemon accepts on the control socket
 #     (`same-build-cli`, specs/Sensitive-Data-Sources.md § SDS5).
-#   - The FSKit extension and the Tier-1 background-process login item are not
-#     built here; see the spec for why, and `fskitExtension` below for
-#     supplying a separately built and signed extension.
+#   - `backgroundApp` is the Tier-1 Background Process (`ah-background`) in
+#     its own bundle at Contents/Library/LoginItems, made relocatable the
+#     same way and signed with its own entitlements.
+#   - The FSKit extension is not built here; see the spec for why, and
+#     `fskitExtension` below for supplying a separately built and signed
+#     extension.
 
 {
   pkgs,
@@ -41,11 +44,25 @@
   webuiCsr,
   # The release version (Cargo workspace version, nix/packages.nix).
   agentHarborVersion,
-  # The standalone `ah` package (`packages.<system>.ah`) of this revision.
+  # The standalone `ah` package of this revision: `packages.<system>.ah`, or
+  # `ah-release` for the release-channel app (see `variant`).
   ah-binary,
   ah-binary-unwrapped,
   ah-command-trace-shim-binary,
   sandbox-tools-portable,
+  # The app's build channel. The default is the dev app,
+  # `packages.aarch64-darwin.agent-harbor-macos-app`; nix/packages.nix
+  # passes the release-channel `ah-binary` (`ah-release`) and
+  # `ah-binary-unwrapped` with this `variant` for
+  # `agent-harbor-macos-app-release` (specs/Local-State-Channels.md
+  # § Rollout order). `nameSuffix` tells the two apart in the store, and
+  # `extraAttrs` carries the release app's channel marker, which also refuses
+  # a dirty tree.
+  variant ? {
+    nameSuffix = "";
+    descriptionSuffix = "";
+    extraAttrs = { };
+  },
 }:
 let
   electronAppPackageJson = builtins.fromJSON (builtins.readFile ../electron-app/package.json);
@@ -220,7 +237,7 @@ let
   # resolves `@rpath/libonnxruntime.<ver>.dylib` through it and then replaces
   # that store rpath with the bundle's own `@loader_path/lib`.
   cliBinaries = ah-binary-unwrapped.overrideAttrs (old: {
-    pname = "agent-harbor-macos-app-cli";
+    pname = "agent-harbor-macos-app-cli${variant.nameSuffix}";
     cargoBuildFlags = old.cargoBuildFlags ++ [
       "--package"
       "llm-api-proxy"
@@ -234,7 +251,7 @@ let
   });
 
   cliPortable =
-    pkgs.runCommand "agent-harbor-macos-app-cli-portable"
+    pkgs.runCommand "agent-harbor-macos-app-cli-portable${variant.nameSuffix}"
       {
         nativeBuildInputs = [
           pkgs.darwin.cctools # otool + install_name_tool
@@ -255,6 +272,68 @@ let
         bash tools/bundle-macos-dylib-closure.sh cli
         mkdir -p "$out"
         cp -R cli "$out/cli"
+      '';
+
+  # ---- The Background Process (Contents/Library/LoginItems) ---------------
+  # `ah-background` owns the tray icon, the global launcher and hold-to-talk
+  # shortcuts and voice entry; the app only starts it (specs/Auto-Daemonization.md
+  # § "Tier 1", specs/Agent-Harbor-GUI.md § "Native OS Integration"). On macOS it
+  # runs from its own bundle, which gives it a notification identity and its own
+  # microphone prompt; electron-builder's afterPack.cjs assembles the same
+  # bundle for the DMG, and electron-app/src/main/background-process.ts starts
+  # it from there. Without it the app has no tray and no global shortcuts.
+  #
+  # Slint draws with Skia, and skia-bindings' build script downloads a prebuilt
+  # Skia library, which the sandbox forbids; this is the exact archive it asks
+  # for (skia-bindings 0.87.0 with Slint's features). A skia-bindings upgrade
+  # changes the name, and the build then fails asking for the new one.
+  skiaBinaries = pkgs.fetchurl {
+    url = "https://github.com/rust-skia/skia-binaries/releases/download/0.87.0/skia-binaries-e551f334ad5cbdf43abf-aarch64-apple-darwin-gl-metal-pdf-textlayout.tar.gz";
+    hash = "sha256-ZkT/SK/h5qgB2H00DdwbANyYZoL9eFuP8yg6CJGmRwM=";
+  };
+
+  backgroundBinary = ah-binary-unwrapped.overrideAttrs (old: {
+    pname = "agent-harbor-background${variant.nameSuffix}";
+    cargoBuildFlags = [
+      "--package"
+      "ah-background"
+      "--bin"
+      "ah-background"
+    ];
+    env = old.env // {
+      SKIA_BINARIES_URL = "file://${skiaBinaries}";
+    };
+    meta = old.meta // {
+      description = "Agent Harbor Background Process (tray, global shortcuts, voice entry)";
+      mainProgram = "ah-background";
+    };
+  });
+
+  backgroundAppName = "Agent Harbor Background Process.app";
+  backgroundAppRel = "Contents/Library/LoginItems/${backgroundAppName}";
+
+  # The bundle crates/ah-background/macos/make-app-bundle.sh describes, with the
+  # binary made relocatable the way `cliPortable` is.
+  backgroundApp =
+    pkgs.runCommand "agent-harbor-background-app${variant.nameSuffix}"
+      {
+        nativeBuildInputs = [
+          pkgs.darwin.cctools # otool + install_name_tool
+          pkgs.file
+        ];
+      }
+      ''
+        set -euo pipefail
+        app="$out/${backgroundAppName}"
+        mkdir -p tools/lib "$app/Contents/MacOS" "$app/Contents/Resources"
+        cp ${../scripts/bundle-macos-dylib-closure.sh} tools/bundle-macos-dylib-closure.sh
+        cp ${../scripts/lib/macos-binary-utils.sh} tools/lib/macos-binary-utils.sh
+        install -m 0755 ${backgroundBinary}/bin/ah-background "$app/Contents/MacOS/ah-background"
+        bash tools/bundle-macos-dylib-closure.sh "$app/Contents/MacOS"
+        sed 's/@VERSION@/${appVersion}/g' ${../crates/ah-background/macos/Info.plist.in} \
+          > "$app/Contents/Info.plist"
+        printf 'APPL????' > "$app/Contents/PkgInfo"
+        cp ${../electron-app/assets/icon.icns} "$app/Contents/Resources/icon.icns"
       '';
 
   # Entitlements for ad-hoc signing: only the unrestricted Hardened Runtime
@@ -282,86 +361,93 @@ let
       fskitExtension ? null,
     }:
     assert builderConfigChecked;
-    pkgs.stdenvNoCC.mkDerivation {
-      pname = "agent-harbor-macos-app";
-      version = appVersion;
-      dontUnpack = true;
-      nativeBuildInputs = [
-        pkgs.python3
-        pkgs.unzip
-        pkgs.rcodesign
-      ];
-      buildPhase = ''
-        runHook preBuild
-        unzip -q ${electronZip} -d electron
-        app="$PWD/stage/${builderConfig.productName}.app"
-        python3 -I ${../scripts/assemble-macos-app.py} \
-          --electron-app electron/Electron.app \
-          --output "$app" \
-          --product-name ${lib.escapeShellArg builderConfig.productName} \
-          --bundle-id ${builderConfig.appId} \
-          --version ${appVersion} \
-          --icon ${../electron-app/assets/icon.icns} \
-          --category ${builderConfig.category} \
-          --copyright ${lib.escapeShellArg builderConfig.copyright} \
-          --url-scheme ${builderConfig.protocolName}=${builderConfig.protocolScheme} \
-          --info ${lib.escapeShellArg "NSSystemExtensionUsageDescription=${builderConfig.systemExtensionUsage}"} \
-          --info AgentHarborSourceRevision=${sourceRevision} \
-          --same-build-cli ${sameBuildCliExecutable} \
-          --app-dir ${electronAppDist} \
-          --resource ${cliPortable}/cli=cli \
-          --resource ${../electron-app/build-resources/ah-macos-launcher.sh}=cli/ah-launcher \
-          --resource ${../ah-lib}=ah-lib \
-          --resource ${sandbox-tools-portable}/bin=sandbox-tools/bin \
-          --resource ${sandbox-tools-portable}/lib=sandbox-tools/lib \
-          --contents-file ${../electron-app/build-resources/daemons/com.agentharbor.daemon.plist}=Resources/daemons/com.agentharbor.daemon.plist \
-          ${lib.optionalString (
-            fskitExtension != null
-          ) "--contents-file ${fskitExtension}=Extensions/AgentHarborFSKitExtension.appex"}
+    pkgs.stdenvNoCC.mkDerivation (
+      variant.extraAttrs
+      // {
+        pname = "agent-harbor-macos-app${variant.nameSuffix}";
+        version = appVersion;
+        dontUnpack = true;
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.unzip
+          pkgs.rcodesign
+        ];
+        buildPhase = ''
+          runHook preBuild
+          unzip -q ${electronZip} -d electron
+          app="$PWD/stage/${builderConfig.productName}.app"
+          python3 -I ${../scripts/assemble-macos-app.py} \
+            --electron-app electron/Electron.app \
+            --output "$app" \
+            --product-name ${lib.escapeShellArg builderConfig.productName} \
+            --bundle-id ${builderConfig.appId} \
+            --version ${appVersion} \
+            --icon ${../electron-app/assets/icon.icns} \
+            --category ${builderConfig.category} \
+            --copyright ${lib.escapeShellArg builderConfig.copyright} \
+            --url-scheme ${builderConfig.protocolName}=${builderConfig.protocolScheme} \
+            --info ${lib.escapeShellArg "NSSystemExtensionUsageDescription=${builderConfig.systemExtensionUsage}"} \
+            --info AgentHarborSourceRevision=${sourceRevision} \
+            --same-build-cli ${sameBuildCliExecutable} \
+            --app-dir ${electronAppDist} \
+            --resource ${cliPortable}/cli=cli \
+            --resource ${../electron-app/build-resources/ah-macos-launcher.sh}=cli/ah-launcher \
+            --resource ${../ah-lib}=ah-lib \
+            --resource ${sandbox-tools-portable}/bin=sandbox-tools/bin \
+            --resource ${sandbox-tools-portable}/lib=sandbox-tools/lib \
+            --contents-file ${../electron-app/build-resources/daemons/com.agentharbor.daemon.plist}=Resources/daemons/com.agentharbor.daemon.plist \
+            --contents-file ${lib.escapeShellArg "${backgroundApp}/${backgroundAppName}=Library/LoginItems/${backgroundAppName}"} \
+            ${lib.optionalString (
+              fskitExtension != null
+            ) "--contents-file ${fskitExtension}=Extensions/AgentHarborFSKitExtension.appex"}
 
-        # Ad-hoc signature over the whole bundle, inside out: every nested
-        # framework, helper app and loose Mach-O (cli/, sandbox-tools/) first,
-        # then the main executable and the resource seal. Required on Apple
-        # Silicon after the renames and install_name_tool edits above, and
-        # replaces Electron's own Developer ID signature, which those edits
-        # invalidated. No certificate is involved, so nothing is contacted.
-        rcodesign sign \
-          --entitlements-xml-file ${adHocEntitlements} \
-          ${
-            lib.concatMapStringsSep " " (
-              suffix:
-              lib.escapeShellArg "--entitlements-xml-file=Contents/Frameworks/${builderConfig.productName} Helper${suffix}.app:${adHocEntitlements}"
-            ) helperSuffixes
-          } \
-          ${lib.optionalString (fskitExtension != null) "--exclude ${fskitExtensionRel}"} \
-          "$app"
-        runHook postBuild
-      '';
-      installPhase = ''
-        runHook preInstall
-        mkdir -p "$out/Applications"
-        mv "stage/${builderConfig.productName}.app" "$out/Applications/"
-        runHook postInstall
-      '';
-      # The bundle is finished and signed; stripping or patching any Mach-O
-      # in it would invalidate the signature.
-      dontFixup = true;
-      passthru = {
-        inherit
-          electronAppDist
-          electronZip
-          cliBinaries
-          cliPortable
-          sourceRevision
-          sameBuildCliExecutable
-          ;
-      };
-      meta = {
-        description = "Agent Harbor macOS app bundle (Electron GUI with bundled ah CLI), ad-hoc signed";
-        license = lib.licenses.agpl3Only;
-        platforms = [ "aarch64-darwin" ];
-      };
-    }
+          # Ad-hoc signature over the whole bundle, inside out: every nested
+          # framework, helper app and loose Mach-O (cli/, sandbox-tools/) first,
+          # then the main executable and the resource seal. Required on Apple
+          # Silicon after the renames and install_name_tool edits above, and
+          # replaces Electron's own Developer ID signature, which those edits
+          # invalidated. No certificate is involved, so nothing is contacted.
+          rcodesign sign \
+            --entitlements-xml-file ${adHocEntitlements} \
+            ${
+              lib.concatMapStringsSep " " (
+                suffix:
+                lib.escapeShellArg "--entitlements-xml-file=Contents/Frameworks/${builderConfig.productName} Helper${suffix}.app:${adHocEntitlements}"
+              ) helperSuffixes
+            } \
+            ${lib.escapeShellArg "--entitlements-xml-file=${backgroundAppRel}:${../crates/ah-background/macos/entitlements.plist}"} \
+            ${lib.optionalString (fskitExtension != null) "--exclude ${fskitExtensionRel}"} \
+            "$app"
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/Applications"
+          mv "stage/${builderConfig.productName}.app" "$out/Applications/"
+          runHook postInstall
+        '';
+        # The bundle is finished and signed; stripping or patching any Mach-O
+        # in it would invalidate the signature.
+        dontFixup = true;
+        passthru = {
+          inherit
+            electronAppDist
+            electronZip
+            cliBinaries
+            cliPortable
+            backgroundBinary
+            backgroundApp
+            sourceRevision
+            sameBuildCliExecutable
+            ;
+        };
+        meta = {
+          description = "Agent Harbor macOS app bundle (Electron GUI with bundled ah CLI), ad-hoc signed${variant.descriptionSuffix}";
+          license = lib.licenses.agpl3Only;
+          platforms = [ "aarch64-darwin" ];
+        };
+      }
+    )
   );
 in
 {
@@ -369,6 +455,8 @@ in
     electronAppDist
     cliBinaries
     cliPortable
+    backgroundBinary
+    backgroundApp
     electronZip
     ;
   agent-harbor-macos-app = mkMacosApp { };

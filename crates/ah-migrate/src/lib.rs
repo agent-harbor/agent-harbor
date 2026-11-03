@@ -389,12 +389,35 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   INSERT, UPDATE and DELETE. Its text key has no sequence. The two
 ///   tenant-less login tables it keys (`inbound_login_addresses`,
 ///   `inbound_login_requests`) carry no `org_id` and are not tenant relations.
+/// * `imported_sessions`: the imported sessions' provenance and native-file
+///   check values (Fleet-Session-Archive.md §3; migration
+///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
+///   session (INSERT), reads it by key or session id (SELECT), stores its
+///   new native-file values and raises its recording generation (UPDATE),
+///   and the recording routes read it to admit an executor's
+///   `session_import` token and check its generation, each in the owning
+///   org's signed tenant transaction. Nothing deletes a row but the cascade
+///   of its session's deletion, so the request role gets no DELETE. Its text
+///   key has no sequence.
+/// * `chat_sessions`, `chat_blind_index`: the session index, the encrypted
+///   entry of every recorded session and its keyed blind-index tokens
+///   (Fleet-Session-Archive.md §4; migration
+///   `20261028000100_chat_history_session_index`). The session index writes
+///   an entry when a recording is appended or finalized and when a search
+///   finds it stale (INSERT, UPDATE; a rebuilt entry first deletes its
+///   tokens), reads entries and tokens to search and excerpt (SELECT), and a
+///   re-import deletes the session's entry with its truncated recording
+///   (DELETE), each in the owning org's signed tenant transaction. The tokens
+///   are inserted and deleted, never updated. Neither text key has a
+///   sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 18] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -405,6 +428,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
+    ("imported_sessions", "SELECT, INSERT, UPDATE"),
     (
         "inbound_login_mailbox_owners",
         "SELECT, INSERT, UPDATE, DELETE",
@@ -494,6 +518,41 @@ const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 /// (`validate_real_hosted_task_wait_events_posture`) asserts the same.
 const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
 
+/// `workflow_runs`: the durable workflow-graph runs of a task
+/// (Graph-Workflows.md, "Lowering and durable execution"; GW4).
+/// `WorkflowRunStore` (the REST workflow-run handlers, and the operation
+/// progress driver's run pass acting for one organization) inserts a run
+/// exclusively, reads and lists a task's runs, and commits each controller
+/// step by compare-and-swap on the run's revision, each statement in the
+/// owning org's signed tenant transaction. Nothing hosted deletes a run (rows
+/// go with their task through the foreign key's cascade), so the request role
+/// gets no DELETE; the text key has no sequence.
+///
+/// The product background login (`ah_session_delivery_worker`) has one
+/// consumer across organizations, the progress driver's run scan, which only
+/// READS: one SELECT-only policy scoped to that login
+/// ([`ah_local_db::HOSTED_RUN_PROGRESS_POLICY`],
+/// [`ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE`]: runs that are
+/// running or blocked) and a column-level SELECT of exactly
+/// [`ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS`], never the pinned
+/// definition, the asset bundle or the run document. Every write the driver
+/// then makes runs on the request login, signed for the run's organization.
+/// The platform worker gets nothing; maintenance keeps its gated SELECT. The
+/// real-hosted boot check (`validate_real_hosted_workflow_runs_posture`)
+/// asserts the same.
+const WORKFLOW_RUNS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// `workflow_node_instances`: the node instances a run's controller
+/// materialized (GW4). They are written only in the transaction that commits
+/// their run's step — inserted when materialized, updated as they advance —
+/// in the owning org's signed tenant transaction; nothing hosted deletes one
+/// (rows go with their run through the cascade). No worker principal has a
+/// consumer: the progress driver reads a run's instances with request
+/// authority signed for the run's organization. Maintenance keeps its gated
+/// SELECT. The real-hosted boot check
+/// (`validate_real_hosted_workflow_node_instances_posture`) asserts the same.
+const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
 /// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
@@ -551,7 +610,30 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///   windows and their history;
 /// * `account_credential_facts`: per-device credential expiry facts;
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
-///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
+///   `account_limit_sync_devices`: refresh and synchronization bookkeeping;
+/// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
+///   keeps of each device's registry and collector state (migration
+///   `20261031000100_account_limit_hub_view`, milestone AL39).
+///
+/// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
+/// order of precedence"; migration `20261024000600_cache_gap_samples`), which
+/// the cache-warmth tracker persists in the local daemon and on the open
+/// server only:
+///
+/// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
+///
+/// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
+/// migration `20261027000100_session_prompt_snapshots`), written and read by
+/// the local task executor, which a hosted deployment does not run (hosted
+/// sessions are placed on organization executors):
+///
+/// * `session_prompt_snapshots`: the assembled prompt of each session.
+///
+/// Direct sessions' origins (Auto-Daemonization.md § AHR streaming upstream;
+/// migration `20261029000100_direct_sessions`), whose registration route is
+/// served by single-user servers only:
+///
+/// * `direct_sessions`: the device each direct session was registered from.
 ///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
@@ -560,7 +642,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 17] = [
+const UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -578,6 +660,11 @@ const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
+    "cache_gap_samples",
+    "session_prompt_snapshots",
+    "direct_sessions",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
@@ -1306,7 +1393,11 @@ struct RequestDefiner<'a> {
 /// VOLATILE PL/pgSQL resource-ledger clearing function) with a pinned
 /// `search_path`, owned by the NOLOGIN schema owner,
 /// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
-/// request role. This mirrors the platform's `invitation_by_token` resolver.
+/// `request` role passed in: the request role for every product resolver but
+/// the gateway's session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which only the
+/// executor-gateway login executes. This mirrors the platform's
+/// `invitation_by_token` resolver.
 ///
 /// Convergence owns every routine of that name in `schema`: it drops them all
 /// (a stale overload, a non-definer variant, a changed body or search path)
@@ -1586,6 +1677,14 @@ async fn converge_org_resource_ledger_clear(
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
+/// * the session-placement predicate
+///   [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`], executable
+///   by the gateway alone, through which it learns whether a session is live
+///   on the executor asking for its recording-upload token. Its owner reads
+///   the platform-registered `hosted_executor_assignments` through the
+///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
+///   which this convergence owns beside the platform's policies there; the
+///   gateway holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -1728,6 +1827,39 @@ async fn converge_executor_gateway_control_plane(
             result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
             search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
             body: &body,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // its owner reads `hosted_executor_assignments`, a platform-registered
+    // relation, through an owner-only SELECT policy of its own, which this
+    // convergence owns; the gateway gets EXECUTE on the predicate and nothing
+    // on the relation.
+    let assignments = format!("{schema}.\"hosted_executor_assignments\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {placement_policy} ON {assignments}; \
+         CREATE POLICY {placement_policy} ON {assignments} \
+           FOR SELECT TO {owner} USING (true); \
+         GRANT SELECT ON TABLE {assignments} TO {owner}",
+        placement_policy = ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
             language: "sql",
             volatility: "STABLE",
         },
@@ -2008,6 +2140,55 @@ async fn converge_session_delivery_policy(
                     "GRANT {TASK_WAIT_EVENTS_REQUEST_PRIVILEGES} ON TABLE {task_wait_events} \
                        TO {request}; \
                      GRANT SELECT ON TABLE {task_wait_events} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Workflow runs: request traffic owns them in signed org
+                // transactions — the progress driver's run steps included —
+                // and the background login only lists the runs with work left,
+                // SELECT only, through one named policy and a column-level
+                // grant. See `WORKFLOW_RUNS_REQUEST_PRIVILEGES`.
+                let workflow_runs = format!("{schema}.\"workflow_runs\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &workflow_runs,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY {run_policy} ON {workflow_runs} \
+                       FOR SELECT TO {delivery_worker} USING ({run_predicate}); \
+                     GRANT {WORKFLOW_RUNS_REQUEST_PRIVILEGES} ON TABLE {workflow_runs} \
+                       TO {request}; \
+                     GRANT SELECT ({run_columns}) ON TABLE {workflow_runs} \
+                       TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {workflow_runs} TO {maintenance}",
+                    run_columns = ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS.join(", "),
+                    run_policy = ah_local_db::HOSTED_RUN_PROGRESS_POLICY,
+                    run_predicate = ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Node instances: written only with their run's step, in
+                // signed org transactions; no worker reaches them. See
+                // `WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES`.
+                let node_instances = format!("{schema}.\"workflow_node_instances\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &node_instances,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES} ON TABLE {node_instances} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {node_instances} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;

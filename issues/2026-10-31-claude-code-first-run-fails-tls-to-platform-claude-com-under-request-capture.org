@@ -1,0 +1,176 @@
+#+TITLE: A first-run Claude Code under request capture fails with ERR_TLS_CERT_ALTNAME_INVALID for platform.claude.com, because capture redirects by IP and every host sharing api.anthropic.com's address gets the api.anthropic.com leaf
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor during the HL15 work (2026-10-27, Claude Code 2.1.300); cause traced by reading agent-harbor @ d64b90934f8 (agents)
+  :area: crates/ah-cli/src/agent_launchers.rs (request_capture_origins, wrap_command_with_transparent_request_capture_backend), crates/llm-api-proxy/src/mitm.rs (raw TLS listener certificate, handle_raw_tls_connection), crates/llm-api-proxy/src/main.rs (connect redirects), crates/ah-command-trace-shim/src/net_redirect.rs
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL15 (UXFIX), Outstanding Tasks
+  :END:
+
+* Observed
+
+  While HL15's real-TUI tests were being written (2026-10-27), a Claude
+  Code home whose onboarding was not done stopped at its first screen and
+  exited when launched through =ah claude= with request capture on (the
+  default since HL4):
+
+  #+begin_example
+  Unable to connect to Anthropic services
+  … platform.claude.com: ERR_TLS_CERT_ALTNAME_INVALID
+  #+end_example
+
+  The same home with onboarding marked done (=hasCompletedOnboarding: true=
+  in =.claude.json=) starts normally, which is why
+  =real_claude_tui_accepts_keys_through_the_recorder=
+  (=crates/ah-cli/tests/recorder_terminal_input_e2e.rs=) seeds the home
+  with =seed_claude_home= and passes. So every operator whose Claude Code
+  has never been onboarded on a host, such as a fresh fleet host or a new
+  isolated home that does not copy =.claude.json=, cannot get past the
+  first screen of =ah claude= / =ai --ah-lite claude= without
+  =--no-monitoring=.
+
+** Cause (from the code; consistent with DNS on the reporting host, not yet confirmed by a run)
+
+  1. The capture launch routes only the provider's API host for Claude:
+     =request_capture_default_routes= gives =api.anthropic.com=, plus a
+     loopback route (=append_loopback_mitm_route=).
+  2. =request_capture_origins= (=agent_launchers.rs=) resolves each routed
+     host with =(host, 443).to_socket_addrs()= and keeps the /addresses/.
+     =llm-api-proxy= turns them into =<ip>:443=<listener>= rules
+     (=AH_CMDTRACE_CONNECT_REDIRECTS=, =main.rs=), and the preload shim
+     (=net_redirect.rs=, =RedirectRule { from: SocketAddr, to: SocketAddr }=)
+     redirects every =connect(2)= to such an address, whatever host name
+     the agent meant.
+  3. Anthropic serves several names from one address. On the reporting
+     host:
+
+     #+begin_example
+     $ for h in api.anthropic.com platform.claude.com claude.ai; do getent ahosts $h | head -1; done
+     160.79.104.10   STREAM api.anthropic.com
+     160.79.104.10   STREAM platform.claude.com
+     160.79.104.10   STREAM claude.ai
+     #+end_example
+
+     So Claude Code's onboarding connectivity check to =platform.claude.com=
+     is redirected to the capture listener too.
+  4. The raw TLS listener presents one certificate for every routed host
+     (=mitm.rs=, around line 741: =subject_names = config.routes.keys()…;
+     issue_server_certificate(…, &subject_names)=). That is
+     ={api.anthropic.com, 127.0.0.1}=. A redirected connection skips the
+     =CONNECT= path (=handle_connection= goes to =handle_raw_tls_connection=),
+     and only the =CONNECT= path checks the SNI against the routes and
+     tunnels an unrouted host (=decide_connect=, =tunnel_unconfigured_connect=).
+     So =platform.claude.com= gets a leaf that does not name it, and Node
+     reports =ERR_TLS_CERT_ALTNAME_INVALID=.
+
+  Claude Code gets =NODE_EXTRA_CA_CERTS= (=--inject-node-extra-ca=) and
+  =ANTHROPIC_BASE_URL= pointing at the listener, and no =HTTPS_PROXY=, so
+  it never uses the =CONNECT= path.
+
+* Expected
+
+  specs/LLM-Request-Capture.md, § "Current Implementation Status", on the
+  raw TLS MITM:
+
+  #+begin_quote
+  Only inference exchanges become =LlmApiCall= records; unrelated and unknown
+  endpoints on configured provider hosts continue to the original upstream.
+  #+end_quote
+
+  and, for the same listener's =CONNECT= clients:
+
+  #+begin_quote
+  CONNECT targets without a configured provider route are relayed as opaque
+  tunnels: AH neither terminates their TLS nor reports them as captured LLM
+  requests.
+  #+end_quote
+
+  The module's own contract (=crates/llm-api-proxy/src/mitm.rs=, module
+  doc) is "so enabling capture does not break unrelated traffic". HL4 made
+  capture the default on the premise that it is transparent to the agent.
+
+  No spec addresses a host that is /not/ routed but shares a routed host's
+  address and so arrives through the IP redirect rather than =CONNECT=.
+  Not specified. Proposed: a connection redirected by address whose TLS
+  SNI is not a routed host is relayed as an opaque tunnel to its original
+  destination, exactly as an unrouted =CONNECT= target is. Then
+  =platform.claude.com=, =claude.ai= and =console.anthropic.com= reach
+  Anthropic untouched and uncaptured. The egress capture guard
+  (§ "Egress capture guard", "All provider traffic from the launched
+  process tree MUST traverse the MITM or be blocked") is about provider
+  /inference/ traffic on routed hosts and is not weakened by this. The spec
+  should gain one sentence saying so, next to the =CONNECT= rule.
+
+* Reproduction
+
+  Host: Linux with the dev shell (=nix develop=), Claude Code on =PATH= or
+  in =AH_CLAUDE_BINARY= (2.1.300 or the dev shell's 2.1.272), real outbound
+  network, tmux. Use a scratch =HOME= and never the operator's real
+  =~/.claude= / =~/.claude.json=. Run it in a private tmux server
+  (=tmux -L <unique> -f /dev/null= with its own =TMUX_TMPDIR=), never the
+  operator's tmux.
+
+  #+begin_src sh
+  scratch=$(mktemp -d); export HOME=$scratch/home XDG_CONFIG_HOME=$scratch/xdg/config \
+    XDG_STATE_HOME=$scratch/xdg/state XDG_CACHE_HOME=$scratch/xdg/cache AH_HOME=$scratch/ah
+  mkdir -p "$HOME" && cd "$(mktemp -d)" && git init -q
+  # no .claude.json: onboarding not done
+  ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host
+  #+end_src
+
+  Observed: "Unable to connect to Anthropic services … platform.claude.com:
+  ERR_TLS_CERT_ALTNAME_INVALID", then the agent exits. The same command with
+  =--no-monitoring= reaches Claude Code's theme or login screen. Confirm the
+  cause with =openssl s_client -connect 160.79.104.10:443 -servername
+  platform.claude.com= run /under the same shim/ (or from the capture
+  log): the presented leaf names only =api.anthropic.com= and =127.0.0.1=.
+
+  Offline variant (no network, deterministic): =AH_REQUEST_CAPTURE_ORIGINS=
+  (=request_capture_origins=) sets the redirected addresses explicitly. A
+  test can run a local TLS server on an address reached under a second
+  name, set the origins to it, and connect with SNI =other.example=.
+
+* Suggested tests
+
+  - =mitm::tests::a_redirected_connection_for_an_unrouted_sni_is_tunnelled=
+    (=crates/llm-api-proxy=): start the raw TLS listener with a route for
+    =api.anthropic.com=, connect to it directly (as a redirected socket
+    would) with SNI =platform.claude.com=, behind it an upstream stand-in
+    holding a certificate for that name. Assert the client completes the
+    handshake against the stand-in's certificate and the request is not
+    recorded. It must fail on the current tree with an alt-name error.
+  - =real_claude_tui_first_run_under_capture_reaches_onboarding= in
+    =crates/ah-cli/tests/recorder_terminal_input_e2e.rs=:
+    =real_claude_tui_accepts_keys_through_the_recorder= without
+    =seed_claude_home= and with capture on (no =--no-monitoring=). It waits
+    for Claude Code's first onboarding screen and asserts the screen never
+    shows "Unable to connect to Anthropic services" or "AH-EXITED". It
+    needs network, so it skips without it like the other real-TUI tests.
+
+* Suggested direction
+
+  Two options, with their trade-offs:
+  - Peek the ClientHello SNI on a redirected connection and tunnel an
+    unrouted name to the original destination (=SO_ORIGINAL_DST= is not
+    available through the preload redirect, so the shim would have to pass
+    the original address, or the listener can tunnel to the SNI name
+    resolved again). This keeps capture transparent for every host sharing
+    an address, not only Anthropic's.
+  - Issue per-SNI leaves for any name (an SNI-resolving certificate
+    resolver) and forward unrouted names unmodified. This is simpler, but
+    it terminates TLS for traffic the spec says AH does not terminate.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL15,
+    Implementation Details ("A fresh Claude Code home … stops at 'Unable to
+    connect to Anthropic services … ERR_TLS_CERT_ALTNAME_INVALID' under
+    default request capture") and Outstanding Tasks; HL4 (capture on by
+    default).
+  - specs/LLM-Request-Capture.md § "Egress capture guard", § "Current
+    Implementation Status".
+  - specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md
+    records Claude reaching =https://160.79.104.10/v1/messages= (the shared
+    address).

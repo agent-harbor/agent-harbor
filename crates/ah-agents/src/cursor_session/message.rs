@@ -216,6 +216,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn user_text_takes_the_query_and_sets_injected_context_aside() {
         let message = json!({"role": "user", "content": [
             {"type": "text", "text": "<user_info>\nOS Version: x\n</user_info>\n\n<rules>r</rules>"},
@@ -242,6 +243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tool_results_read_text_and_failure() {
         let message = json!({"role": "tool", "content": []});
         let text = json!({"type": "tool-result", "result": "out"});

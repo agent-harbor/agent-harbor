@@ -1,0 +1,93 @@
+#+TITLE: The REST coverage-matrix gate fails on 39 implemented endpoints it does not list
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor agents @ 5296e9b5701 (with the FSA4 work, whose one new route is listed), =just test-rust-package-focused unified-e2e --test complete_rest_harness= in the dev shell on nixos-ci-bare-002
+  :area: tests/unified-e2e/complete-rest-coverage.yaml, crates/ah-rest-server/src/server.rs (the routes the gate reads)
+  :END:
+
+* Observed
+
+  Two tests of =tests/unified-e2e/tests/complete_rest_harness.rs= fail:
+  =verify_complete_rest_coverage_matrix= and
+  =verify_complete_rest_coverage_matrix_green= (5 of 7 tests pass). Both
+  compare the routes registered in =crates/ah-rest-server/src/server.rs=
+  with =tests/unified-e2e/complete-rest-coverage.yaml=, and both report the
+  same 39 implemented endpoints as missing from the matrix:
+
+  : DELETE /api/v1/auth/step-up
+  : DELETE /api/v1/auth/step-up/passphrase
+  : DELETE /api/v1/vault/enrollments/{param}
+  : GET /api/v1/audit/data-sources
+  : GET /api/v1/auth/step-up
+  : GET /api/v1/auth/ui-login
+  : GET /api/v1/chat-history/facets
+  : GET /api/v1/chat-history/sessions
+  : GET /api/v1/chat-history/sessions/{param}
+  : GET /api/v1/chat-history/status
+  : GET /api/v1/feedback-deliveries
+  : GET /api/v1/login-capabilities/{param}
+  : GET /api/v1/login-requests/{param}/enrollment
+  : GET /api/v1/tasks/{param}/operations
+  : GET /api/v1/tasks/{param}/operations/{param}
+  : GET /api/v1/tasks/{param}/operations/{param}/events
+  : GET /api/v1/tasks/{param}/operations/{param}/wait
+  : GET /api/v1/tasks/{param}/wait-events
+  : GET /api/v1/vault/enrollments
+  : GET /api/v1/vault/enrollments/{param}
+  : GET /api/v1/vault/objects
+  : GET /api/v1/vault/objects/{param}
+  : PATCH /api/v1/sessions/{param}
+  : POST /api/v1/auth/api-key/session
+  : POST /api/v1/auth/step-up
+  : POST /api/v1/auth/step-up/passkey
+  : POST /api/v1/auth/step-up/passkey/challenge
+  : POST /api/v1/auth/token
+  : POST /api/v1/login-requests/{param}/surface/heartbeat
+  : POST /api/v1/tasks/{param}/operations
+  : POST /api/v1/tasks/{param}/operations/{param}/cancel
+  : POST /api/v1/tasks/{param}/operations/{param}/reconcile
+  : POST /api/v1/tasks/{param}/operations/{param}/resume
+  : POST /api/v1/tasks/{param}/wait-events
+  : POST /api/v1/vault/enrollments
+  : PUT /api/v1/auth/step-up/passphrase
+  : PUT /api/v1/tasks/{param}/feedback/{param}/exploration
+  : PUT /api/v1/vault/enrollments/{param}/grant
+  : PUT /api/v1/vault/objects/{param}
+
+  They come from several unrelated features (step-up authentication, the
+  vault, the chat-history browser, task operations and wait events, feedback
+  deliveries, login requests and capabilities, data-source audit, session
+  PATCH). Each landed a route without a matrix row, so the gate has been red
+  for some time and no longer tells a new omission from the old ones. The
+  last change to the matrix file on =agents= is =da0ba3f4576= (2026-10-17).
+
+  The Fleet-Session-Archive FSA4 work added =POST /api/v1/sessions/import= to
+  the matrix together with its route; it is not among the 39.
+
+* Expected
+
+  =milestones/Complete-REST-API.milestones.org= M16 ("Coverage and parity
+  final gate", status =completed=): "Coverage matrix is green for every Task
+  Details feature and implemented REST endpoint", verified by
+  =verify_complete_rest_coverage_matrix_green= ("Coverage matrix has no
+  missing implemented REST endpoints"). Every route that lands must land with
+  its matrix row, naming the scenario or test that exercises it.
+
+* Evidence
+
+  : Summary [  30.377s] 7 tests run: 5 passed, 2 failed, 0 skipped
+  :   FAIL unified-e2e::complete_rest_harness verify_complete_rest_coverage_matrix
+  :   FAIL unified-e2e::complete_rest_harness verify_complete_rest_coverage_matrix_green
+  : coverage matrix must cover every implemented REST endpoint: implemented REST
+  : endpoint missing from Complete REST coverage matrix: DELETE /api/v1/auth/step-up
+  : … (39 lines, one per endpoint above)
+
+* Suggested fix
+
+  Add a row per endpoint naming the existing test that covers it (most have
+  focused =ah-rest-server= integration tests), or a scenario where none
+  exists; then keep the gate in the set of tests a change touching
+  =server.rs= routes is expected to run.

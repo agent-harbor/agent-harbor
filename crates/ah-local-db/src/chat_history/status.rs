@@ -11,12 +11,13 @@
 //! - every backfill sweep that ran records its outcome for the profile in six
 //!   columns of `chat_backfill_cursors` ([`BackfillOutcomeRecord`]), by their
 //!   own statement, after the throttle-window state of §6.6 was written;
-//! - `status` reads them back ([`BackfillProfileStatus`]), and an outcome
-//!   recorded before they existed is read through the legacy mapping
-//!   ([`SweepReason::from_legacy_outcome`]);
-//! - the per-account counts, the account throttle windows, the session
-//!   counts and the conversations stored under two emails come from
-//!   plaintext columns only: nothing here decrypts a payload.
+//! - `status` reads them back ([`BackfillProfileStatus`]); an outcome
+//!   recorded before they existed is no outcome (HBR8 removed the legacy
+//!   mapping with the stores it served);
+//! - the accounts (`chat_accounts`), the per-account counts, the account
+//!   throttle windows, the session counts and the conversations stored under
+//!   two accounts come from plaintext columns only: nothing here decrypts a
+//!   payload.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +25,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
-use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL, normalized_email};
+use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL};
 use super::{ChatHistoryResult, EncryptedChatHistoryStore};
 
 /// The six §7.1 columns, added to `chat_backfill_cursors` by `ensure_schema`'s
@@ -36,7 +37,7 @@ pub(super) const STATUS_COLUMN_ALTERS: [&str; 6] = [
     "ALTER TABLE chat_backfill_cursors ADD COLUMN last_timeout_secs INTEGER",
     "ALTER TABLE chat_backfill_cursors ADD COLUMN last_error_detail TEXT",
     "ALTER TABLE chat_backfill_cursors ADD COLUMN last_success_at TEXT",
-    "ALTER TABLE chat_backfill_cursors ADD COLUMN last_account_email TEXT",
+    "ALTER TABLE chat_backfill_cursors ADD COLUMN last_account_key TEXT",
 ];
 
 /// Longest `last_error_detail` kept, in characters (§7.1).
@@ -64,11 +65,12 @@ pub enum SweepReason {
     TimedOut,
     /// RPC `-32603` from a listing on a page the re-check saw signed in.
     ListingFailed,
-    /// No account email could be resolved (Chat-History-Sync-State.md §4.1.1).
-    AccountUnknown,
-    /// The provider user id is recorded under another email, and the match
-    /// is ambiguous, so it was not re-keyed (Chat-History-Sync-State.md §4.1.2).
-    AccountEmailChanged,
+    /// RPC `-32007`: the provider session gave no valid account id
+    /// (Chat-History-Sync-State.md §4.1.1, §4.1.2), or a result carried none.
+    AccountIdUnavailable,
+    /// A result reported another account id than the sweep started with
+    /// (Chat-History-Sync-State.md §4.1.1).
+    AccountChanged,
     /// A store read or write failed, including an unrecorded sweep state.
     StoreError,
     /// Any other failure.
@@ -85,8 +87,8 @@ impl SweepReason {
         Self::BrowserUnreachable,
         Self::TimedOut,
         Self::ListingFailed,
-        Self::AccountUnknown,
-        Self::AccountEmailChanged,
+        Self::AccountIdUnavailable,
+        Self::AccountChanged,
         Self::StoreError,
         Self::HostError,
     ];
@@ -101,8 +103,8 @@ impl SweepReason {
             Self::BrowserUnreachable => "browser-unreachable",
             Self::TimedOut => "timed-out",
             Self::ListingFailed => "listing-failed",
-            Self::AccountUnknown => "account-unknown",
-            Self::AccountEmailChanged => "account-email-changed",
+            Self::AccountIdUnavailable => "account-id-unavailable",
+            Self::AccountChanged => "account-changed",
             Self::StoreError => "store-error",
             Self::HostError => "host-error",
         }
@@ -123,24 +125,10 @@ impl SweepReason {
             Self::BrowserUnreachable
             | Self::TimedOut
             | Self::ListingFailed
-            | Self::AccountUnknown
-            | Self::AccountEmailChanged
+            | Self::AccountIdUnavailable
+            | Self::AccountChanged
             | Self::StoreError
             | Self::HostError => "error",
-        }
-    }
-
-    /// The reason of an outcome recorded by a release that recorded none
-    /// (HBR3 to HBR6, §7.1): `signed-out` for `not-authenticated`, `throttled`
-    /// for `throttled`, `host-error` for `error`. `partial` had only one
-    /// reason, `incomplete`; `ok` and anything else have none.
-    pub fn from_legacy_outcome(outcome: &str) -> Option<Self> {
-        match outcome {
-            "not-authenticated" => Some(Self::SignedOut),
-            "throttled" => Some(Self::Throttled),
-            "error" => Some(Self::HostError),
-            "partial" => Some(Self::Incomplete),
-            _ => None,
         }
     }
 }
@@ -169,9 +157,10 @@ pub struct BackfillOutcomeRecord {
     pub timeout_secs: Option<u64>,
     /// The sweep's error; only its first line is kept ([`error_detail`]).
     pub error: Option<String>,
-    /// The email the sweep resolved under the rules of §4.1.1. `None` keeps
-    /// the email an earlier sweep resolved.
-    pub account_email: Option<String>,
+    /// The account key of the sweep, when it obtained an id from the
+    /// provider session (§4.1.1). `None` keeps the key an earlier sweep
+    /// recorded.
+    pub account_key: Option<String>,
 }
 
 impl BackfillOutcomeRecord {
@@ -196,61 +185,58 @@ pub struct BackfillProfileStatus {
     pub last_timeout_secs: Option<u64>,
     pub last_error_detail: Option<String>,
     pub last_success_at: Option<String>,
-    pub last_account_email: Option<String>,
-    /// The pre-HBR6 cursor columns, frozen since (`--details` only).
-    pub legacy_backfill_complete: bool,
-    pub legacy_consecutive_failures: u32,
-    pub legacy_last_error: Option<String>,
-    pub legacy_last_sync_started_at: Option<String>,
+    /// The account of the newest sweep that obtained an id (§7.1 "Profile
+    /// attribution").
+    pub last_account_key: Option<String>,
 }
 
 impl BackfillProfileStatus {
     /// The reason `status` uses (§7.1): `last_reason` once `last_outcome_at`
-    /// is set (an unknown code, from a newer release, reads as
-    /// `host-error`), else the legacy mapping of `last_outcome`.
+    /// is set (an unknown code, from a newer release, reads as `host-error`).
+    /// A profile without `last_outcome_at` has no recorded outcome: HBR8
+    /// removed the legacy mapping of `last_outcome`, which served stores
+    /// written before HBR7.
     pub fn effective_reason(&self) -> Option<SweepReason> {
-        if self.last_outcome_at.is_some() {
-            return self
-                .last_reason
-                .as_deref()
-                .map(|raw| SweepReason::parse(raw).unwrap_or(SweepReason::HostError));
-        }
-        self.last_outcome.as_deref().and_then(SweepReason::from_legacy_outcome)
+        self.last_outcome_at.as_ref()?;
+        self.last_reason
+            .as_deref()
+            .map(|raw| SweepReason::parse(raw).unwrap_or(SweepReason::HostError))
     }
 
     /// The outcome `status` uses: the one the effective reason implies, `ok`
-    /// for no reason once a reason could have been recorded, and for a
-    /// legacy row its `last_outcome` (`None` when nothing was recorded).
+    /// for no reason, and `None` when no outcome was recorded.
     pub fn effective_outcome(&self) -> Option<&'static str> {
-        if let Some(reason) = self.effective_reason() {
-            return Some(reason.outcome());
-        }
-        if self.last_outcome_at.is_some() {
-            return Some("ok");
-        }
-        match self.last_outcome.as_deref() {
-            Some("ok") => Some("ok"),
-            _ => None,
-        }
-    }
-
-    /// Whether any pre-HBR6 cursor column holds a non-default value.
-    pub fn has_legacy_values(&self) -> bool {
-        self.legacy_backfill_complete
-            || self.legacy_consecutive_failures > 0
-            || self.legacy_last_error.is_some()
+        self.last_outcome_at.as_ref()?;
+        Some(self.effective_reason().map_or("ok", SweepReason::outcome))
     }
 }
 
-/// Chat sessions of one `(provider, account email, profile)`, counted from
+/// Chat sessions of one `(provider, account, profile)`, counted from
 /// plaintext columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSessionCount {
     pub provider: String,
-    /// Lowercased; `None` for a session recorded without an email.
-    pub account_email: Option<String>,
+    /// The session's account key; `None` only for a session that breaks
+    /// invariant 1 (spec §4.4).
+    pub account_key: Option<String>,
     pub profile_name: String,
     pub sessions: u64,
+}
+
+/// One account of `chat_accounts` (spec §4.1, §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAccountRow {
+    pub provider: String,
+    pub account_key: String,
+    /// `None` only for an archive account (spec §4.1.4).
+    pub provider_account_id: Option<String>,
+    /// The label (spec §4.1.3), lowercased.
+    pub email: Option<String>,
+    pub email_reported_at: Option<String>,
+    pub first_seen_at: String,
+    /// Set only for an archive account.
+    pub archived_at: Option<String>,
 }
 
 /// The sync rows of one `(provider, account)`, over all its contexts, each
@@ -259,7 +245,7 @@ pub struct ChatSessionCount {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountSyncSummary {
     pub provider: String,
-    /// `email:<email>`, or `''` for rows no listing has adopted yet.
+    /// `id:<provider account id>` (or `archived:<n>`).
     pub account_key: String,
     pub up_to_date: u64,
     /// `discovered` and `stale`.
@@ -285,18 +271,20 @@ pub struct AccountThrottleRow {
     pub deferred_count: u64,
 }
 
-/// One session of a conversation stored under two or more emails.
+/// One session of a conversation stored under two or more accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictingSession {
     pub session_id: String,
+    pub account_key: Option<String>,
+    /// The account's label, as the session row holds it.
     pub account_email: Option<String>,
     pub profile_name: String,
     pub updated_at: String,
 }
 
-/// A `(provider, conversation)` group the §6.3 detection finds with two or
-/// more distinct non-null emails.
+/// A `(provider, conversation)` group the §6.3 detection finds under two or
+/// more account keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictingConversation {
@@ -307,12 +295,9 @@ pub struct ConflictingConversation {
 }
 
 impl ConflictingConversation {
-    /// The distinct emails of the group, lowercased and sorted.
-    pub fn emails(&self) -> BTreeSet<String> {
-        self.sessions
-            .iter()
-            .filter_map(|s| normalized_email(s.account_email.as_deref()))
-            .collect()
+    /// The distinct account keys of the group, sorted.
+    pub fn account_keys(&self) -> BTreeSet<String> {
+        self.sessions.iter().filter_map(|s| s.account_key.clone()).collect()
     }
 }
 
@@ -323,8 +308,8 @@ fn opt_u64(value: Option<i64>) -> Option<u64> {
 impl EncryptedChatHistoryStore {
     /// Record how a sweep that ran ended (§7.1), by its own statement,
     /// leaving every other column of the row as it is. `last_success_at`
-    /// moves only for `ok` and `partial`, and `last_account_email` only when
-    /// the sweep resolved one.
+    /// moves only for `ok` and `partial`, and `last_account_key` only when
+    /// the sweep obtained an account id.
     pub async fn record_backfill_sweep_report(
         &self,
         provider: &str,
@@ -334,25 +319,20 @@ impl EncryptedChatHistoryStore {
         let at = record.outcome_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let success_at = record.succeeded().then(|| at.clone());
         let detail = record.error.as_deref().map(error_detail).filter(|d| !d.is_empty());
-        let email = record
-            .account_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .map(str::to_string);
+        let key = record.account_key.as_deref().filter(|k| !k.is_empty());
         sqlx::query(
             r#"
             INSERT INTO chat_backfill_cursors (
                 provider, profile_name, last_outcome_at, last_reason, last_timeout_secs,
-                last_error_detail, last_success_at, last_account_email
+                last_error_detail, last_success_at, last_account_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
-                last_outcome_at    = excluded.last_outcome_at,
-                last_reason        = excluded.last_reason,
-                last_timeout_secs  = excluded.last_timeout_secs,
-                last_error_detail  = excluded.last_error_detail,
-                last_success_at    = COALESCE(excluded.last_success_at, last_success_at),
-                last_account_email = COALESCE(excluded.last_account_email, last_account_email)
+                last_outcome_at   = excluded.last_outcome_at,
+                last_reason       = excluded.last_reason,
+                last_timeout_secs = excluded.last_timeout_secs,
+                last_error_detail = excluded.last_error_detail,
+                last_success_at   = COALESCE(excluded.last_success_at, last_success_at),
+                last_account_key  = COALESCE(excluded.last_account_key, last_account_key)
             "#,
         )
         .bind(provider)
@@ -362,14 +342,36 @@ impl EncryptedChatHistoryStore {
         .bind(record.timeout_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX)))
         .bind(detail)
         .bind(success_at)
-        .bind(email)
+        .bind(key)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
+    /// The account key the newest sweep of `(provider, profile)` obtained
+    /// (`last_account_key`, §7.1), whose throttle window the next sweep of
+    /// the profile checks before it starts (§4.2 "Throttle state").
+    pub async fn backfill_last_account_key(
+        &self,
+        provider: &str,
+        profile_name: &str,
+    ) -> ChatHistoryResult<Option<String>> {
+        let row = sqlx::query(
+            "SELECT last_account_key FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ?",
+        )
+        .bind(provider)
+        .bind(profile_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => row.try_get::<Option<String>, _>("last_account_key")?,
+            None => None,
+        })
+    }
+
     /// Every `(provider, profile)` row of `chat_backfill_cursors`, with the
-    /// §7.1 columns and the frozen legacy ones, by provider and profile.
+    /// §7.1 columns, by provider and profile.
     pub async fn list_backfill_profile_statuses(
         &self,
     ) -> ChatHistoryResult<Vec<BackfillProfileStatus>> {
@@ -377,8 +379,7 @@ impl EncryptedChatHistoryStore {
             r#"
             SELECT provider, profile_name, last_outcome, throttled_until, deferred_count,
                    last_outcome_at, last_reason, last_timeout_secs, last_error_detail,
-                   last_success_at, last_account_email,
-                   backfill_complete, consecutive_failures, last_error, last_sync_started_at
+                   last_success_at, last_account_key
             FROM chat_backfill_cursors
             ORDER BY provider ASC, profile_name ASC
             "#,
@@ -399,37 +400,65 @@ impl EncryptedChatHistoryStore {
                 last_timeout_secs: opt_u64(row.try_get("last_timeout_secs")?),
                 last_error_detail: row.try_get("last_error_detail")?,
                 last_success_at: row.try_get("last_success_at")?,
-                last_account_email: row.try_get("last_account_email")?,
-                legacy_backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
-                legacy_consecutive_failures: u32::try_from(
-                    row.try_get::<i64, _>("consecutive_failures")?,
-                )
-                .unwrap_or(0),
-                legacy_last_error: row.try_get("last_error")?,
-                legacy_last_sync_started_at: row.try_get("last_sync_started_at")?,
+                last_account_key: row.try_get("last_account_key")?,
             });
         }
         Ok(out)
     }
 
-    /// Chat sessions of the backfill providers per `(provider, lowercased
-    /// email, profile)`, from plaintext columns (§7.1; the header and the
-    /// "recorded via" profiles of an unconfirmed account).
+    /// Every account of `chat_accounts` (§7.1 "Accounts"), by provider and key.
+    pub async fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>> {
+        let rows = sqlx::query(
+            "SELECT provider, account_key, provider_account_id, email, email_reported_at, \
+             first_seen_at, archived_at FROM chat_accounts ORDER BY provider, account_key",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(ChatAccountRow {
+                provider: row.try_get("provider")?,
+                account_key: row.try_get("account_key")?,
+                provider_account_id: row.try_get("provider_account_id")?,
+                email: row.try_get("email")?,
+                email_reported_at: row.try_get("email_reported_at")?,
+                first_seen_at: row.try_get("first_seen_at")?,
+                archived_at: row.try_get("archived_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One account of `chat_accounts`, if it is recorded.
+    pub async fn get_chat_account(
+        &self,
+        provider: &str,
+        account_key: &str,
+    ) -> ChatHistoryResult<Option<ChatAccountRow>> {
+        Ok(self
+            .list_chat_accounts()
+            .await?
+            .into_iter()
+            .find(|a| a.provider == provider && a.account_key == account_key))
+    }
+
+    /// Chat sessions of the backfill providers per `(provider, account key,
+    /// profile)`, from plaintext columns (§7.1; the header and the stored
+    /// conversations of each account).
     pub async fn chat_session_counts(&self) -> ChatHistoryResult<Vec<ChatSessionCount>> {
         let rows = sqlx::query(&format!(
-            "SELECT provider, LOWER(TRIM(account_email)) AS email, profile_name, COUNT(*) AS n \
+            "SELECT provider, account_key, profile_name, COUNT(*) AS n \
              FROM chat_sessions WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
-             GROUP BY provider, LOWER(TRIM(account_email)), profile_name \
-             ORDER BY provider, email, profile_name"
+             GROUP BY provider, account_key, profile_name \
+             ORDER BY provider, account_key, profile_name"
         ))
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let email: Option<String> = row.try_get("email")?;
             out.push(ChatSessionCount {
                 provider: row.try_get("provider")?,
-                account_email: email.filter(|e| !e.is_empty()),
+                account_key: row.try_get("account_key")?,
                 profile_name: row.try_get("profile_name")?,
                 sessions: u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0),
             });
@@ -531,18 +560,18 @@ impl EncryptedChatHistoryStore {
         Ok(out)
     }
 
-    /// The conversations stored under two or more account emails (§7.1
-    /// "Conversations under two emails"): the groups of the §6.3 detection
+    /// The conversations stored under two or more accounts (§7.1
+    /// "Conversations under two accounts"): the groups of the §6.3 detection
     /// (chat sessions of a backfill provider, by provider and bare
-    /// conversation id) with two or more distinct non-null emails, from
+    /// conversation id) with two or more distinct account keys, from
     /// plaintext columns only, so the list agrees with
     /// `conflictingAccountGroups`.
     pub async fn conflicting_account_conversations(
         &self,
     ) -> ChatHistoryResult<Vec<ConflictingConversation>> {
         let rows = sqlx::query(&format!(
-            "SELECT provider, {BARE_CONVERSATION_ID_SQL} AS bare_id, session_id, account_email, \
-             profile_name, updated_at FROM chat_sessions \
+            "SELECT provider, {BARE_CONVERSATION_ID_SQL} AS bare_id, session_id, account_key, \
+             account_email, profile_name, updated_at FROM chat_sessions \
              WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
              AND provider_conversation_id IS NOT NULL \
              ORDER BY provider, bare_id, session_id"
@@ -555,6 +584,7 @@ impl EncryptedChatHistoryStore {
             let bare_id: String = row.try_get("bare_id")?;
             groups.entry((provider, bare_id)).or_default().push(ConflictingSession {
                 session_id: row.try_get("session_id")?,
+                account_key: row.try_get("account_key")?,
                 account_email: row.try_get("account_email")?,
                 profile_name: row.try_get("profile_name")?,
                 updated_at: row.try_get("updated_at")?,
@@ -567,7 +597,7 @@ impl EncryptedChatHistoryStore {
                 provider_conversation_id: id,
                 sessions,
             })
-            .filter(|group| group.emails().len() >= 2)
+            .filter(|group| group.account_keys().len() >= 2)
             .collect())
     }
 }
@@ -586,34 +616,33 @@ mod tests {
             );
         }
         assert_eq!(SweepReason::parse("not-a-reason"), None);
+        // HBR8: the email-key reasons are gone.
+        assert_eq!(SweepReason::parse("account-unknown"), None);
+        assert_eq!(SweepReason::parse("account-email-changed"), None);
         assert_eq!(SweepReason::SignedOut.outcome(), "not-authenticated");
         assert_eq!(SweepReason::Incomplete.outcome(), "partial");
         assert_eq!(SweepReason::TimedOut.outcome(), "error");
+        assert_eq!(SweepReason::AccountIdUnavailable.outcome(), "error");
+        assert_eq!(SweepReason::AccountChanged.outcome(), "error");
     }
 
+    /// §7.1: the outcome is the one `last_reason` implies once
+    /// `last_outcome_at` is set, whatever `last_outcome` holds; a row
+    /// without `last_outcome_at` has no recorded outcome (no legacy mapping).
     #[test]
-    fn legacy_outcomes_map_as_the_spec_says() {
-        let legacy = |outcome: &str| BackfillProfileStatus {
+    fn outcomes_come_only_from_the_recorded_columns() {
+        let unrecorded = |outcome: &str| BackfillProfileStatus {
             last_outcome: Some(outcome.to_string()),
             ..BackfillProfileStatus::default()
         };
-        assert_eq!(
-            legacy("not-authenticated").effective_reason(),
-            Some(SweepReason::SignedOut)
-        );
-        assert_eq!(
-            legacy("throttled").effective_reason(),
-            Some(SweepReason::Throttled)
-        );
-        assert_eq!(
-            legacy("error").effective_reason(),
-            Some(SweepReason::HostError)
-        );
-        assert_eq!(legacy("ok").effective_outcome(), Some("ok"));
+        for outcome in ["not-authenticated", "throttled", "error", "partial", "ok"] {
+            assert_eq!(unrecorded(outcome).effective_reason(), None, "{outcome}");
+            assert_eq!(unrecorded(outcome).effective_outcome(), None, "{outcome}");
+        }
         assert_eq!(BackfillProfileStatus::default().effective_outcome(), None);
 
-        // Once the §7.1 columns are written, `last_outcome` is not read: a
-        // `no-cookies` sweep leaves it as the earlier `not-authenticated`.
+        // A `no-cookies` sweep leaves `last_outcome` as the earlier
+        // `not-authenticated`; `last_reason` decides.
         let newer = BackfillProfileStatus {
             last_outcome: Some("not-authenticated".to_string()),
             last_outcome_at: Some("2026-10-22T08:00:00Z".to_string()),

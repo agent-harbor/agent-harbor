@@ -35,6 +35,10 @@ members = [
   # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
   # It must never depend on ah-credentials, which holds the login drivers.
   "crates/ah-account-limits",
+  # The account limits hub-view reader (Account-Limits-Dashboard.md, AL40):
+  # the fleet view pulled from the hub, with the marked local fallback, shared
+  # by the daemon's relay, the CLI and the TUI.
+  "crates/ah-account-limits-hub",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
@@ -121,6 +125,8 @@ members = [
   "crates/ah-domain-types",
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
+  # Authenticated endpoints — per-session protocol-aware brokers (SDS10)
+  "crates/ah-endpoint-broker",
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
@@ -152,6 +158,8 @@ members = [
   "crates/ah-hang-diag-fixtures",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
+  # History adapters for communication tools (Sensitive Data Sources SDS9)
+  "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -162,6 +170,10 @@ members = [
   # distribution, and the downgrade-resistance chain that must complete before
   # any DEK or credential material is released.
   "crates/ah-iwa-executor",
+  # SDS13 proof of concept: per-OS app binding of sensitive-store read keys
+  # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
+  # broker and the Secret Service negative control.
+  "crates/ah-key-custody",
   "crates/ah-lib-loader",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
@@ -230,18 +242,29 @@ members = [
   # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
   # compositing/relay helpers (behind experimental.plugins).
   "crates/ah-plugin-protocol",
+  # SDS15: private headless desktops for capture code and its tests
+  # (isolation re-exec, private GuiAssert sessions, the fake operator desktop).
+  "crates/ah-private-desktop",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
+  # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
+  # spawn paths share.
+  "crates/ah-prompt-assembly",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
+  # SDS20 Remote key holders: client/holder pairing, split read keys, the
+  # confidential-VM attestation client and the FIDO2 PRF touch contract
+  # (specs/Sensitive-Data-Sources.md § "Remote key holders").
+  "crates/ah-remote-holder",
   # SSH Remote Sessions — client-side session orchestrator (SSH-Remote-Sessions.md, M1)
   "crates/ah-remote-session",
   # SSH Remote Sessions — remote-session daemon (SSH-Remote-Sessions.md, M0)
@@ -278,6 +301,13 @@ members = [
   # Screen Activity Archive layer 1: change detection and pixel-only window
   # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
+  # Screen Activity Archive layer 3: the screen-activity data-source kind, the
+  # per-trust-mode sealed-chunk archive store, and ingest into a page-encrypted
+  # FTS5 index after unlock (SDS16, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-archive",
+  # SDS14: capture-cost benchmark of the three screen-activity pipelines
+  # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-capture-bench",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",
@@ -290,6 +320,7 @@ members = [
   "crates/ah-stall-detector",
   "crates/ah-starting-point",
   "crates/ah-static-inject",
+  "crates/ah-subscriptions",
   # Configurable sudo broker — policy engine + transport (Sudo-Broker spec)
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
@@ -299,6 +330,12 @@ members = [
   # termination signals
   "crates/ah-test-process-tree",
   "crates/ah-test-scenarios",
+  # TPWI M29 unit D2: the two parent-side sinks a third-party grant session must
+  # not reach in plaintext — the AHR event stream and the LLM request capture.
+  # A PARENT crate for the same reason `ah-transparency-log` below is one: the
+  # dependency direction is platform -> parent, and `ah-platform-api`'s release
+  # harness drives these writers through their real production surfaces.
+  "crates/ah-third-party-sinks",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
   # because the dependency direction is platform -> parent; `ah-platform-api`
@@ -454,6 +491,7 @@ agentharborfs-test-helper = { path = "./crates/agentharborfs-test-helper" }
 agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-account-limits = { path = "./crates/ah-account-limits" }
+ah-account-limits-hub = { path = "./crates/ah-account-limits-hub" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }
@@ -502,6 +540,7 @@ ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
+ah-endpoint-broker = { path = "./crates/ah-endpoint-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
@@ -522,11 +561,13 @@ ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
+ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
+ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
 ah-local-db = { path = "./crates/ah-local-db" }
@@ -548,13 +589,16 @@ ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }
 ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
+ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
+ah-remote-holder = { path = "./crates/ah-remote-holder" }
 ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
@@ -578,6 +622,8 @@ ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
+ah-screen-activity = { path = "./crates/ah-screen-activity" }
+ah-screen-archive = { path = "./crates/ah-screen-archive" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
@@ -586,10 +632,12 @@ ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
+ah-subscriptions = { path = "./crates/ah-subscriptions" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
+ah-third-party-sinks = { path = "./crates/ah-third-party-sinks" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
@@ -725,6 +773,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
+# The ECDSA primitive behind rcgen's and rustls's default provider; used
+# directly for executor SVID renewal's proof of possession.
+ring = "0.17"
 rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
@@ -966,8 +1017,11 @@ sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-num
 # deterministically; see that repo's commit history for the upstream-vs-
 # patch diff (first commit tried `no-apps` alone, confirmed insufficient by
 # a real build still failing on `crypto/aes/aes_cfb.c`; second commit is the
-# one referenced below).
-openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "c506342c65ad0c77722627347cf707f7d1f522c8" }
+# one referenced below). The pinned commit on top of those also drops the
+# root `[workspace]` section, whose `testcrate` member the fork never
+# carried: Cargo ignores the dangling member of a git dependency, but
+# Nix's `importCargoLock` vendoring loads the workspace and fails on it.
+openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x
@@ -1011,6 +1065,17 @@ opt-level = 3
 
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
+
+# `cargo-test-catalog`'s nextest-config guards scan every Rust source in the
+# repository (~5 300 files, 160 MB) for PTY and PostgreSQL markers. `str::contains`
+# is generic, so it is compiled into this crate: at opt-level 0 one marker scan
+# over the tree took 4.7s and the whole PTY scan 45-59s of CPU, which timed the
+# two PTY guards out at nextest's 60s on a loaded host (hms, 2026-10-28). At
+# opt-level 2 the scan takes 2.0s and the crate's test build 41s instead of
+# 25s; opt-level 1 did not help (4.6s per marker). Only this crate is affected:
+# nothing depends on it.
+[profile.dev.package.cargo-test-catalog]
+opt-level = 2
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

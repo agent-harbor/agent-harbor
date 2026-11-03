@@ -300,6 +300,13 @@ events, API projections, and recovery messages never expose secret values.
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
 terminal or a compatible migration has atomically replaced the reference.
+The recorded agent executable is a live reference in the same way wherever
+Agent Harbor can hold it (a Nix GC root for a store path; self-updating and
+`npm -g` installs cannot be held, and Live-Upgrades.md says what a restart
+does when such an executable is gone), and which executable and runner payload each restart uses is
+specified in [Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses),
+by restart cause and agent upgrade policy (`new-sessions` or `eager`). That
+section also states when an old version may be collected.
 
 All transition, claim, epoch, attempt, and terminal writes use database
 compare-and-swap or equivalent transaction isolation. A stale supervisor cannot
@@ -370,6 +377,13 @@ The supervisor selects one action from durable and substrate evidence.
 | Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
 | Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
 
+Every "restore and resume" row above (crash, OOM, vanished process, host
+reboot, maintenance) resumes with the binaries
+[Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses)
+selects: the recorded agent executable under `new-sessions`, the current one
+under `eager`. A planned daemon upgrade with a surviving execution changes no
+binary in the runner.
+
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
 classification requires a committed maintenance intent or checkpoint event.
@@ -399,6 +413,18 @@ The default semantic templates are:
 Exact phrasing may be agent-specific, but these facts and trust attribution are
 stable product semantics.
 
+Before every restart, planned or not, AH captures what the session was
+running (background shells and their commands, monitors and watches,
+scheduled wakeups and crons, open menus, queued prompts, and what the agent's
+integration reports). When that capture is not empty, the generation's one
+recovery instruction is always sent (even where the table above needs none)
+and carries a short summary of it, so the agent can re-arm what it needs. The capture record,
+its sources, redaction, the summary's format and size cap, and the
+safe-checkpoint definition are specified once, for upgrades and recoveries
+alike, in
+[Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(LU-AREQ8, LU-AREQ9).
+
 ## 6. Versioned recovery capability contract
 
 Resume support is a property of the exact agent integration and version, not a
@@ -413,6 +439,11 @@ timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
   approval, credential, and environment preservation;
 - completion and active-execution proof;
 - idempotency/request-history support and known ambiguous boundaries;
+- the agent's Live-upgrade declaration for that version range (resume,
+  quit, idle prompt, turn-end and sub-agent reports, background store,
+  watcher classes, re-arm, quirks), whose fields are defined in
+  [Live-Upgrades.md § Per-agent declarations](Live-Upgrades.md#per-agent-declarations)
+  and kept in each agent's spec under `specs/3rd-Party-Agents/`;
 - supported platforms and minimum/maximum tested versions; and
 - a probe that must succeed before AH promises supervision.
 
@@ -546,13 +577,62 @@ approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
 
-The code has the import-mode enum (`AhrImportMode` in
-`crates/ah-domain-types/src/session_supervision.rs`) but no capability type
-yet. A native session imported into the server
-([Fleet Session Archive](Fleet-Session-Archive.md)) is an ordinary recorded
-session with an AHR, so resuming it on another executor goes through this
-capability: `native` for Claude Code and Codex, `structured_context` for the
-other agents (planned, FSA7 of that plan).
+**Implementation (FSA7 of the Fleet Session Archive plan).** The import-mode
+enum is `AhrImportMode` in `crates/ah-domain-types/src/session_supervision.rs`.
+The capability is `AhrImportCapability`, returned per agent by
+`ahr_import_capability` in `crates/ah-agents/src/ahr_import.rs`. It names the
+mode, whether the result is installed in the agent's own store, and that tool
+names are kept. It converts nothing itself: the conversion is the production
+`AgentSessionWriter` the session forker registers
+(`session_writer_registry.rs`), fed by the AHR reader of `ah session export`.
+
+| Agent                                              | Mode                 | Result                                                                                                  |
+| -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
+| Claude Code                                        | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                    |
+| Codex                                              | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`     |
+| goose, opencode, Gemini CLI, Qwen Code, Grok Build | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed |
+| AntiGravity, and the read-only formats             | none                 | refused before anything is written                                                                      |
+
+What the two modes mean here:
+
+- `native`: Agent Harbor constructs the target-native session in the agent's
+  own store, under a fresh native id, and the agent resumes it by id.
+- `structured_context`: the history is handed over as the agent's structured
+  prior turns and tool results, in its own session format, and is not placed
+  in its store. goose and opencode keep one database for every session; Agent
+  Harbor writes into it only through the launcher that runs the agent
+  (`ah <agent> --resume-session-file`).
+
+AntiGravity is refused because `agy` resumes only from its own
+`conversations/<id>.db`. `replay` is offered by no agent.
+
+Each import reports its coverage (`AhrReadCoverage`, in
+`crates/ah-cli/src/session_file_cmd.rs`):
+
+- the covered AHR sequence (the highest `event_idx` read);
+- the `SessionEvent` types that map to no timeline event, with their counts;
+- the raw native records an imported AHR carries;
+- the tool results paired with their call by `tool_execution_id`, and those
+  whose call is not in the recording;
+- whether the import is lossless: only when nothing was left out.
+
+The context limit and compaction behavior are not modelled. No writer
+compacts, and no limit is checked.
+
+The consumer is `ah session resume <id> --agent claude-code|codex` and its
+local form `ah session resume-ahr`
+([Fleet Session Archive](Fleet-Session-Archive.md) §5). They run on the
+executor that is to resume the session: the machine running the command, or
+an enrolled executor that the server asks over the enrollment control channel
+(`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
+launch names the installed transcript to `ah agent record`, which follows it
+from its length at launch, so the resumed turns are recorded as conversation
+events and the imported history is not recorded again. They are not yet steps
+of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
+or approval gate, and a resumed session is a new session linked by
+`continues_from`. A native session imported into the server is an ordinary
+recorded session with an AHR, so it resumes through this capability like any
+recorded one.
 
 ### 7.4 AHR continuation checkpoint
 
@@ -621,6 +701,13 @@ fails after that fence, the original session obligation remains open as
 `recovery_blocked(profile_transition_<reason>)`; the supervisor resumes the
 durable transition rather than silently reverting to the old agent or
 completing the session.
+
+A move to a newer executable of the same agent software, model and provider
+(an eager upgrade at a safe checkpoint, `ah upgrade now`, or an `eager` crash
+recovery) is a `version_transition`, a lighter form of this operation that
+resumes the same native session (whether its upgrade policy may authorize an
+automatic rollback is Live-Upgrades.md OD-11, undecided); see
+[Live-Upgrades.md § Version transitions are a light profile transition](Live-Upgrades.md#version-transitions-are-a-light-profile-transition).
 
 An in-place transition always uses the current durable head. Rewriting an
 existing session from an earlier moment would make its already-recorded future
@@ -994,6 +1081,9 @@ of an already-running current-epoch agent. Startup reconciliation remains the
 fallback if the handoff, successor, predecessor, or entire host is lost. See
 [Daemon Hot Upgrades](Daemon-Hot-Upgrades.md) and
 [Privileged Session Prerequisites](Privileged-Session-Prerequisites.md#4-daemon-crash-and-smooth-upgrade-behavior).
+A hot upgrade replaces neither runner nor agent: sessions on older runners or
+agent executables become upgrade-pending and move, by policy, at a safe
+checkpoint ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)).
 
 ## 10. Backoff, observability, and operator control
 

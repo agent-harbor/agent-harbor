@@ -1462,6 +1462,8 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();
@@ -1471,6 +1473,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_acp_bridge_creation() {
         let (store, _session_id, _temp_dir) = create_test_session().await;
         let bridge = AcpBridge::new(store as Arc<dyn SessionStore>);
@@ -1480,6 +1483,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_update_to_event_agent_message() {
         let update = serde_json::json!({
             "sessionUpdate": "agent_message_chunk",
@@ -1500,6 +1504,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prompt_to_user_input_event_preserves_outbound_prompt() {
         let event = AcpBridge::prompt_to_user_input_event("Create a utils module");
 
@@ -1524,6 +1529,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_update_to_event_tool_call() {
         let update = serde_json::json!({
             "sessionUpdate": "tool_call_start",
@@ -1549,6 +1555,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_update_to_event_session_complete() {
         let update = serde_json::json!({
             "sessionUpdate": "session_complete"
@@ -1565,6 +1572,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_read_text_file() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("test.txt");
@@ -1588,6 +1596,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_read_text_file_relative_path() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("subdir/test.txt");
@@ -1612,6 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_write_text_file() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("output.txt");
@@ -1637,6 +1647,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_write_text_file_creates_parent_dirs() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1662,6 +1673,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_create_terminal() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1691,6 +1703,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_permission() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1717,6 +1730,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_unknown_method() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1738,6 +1752,7 @@ mod tests {
     /// Test that the ACP spec method name `fs/read_text_file` (snake_case) works
     /// in addition to the legacy `readTextFile` (camelCase) method name.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_fs_read_text_file_acp_spec_method_name() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("test.txt");
@@ -1764,6 +1779,7 @@ mod tests {
     /// Test that the ACP spec method name `fs/write_text_file` (snake_case) works
     /// in addition to the legacy `writeTextFile` (camelCase) method name.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_fs_write_text_file_acp_spec_method_name() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("output.txt");
@@ -1791,6 +1807,7 @@ mod tests {
 
     /// Test that `fs/write_text_file` creates parent directories when needed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_agent_request_fs_write_text_file_creates_parent_dirs() {
         let temp_dir = TempDir::new().unwrap();
 

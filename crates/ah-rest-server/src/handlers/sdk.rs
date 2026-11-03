@@ -100,6 +100,11 @@ const SDK_CAPABILITIES: &[&str] = &[
     "reconcileOperation",
     "deliverWaitEvent",
     "listWaitEvents",
+    "startWorkflowRun",
+    "readWorkflowRun",
+    "listWorkflowRuns",
+    "waitWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// Capabilities only `{manager, supervisor}` may call
@@ -118,6 +123,8 @@ const ROLE_GATED_CAPABILITIES: &[&str] = &[
     "resumeOperation",
     "reconcileOperation",
     "deliverWaitEvent",
+    "startWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// The roles the gated capabilities are open to.
@@ -171,6 +178,12 @@ pub struct SdkLimits {
     wait_event_payload_bytes: usize,
     /// How many unconsumed wait events this task may buffer.
     wait_event_buffer: usize,
+    /// The most workflow runs one task may hold.
+    workflow_runs: usize,
+    /// The most node instances one run may materialize.
+    workflow_run_instances: usize,
+    /// The longest one `waitWorkflowRun` call holds the request open.
+    workflow_run_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,16 +599,17 @@ pub struct SendNotificationResponse {
 }
 
 pub async fn discover_sdk(
+    Extension(tenant_ctx): Extension<TenantContext>,
     Extension(sdk): Extension<SdkAuthContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
+    let kinds =
+        crate::handlers::operations::executable_kinds(&state, &tenant_ctx, &sdk.task_id).await?;
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
         capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
-        contracts: ah_rest_api_contract::workflow::sdk_contracts(
-            &crate::handlers::operations::executable_kinds(&state),
-        ),
+        contracts: ah_rest_api_contract::workflow::sdk_contracts(&kinds),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
             memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
@@ -607,6 +621,9 @@ pub async fn discover_sdk(
             execution_result_bytes: crate::task_operations::MAX_EXECUTION_RESULT_BYTES,
             wait_event_payload_bytes: ah_rest_api_contract::workflow::MAX_WAIT_EVENT_PAYLOAD_BYTES,
             wait_event_buffer: state.config.operations.wait_event_buffer,
+            workflow_runs: crate::workflow_run::MAX_RUNS_PER_TASK,
+            workflow_run_instances: crate::workflow_run::MAX_INSTANCES_PER_RUN,
+            workflow_run_wait_ms: crate::handlers::workflow_runs::MAX_RUN_WAIT_MILLIS,
         },
     }))
 }
@@ -884,6 +901,23 @@ pub async fn spawn_sub_session(
     Ok((StatusCode::CREATED, Json(info)))
 }
 
+/// The priority of the session that spawns a sub-session, when it exists.
+async fn spawner_session_priority(
+    state: &AppState,
+    spawner_id: &str,
+) -> ServerResult<Option<ah_domain_types::SessionPriority>> {
+    Ok(state
+        .session_store
+        .get_session(spawner_id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to read spawning session {spawner_id} for its priority: {error:#}"
+            ))
+        })?
+        .map(|spawner| spawner.session.priority))
+}
+
 /// Create a sub-session inside the task's envelope.
 ///
 /// Extracted from [`spawn_sub_session`] because the task-graph scheduler
@@ -898,14 +932,36 @@ pub(crate) async fn create_sub_session(
     task_id: &str,
     request: SpawnSubSessionRequest,
 ) -> ServerResult<TaskSessionInfo> {
-    create_sub_session_admitted(state, tenant_ctx, task_id, request)
-        .await
-        .map(|(info, _)| info)
+    // Boxed, as the task-graph scheduler's call is (`operations.rs`): the
+    // admission future is large, and held inline it grows the spawn handler's
+    // future past a test thread's stack in a debug build.
+    Box::pin(create_sub_session_admitted(
+        state, tenant_ctx, task_id, request,
+    ))
+    .await
+    .map(|(info, _)| info)
 }
 
 /// [`create_sub_session`], also answering the execution contract the session
 /// was admitted under (`None` for a task admitted before contracts existed).
+///
+/// The admission itself runs boxed. It is the widest future on every route
+/// that spawns a sub-session (the SDK handler, the task-graph scheduler, the
+/// operation dispatcher), and inlined, its unoptimized poll frame and state
+/// were copied into each of those callers' own futures and frames — enough,
+/// stacked, to overflow a 2 MiB thread stack in a debug build. Boxed, every
+/// caller holds a pointer.
 pub(crate) async fn create_sub_session_admitted(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: SpawnSubSessionRequest,
+) -> ServerResult<(TaskSessionInfo, Option<String>)> {
+    Box::pin(admit_sub_session(state, tenant_ctx, task_id, request)).await
+}
+
+/// The body of [`create_sub_session_admitted`].
+async fn admit_sub_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -931,16 +987,24 @@ pub(crate) async fn create_sub_session_admitted(
         }
         None => validate_sub_session_role(&request.role)?,
     }
-    if let Some(execution) = request.execution_role.filter(|_| hosted) {
-        // An execution session runs an operation's pinned program, and an
-        // organization's executor can only be asked to run an agent: placed
-        // there, it would run as one. The operation API does not offer these
-        // kinds on a hosted deployment (`executable_kinds`); this refuses any
-        // other way in, before anything is recorded.
-        return Err(ServerError::NotImplemented(format!(
-            "'{execution}' execution sessions on an organization's executor"
-        )));
-    }
+    // A hosted execution session runs its operation's pinned program on an
+    // organization executor that advertises `operations.program`, which is
+    // handed an `ExecuteOperation` built from the operation's durable record
+    // (`specs/Graph-Workflows.md`, "Operation executions on an organization's
+    // executor"). The record is read now, before anything is recorded: it
+    // decides where the session may be placed.
+    let hosted_execution = match request.execution_role.filter(|_| hosted) {
+        Some(_) => Some(Box::new(
+            Box::pin(hosted_execution_operation(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &request,
+            ))
+            .await?,
+        )),
+        None => None,
+    };
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "sub-session prompt cannot be empty".to_string(),
@@ -1106,6 +1170,19 @@ pub(crate) async fn create_sub_session_admitted(
     };
 
     let template = existing.first();
+    // A task bounded by a tool allow-list spawns only sub-sessions that run
+    // under it (the session below inherits it), so a sub-session agent whose
+    // launcher cannot enforce the list is refused here rather than at launch.
+    if request.execution_role.is_none()
+        && template.is_some_and(|session| session.allowed_tools.is_some())
+        && !agent.agent.software.supports_tool_allow_list()
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {task_id} runs under a tool allow-list (allowedTools), which a '{}' \
+             sub-session cannot enforce",
+            agent.agent.software.cli_arg()
+        )));
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let workspace_path = match inherited.as_ref() {
@@ -1324,10 +1401,19 @@ pub(crate) async fn create_sub_session_admitted(
     // missing — the alternative, which is what the tree did until M19, is a
     // Windows build that lands on Linux and reports the failure as a code
     // defect.
-    let required_features = crate::placement::effective_requirements(
+    let mut required_features = crate::placement::effective_requirements(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
+    if let Some((_, stored)) = hosted_execution.as_deref() {
+        // Only an executor that runs operation programs — and, for a
+        // registered command, registers exactly the pinned program; for a
+        // script, runs its pinned interpreter — may be handed this session.
+        required_features.push(crate::hosted_placement::operation_program_requirement(
+            hosted_workflow_pin(stored).as_deref(),
+            hosted_script_interpreter(stored),
+        ));
+    }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
     // owner-scoped — "placement only considers it for sessions whose requesting
     // principal is its enrolling user" — so placement has to be told the
@@ -1409,6 +1495,21 @@ pub(crate) async fn create_sub_session_admitted(
         .await?
     };
 
+    // A sub-session is a child session, so it starts at the priority of the
+    // session that spawned it (`specs/Inbox-Prioritization.md`, Session
+    // Priority → Lifecycle): the first named parent, else the session it
+    // continues, else the task's first session. Independent afterwards.
+    let spawner_id = request.parent_session_ids.first().or(request.continues_from.as_ref());
+    // Boxed: the store's read is a large future, and held inline it grows the
+    // whole spawn handler's future past a test thread's stack.
+    let spawner_priority = match spawner_id {
+        Some(spawner_id) => Box::pin(spawner_session_priority(&state, spawner_id)).await?,
+        None => None,
+    };
+    let priority = spawner_priority
+        .or_else(|| template.map(|session| session.priority))
+        .unwrap_or_default();
+
     let session = Session {
         id: session_id.clone(),
         org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
@@ -1441,6 +1542,8 @@ pub(crate) async fn create_sub_session_admitted(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,
@@ -1463,11 +1566,18 @@ pub(crate) async fn create_sub_session_admitted(
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        priority,
+        // A sub-session runs under its task's tool allow-list, as it runs under its
+        // sandbox: a bounded task must not be able to spawn an unbounded agent. An
+        // agent whose launcher cannot enforce the list refuses to start with it.
+        allowed_tools: template.and_then(|session| session.allowed_tools.clone()),
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -1494,7 +1604,9 @@ pub(crate) async fn create_sub_session_admitted(
         codex_workspace: Some(workspace_path),
     };
 
-    let internal = InternalSession {
+    let mut internal = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -1606,17 +1718,17 @@ pub(crate) async fn create_sub_session_admitted(
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to create sub-session: {err}"))
                 })?;
-            let execute = crate::hosted_placement::execute_agent_request(
-                &session_id,
-                &session.agent.agent.software.to_string(),
-                &session.agent.model,
+            let execute = Box::pin(hosted_execute_request(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &session,
                 &prompt,
-                Some(session.workspace.mount_path.clone()),
-                Some(session.workspace.snapshot_provider.clone()),
-                Vec::new(),
-            );
+                hosted_execution.as_deref(),
+            ))
+            .await?;
             Some(
-                crate::hosted_placement::place_session(
+                Box::pin(crate::hosted_placement::place_session(
                     &state,
                     &tenant_ctx,
                     crate::hosted_placement::PlacedSession {
@@ -1628,7 +1740,7 @@ pub(crate) async fn create_sub_session_admitted(
                         executor_id: executor_id.clone(),
                         request: execute,
                     },
-                )
+                ))
                 .await?,
             )
         }
@@ -1655,6 +1767,15 @@ pub(crate) async fn create_sub_session_admitted(
                 })?,
             _ => false,
         };
+            // The continuation's row is created holding the handle the hand-over
+            // gave it, so a restart between its creation and its launch does not
+            // lose the workspace's release.
+            if handed_over {
+                if let Some(controller) = state.task_controller.as_ref() {
+                    internal.provisioned_workspace_cleanup =
+                        controller.held_workspace_cleanup(&session_id).await;
+                }
+            }
 
             if let Err(err) = state
                 .session_store
@@ -1947,7 +2068,35 @@ async fn record_result(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))?;
+    persist_session_labels(state, internal).await
+}
+
+/// Make the labels the server wrote on a session after its launch — its
+/// validated result, its failure reason — DURABLE: written to the launch
+/// parameters every replica reads a session's labels from
+/// ([`ah_local_db::TaskLaunchParamsStore::set_labels`]).
+///
+/// The session store's update keeps them only in this replica's cache, so
+/// without this another replica — or this one after a restart — reads a
+/// session that ended with a result as one that ended without it, and a
+/// `session` operation (or a workflow run's session node) bound to it would
+/// settle `output_missing` (Graph-Workflows GW4: a run survives any replica
+/// stopping).
+async fn persist_session_labels(state: &AppState, internal: &InternalSession) -> ServerResult<()> {
+    let tenant = match internal.session.org_id.as_deref() {
+        Some(org_id) => TenantContext::new(ah_local_db::TenantId::new(org_id).map_err(|err| {
+            ServerError::Internal(format!("session organization is unreadable: {err}"))
+        })?),
+        None => TenantContext::default(),
+    };
+    let labels = serde_json::to_string(&internal.session.task.labels)
+        .map_err(|err| ServerError::Internal(format!("failed to encode session labels: {err}")))?;
+    ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant)
+        .set_labels(&internal.session.id, &labels)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to persist session labels: {err}")))?;
+    Ok(())
 }
 
 /// End a session that never produced a conforming result.
@@ -2003,7 +2152,8 @@ async fn terminate_output_schema_unsatisfied(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))?;
+    persist_session_labels(state, internal).await
 }
 
 pub async fn read_loop_state(
@@ -2997,6 +3147,21 @@ pub async fn ask(
             "ask prompt cannot be empty".to_string(),
         ));
     }
+    // An ask fans out to agent CLIs the task's tool allow-list does not bound,
+    // so a task that runs under one may not ask (`allowedTools`).
+    let tenant_for_check =
+        tenant_ctx.as_ref().map(|Extension(ctx)| ctx.clone()).unwrap_or_default();
+    if task_sessions(&state, &tenant_for_check, &sdk.task_id)
+        .await?
+        .iter()
+        .any(|session| session.allowed_tools.is_some())
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {} runs under a tool allow-list (allowedTools); an ask would run agents it \
+             does not bound",
+            sdk.task_id
+        )));
+    }
 
     // Two ceilings, and they bound different things. `AskAccounting` bounds the
     // NUMBER of asks, which is what catches a loop that is looping; the spend
@@ -3366,6 +3531,8 @@ async fn record_ask_session(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,
@@ -3388,11 +3555,16 @@ async fn record_ask_session(
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        // An ask is work done for the task: it sorts with the task's sessions.
+        priority: template.map(|session| session.priority).unwrap_or_default(),
+        allowed_tools: None,
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3416,6 +3588,8 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -3503,6 +3677,190 @@ async fn require_tenant_parent_sessions(
     }
 
     Ok(())
+}
+
+/// The command a hosted sub-session's executor is handed: for an execution
+/// session, the `ExecuteOperation` built from its operation's durable record
+/// and the task's sandbox; otherwise the agent launch.
+///
+/// Its own (boxed) future rather than a branch of [`admit_sub_session`]: the
+/// launch-envelope read and the request building are only reached on a hosted
+/// deployment, and inlined they widened the admission's unoptimized poll frame
+/// for every caller.
+async fn hosted_execute_request(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    session: &Session,
+    prompt: &str,
+    hosted_execution: Option<&(
+        crate::operation_execution::ExecutionTarget,
+        crate::task_operations::StoredOperation,
+    )>,
+) -> ServerResult<ah_executor_control_proto::PullRpcRequest> {
+    let Some((target, stored)) = hosted_execution else {
+        return Ok(crate::hosted_placement::execute_agent_request(
+            &session.id,
+            &session.agent.agent.software.to_string(),
+            &session.agent.model,
+            prompt,
+            Some(session.workspace.mount_path.clone()),
+            Some(session.workspace.snapshot_provider.clone()),
+            Vec::new(),
+        ));
+    };
+    let target = crate::operation_execution::ExecutionTarget {
+        session_id: session.id.clone(),
+        ..target.clone()
+    };
+    let envelope = crate::sub_session_workspace::stored_launch_envelope(
+        state.db.as_ref(),
+        tenant_ctx,
+        task_id,
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let execution = crate::operation_execution::remote_request(
+        stored,
+        &target,
+        session.workspace.mount_path.clone(),
+        crate::operation_execution::sandbox_spec(session, envelope.as_ref()),
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ah_executor_control_proto::PullRpcRequest::ExecuteOperation(
+        execution,
+    ))
+}
+
+/// The operation a hosted execution session runs, read from the operation's
+/// durable record by the server-owned labels the dispatcher set: the target
+/// (its session id still to be assigned) and the stored operation. An
+/// execution session that names no operation, or one that is not a `script`
+/// or `workflow` operation of this task, is refused before anything is
+/// recorded.
+async fn hosted_execution_operation(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &SpawnSubSessionRequest,
+) -> ServerResult<(
+    crate::operation_execution::ExecutionTarget,
+    crate::task_operations::StoredOperation,
+)> {
+    let labels = &request.server_labels;
+    let operation_id = labels.get(crate::task_operations::OPERATION_LABEL).ok_or_else(|| {
+        ServerError::Internal("an execution session must name its operation".to_string())
+    })?;
+    let attempt = labels
+        .get(crate::task_operations::OPERATION_ATTEMPT_LABEL)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .ok_or_else(|| {
+            ServerError::Internal("an execution session must name its attempt".to_string())
+        })?;
+    let row = ah_local_db::TaskOperationStore::new(state.db.as_ref(), tenant_ctx)
+        .get(task_id, operation_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("read operation {operation_id}: {err}")))?
+        .ok_or_else(|| {
+            ServerError::Internal(format!(
+                "execution session names operation {operation_id}, which task {task_id} does \
+                 not have"
+            ))
+        })?;
+    let stored =
+        crate::task_operations::StoredOperation::from_row(row).map_err(ServerError::Internal)?;
+    if !crate::task_operations::is_execution_kind(stored.record.kind) {
+        return Err(ServerError::Internal(format!(
+            "operation {operation_id} of kind {} has no execution",
+            stored.record.kind
+        )));
+    }
+    Ok((
+        crate::operation_execution::ExecutionTarget {
+            session_id: String::new(),
+            operation_id: operation_id.clone(),
+            attempt,
+            task_id: task_id.to_string(),
+            tenant: tenant_ctx.clone(),
+        },
+        stored,
+    ))
+}
+
+/// The interpreter a `script` operation's executor must run (its pinned
+/// interpreter); `None` for any other kind.
+fn hosted_script_interpreter(stored: &crate::task_operations::StoredOperation) -> Option<&str> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Script {
+        return None;
+    }
+    stored.record.pinned.as_ref()?.interpreter.as_deref()
+}
+
+/// The `<name>@<digest>` a `workflow` operation's executor must register;
+/// `None` for a script, which any `operations.program` executor runs.
+fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Workflow {
+        return None;
+    }
+    let pinned = stored.record.pinned.as_ref()?;
+    Some(ah_executor_control_proto::workflow_pin(
+        &pinned.name,
+        &pinned.digest,
+    ))
+}
+
+/// Where a hosted task's work is placed: the task's team, the principal it is
+/// placed for (the task's owner), its envelope's requirements, and the
+/// executor it already runs on, which `create_sub_session` prefers.
+pub(crate) struct HostedTaskFleet {
+    pub(crate) team: Option<TeamId>,
+    pub(crate) owner_user: Option<String>,
+    pub(crate) task_requires: Vec<ah_domain_types::executor_features::RequiredFeature>,
+    pub(crate) task_executor: Option<String>,
+}
+
+impl HostedTaskFleet {
+    /// The placement query of work with `required_features` in this fleet.
+    pub(crate) fn query<'a>(
+        &'a self,
+        required_features: &'a [ah_domain_types::executor_features::RequiredFeature],
+    ) -> crate::hosted_placement::PlacementQuery<'a> {
+        crate::hosted_placement::PlacementQuery {
+            team: self.team.as_ref().map(TeamId::as_str),
+            required_executor: None,
+            preferred_executor: self.task_executor.as_deref(),
+            required_features,
+            owner_user: self.owner_user.as_deref(),
+        }
+    }
+}
+
+/// Read `task_id`'s [`HostedTaskFleet`] — the same team, principal,
+/// requirements and preferred executor `create_sub_session` places a
+/// sub-session with.
+pub(crate) async fn hosted_task_fleet(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<HostedTaskFleet> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    let team = task_team_scope(state, tenant_ctx, task_id).await?;
+    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    let task_executor = crate::hosted_placement::task_executor(
+        state,
+        tenant_ctx,
+        &sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    Ok(HostedTaskFleet {
+        team,
+        owner_user: crate::handlers::executor_enrollment::owner_principal(
+            state.config.deployment_mode,
+            task.created_by_user_id.as_deref(),
+        ),
+        task_requires: state.placements.task_requires(task_id),
+        task_executor,
+    })
 }
 
 async fn task_team_scope(
@@ -3630,10 +3988,10 @@ fn default_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: ah_domain_types::model_defaults::provider_model("claude"),
+        model: "default".to_string(),
         count: 1,
         settings: HashMap::new(),
-        display_name: Some("Claude (quality default)".to_string()),
+        display_name: Some("Claude".to_string()),
         acp_stdio_launch_command: None,
         tier: None,
     }
@@ -3731,12 +4089,12 @@ fn default_runtime() -> RuntimeConfig {
 }
 
 pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
-    match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
-        | "synthesizer" => Ok(()),
-        _ => Err(ServerError::BadRequest(format!(
+    if ah_rest_api_contract::workflow::SUB_SESSION_ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
-        ))),
+        )))
     }
 }
 
@@ -4508,6 +4866,7 @@ mod tests {
     /// what left the field unused in practice, so every phase ran the default
     /// agent whatever the operator asked for.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
         let by_name: SubSessionAgent =
             serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
@@ -4539,6 +4898,7 @@ mod tests {
     /// `{"agent": "gemini"}` inherited Claude's `sonnet` and launched Gemini
     /// against a model no Gemini deployment serves.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_deployment_default_agent_is_what_an_unnamed_sub_session_falls_back_to() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("codex".to_string()),
@@ -4561,6 +4921,7 @@ mod tests {
     /// A configured name this build does not know does not take the server
     /// down with it: the documented fallback still answers.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_configured_default_agent_falls_back_rather_than_failing() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("not-an-agent".to_string()),
@@ -4588,6 +4949,7 @@ mod tests {
     /// a configured name is honoured, an empty one is not a name, and an absent
     /// one is `None` so the request can be refused instead of guessed at.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deployment_that_configured_no_default_agent_has_none_to_substitute() {
         let unconfigured = crate::config::ExecutionConfig::default();
         assert!(
@@ -4638,6 +5000,7 @@ mod tests {
     /// answered by something it did not ask for, and nothing in the response
     /// says so. `resolve` returns `None` so the handler can answer 400.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_naming_an_unknown_agent_does_not_fall_back_to_the_default() {
         let unknown = SubSessionAgent::Name("not-an-agent".to_string());
         assert!(
@@ -4647,6 +5010,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn memory_filename_defense_matches_sdk_spec() {
         assert!(is_valid_memory_filename("decisions.md"));
         assert!(is_valid_memory_filename("m19-notes.md"));
@@ -4658,6 +5022,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn snippet_is_bounded() {
         let snippet = snippet_around("alpha beta gamma delta", 6, 4);
         assert!(snippet.contains("beta"));
@@ -4665,6 +5030,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4733,6 +5099,7 @@ mod tests {
             active_team_id: Some(team_a.as_str().to_string()),
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
+            origin: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -4850,6 +5217,7 @@ mod tests {
             active_team_id: None,
             subject: format!("session:{role}"),
             role: role.to_string(),
+            origin: None,
         }
     }
 
@@ -4897,6 +5265,7 @@ mod tests {
     /// defines, because a future author adding a gate would most plausibly write
     /// an allowlist and this test must fail for that too.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_is_not_role_gated() {
         let task_id = "sdk-structured-result-roles";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -4942,9 +5311,50 @@ mod tests {
         }
     }
 
+    /// A submitted result is DURABLE: another replica's session store — or
+    /// this replica's after a restart — reads it from the session's launch
+    /// parameters, not only from the replica that recorded it. Before GW4 the
+    /// result lived only in the recording replica's cache, so a `session`
+    /// operation read anywhere else settled `output_missing`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submitted_result_is_read_back_by_a_fresh_session_store() {
+        let task_id = "sdk-structured-result-durable";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let sdk = sdk_context(task_id, &tenant, "manager");
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(Some(verdict_schema()), "review")),
+        )
+        .await
+        .expect("spawn");
+        submit_result(
+            Extension(tenant.clone()),
+            Extension(sdk),
+            State(state.clone()),
+            Path(child.id.clone()),
+            Json(serde_json::json!({"findings": []})),
+        )
+        .await
+        .expect("submit");
+        // A store with an empty cache, as another replica (or a restart) has.
+        let fresh = DatabaseSessionStore::new(Arc::clone(&state.db));
+        let sessions = task_sessions_in(&fresh, &tenant, task_id).await.expect("list");
+        let observed = observe_task_sessions_in(&fresh, &sessions).await;
+        assert_eq!(
+            observed.get(&child.id).and_then(|session| session.result.clone()),
+            Some(serde_json::json!({"findings": []})),
+            "the result is read back from durable state"
+        );
+    }
+
     /// What DOES bound `submitResult`: the session must belong to the token's
     /// own task. This is the check a role gate would have been a poor proxy for.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_refuses_a_session_from_another_task() {
         let task_id = "sdk-structured-result-own-task";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -4998,6 +5408,7 @@ mod tests {
     /// MANUFACTURE the verdict it is about to read — the same failure the
     /// milestone exists to close, arriving by a shorter route.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_spawner_cannot_pre_write_its_child_result() {
         let task_id = "sdk-structured-result-no-preseed";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5117,6 +5528,7 @@ mod tests {
     /// checkout starts on, and says the workspace is still being provisioned —
     /// the executor writes where it is once it exists.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_can_ask_for_a_workspace_of_its_own() {
         let task_id = "sdk-sub-session-own-workspace";
         let (state, tenant, _root, repo) = workspace_fixture(task_id).await;
@@ -5164,6 +5576,7 @@ mod tests {
     /// `workspace` one with its cleanup token — so a request naming both is
     /// ambiguous about which lifecycle applies, and no session row is written.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn working_copy_and_workspace_are_mutually_exclusive() {
         let task_id = "sdk-sub-session-working-copy-and-workspace";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5188,6 +5601,7 @@ mod tests {
     /// task's own repository — and nothing else. A task-scoped token must not
     /// be able to start an agent anywhere on the host.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_named_workspace_must_be_a_worktree_of_the_tasks_repository() {
         let task_id = "sdk-sub-session-named-workspace";
         let (state, tenant, root, repo) = workspace_fixture(task_id).await;
@@ -5243,6 +5657,7 @@ mod tests {
     /// A continuation may work in a sibling's tree only once the sibling has
     /// one, and only a sibling of the same task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_works_only_in_a_ready_sibling_tree() {
         let task_id = "sdk-sub-session-same-as";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5271,6 +5686,7 @@ mod tests {
     /// named session is looked up, so the field cannot be used to probe which
     /// session ids exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn same_as_does_not_reveal_whether_a_foreign_session_exists() {
         let task_id = "sdk-sub-session-same-as-oracle";
         let other_task = "sdk-sub-session-same-as-oracle-other";
@@ -5323,6 +5739,7 @@ mod tests {
     /// workspace label itself. A spawn that names no slot still gets every
     /// task-wide flag: the envelope applies to every sub-session of the task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_flags_come_from_the_tasks_envelope_never_the_spawn() {
         let task_id = "sdk-sub-session-launch-envelope";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5438,6 +5855,7 @@ mod tests {
 
     /// A schema nobody can evaluate is refused where the CALLER declared it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_cannot_declare_an_uncompilable_schema() {
         let task_id = "sdk-structured-result-bad-schema";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5497,6 +5915,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_sub_session_handler_persists_parentage_and_depth() {
         let task_id = "sdk-parentage-depth";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5584,18 +6003,22 @@ mod tests {
     }
 
     /// A hosted deployment that places sessions on the organization's own
-    /// executors refuses an operation's EXECUTION session (`script`/`workflow`)
-    /// with `501`, before anything is recorded: the executor protocol can only
-    /// run an agent, so a placed execution session would run as one
-    /// (`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`).
-    /// The operation API does not offer these kinds there; this pins the
-    /// refusal in `create_sub_session` itself, which every admission path —
-    /// the operation dispatcher included — goes through.
+    /// executors builds an execution session's `ExecuteOperation` from its
+    /// operation's durable record, read through the server-owned labels the
+    /// operation dispatcher sets. An execution session that names no
+    /// operation, no attempt, or an operation its task does not have is
+    /// refused in `create_sub_session` itself — which every admission path
+    /// goes through — before any session row or launch parameters exist, so
+    /// nothing can ever be placed on an executor as an execution without the
+    /// pinned program it must run. (The real hosted boot with an executor
+    /// running both kinds is `hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`
+    /// in `tests/hosted_boot_pg.rs`.)
     ///
     /// @tag ah-rest-server
     /// @spec specs/Graph-Workflows.md
     #[tokio::test]
-    async fn a_hosted_org_executor_deployment_refuses_execution_sessions_before_recording() {
+    #[serial_test::parallel(env)]
+    async fn a_hosted_execution_session_must_name_an_operation_of_its_task() {
         let task_id = "sdk-hosted-execution-refused";
         let (mut state, tenant) = structured_result_fixture(task_id).await;
         state.config.deployment_mode = DeploymentMode::MultiTenant;
@@ -5620,22 +6043,44 @@ mod tests {
         let recorded = || async { (count("sessions").await, count("task_launch_params").await) };
         let before = recorded().await;
 
+        let unknown_operation = "op_0123456789abcdef0123456789abcdef".to_string();
         for role in EXECUTION_ROLES {
-            let mut request = spawn_request(None, &format!("run the pinned {role}"));
-            request.role = (*role).to_string();
-            request.execution_role = Some(*role);
-            let error = create_sub_session(&state, &tenant, task_id, request)
-                .await
-                .expect_err("a hosted execution session must be refused");
-            assert!(
-                matches!(error, ServerError::NotImplemented(_)),
-                "a '{role}' execution session must be refused as not implemented, got {error:?}"
-            );
-            assert_eq!(
-                error.into_response().status(),
-                StatusCode::NOT_IMPLEMENTED,
-                "the '{role}' refusal must be served as 501"
-            );
+            for (labels, refusal) in [
+                (HashMap::new(), "must name its operation"),
+                (
+                    HashMap::from([(
+                        crate::task_operations::OPERATION_LABEL.to_string(),
+                        unknown_operation.clone(),
+                    )]),
+                    "must name its attempt",
+                ),
+                (
+                    HashMap::from([
+                        (
+                            crate::task_operations::OPERATION_LABEL.to_string(),
+                            unknown_operation.clone(),
+                        ),
+                        (
+                            crate::task_operations::OPERATION_ATTEMPT_LABEL.to_string(),
+                            "1".to_string(),
+                        ),
+                    ]),
+                    "does not have",
+                ),
+            ] {
+                let mut request = spawn_request(None, &format!("run the pinned {role}"));
+                request.role = (*role).to_string();
+                request.execution_role = Some(*role);
+                request.server_labels = labels;
+                let error = create_sub_session(&state, &tenant, task_id, request)
+                    .await
+                    .expect_err("a hosted execution session without its operation is refused");
+                assert!(
+                    matches!(&error, ServerError::Internal(detail) if detail.contains(refusal)),
+                    "a '{role}' execution session: expected a refusal containing '{refusal}', \
+                     got {error:?}"
+                );
+            }
         }
 
         assert_eq!(
@@ -5663,6 +6108,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_inherits_its_predecessors_workspace_only_after_its_turn() {
         let task_id = "sdk-inherit-workspace";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5853,6 +6299,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_compaction_prompt_is_named_for_what_the_handler_does_with_it() {
         /// Long enough that a summarising or truncating implementation could
         /// not return it unchanged by accident.

@@ -142,6 +142,221 @@ pub struct SessionAccountAffinity {
     /// fork, resume, `--seed-from` or `--btw` continuation inherits it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_exposed_repositories: Vec<String>,
+    /// The data sources whose content has entered the session's transcript
+    /// (SDS7, `SDS-AREQ3`), each with the LLM governance it imposed when it
+    /// joined: the session's **governing set** of data sources. Every account
+    /// the session is bound to from then on must satisfy all of them
+    /// ([`Self::permits`]), and a fork, resume or seeded continuation inherits
+    /// them, exactly as it inherits `history_exposed_repositories`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governing_data_sources: Vec<DataSourceGovernance>,
+}
+
+/// The wire code of a data-source read or account change that the session's
+/// LLM governance refuses (`specs/Sensitive-Data-Sources.md` § "Session
+/// availability", condition 3).
+pub const DISJOINT_DATA_SOURCE_POLICY_CODE: &str = "disjoint-data-source-policy";
+
+/// The prefix of a custom (self-hosted) provider's token, which also names
+/// its single account (`custom:home-llm`; `ah_config_types::custom_llm_providers`).
+pub const CUSTOM_ACCOUNT_PREFIX: &str = "custom:";
+
+/// The LLM governance one data source imposes on the sessions that read it
+/// (`[data-sources.<source>] allowed-providers` / `allowed-accounts`, SDS7),
+/// recorded on the session when the source joins its governing set.
+///
+/// A snapshot, on purpose: the session's transcript holds what the source
+/// allowed when it was read, and a later configuration change must not let
+/// that content reach an account the source excluded then. `None` lists are
+/// unrestricted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DataSourceGovernance {
+    /// The source (`llm-chat-history`, `directory:finance`, …).
+    pub source: String,
+    /// The providers the source's content may reach (`anthropic`,
+    /// `custom:home-llm`), or `None` when unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_providers: Option<Vec<String>>,
+    /// The account tokens the source's content may reach (`personal`,
+    /// `claude:personal`), or `None` when unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_accounts: Option<Vec<String>>,
+}
+
+impl DataSourceGovernance {
+    /// An unrestricted governance entry for `source`.
+    pub fn unrestricted(source: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            allowed_providers: None,
+            allowed_accounts: None,
+        }
+    }
+
+    /// Whether the source restricts providers or accounts at all.
+    pub fn restricts(&self) -> bool {
+        self.allowed_providers.is_some() || self.allowed_accounts.is_some()
+    }
+
+    /// Whether `account` (a label or an `<agent>:<label>` token) on
+    /// `provider` may receive the source's content.
+    ///
+    /// Fails closed: a restriction cannot be checked against an unknown
+    /// account or provider (a session on ambient credentials), so an unknown
+    /// one is refused whenever the matching list is restricted.
+    ///
+    /// A bare token (`personal`) names the account with that label under any
+    /// agent software. A qualified token (`claude:personal`) names only that
+    /// agent's account, as the launch resolver reads it
+    /// (`ah_credentials::routing::ConfiguredAccount::matches_token`): the
+    /// session records a bare label and its provider, so the token's agent is
+    /// checked through the provider it reaches
+    /// ([`crate::AgentSoftware::upstream_provider_id`]). Otherwise a source
+    /// restricted to `claude:personal` would admit an OpenAI account that
+    /// happens to be labelled `personal`.
+    pub fn permits(&self, account: Option<&str>, provider: Option<&str>) -> bool {
+        let account_ok = match (&self.allowed_accounts, account) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(allowed), Some(account)) => {
+                let label = account_label(account);
+                allowed.iter().any(|token| {
+                    let token = token.trim();
+                    // A custom provider's account (`custom:<id>`) is that
+                    // provider and nothing else: a hosted account that
+                    // happens to share the label does not satisfy it.
+                    if token.starts_with(CUSTOM_ACCOUNT_PREFIX) {
+                        return provider
+                            .is_some_and(|provider| provider.trim().eq_ignore_ascii_case(token))
+                            && account_label(token) == label;
+                    }
+                    if token == account {
+                        return true;
+                    }
+                    match token.split_once(':') {
+                        None => token == label,
+                        Some((agent, token_label)) => {
+                            token_label == label && qualified_token_names(agent, account, provider)
+                        }
+                    }
+                })
+            }
+        };
+        let provider_ok = match (&self.allowed_providers, provider) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(allowed), Some(provider)) => {
+                allowed.iter().any(|p| p.trim().eq_ignore_ascii_case(provider.trim()))
+            }
+        };
+        account_ok && provider_ok
+    }
+}
+
+/// Why a data source cannot join a session's governing set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisjointDataSourceReason {
+    /// The session's bound account (or its provider) is outside the source's
+    /// allowed set.
+    AccountOutsideSource {
+        /// The bound account.
+        account: String,
+        /// Its provider, when known.
+        provider: Option<String>,
+    },
+    /// The source restricts accounts or providers and the session has no
+    /// bound account to check (ambient credentials).
+    NoBoundAccount,
+    /// The source's allowed accounts and the session's existing policy have
+    /// nothing in common.
+    EmptyAccountIntersection,
+    /// The source's allowed providers and the session's existing policy have
+    /// nothing in common.
+    EmptyProviderIntersection,
+}
+
+/// A data source the session's LLM governance refuses
+/// (`disjoint-data-source-policy`), naming the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisjointDataSourcePolicy {
+    /// The refused source.
+    pub source: String,
+    /// Why.
+    pub reason: DisjointDataSourceReason,
+}
+
+impl std::fmt::Display for DisjointDataSourcePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{DISJOINT_DATA_SOURCE_POLICY_CODE}: data source {}: ",
+            self.source
+        )?;
+        match &self.reason {
+            DisjointDataSourceReason::AccountOutsideSource { account, provider } => {
+                write!(f, "the session's LLM account {account}")?;
+                if let Some(provider) = provider {
+                    write!(f, " ({provider})")?;
+                }
+                f.write_str(" is not in the source's allowed providers and accounts")
+            }
+            DisjointDataSourceReason::NoBoundAccount => f.write_str(
+                "the source restricts LLM providers or accounts and the session has no bound \
+                 account to check against them",
+            ),
+            DisjointDataSourceReason::EmptyAccountIntersection => f.write_str(
+                "no LLM account is allowed both by the source and by what the session already \
+                 read",
+            ),
+            DisjointDataSourceReason::EmptyProviderIntersection => f.write_str(
+                "no LLM provider is allowed both by the source and by what the session already \
+                 read",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DisjointDataSourcePolicy {}
+
+/// Whether a qualified account token's agent (`claude` of `claude:personal`)
+/// is the agent of the session's `account` (whose label already matched).
+///
+/// A qualified `account` names its agent and is compared directly. A bare
+/// one is judged by its `provider`: the token's agent software must reach
+/// exactly that provider ([`crate::AgentSoftware::upstream_provider_id`]).
+/// An agent that can reach several providers (`opencode`) is not identified
+/// by a provider, so only an account whose provider is unknown can be one of
+/// its accounts. An unknown agent, or a fixed-provider agent against an
+/// unknown provider, fails closed.
+fn qualified_token_names(token_agent: &str, account: &str, provider: Option<&str>) -> bool {
+    if let Some((account_agent, _)) = account.split_once(':') {
+        return account_agent == token_agent;
+    }
+    let Some(agent) =
+        crate::AgentSoftware::all().iter().find(|agent| agent.cli_arg() == token_agent)
+    else {
+        return false;
+    };
+    match (agent.upstream_provider_id(), provider) {
+        (Some(expected), Some(actual)) => actual.trim().eq_ignore_ascii_case(expected),
+        (Some(_), None) => false,
+        (None, actual) => actual.is_none(),
+    }
+}
+
+/// Whether two token lists share a token, comparing account labels when
+/// `by_label` (an `<agent>:<label>` token names its label's account) and
+/// provider ids case-insensitively otherwise.
+fn token_lists_intersect(a: &[String], b: &[String], by_label: bool) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            if by_label {
+                x == y || account_label(x) == account_label(y)
+            } else {
+                x.trim().eq_ignore_ascii_case(y.trim())
+            }
+        })
+    })
 }
 
 impl SessionAccountAffinity {
@@ -154,6 +369,11 @@ impl SessionAccountAffinity {
     /// Whether the persisted policy permits `account` (an unqualified label or
     /// an `<agent>:<account>` token, matched on its account part) on
     /// `provider` (when given).
+    ///
+    /// Since SDS7 the policy is the repository policy **and** the governance
+    /// of every data source in the session's governing set
+    /// ([`Self::governing_data_sources`]); a data source that restricts
+    /// providers refuses an account whose provider is unknown.
     pub fn permits(&self, account: &str, provider: Option<&str>) -> bool {
         let label = account_label(account);
         let account_ok = self.effective_allowed_accounts.as_ref().is_none_or(|allowed| {
@@ -165,7 +385,100 @@ impl SessionAccountAffinity {
             }
             _ => true,
         };
-        account_ok && provider_ok
+        account_ok
+            && provider_ok
+            && self
+                .governing_data_sources
+                .iter()
+                .all(|governance| governance.permits(Some(account), provider))
+    }
+
+    /// Add `governance`'s source to the session's governing set (SDS7):
+    /// reading a source, or being granted a directory at launch, makes its
+    /// content part of the transcript, so every later account must satisfy
+    /// it.
+    ///
+    /// Refused, leaving the affinity unchanged, when the bound account is
+    /// outside the source's allowed set, when the source restricts anything
+    /// and no account is bound, or when the source's sets do not intersect
+    /// the session's existing policy (`disjoint-data-source-policy`). Returns
+    /// whether the governing set changed (a repeated read of the same source
+    /// under the same governance does not).
+    ///
+    /// # Errors
+    ///
+    /// [`DisjointDataSourcePolicy`] naming the source and the reason.
+    pub fn govern_data_source(
+        &mut self,
+        governance: DataSourceGovernance,
+    ) -> Result<bool, DisjointDataSourcePolicy> {
+        let refuse = |reason| DisjointDataSourcePolicy {
+            source: governance.source.clone(),
+            reason,
+        };
+        if let (Some(source), Some(session)) = (
+            &governance.allowed_accounts,
+            &self.effective_allowed_accounts,
+        ) {
+            if !token_lists_intersect(source, session, true) {
+                return Err(refuse(DisjointDataSourceReason::EmptyAccountIntersection));
+            }
+        }
+        if let (Some(source), Some(session)) = (
+            &governance.allowed_providers,
+            &self.effective_allowed_providers,
+        ) {
+            if !token_lists_intersect(source, session, false) {
+                return Err(refuse(DisjointDataSourceReason::EmptyProviderIntersection));
+            }
+        }
+        for existing in &self.governing_data_sources {
+            if let (Some(source), Some(earlier)) =
+                (&governance.allowed_accounts, &existing.allowed_accounts)
+            {
+                if !token_lists_intersect(source, earlier, true) {
+                    return Err(refuse(DisjointDataSourceReason::EmptyAccountIntersection));
+                }
+            }
+            if let (Some(source), Some(earlier)) =
+                (&governance.allowed_providers, &existing.allowed_providers)
+            {
+                if !token_lists_intersect(source, earlier, false) {
+                    return Err(refuse(DisjointDataSourceReason::EmptyProviderIntersection));
+                }
+            }
+        }
+        match self.associated_account.as_deref() {
+            Some(account) => {
+                if !governance.permits(Some(account), self.associated_provider.as_deref()) {
+                    return Err(refuse(DisjointDataSourceReason::AccountOutsideSource {
+                        account: account.to_string(),
+                        provider: self.associated_provider.clone(),
+                    }));
+                }
+            }
+            None if governance.restricts() => {
+                return Err(refuse(DisjointDataSourceReason::NoBoundAccount));
+            }
+            None => {}
+        }
+        if self.governing_data_sources.contains(&governance) {
+            return Ok(false);
+        }
+        self.governing_data_sources.push(governance);
+        Ok(true)
+    }
+
+    /// The names of the sources in the governing set, deduplicated, in the
+    /// order they joined.
+    pub fn governing_source_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for governance in &self.governing_data_sources {
+            if !names.contains(&governance.source.as_str()) {
+                names.push(governance.source.as_str());
+            }
+        }
+        names
     }
 
     /// Record the session's first binding (`reason` is normally
@@ -226,6 +539,7 @@ impl SessionAccountAffinity {
             effective_allowed_providers: self.effective_allowed_providers.clone(),
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
+            governing_data_sources: self.governing_data_sources.clone(),
         };
         if let Some(account) = &self.associated_account {
             child.bind(
@@ -644,5 +958,166 @@ mod tests {
                 serde_json::json!(reason.as_str())
             );
         }
+    }
+
+    fn governance(
+        source: &str,
+        accounts: Option<&[&str]>,
+        providers: Option<&[&str]>,
+    ) -> DataSourceGovernance {
+        let list = |items: &[&str]| items.iter().map(|item| item.to_string()).collect();
+        DataSourceGovernance {
+            source: source.to_string(),
+            allowed_providers: providers.map(list),
+            allowed_accounts: accounts.map(list),
+        }
+    }
+
+    fn bound(account: &str, allowed: &[&str]) -> SessionAccountAffinity {
+        let mut affinity = SessionAccountAffinity {
+            effective_allowed_accounts: Some(allowed.iter().map(|a| a.to_string()).collect()),
+            ..Default::default()
+        };
+        affinity.bind(
+            account,
+            Some("anthropic".into()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        affinity
+    }
+
+    /// SDS7: a data source joins the governing set only when the bound account
+    /// satisfies it and its sets meet what the session already holds; from
+    /// then on every account the session may use satisfies it, and a fork
+    /// carries it.
+    #[test]
+    fn test_a_data_source_joins_the_governing_set_and_pins_accounts() {
+        let mut session = bound("acct-a", &["acct-a", "acct-b"]);
+        assert!(
+            session.permits("acct-b", Some("anthropic")),
+            "before the read"
+        );
+        let source = governance("llm-chat-history", Some(&["claude:acct-a"]), None);
+        assert_eq!(session.govern_data_source(source.clone()), Ok(true));
+        assert_eq!(
+            session.govern_data_source(source.clone()),
+            Ok(false),
+            "idempotent"
+        );
+        assert!(session.permits("acct-a", Some("anthropic")));
+        assert!(!session.permits("acct-b", Some("anthropic")), "pinned to A");
+        let fork = session.inherited_by_fork(2);
+        assert_eq!(fork.governing_data_sources, vec![source]);
+        assert!(!fork.permits("acct-b", Some("anthropic")));
+        assert_eq!(session.governing_source_names(), vec!["llm-chat-history"]);
+
+        // Refusals leave the affinity unchanged.
+        let before = session.clone();
+        for (candidate, reason) in [
+            (
+                governance("email", Some(&["acct-b"]), None),
+                "EmptyAccountIntersection",
+            ),
+            (
+                governance("email", None, Some(&["openai"])),
+                "AccountOutsideSource",
+            ),
+        ] {
+            let refused = session.govern_data_source(candidate).expect_err("refused");
+            assert!(
+                format!("{:?}", refused.reason).starts_with(reason),
+                "{refused:?}"
+            );
+            assert!(refused.to_string().starts_with(DISJOINT_DATA_SOURCE_POLICY_CODE));
+            assert_eq!(session, before);
+        }
+        let mut unbound = SessionAccountAffinity::default();
+        assert_eq!(
+            unbound
+                .govern_data_source(governance("email", Some(&["acct-a"]), None))
+                .map_err(|e| e.reason),
+            Err(DisjointDataSourceReason::NoBoundAccount)
+        );
+        assert_eq!(
+            unbound.govern_data_source(DataSourceGovernance::unrestricted("email")),
+            Ok(true),
+            "an unrestricted source needs no account"
+        );
+    }
+
+    /// SDS7: a qualified token (`claude:fixture-label`) names only that agent's
+    /// account, as the launch resolver reads it. An account of another agent
+    /// that happens to share the label is refused, both at the source's
+    /// `permits` and once the source is in a session's governing set; a bare
+    /// token still admits the label under any agent.
+    #[test]
+    fn test_a_qualified_account_token_admits_only_that_agents_account() {
+        let claude_only = governance("email", Some(&["claude:fixture-label"]), None);
+        assert!(claude_only.permits(Some("fixture-label"), Some("anthropic")));
+        assert!(claude_only.permits(Some("claude:fixture-label"), None));
+        assert!(
+            !claude_only.permits(Some("fixture-label"), Some("openai")),
+            "a Codex account with the same label is another account"
+        );
+        assert!(!claude_only.permits(Some("codex:fixture-label"), Some("anthropic")));
+        assert!(
+            !claude_only.permits(Some("fixture-label"), None),
+            "an unknown provider cannot be shown to be Claude's"
+        );
+        assert!(
+            !governance("email", Some(&["no-such-agent:fixture-label"]), None)
+                .permits(Some("fixture-label"), Some("anthropic")),
+            "an unknown agent names no account"
+        );
+        // An agent without a fixed provider is identified only by an unknown one.
+        let goose_only = governance("email", Some(&["goose:fixture-label"]), None);
+        assert!(goose_only.permits(Some("fixture-label"), None));
+        assert!(!goose_only.permits(Some("fixture-label"), Some("anthropic")));
+        // A bare label names that label under every agent.
+        let bare = governance("email", Some(&["fixture-label"]), None);
+        assert!(bare.permits(Some("fixture-label"), Some("openai")));
+        assert!(bare.permits(Some("codex:fixture-label"), Some("openai")));
+
+        // In a governing set: a session on the OpenAI account cannot join the
+        // source, and one on the Claude account that read it cannot switch to
+        // the OpenAI account with the same label.
+        let mut on_openai = SessionAccountAffinity::default();
+        on_openai.bind(
+            "fixture-label",
+            Some("openai".into()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        assert!(matches!(
+            on_openai.govern_data_source(claude_only.clone()).map_err(|e| e.reason),
+            Err(DisjointDataSourceReason::AccountOutsideSource { .. })
+        ));
+        let mut on_claude = SessionAccountAffinity::default();
+        on_claude.bind(
+            "fixture-label",
+            Some("anthropic".into()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        assert_eq!(on_claude.govern_data_source(claude_only), Ok(true));
+        assert!(on_claude.permits("fixture-label", Some("anthropic")));
+        assert!(!on_claude.permits("fixture-label", Some("openai")));
+    }
+
+    /// SDS7: `custom:<id>` names the custom provider's own account only; a
+    /// hosted account with the same label does not satisfy it, and an unknown
+    /// provider never satisfies a provider restriction.
+    #[test]
+    fn test_custom_provider_tokens_admit_only_that_provider() {
+        let source = governance("directory:finance", Some(&["custom:home-llm"]), None);
+        assert!(source.permits(Some("home-llm"), Some("custom:home-llm")));
+        assert!(!source.permits(Some("home-llm"), Some("anthropic")));
+        assert!(!source.permits(Some("home-llm"), None));
+        assert!(!source.permits(None, Some("custom:home-llm")));
+        let providers = governance("email", None, Some(&["anthropic"]));
+        assert!(providers.permits(Some("any"), Some("Anthropic")));
+        assert!(!providers.permits(Some("any"), None));
+        assert!(DataSourceGovernance::unrestricted("email").permits(None, None));
     }
 }

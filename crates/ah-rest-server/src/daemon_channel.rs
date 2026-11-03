@@ -1,0 +1,980 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The reverse streams of the local daemons connected to this server
+//! (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;
+//! `specs/REST-Service/API.md` `GET /api/v1/daemon-channel` and
+//! `POST /api/v1/daemon-channel/{requestId}`; AD-AREQ1).
+//!
+//! A machine's local daemon registers the sessions that run on it with this
+//! server (`PUT /api/v1/sessions/{id}/direct`) and holds one Server-Sent Events
+//! stream open on its outbound connection: `GET /api/v1/daemon-channel`, named
+//! by its device id. That stream is the only way this server can reach such a
+//! session — the machine holds no inbound port — so attaching to a direct
+//! session, diffing it, reading its logs and reading its files (the list, one
+//! file's metadata, raw content or diff) travel down it as
+//! [`DaemonChannelRequest`]s, and the daemon answers each on
+//! `POST /api/v1/daemon-channel/{requestId}`:
+//!
+//! * a **diff**, **logs** or **file** request with one JSON body
+//!   ([`DaemonDiffAnswer`]; raw content base64-encoded in a
+//!   [`ah_rest_api_contract::DaemonFileContent`]);
+//! * an **attach** with a streamed body: one length-prefixed JSON
+//!   `AttachOk`/`AttachErr` (the enrollment channel's answers), then the
+//!   session's follower-protocol frames, for as long as the attachment lasts.
+//!   The attached client's input goes down the reverse stream as
+//!   [`DaemonChannelRequest::AttachInput`].
+//!
+//! One stream per `(organization, device)` is live; a newer one replaces the
+//! older. A request whose daemon has no live stream fails at once as
+//! [`ChannelError::OriginUnreachable`], which the handlers answer `503
+//! origin_unreachable`: nothing waits for a daemon to come back.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ah_connectivity::control_messages::{
+    AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
+};
+use ah_rest_api_contract::{
+    DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
+    SessionFileDiffQuery, SessionFileQuery,
+};
+use axum::body::Bytes;
+use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+/// How long the server waits for a daemon to answer a request.
+pub const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest attach answer (the JSON `AttachOk`/`AttachErr`) accepted.
+const MAX_ATTACH_ANSWER_BYTES: usize = 64 * 1024;
+
+/// One request sent down a daemon's reverse stream, as the JSON data of an
+/// SSE event named [`ah_rest_api_contract::DAEMON_CHANNEL_REQUEST_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DaemonChannelRequest {
+    /// Attach to a session's live terminal.
+    Attach {
+        id: String,
+        session_id: String,
+        attach: AttachSessionTerminal,
+    },
+    /// Follower-protocol bytes (base64) from the client attached as `id`.
+    AttachInput { id: String, data: String },
+    /// The client attached as `id` went away.
+    AttachClose { id: String },
+    /// The session's diff.
+    Diff { id: String, session_id: String },
+    /// The session's logs, as its origin's own
+    /// `GET /api/v1/sessions/{id}/logs` answers them for `query`.
+    Logs {
+        id: String,
+        session_id: String,
+        query: LogQuery,
+    },
+    /// The session's roster and live attachments, as its origin's own
+    /// `GET /api/v1/sessions/{id}/participants` answers them: the origin
+    /// serves every attachment, the relayed ones included.
+    Participants { id: String, session_id: String },
+    /// The session's filesystem snapshots, as its origin's own
+    /// `GET /api/v1/sessions/{id}/fs-snapshots` answers them for `query`.
+    FsSnapshots {
+        id: String,
+        session_id: String,
+        query: ListSessionFsSnapshotsQuery,
+    },
+    /// The session's changed files, as its origin's own
+    /// `GET /api/v1/sessions/{id}/files` answers them for `query`.
+    Files {
+        id: String,
+        session_id: String,
+        query: ListSessionFilesQuery,
+    },
+    /// One changed file's metadata (`GET /api/v1/sessions/{id}/files/{path}`).
+    FileMetadata {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileQuery,
+    },
+    /// One file's raw content
+    /// (`GET /api/v1/sessions/{id}/files/content/{path}`), answered as a
+    /// base64 [`ah_rest_api_contract::DaemonFileContent`].
+    FileContent {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileQuery,
+    },
+    /// One file's diff (`GET /api/v1/sessions/{id}/diff/{path}`).
+    FileDiff {
+        id: String,
+        session_id: String,
+        path: String,
+        query: SessionFileDiffQuery,
+    },
+}
+
+/// Why a request could not reach its daemon or got no answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChannelError {
+    /// The session's origin has no live reverse stream.
+    #[error("the machine running this session is not connected to this server")]
+    OriginUnreachable,
+    /// The daemon did not answer in time.
+    #[error("the machine running this session did not answer")]
+    NoAnswer,
+    /// The daemon's answer was not well formed.
+    #[error("the machine running this session sent a malformed answer: {0}")]
+    Malformed(String),
+}
+
+/// `(organization, device id)`.
+type OriginKey = (String, String);
+
+/// The body of a daemon's attach answer, as the POST handler hands it over.
+pub type AttachBody = std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
+
+/// A daemon's attach answer in flight: its body, and the signal that ends the
+/// POST that carries it once the relay is done with it.
+pub struct AttachDelivery {
+    pub body: AttachBody,
+    pub done: oneshot::Sender<()>,
+}
+
+enum Pending {
+    /// A diff, logs or file request: one JSON answer.
+    Json {
+        origin: OriginKey,
+        reply: oneshot::Sender<DaemonDiffAnswer>,
+    },
+    Attach {
+        origin: OriginKey,
+        reply: oneshot::Sender<AttachDelivery>,
+    },
+    /// An attachment in progress: its answer was delivered and its input
+    /// flows down the stream; kept so the POST stays matched to its origin.
+    Attached { origin: OriginKey },
+}
+
+impl Pending {
+    fn origin(&self) -> &OriginKey {
+        match self {
+            Pending::Json { origin, .. }
+            | Pending::Attach { origin, .. }
+            | Pending::Attached { origin } => origin,
+        }
+    }
+}
+
+struct Slot {
+    generation: u64,
+    tx: mpsc::UnboundedSender<DaemonChannelRequest>,
+}
+
+#[derive(Default)]
+struct Inner {
+    streams: HashMap<OriginKey, Slot>,
+    pending: HashMap<String, Pending>,
+}
+
+/// The registry of live reverse streams and of the requests awaiting answers.
+#[derive(Default)]
+pub struct DaemonChannels {
+    inner: Mutex<Inner>,
+    next_generation: AtomicU64,
+}
+
+impl std::fmt::Debug for DaemonChannels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonChannels").finish_non_exhaustive()
+    }
+}
+
+/// The live half of a reverse stream: the requests to send, and the guard
+/// that removes the stream from the registry when the SSE response is dropped.
+pub struct OpenedChannel {
+    pub requests: mpsc::UnboundedReceiver<DaemonChannelRequest>,
+    pub guard: ChannelGuard,
+}
+
+/// Removes its stream from the registry on drop, unless a newer stream of the
+/// same origin replaced it.
+pub struct ChannelGuard {
+    channels: std::sync::Weak<DaemonChannels>,
+    origin: OriginKey,
+    generation: u64,
+}
+
+impl Drop for ChannelGuard {
+    fn drop(&mut self) {
+        if let Some(channels) = self.channels.upgrade() {
+            let mut inner = channels.lock();
+            if inner
+                .streams
+                .get(&self.origin)
+                .is_some_and(|slot| slot.generation == self.generation)
+            {
+                inner.streams.remove(&self.origin);
+            }
+        }
+    }
+}
+
+/// A direct attachment, answered `AttachOk`, ready to relay.
+pub struct DirectAttachment {
+    pub ok: AttachOk,
+    /// Session bytes that arrived with the answer: the front of the stream.
+    pub leading: Vec<u8>,
+    pub body: AttachBody,
+    /// Ends the daemon's POST when dropped or sent.
+    pub done: oneshot::Sender<()>,
+    pub input: AttachInput,
+}
+
+/// Sends the attached client's input down the reverse stream; tells the
+/// daemon the client is gone when dropped.
+pub struct AttachInput {
+    channels: std::sync::Weak<DaemonChannels>,
+    origin: OriginKey,
+    id: String,
+}
+
+impl AttachInput {
+    /// Forward follower-protocol bytes to the daemon. `false` when the reverse
+    /// stream is gone.
+    pub fn send(&self, bytes: &[u8]) -> bool {
+        use base64::Engine as _;
+        let Some(channels) = self.channels.upgrade() else {
+            return false;
+        };
+        channels.send_to(
+            &self.origin,
+            DaemonChannelRequest::AttachInput {
+                id: self.id.clone(),
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            },
+        )
+    }
+}
+
+impl Drop for AttachInput {
+    fn drop(&mut self) {
+        if let Some(channels) = self.channels.upgrade() {
+            channels.lock().pending.remove(&self.id);
+            channels.send_to(
+                &self.origin,
+                DaemonChannelRequest::AttachClose {
+                    id: self.id.clone(),
+                },
+            );
+        }
+    }
+}
+
+/// Why an attach was refused.
+pub enum AttachRefusal {
+    Channel(ChannelError),
+    /// The daemon answered `AttachErr`.
+    Refused(AttachErr),
+}
+
+impl DaemonChannels {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn send_to(&self, origin: &OriginKey, request: DaemonChannelRequest) -> bool {
+        let inner = self.lock();
+        inner.streams.get(origin).is_some_and(|slot| slot.tx.send(request).is_ok())
+    }
+
+    /// Whether `device_id` of `org_id` has a live reverse stream.
+    pub fn is_connected(&self, org_id: &str, device_id: &str) -> bool {
+        self.lock().streams.contains_key(&(org_id.to_string(), device_id.to_string()))
+    }
+
+    /// Open the reverse stream of `device_id`, replacing an older one.
+    pub fn open(self: &std::sync::Arc<Self>, org_id: &str, device_id: &str) -> OpenedChannel {
+        let (tx, requests) = mpsc::unbounded_channel();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let origin = (org_id.to_string(), device_id.to_string());
+        // The replaced stream's sender drops here, which ends its SSE body.
+        self.lock().streams.insert(origin.clone(), Slot { generation, tx });
+        OpenedChannel {
+            requests,
+            guard: ChannelGuard {
+                channels: std::sync::Arc::downgrade(self),
+                origin,
+                generation,
+            },
+        }
+    }
+
+    fn new_request_id() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// Ask `device_id` for the diff of `session_id`.
+    pub async fn request_diff(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Diff {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the logs of `session_id`, filtered by `query`.
+    pub async fn request_logs(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &LogQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Logs {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the roster and live attachments of `session_id`.
+    pub async fn request_participants(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Participants {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the filesystem snapshots of `session_id`.
+    pub async fn request_fs_snapshots(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &ListSessionFsSnapshotsQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FsSnapshots {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the changed files of `session_id`, filtered and
+    /// paged by `query`.
+    pub async fn request_files(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        query: &ListSessionFilesQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::Files {
+            id,
+            session_id: session_id.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the metadata of `path` in `session_id`.
+    pub async fn request_file_metadata(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileMetadata {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the raw content of `path` in `session_id`.
+    pub async fn request_file_content(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileContent {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` for the diff of `path` in `session_id`.
+    pub async fn request_file_diff(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        path: &str,
+        query: &SessionFileDiffQuery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::FileDiff {
+            id,
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+        })
+        .await
+    }
+
+    /// Send the request `build` makes for a fresh request id down the stream
+    /// of `device_id`, and wait for its one JSON answer.
+    async fn request_json(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        build: impl FnOnce(String) -> DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        let origin = (org_id.to_string(), device_id.to_string());
+        let id = Self::new_request_id();
+        let (reply, answer) = oneshot::channel();
+        self.lock().pending.insert(
+            id.clone(),
+            Pending::Json {
+                origin: origin.clone(),
+                reply,
+            },
+        );
+        let sent = self.send_to(&origin, build(id.clone()));
+        if !sent {
+            self.lock().pending.remove(&id);
+            return Err(ChannelError::OriginUnreachable);
+        }
+        let outcome = tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, answer).await;
+        self.lock().pending.remove(&id);
+        match outcome {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(ChannelError::NoAnswer),
+        }
+    }
+
+    /// Attach to `session_id` on `device_id`.
+    pub async fn open_attach(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal> {
+        let origin = (org_id.to_string(), device_id.to_string());
+        let id = Self::new_request_id();
+        let (reply, answer) = oneshot::channel();
+        self.lock().pending.insert(
+            id.clone(),
+            Pending::Attach {
+                origin: origin.clone(),
+                reply,
+            },
+        );
+        // From here the input handle owns the request: dropping it (on any
+        // failure below) removes the pending entry and tells the daemon.
+        let input = AttachInput {
+            channels: std::sync::Arc::downgrade(self),
+            origin: origin.clone(),
+            id: id.clone(),
+        };
+        let sent = self.send_to(
+            &origin,
+            DaemonChannelRequest::Attach {
+                id: id.clone(),
+                session_id: session_id.to_string(),
+                attach,
+            },
+        );
+        if !sent {
+            return Err(AttachRefusal::Channel(ChannelError::OriginUnreachable));
+        }
+        let delivery = match tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, answer).await {
+            Ok(Ok(delivery)) => delivery,
+            _ => return Err(AttachRefusal::Channel(ChannelError::NoAnswer)),
+        };
+        let AttachDelivery { mut body, done } = delivery;
+        let (message, leading) = read_attach_answer(&mut body)
+            .await
+            .map_err(|err| AttachRefusal::Channel(ChannelError::Malformed(err)))?;
+        match message {
+            ControlMessage::AttachOk(ok) => Ok(DirectAttachment {
+                ok,
+                leading,
+                body,
+                done,
+                input,
+            }),
+            ControlMessage::AttachErr(err) => Err(AttachRefusal::Refused(err)),
+            _ => Err(AttachRefusal::Channel(ChannelError::Malformed(
+                "the answer is neither AttachOk nor AttachErr".to_string(),
+            ))),
+        }
+    }
+
+    /// Deliver a daemon's diff, logs or file answer to request `id`. `false`
+    /// when no request of that origin awaits it.
+    pub fn answer_json(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        id: &str,
+        answer: DaemonDiffAnswer,
+    ) -> bool {
+        let origin = (org_id.to_string(), device_id.to_string());
+        let mut inner = self.lock();
+        if !inner.pending.get(id).is_some_and(|pending| {
+            pending.origin() == &origin && matches!(pending, Pending::Json { .. })
+        }) {
+            return false;
+        }
+        match inner.pending.remove(id) {
+            Some(Pending::Json { reply, .. }) => reply.send(answer).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Deliver a daemon's attach answer to request `id`. Returns the delivery
+    /// back when no request of that origin awaits it.
+    pub fn answer_attach(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        id: &str,
+        delivery: AttachDelivery,
+    ) -> Result<(), AttachDelivery> {
+        let origin = (org_id.to_string(), device_id.to_string());
+        let mut inner = self.lock();
+        if !inner.pending.get(id).is_some_and(|pending| {
+            pending.origin() == &origin && matches!(pending, Pending::Attach { .. })
+        }) {
+            return Err(delivery);
+        }
+        match inner.pending.insert(id.to_string(), Pending::Attached { origin }) {
+            Some(Pending::Attach { reply, .. }) => reply.send(delivery),
+            _ => Err(delivery),
+        }
+    }
+}
+
+/// Read the length-prefixed JSON answer off the front of an attach body;
+/// returns it and whatever session bytes followed it in the same chunks.
+async fn read_attach_answer(body: &mut AttachBody) -> Result<(ControlMessage, Vec<u8>), String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if buf.len() >= 4 {
+            let len = u32::from_le_bytes(buf[0..4].try_into().expect("four bytes")) as usize;
+            if len > MAX_ATTACH_ANSWER_BYTES {
+                return Err(format!("an answer of {len} bytes"));
+            }
+            if buf.len() >= 4 + len {
+                let message: ControlMessage = serde_json::from_slice(&buf[4..4 + len])
+                    .map_err(|err| format!("decode the answer: {err}"))?;
+                return Ok((message, buf.split_off(4 + len)));
+            }
+        }
+        match tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, body.next()).await {
+            Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Some(Err(err))) => return Err(err),
+            Ok(None) => return Err("the stream ended before the answer".to_string()),
+            Err(_) => return Err("no answer in time".to_string()),
+        }
+    }
+}
+
+/// Frame an attach answer the way [`read_attach_answer`] reads it.
+pub fn frame_attach_answer(message: &ControlMessage) -> Vec<u8> {
+    let json = serde_json::to_vec(message).unwrap_or_default();
+    let mut framed = Vec::with_capacity(4 + json.len());
+    framed.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&json);
+    framed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn attach_request() -> AttachSessionTerminal {
+        AttachSessionTerminal {
+            session_id: "s-1".into(),
+            execution_id: None,
+            mode: "rw".into(),
+            backlog: None,
+            cols: 80,
+            rows: 24,
+            connection_epoch: None,
+        }
+    }
+
+    #[test]
+    fn requests_round_trip_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::Diff {
+            id: "r".into(),
+            session_id: "s".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "diff", "id": "r", "sessionId": "s"})
+        );
+        let input = DaemonChannelRequest::AttachInput {
+            id: "r".into(),
+            data: "AA==".into(),
+        };
+        assert_eq!(serde_json::to_value(&input).unwrap()["kind"], "attachInput");
+        let logs = DaemonChannelRequest::Logs {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: LogQuery {
+                tail: Some(5),
+                level: None,
+                since: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&logs).unwrap(),
+            serde_json::json!({"kind": "logs", "id": "r", "sessionId": "s", "query": {"tail": 5}})
+        );
+        let files = DaemonChannelRequest::Files {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: ListSessionFilesQuery {
+                status: Some("modified".into()),
+                path: Some("src/*".into()),
+                snapshot_id: None,
+                page: Some(2),
+                per_page: Some(10),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&files).unwrap(),
+            serde_json::json!({"kind": "files", "id": "r", "sessionId": "s", "query":
+                {"status": "modified", "path": "src/*", "page": 2, "perPage": 10}})
+        );
+        let content = DaemonChannelRequest::FileContent {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileQuery {
+                snapshot_id: Some("snap".into()),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&content).unwrap(),
+            serde_json::json!({"kind": "fileContent", "id": "r", "sessionId": "s",
+                "path": "a/b.txt", "query": {"snapshotId": "snap"}})
+        );
+        let file_diff = DaemonChannelRequest::FileDiff {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileDiffQuery {
+                snapshot_id: None,
+                context: Some(5),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&file_diff).unwrap()["kind"],
+            "fileDiff"
+        );
+        let metadata = DaemonChannelRequest::FileMetadata {
+            id: "r".into(),
+            session_id: "s".into(),
+            path: "a/b.txt".into(),
+            query: SessionFileQuery::default(),
+        };
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            serde_json::json!({"kind": "fileMetadata", "id": "r", "sessionId": "s",
+                "path": "a/b.txt", "query": {}})
+        );
+        for request in [files, content, file_diff, metadata] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+                request
+            );
+        }
+        let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+    }
+
+    #[tokio::test]
+    async fn file_requests_carry_their_path_and_query_and_get_their_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = SessionFileDiffQuery {
+            snapshot_id: Some("snap".into()),
+            context: Some(7),
+        };
+        assert_eq!(
+            channels.request_file_diff("org", "dev", "s", "a.txt", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let asker = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(async move {
+                channels.request_file_diff("org", "dev", "s", "a.txt", &query).await
+            })
+        };
+        let Some(DaemonChannelRequest::FileDiff {
+            id,
+            session_id,
+            path,
+            query: sent,
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a fileDiff request");
+        };
+        assert_eq!(
+            (session_id.as_str(), path.as_str(), &sent),
+            ("s", "a.txt", &query)
+        );
+        let answer = DaemonDiffAnswer {
+            status: 404,
+            body: serde_json::json!({"detail": "not modified"}),
+        };
+        assert!(!channels.answer_json("org", "other", &id, answer.clone()));
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+
+        let files_query = ListSessionFilesQuery {
+            page: Some(3),
+            ..Default::default()
+        };
+        let asker = {
+            let channels = channels.clone();
+            let files_query = files_query.clone();
+            tokio::spawn(
+                async move { channels.request_files("org", "dev", "s", &files_query).await },
+            )
+        };
+        let Some(DaemonChannelRequest::Files {
+            id, query: sent, ..
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a files request");
+        };
+        assert_eq!(sent, files_query);
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"items": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn a_request_for_an_origin_without_a_stream_fails_at_once() {
+        let channels = Arc::new(DaemonChannels::default());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            channels.request_diff("org", "dev", "s").await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            channels.open_attach("org", "dev", "s", attach_request()).await,
+            Err(AttachRefusal::Channel(ChannelError::OriginUnreachable))
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_the_requests_origin_may_answer_it() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev-a");
+        let asker = {
+            let channels = channels.clone();
+            tokio::spawn(async move { channels.request_diff("org", "dev-a", "s").await })
+        };
+        let Some(DaemonChannelRequest::Diff { id, session_id }) = opened.requests.recv().await
+        else {
+            panic!("expected a diff request");
+        };
+        assert_eq!(session_id, "s");
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({}),
+        };
+        assert!(!channels.answer_json("org", "dev-b", &id, answer.clone()));
+        assert!(channels.answer_json("org", "dev-a", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn a_logs_request_carries_its_query_and_gets_its_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = LogQuery {
+            tail: Some(3),
+            level: None,
+            since: None,
+        };
+        assert_eq!(
+            channels.request_logs("org", "dev", "s", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let asker = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(async move { channels.request_logs("org", "dev", "s", &query).await })
+        };
+        let Some(DaemonChannelRequest::Logs {
+            id,
+            session_id,
+            query: sent,
+        }) = opened.requests.recv().await
+        else {
+            panic!("expected a logs request");
+        };
+        assert_eq!((session_id.as_str(), &sent), ("s", &query));
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"items": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asker.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn participants_and_snapshot_requests_name_their_session_and_get_their_answer() {
+        let channels = Arc::new(DaemonChannels::default());
+        let query = ListSessionFsSnapshotsQuery {
+            branchable: Some(true),
+            limit: None,
+        };
+        assert_eq!(
+            channels.request_participants("org", "dev", "s").await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        assert_eq!(
+            channels.request_fs_snapshots("org", "dev", "s", &query).await,
+            Err(ChannelError::OriginUnreachable)
+        );
+        let mut opened = channels.open("org", "dev");
+        let roster = {
+            let channels = channels.clone();
+            tokio::spawn(async move { channels.request_participants("org", "dev", "s").await })
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a participants request");
+        };
+        let DaemonChannelRequest::Participants { id, session_id } = request.clone() else {
+            panic!("expected a participants request, got {request:?}");
+        };
+        assert_eq!(session_id, "s");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"kind": "participants", "id": id, "sessionId": "s"})
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"session_id": "s", "participants": []}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(roster.await.unwrap(), Ok(answer));
+
+        let snapshots = {
+            let channels = channels.clone();
+            let query = query.clone();
+            tokio::spawn(
+                async move { channels.request_fs_snapshots("org", "dev", "s", &query).await },
+            )
+        };
+        let Some(request) = opened.requests.recv().await else {
+            panic!("expected a snapshots request");
+        };
+        let DaemonChannelRequest::FsSnapshots { id, .. } = request.clone() else {
+            panic!("expected a snapshots request, got {request:?}");
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "kind": "fsSnapshots", "id": id, "sessionId": "s", "query": {"branchable": true}
+            })
+        );
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"snapshots": [], "total": 0, "snapshotsDisabled": true}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(snapshots.await.unwrap(), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn a_newer_stream_replaces_the_older_and_the_old_guard_leaves_it() {
+        let channels = Arc::new(DaemonChannels::default());
+        let old = channels.open("org", "dev");
+        let new = channels.open("org", "dev");
+        drop(old);
+        assert!(channels.is_connected("org", "dev"));
+        drop(new);
+        assert!(!channels.is_connected("org", "dev"));
+    }
+
+    #[tokio::test]
+    async fn an_attach_answer_is_split_from_the_session_bytes_that_follow_it() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev");
+        let opener = {
+            let channels = channels.clone();
+            tokio::spawn(async move {
+                channels
+                    .open_attach("org", "dev", "s-1", attach_request())
+                    .await
+                    .map(|a| a.leading)
+            })
+        };
+        let Some(DaemonChannelRequest::Attach { id, .. }) = opened.requests.recv().await else {
+            panic!("expected an attach request");
+        };
+        let mut first = frame_attach_answer(&ControlMessage::AttachOk(AttachOk {
+            execution_id: "s-1".into(),
+            cols: 80,
+            rows: 24,
+            connection_epoch: None,
+        }));
+        first.extend_from_slice(b"front");
+        let body: AttachBody = Box::pin(futures::stream::iter(vec![Ok(Bytes::from(first))]));
+        let (done, _done_rx) = oneshot::channel();
+        assert!(channels.answer_attach("org", "dev", &id, AttachDelivery { body, done }).is_ok());
+        let leading = opener.await.unwrap().ok().expect("attached");
+        assert_eq!(leading, b"front");
+    }
+}

@@ -476,12 +476,16 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     let ca_pem = setup.ca_pem();
     log.check(ALPHA_KEY != BETA_KEY, "the two fake keys differ");
 
+    // Each capture session belongs to its own AH session: a capture session
+    // of the same AH session would keep that session's account (Q34).
+    let next_session = AtomicUsize::new(0);
     let session = |account: Option<&str>| {
+        let ah_session_id = format!("s-{}", next_session.fetch_add(1, Ordering::SeqCst));
         let body = match account {
-            Some(account) => {
-                serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": account})
-            }
-            None => serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            Some(account) => serde_json::json!({
+                "ah_session_id": ah_session_id, "agent": "claude", "account": account
+            }),
+            None => serde_json::json!({"ah_session_id": ah_session_id, "agent": "claude"}),
         };
         let addr = proxy.addr();
         let ca_pem = ca_pem.clone();
@@ -548,14 +552,15 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
         "the alpha session still injects alpha's key",
     );
 
-    // Phase 3: no account named -> the host's default, re-read when it
-    // changes.
+    // Phase 3: no account named -> the proxy host selects; its configured
+    // default is the preferred account while it has room (decision Q33,
+    // `remote_account_selection.rs` covers the cap), re-read when it changes.
     let default = session(None).await;
     base_url_key(default.clone()).await;
     let seen = provider.next_request(&mut log).await;
     log.check(
         seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
-        "an unnamed account is the host's default",
+        "an unnamed session prefers the host's default",
     );
     setup.set_default_account("claude", "beta");
     let switched = session(None).await;
@@ -569,7 +574,7 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     log.check(accepted == 5, "five requests reached the provider");
 
     // Negative control: a device with no permitted account is refused before
-    // any upstream connection — no account and no host default, or a named
+    // any upstream connection — an agent without any account, or a named
     // account the host does not have.
     for (body, code) in [
         (
@@ -588,8 +593,10 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
             response.body_text()
         ));
         log.check(
-            response.status == 502 && error_code(&response) == code,
-            format!("a session without a permitted account is refused with {code}"),
+            response.status == 403 && error_code(&response) == code,
+            format!(
+                "a session without a permitted account is refused with a final 403 {code} (Q111)"
+            ),
         );
     }
     sleep(Duration::from_millis(200)).await;
@@ -636,9 +643,9 @@ async fn remote_injection_refuses_rotating_token_account() {
         response.body_text()
     ));
     log.check(
-        response.status == 502
+        response.status == 403
             && error_code(&response) == "remote_proxy_rotating_credential_unsupported",
-        "the rotating account is refused with remote_proxy_rotating_credential_unsupported",
+        "the rotating account is refused with a final 403 remote_proxy_rotating_credential_unsupported",
     );
     assert_absent(
         &mut log,
@@ -694,9 +701,9 @@ async fn remote_injection_refuses_rotating_token_account() {
         connect.body_text()
     ));
     log.check(
-        connect.status == 502
+        connect.status == 403
             && error_code(&connect) == "remote_proxy_rotating_credential_unsupported",
-        "a CONNECT for the now-rotating account is refused with the code",
+        "a CONNECT for the now-rotating account is refused 403 with the code",
     );
     let base = fetch(
         proxy.addr(),
@@ -710,8 +717,8 @@ async fn remote_injection_refuses_rotating_token_account() {
     )
     .await;
     log.check(
-        base.status == 502 && error_code(&base) == "remote_proxy_rotating_credential_unsupported",
-        "a base-URL request for the now-rotating account is refused with the code",
+        base.status == 403 && error_code(&base) == "remote_proxy_rotating_credential_unsupported",
+        "a base-URL request for the now-rotating account is refused 403 with the code",
     );
     sleep(Duration::from_millis(200)).await;
     log.check(
@@ -911,7 +918,10 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
             format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
         ),
         (&auth_two, format!("/p/{PROVIDER_HOST}/v1/messages")),
-        (&auth_two, format!("/p/{PROVIDER_HOST}/v1/models")),
+        (
+            &auth_two,
+            format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
+        ),
     ] {
         let response = fetch(
             proxy.addr(),
@@ -1001,7 +1011,7 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for file in ["session.json", "requests.jsonl"] {
+            for file in ["session.json", "requests.jsonl", "events.jsonl"] {
                 let mode =
                     std::fs::metadata(root.join(id).join(file)).expect("stat").permissions().mode();
                 log.check(mode & 0o077 == 0, format!("{file} is private"));
@@ -1011,7 +1021,8 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    log.check(tree.len() == 4, "two sessions, two files each");
+    // session.json, requests.jsonl and events.jsonl (the account events).
+    log.check(tree.len() == 6, "two sessions, three files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,
@@ -1026,12 +1037,16 @@ const OPENCODE_HOST: &str = "opencode.ai";
 const OPENAI_HOST: &str = "api.openai.com";
 const CLOUD_CODE_HOST: &str = "cloudcode-pa.googleapis.com";
 
-/// An intercepted host no stored credential belongs to — OpenCode's gateway
-/// (the registry holds no OpenCode accounts) — is refused with
-/// `remote_proxy_no_injection_rule` before any upstream connection,
-/// whichever session asks, instead of forwarding the agent's own credential;
-/// and a credential is never presented to another provider's host
-/// (`remote_proxy_host_not_served_by_account`). The Cloud Code host has a
+/// A credential is never presented to a host it does not belong to, before
+/// any upstream connection and whichever session asks, instead of the
+/// agent's own credential being forwarded: another provider's host, and
+/// OpenCode's gateway for a session whose account is not an OpenCode key
+/// (`remote_proxy_host_not_served_by_account`; since OpenCode accounts are
+/// storable, G5, the gateway has an injection rule, so no provider host is
+/// left without one: `remote_proxy_no_injection_rule` is pinned by
+/// `intercepted_hosts_without_injection_rule_are_pinned`). An OpenCode
+/// session without an OpenCode account or a held ChatGPT or grok login is
+/// `remote_proxy_no_account`. The Cloud Code host has a
 /// rule for agy's Google login only (decision Q32), so a Gemini API key is
 /// not presented there either.
 #[tokio::test]
@@ -1064,7 +1079,7 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
     ];
 
     // OpenCode cannot even open a session: the proxy host holds no OpenCode
-    // account to present.
+    // account and no held login of a family that serves OpenCode (Q39).
     let response = open_capture_session(
         proxy.addr(),
         &ca_pem,
@@ -1078,8 +1093,8 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
         response.body_text()
     ));
     log.check(
-        response.status == 502 && error_code(&response) == "remote_proxy_no_account",
-        "an OpenCode capture session is refused with remote_proxy_no_account",
+        response.status == 403 && error_code(&response) == "remote_proxy_no_account",
+        "an OpenCode capture session is refused 403 with remote_proxy_no_account",
     );
 
     for (auth, label, host, code) in [
@@ -1087,13 +1102,13 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             &claude,
             "claude",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &codex,
             "codex",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &gemini,
@@ -1121,8 +1136,8 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             connect.body_text()
         ));
         log.check(
-            connect.status == 502 && error_code(&connect) == code,
-            format!("{label}: CONNECT {host} is refused with {code}"),
+            connect.status == 403 && error_code(&connect) == code,
+            format!("{label}: CONNECT {host} is refused with a final 403 {code} (Q111)"),
         );
         let base = fetch(
             proxy.addr(),
@@ -1136,8 +1151,8 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
         )
         .await;
         log.check(
-            base.status == 502 && error_code(&base) == code,
-            format!("{label}: a base-URL request to {host} is refused with {code}"),
+            base.status == 403 && error_code(&base) == code,
+            format!("{label}: a base-URL request to {host} is refused with a final 403 {code}"),
         );
     }
     sleep(Duration::from_millis(200)).await;
@@ -1146,13 +1161,17 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
         "no refused request opened a provider connection",
     );
 
-    // Vacuity guard: the same sessions are served at their own hosts.
-    for (auth, host) in [(&claude, PROVIDER_HOST), (&codex, OPENAI_HOST)] {
+    // Vacuity guard: the same sessions are served at their own hosts, on a
+    // path each host's allowlist names (decision Q42).
+    for (auth, host, path) in [
+        (&claude, PROVIDER_HOST, "/v1/messages"),
+        (&codex, OPENAI_HOST, "/v1/chat/completions"),
+    ] {
         let response = fetch(
             proxy.addr(),
             &ca_pem,
             &post_with(
-                &format!("/p/{host}/v1/chat/completions"),
+                &format!("/p/{host}{path}"),
                 PUBLIC_NAME,
                 Some(auth),
                 agent_headers,
@@ -1343,4 +1362,152 @@ async fn capture_sessions_expire_and_are_capped_per_device() {
         "a new session serves after the old ones expired",
     );
     provider.next_request(&mut log).await;
+}
+
+/// Decision Q111 (`specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions): a
+/// refusal the proxy decides from the proxy host's own registry and
+/// configuration is final and answered `403 Forbidden`, on a capture-session
+/// request, a `CONNECT` and a base-URL request alike, with the JSON body
+/// naming the code. Before Q111 these were `502`, which OpenCode retried
+/// silently for two minutes. Each policy kind reachable through a running
+/// proxy is driven here; the complete mapping of every `InjectionError`,
+/// including the `503` kept for the transient kinds and the `502` kept for a
+/// provider's verdict, is pinned by the unit test
+/// `policy_refusals_are_final_403_and_provider_verdicts_stay_502`.
+#[tokio::test]
+async fn remote_policy_refusals_are_final_4xx() {
+    let mut log = TestLog::new("remote_policy_refusals_are_final_4xx");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    // A rotating login this host does not hold, an inactive account and an
+    // encrypted (locked) account, beside the host's Claude and Codex keys.
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Claude,
+            "oauth-login",
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": ROTATING_ACCESS,
+                    "refreshToken": ROTATING_REFRESH,
+                    "expiresAt": 4_102_444_800_000_u64,
+                }
+            }),
+        )
+        .await;
+    for name in ["inactive", "locked"] {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": ALPHA_KEY }),
+            )
+            .await;
+    }
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(setup.credentials_dir.clone()),
+        ..Default::default()
+    };
+    let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    for entry in &mut stored.accounts {
+        match entry.name.as_str() {
+            "inactive" => entry.status = ah_credentials::AccountStatus::Inactive,
+            "locked" => entry.encrypted = true,
+            _ => {}
+        }
+    }
+    ah_credentials::storage::save_registry(&config, &stored)
+        .await
+        .expect("save registry");
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // Capture-session refusals: the proxy host's registry decides each one.
+    for (body, code) in [
+        (
+            serde_json::json!({"ah_session_id": "s", "agent": "gemini"}),
+            "remote_proxy_no_account",
+        ),
+        (
+            serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": "gamma"}),
+            "remote_proxy_account_not_found",
+        ),
+        (
+            serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": "oauth-login"}),
+            "remote_proxy_rotating_credential_unsupported",
+        ),
+        (
+            serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": "inactive"}),
+            "remote_proxy_account_inactive",
+        ),
+        (
+            serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": "locked"}),
+            "remote_proxy_account_locked",
+        ),
+    ] {
+        let response = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &body).await;
+        log.line(format!(
+            "{code}: {} {} {}",
+            response.status,
+            response.head.lines().next().unwrap_or_default(),
+            response.body_text()
+        ));
+        log.check(
+            response.status == 403 && error_code(&response) == code,
+            format!("a capture session refused with {code} is a final 403"),
+        );
+        log.check(
+            response.head.starts_with("HTTP/1.1 403 Forbidden"),
+            format!("{code}: the status line reads Forbidden"),
+        );
+    }
+
+    // The same refusals on a CONNECT and on a base-URL request: an account
+    // that does not serve the requested host, and an account that turned
+    // rotating after its session was issued.
+    let codex = proxy.session_auth_for(&ca_pem, "codex").await;
+    let connect = connect_answer(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        &codex,
+    )
+    .await;
+    log.line(format!(
+        "codex CONNECT {PROVIDER_HOST}: {} {}",
+        connect.status,
+        connect.body_text()
+    ));
+    log.check(
+        connect.status == 403
+            && error_code(&connect) == "remote_proxy_host_not_served_by_account"
+            && connect.head.starts_with("HTTP/1.1 403 Forbidden"),
+        "a CONNECT to a host the account does not serve is a final 403",
+    );
+    let base = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post_with(
+            &format!("/p/{PROVIDER_HOST}/v1/messages"),
+            PUBLIC_NAME,
+            Some(&codex),
+            &[],
+        ),
+    )
+    .await;
+    log.check(
+        base.status == 403 && error_code(&base) == "remote_proxy_host_not_served_by_account",
+        "a base-URL request to a host the account does not serve is a final 403",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == 0 && provider.drain().is_empty(),
+        "no refused request opened a provider connection",
+    );
+    assert_absent(
+        &mut log,
+        "proxy output",
+        &proxy.output(),
+        &[ROTATING_ACCESS, ROTATING_REFRESH, ALPHA_KEY],
+    );
 }

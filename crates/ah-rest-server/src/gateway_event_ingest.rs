@@ -356,5 +356,10 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
+        SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
     }
 }

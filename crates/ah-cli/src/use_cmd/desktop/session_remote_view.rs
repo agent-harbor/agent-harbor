@@ -644,6 +644,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_host_identity_is_derived_from_the_session_id() {
         assert_eq!(host_id_for_session("d-abc"), "ah-desktop-d-abc");
         assert_ne!(host_id_for_session("d-a"), host_id_for_session("d-b"));
@@ -714,8 +715,9 @@ mod tests {
     /// below says the other one.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn the_started_host_is_told_this_sessions_display_and_no_one_elses() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             MetadataDirGuard, RegistryDirGuard, RustdeskBinGuard, X11SocketDirGuard, fake_host_env,
             write_env_recording_fake_host,
@@ -840,8 +842,9 @@ mod tests {
     /// and one PID set per session, and a teardown that signals only its own.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn two_sessions_own_independent_surfaces_and_stops_do_not_cross() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, write_fake_host,
         };
@@ -945,8 +948,9 @@ mod tests {
     /// would break in production.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_second_rustdesk_surface_is_refused_while_another_sessions_host_is_live() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, write_fake_host,
         };
@@ -1019,8 +1023,9 @@ mod tests {
     /// Repeated, because one race proves nothing about a race.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn concurrent_starts_leave_exactly_one_rustdesk_host() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, write_fake_host,
         };
@@ -1126,8 +1131,9 @@ mod tests {
     /// good the first time a host crashes.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn the_claim_outlives_its_ah_process_but_not_its_host() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, child_exited, write_fake_host,
         };
@@ -1210,8 +1216,9 @@ mod tests {
     /// start — and starting is what closes the incumbent's host.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn a_corrupt_entry_blocks_a_start_but_is_never_reaped() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, write_fake_host,
         };
@@ -1279,8 +1286,9 @@ mod tests {
     /// fails this test.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_started_surface_records_the_id_a_viewer_dials() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, write_fake_host,
         };
@@ -1354,8 +1362,9 @@ mod tests {
     /// can no longer produce a registered surface.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_provider_that_launches_nothing_registers_no_surface() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{RegistryDirGuard, RustdeskBinGuard};
 
         let _guard = RegistryDirGuard::new();
@@ -1386,8 +1395,9 @@ mod tests {
     /// Every verb must name its session. With neither `--session` nor the env
     /// var, there is no "the" surface to fall back to.
     #[test]
-    #[serial_test::serial(desktop_session_env)]
+    #[serial_test::serial(env, desktop_session_env)]
     fn an_unnamed_session_is_refused() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let env_var = EntityKind::Desktop.env_var();
         let previous = std::env::var_os(env_var);
         unsafe { std::env::remove_var(env_var) };
@@ -1406,8 +1416,9 @@ mod tests {
     /// names the session by its nickname — two nicknames must not be able to
     /// alias two surfaces onto one key or one surface onto two.
     #[test]
-    #[serial_test::serial(desktop_session_env)]
+    #[serial_test::serial(env, desktop_session_env)]
     fn a_session_name_resolves_to_its_session_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_automation_sessions::{NewEntity, read_process_info};
         use std::time::Duration;
 
@@ -1459,8 +1470,9 @@ mod tests {
     /// kill the surface an operator is using.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn an_orphaned_surface_is_reaped_and_a_live_session_keeps_its_own() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
         };

@@ -804,6 +804,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn local_desktop_detector_matrix_linux() {
         for ah_server_local in [false, true] {
             for display_present in [false, true] {
@@ -835,6 +836,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn chromium_flags_keep_user_facing_browser_sandboxed() {
         let session = DisplaySession::for_test_wayland("wayland-test-9");
         let flags = session.chromium_flags();
@@ -847,6 +849,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_automation_flags_pair_no_zygote_with_no_sandbox() {
         let session = DisplaySession::for_test_wayland("wayland-test-10");
         let flags = session.electron_automation_flags_for_environment(true);
@@ -856,6 +859,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_child_env_reuses_socket_without_owning_compositor() {
         let session = DisplaySession::for_test_wayland("wayland-test-11");
         let detached = session.detached_child_env();

@@ -143,7 +143,28 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// methodology, and what is and is not claimed per architecture. The runtime
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
+///
+/// # The plugin-host reaper hook comes first
+///
+/// The first statement is `ah_plugin_host::reaper::main_if_requested()`. On
+/// Linux and macOS every plugin process tree a `PluginHost` supervises — in the
+/// unified daemon and in each foreground Active Proxy, both this binary — is
+/// watched by a small per-generation *reaper* process, and by default
+/// (`ReaperExecutable::CurrentExe`) the reaper is this very executable, started
+/// with the reserved `argv[1]` `ah_plugin_host::reaper::REAPER_ARGUMENT`. The
+/// hook's contract (see `ah_plugin_host::reaper`) is that it runs before the
+/// program starts threads, parses arguments, reads configuration or builds an
+/// async runtime: in reaper mode it never returns (it serves its generation
+/// with raw system calls over an inherited descriptor layout and exits), and
+/// in every other run it only records that the hook is installed and returns
+/// at once, so ordinary startup is unchanged. It therefore precedes the
+/// entrypoint thread, the Tokio runtime, logging and the panic hook. Without
+/// it, an `ah`-embedded `PluginHost` would halt every child on Linux / macOS
+/// with the persistent `containment-unavailable` condition
+/// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
+/// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    ah_plugin_host::reaper::main_if_requested();
     #[cfg(unix)]
     let report_store = std::env::args_os()
         .nth(1)
@@ -316,7 +337,17 @@ async fn run() -> Result<()> {
                     {
                         use std::io::Write as _;
                         let mut stdout = std::io::stdout();
-                        writeln!(stdout, "{}", lifecycle.session_id())?;
+                        // Line 1: the session id. Line 2: the environment
+                        // the agent would receive, for the tests of the
+                        // agent-owned session. One write, so a reader that
+                        // takes only the first line and closes the pipe
+                        // cannot make the second one fail.
+                        let set: std::collections::BTreeMap<String, String> =
+                            lifecycle.env_pairs().into_iter().collect();
+                        let env = serde_json::json!({"set": set, "unset": lifecycle.env_unset()});
+                        stdout
+                            .write_all(format!("{}\n{env}\n", lifecycle.session_id()).as_bytes())?;
+                        stdout.flush()?;
                     }
                     let hold_ms = std::env::var("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS")
                         .ok()
@@ -337,6 +368,13 @@ async fn run() -> Result<()> {
         cli.config.as_deref(),
         Some(&cli_overrides),
     )?;
+
+    // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
+    // flag) is one of the two opt-ins to continuous snapshots; launches and
+    // `ah agent fs snapshot` read it from here.
+    ah_cli::continuous_snapshots::set_configured_fs_snapshots(
+        config_result.config.fs_snapshots().provider.clone(),
+    );
 
     // Resolve the effective static-syscall-interception method (CLI > env >
     // repo-user > repo > user > system > default `supervisor`) and export it to
@@ -421,6 +459,7 @@ async fn run() -> Result<()> {
         | Some(Commands::GeminiAgent(_))
         | Some(Commands::GooseAgent(_))
         | Some(Commands::GrokAgent(_))
+        | Some(Commands::MuseAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -599,6 +638,7 @@ async fn run() -> Result<()> {
                     delete,
                     show_origin,
                     user,
+                    cli.repo.as_deref(),
                     cli.config.as_deref(),
                 )
                 .await
@@ -665,7 +705,18 @@ async fn run() -> Result<()> {
                         unsafe { std::env::set_var("AH_NET_CONFIG_JSON", json) };
                     }
                 }
-                args.run().await
+                // `--priority` of the command itself (the launchers resolve
+                // their own): validated before any side effect, and reported
+                // when this launch has no session record to store it on.
+                let adopted = args.settle_local_session_priority().await?;
+                adopted.hand_to(&mut args);
+                // Boxed: the launch future is the largest of this dispatch, and
+                // inline it set the debug-build frame of every `ah` command
+                // within kilobytes of the entrypoint stack
+                // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+                let result = Box::pin(args.run()).await;
+                adopted.settle(&result).await;
+                result
             }
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();
@@ -791,6 +842,7 @@ async fn run() -> Result<()> {
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
+            AgentCommands::SilenceVerdict(ref args) => args.run(),
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
@@ -806,6 +858,8 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,
         Some(Commands::ChatHistory(args)) => args.run(cli.json, &config_result).await,
+        Some(Commands::History(args)) => args.run(cli.json).await,
+        Some(Commands::Mcp(args)) => args.run().await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => {
             args.with_repo_flag(cli.repo.clone())
@@ -847,16 +901,33 @@ async fn run() -> Result<()> {
             // rather than adding a second, vaguer line under it.
             Err(error) => match error.downcast_ref::<ah_cli::credentials::login::LoginExit>() {
                 Some(exit) => std::process::exit(exit.code),
+                // `credentials status` (milestone AL42): the fallback (3) or
+                // nothing printed (4), said on stderr already.
+                None => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                    Some(exit) => std::process::exit(exit.code),
+                    None => Err(error),
+                },
+            },
+            Ok(()) => Ok(()),
+        },
+        Some(Commands::Accounts(args)) => args.run(&config_result).await,
+        // Exit statuses 2, 3 and 4 (`specs/CLI/account-limits.md` § Exit
+        // status), each said on stderr already.
+        Some(Commands::AccountLimits(args)) => match args.run(&config_result).await {
+            Err(error) => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                Some(exit) => std::process::exit(exit.code),
                 None => Err(error),
             },
             Ok(()) => Ok(()),
         },
+        Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
+        Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Some(Commands::ShellCompletion(_)) => {
@@ -874,7 +945,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::search::run(args, &repo_root).await
+            ah_cli::search::run(args, &repo_root, &config_result.config).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
@@ -991,6 +1062,12 @@ async fn run() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::StopAll(ref args) => {
+                        args.clone().stop().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Resume(ref args) => {
+                        args.clone().resume().await
+                    }
                     ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
                         args.clone().run().await
                     }
@@ -1025,6 +1102,15 @@ async fn run() -> Result<()> {
                         args.clone().run().await
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Snapshot(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::DetectChanges(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::DetectWindows(ref args) => {
                         args.clone().run().await
                     }
                     ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
@@ -1076,6 +1162,7 @@ async fn run() -> Result<()> {
         Some(Commands::GeminiAgent(args)) => args.run(cli.json).await,
         Some(Commands::GooseAgent(args)) => args.run(cli.json).await,
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,
@@ -1120,6 +1207,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes() -> anyhow::Result<()>
     {
         use std::io::Write;

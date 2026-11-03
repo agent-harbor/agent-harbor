@@ -17,6 +17,11 @@ default = []
 # The run-directory resolver every Agent Harbor store shares (the leases and
 # the control sockets live under it).
 ah-domain-types = { workspace = true }
+# The kernel's account of a connected peer: whether it runs inside a sandbox.
+# The control endpoint refuses a sandboxed peer the two operations that drive
+# a background process (`specs/Halt-Discovery.md`, the investigator's
+# read-only boundary).
+ah-ipc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -25,6 +30,7 @@ uuid = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -9,6 +9,8 @@
 use tracing::{debug, error, info, instrument, warn};
 
 pub mod detection;
+#[cfg(test)]
+mod test_env;
 pub mod utils;
 
 #[cfg(feature = "emacs")]
@@ -495,11 +497,13 @@ mod backend_selection_tests {
     use super::select_backend;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prefers_external_over_config() {
         assert_eq!(select_backend(Some("tmux"), Some("ah")), "tmux");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn falls_back_to_config_then_ah() {
         assert_eq!(select_backend(None, Some("zellij")), "zellij");
         assert_eq!(select_backend(None, None), "ah");

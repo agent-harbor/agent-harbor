@@ -99,6 +99,9 @@
 //! Chromium-family browser) is missing, the test reports a skip through the
 //! skip tracker; it never passes silently. Every fixture value is invented.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
 mod inbound_email_support;
 #[path = "../../ah-rest-server/tests/login_mailboxes_support/mod.rs"]
@@ -327,6 +330,7 @@ async fn open_window(mock: &WebmailHandle) -> ElectronSetupBrowser {
 
 /// CM5 part A2 verification (see the module documentation).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_real_browser_backend_drives_mock_gmail_end_to_end() -> anyhow::Result<()> {
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip!(reason.as_str());
@@ -573,7 +577,9 @@ fn create_browser_profile(profiles_dir: &Path, name: &str) -> PathBuf {
 /// thread of the test process exists (nextest runs each test in its own
 /// process).
 #[test]
+#[serial_test::serial(env)]
 fn test_real_browser_backend_runs_in_a_locked_browser_profile() {
+    let _env = env_snapshot::EnvSnapshot::take();
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip_void!(reason.as_str());
     }
@@ -794,6 +800,7 @@ async fn run_in_window(
 
 /// CM5 part B verification: the Outlook browser playbook in the real window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_real_browser_backend_drives_mock_owa_end_to_end() -> anyhow::Result<()> {
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip!(reason.as_str());
@@ -878,6 +885,7 @@ async fn test_real_browser_backend_drives_mock_owa_end_to_end() -> anyhow::Resul
 /// CM5 part B verification: the Yahoo playbook in the real window, against
 /// both editor variants.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_real_browser_backend_drives_mock_yahoo_end_to_end() -> anyhow::Result<()> {
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip!(reason.as_str());
@@ -1067,7 +1075,9 @@ fn real_browser() -> PathBuf {
 /// done between `block_on` calls, while no task runs (nextest runs each test
 /// in its own process).
 #[test]
+#[serial_test::serial(env)]
 fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
+    let _env = env_snapshot::EnvSnapshot::take();
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip_void!(reason.as_str());
     }
@@ -1154,7 +1164,7 @@ fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
     // headless: refused after launch, the browser closed.
     let wrapper_dir = tempfile::tempdir().expect("wrapper dir");
     let wrapper = wrapper_dir.path().join("google-chrome");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\nexec '{}' \"$@\" --headless=new\n",
@@ -1162,11 +1172,6 @@ fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
         ),
     )
     .expect("write the wrapper");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the wrapper");
-    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![wrapper_dir.path().to_path_buf()];
     paths.extend(std::env::split_paths(&path));
@@ -1224,6 +1229,7 @@ fn completer<M: Send + Sync + 'static>(
 
 /// CM5 part C verification: the Fastmail playbook in the real window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_real_browser_backend_drives_mock_fastmail_end_to_end() -> anyhow::Result<()> {
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip!(reason.as_str());
@@ -1310,6 +1316,7 @@ async fn test_real_browser_backend_drives_mock_fastmail_end_to_end() -> anyhow::
 /// free plan (the refusal) and a paid one (the rule, its invitation through
 /// the real inbound message API, the gate).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_real_browser_backend_drives_mock_proton_end_to_end() -> anyhow::Result<()> {
     if let Some(reason) = missing_browser_stack() {
         ci_skip_tracker::skip!(reason.as_str());
@@ -1501,6 +1508,7 @@ fn real_window() -> tier2_agent_support::BrowserChoice {
 /// pass, and the mailbox becomes active. No observation carries the address
 /// or the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_harness_drives_custom_webmail_in_real_browser() -> anyhow::Result<()> {
     use ah_cred_test_server::webmail::custom::{CustomStepUp, CustomVariant, RuleCondition};
     use tier2_agent_support::*;
@@ -1731,6 +1739,7 @@ impl ah_cli::credentials::email_forwarding_agent::OperatorTerminal for ScriptedT
 /// `gate`, and no request the proxy received carries the address or the
 /// code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_interactive_through_llm_proxy_scenario_end_to_end() -> anyhow::Result<()> {
     use ah_cli::credentials::email_forwarding_agent::{
         TerminalOperator, resolve_policy, run_agent_session, write_agent_result,

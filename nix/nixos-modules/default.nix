@@ -57,9 +57,11 @@
     ./ah-load-balancer.nix
     ./ah-observability.nix
     ./ah-admin-api.nix
+    ./ah-breakage-ingest.nix
     ./ah-webui.nix
     ./ah-user-daemon.nix
     ./ah-enrollment-daemon.nix
+    ./ah-key-custody.nix
     ./ah-fleet-hub.nix
     ./agentharborfs-daemon.nix
     ./spire-server.nix

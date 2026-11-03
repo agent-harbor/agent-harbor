@@ -338,11 +338,7 @@ pub fn resolve_launch_enablement(
     // 4. Classify an Extra by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no
     //    SKU, matching the resolver's `None` handling).
-    let facts = |name: &str| -> Option<ExtraFacts> {
-        let dir = store.extra_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
-        Some(ExtraFacts::from_manifest(&extra.manifest))
-    };
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
 
     // 5. Resolve: union base + `--with`/`--without` + disabled/entitlement clamps
     //    + `affects_sessions` routing.
@@ -576,9 +572,14 @@ pub fn materialize_and_apply_with_options(
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
+    // The launch takes the MCP servers through `config` (`apply_to_launch_config`
+    // below); for an agent whose launcher writes them into a session-owned file
+    // (Claude Code's `--mcp-config`), no MCP file is written into `root`, the
+    // workspace (`extras_translate::launch_mcp_delivery`).
     let outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
-            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
+            .for_launch();
 
     // CONFINEMENT (EX7): assert nothing about to be materialized / injected
     // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
@@ -1875,6 +1876,7 @@ mod tests {
     /// The launch-time effective-set resolver applies `--with`/`--without`
     /// after the layered defaults merge (order-preserving, dedup by name).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_launch_effective_set_resolves_with_and_without() {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().to_path_buf());
@@ -1902,6 +1904,7 @@ mod tests {
     /// With no `[extensions] default` and no `--with`, the resolver returns an empty
     /// set — the launch performs no materialization / vault access.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_launch_extras_noop_when_none_configured() {
         let temp = tempfile::TempDir::new().unwrap();
         let store = TempStore::new(temp.path().to_path_buf());
@@ -1931,6 +1934,7 @@ mod tests {
     /// credential injection and does NOT open the vault. (Unit half of the EX4
     /// `verify_launch_fails_closed_on_withheld_extra` verification.)
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_launch_fails_closed_on_withheld_extra() {
         let temp = tempfile::TempDir::new().unwrap();
 
@@ -1999,6 +2003,7 @@ mod tests {
     /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extra
     /// proceeds and materializes; a FREE Extra is unaffected regardless of source.
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_paid_extra_refused_without_entitlement() {
         use ah_extras::InMemoryEntitlementSource;
 
@@ -2093,8 +2098,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
-            "the entitled paid Extra materialized its MCP artifact"
+            config.mcp_servers.iter().any(|server| server.name.starts_with("figma")),
+            "the entitled paid Extra's MCP server reached the launch configuration: {:?}",
+            config.mcp_servers
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "Claude takes it through the session's own --mcp-config, not the workspace"
         );
         assert!(
             config
@@ -2123,6 +2133,7 @@ mod tests {
     /// with the real secret from the vault, keyed by matching the payload `name`,
     /// and writes nothing to disk.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extra_credential_placeholder_resolved_from_vault() {
         let temp = tempfile::TempDir::new().unwrap();
         let vault_dir = temp.path().join("vault");
@@ -2180,6 +2191,7 @@ mod tests {
     /// A missing vault credential fails the injector closed (no launch with a
     /// missing secret).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_vault_credential_fails_injection_closed() {
         let temp = tempfile::TempDir::new().unwrap();
         let vault_dir = temp.path().join("vault");
@@ -2206,6 +2218,7 @@ mod tests {
     /// leaves a clean tree, and the credential env placeholder is folded into the
     /// launch config.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_launch_materialize_then_teardown_leaves_clean_tree() {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
@@ -2222,6 +2235,11 @@ mod tests {
 
         let root = temp.path().join("workdir");
         std::fs::create_dir_all(&root).unwrap();
+        // The repository tracks a `.mcp.json` of its own
+        // (issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org).
+        let tracked =
+            "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+        std::fs::write(root.join(".mcp.json"), tracked).unwrap();
         let mut config = AgentLaunchConfig::new(&root);
 
         let materialized = materialize_and_apply(
@@ -2233,9 +2251,23 @@ mod tests {
         )
         .unwrap();
 
-        // The MCP config was materialized on disk (Claude → .mcp.json at root).
-        assert!(root.join(".mcp.json").is_file(), "MCP config materialized");
-        assert!(!materialized.artifacts.is_empty());
+        // Claude takes the Extra's MCP server through the launch configuration
+        // (the session's own --mcp-config); the workspace file is not touched.
+        assert_eq!(
+            config.mcp_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma-wireframing-mcp"],
+            "the Extra's MCP server is in the launch configuration"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "the repository's .mcp.json is not rewritten"
+        );
+        assert!(
+            materialized.artifacts.is_empty(),
+            "nothing was written into the workspace: {:?}",
+            materialized.artifacts
+        );
 
         // The credential env placeholder folded into the launch config.
         let placeholder = config
@@ -2267,13 +2299,15 @@ mod tests {
             "provenance carries no secret material"
         );
 
-        // Teardown removes exactly the materialized artifacts.
+        // Teardown removes exactly what was materialized: here nothing, so the
+        // repository's own file survives it.
         {
             let _guard = ExtrasTeardownGuard::new(&materialized);
         }
-        assert!(
-            !root.join(".mcp.json").exists(),
-            "teardown removed the MCP config"
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "teardown did not delete the repository's .mcp.json"
         );
     }
 
@@ -2283,7 +2317,12 @@ mod tests {
     /// artifacts on demand, and that a subsequent `Drop` (the guard falling out
     /// of scope) is a safe no-op — no double removal, no panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_explicit_teardown_before_exec_leaves_clean_tree() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2302,14 +2341,14 @@ mod tests {
 
         let materialized = materialize_and_apply(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
+            root.join(".cursor").join("mcp.json").is_file(),
             "MCP config materialized before teardown"
         );
 
@@ -2318,13 +2357,17 @@ mod tests {
         // rather than relying on a `Drop` the exec/exit would bypass.
         guard.teardown_now();
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "explicit teardown removed the MCP config"
         );
 
         // Re-create the artifact so we can prove the second teardown does NOT
         // touch it: a torn-down guard must not remove files a later launch owns.
-        std::fs::write(root.join(".mcp.json"), "{\"resurrected\":true}").unwrap();
+        std::fs::write(
+            root.join(".cursor").join("mcp.json"),
+            "{\"resurrected\":true}",
+        )
+        .unwrap();
 
         // A repeat explicit call is a no-op (idempotent)...
         guard.teardown_now();
@@ -2332,7 +2375,7 @@ mod tests {
         // no double removal, no panic.
         drop(guard);
         assert_eq!(
-            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap(),
             "{\"resurrected\":true}",
             "Drop-after-explicit-teardown is a no-op: it did not re-remove the artifact"
         );
@@ -2345,7 +2388,12 @@ mod tests {
     /// `materialize_and_apply` wrote the artifacts and a later injection failure
     /// bailed with no teardown armed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injection_failure_tears_down_materialized_artifacts() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2367,8 +2415,8 @@ mod tests {
         // torn it down before returning the error.
         let err = materialize_apply_and_inject(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
             |config| {
@@ -2380,7 +2428,7 @@ mod tests {
                     "credential placeholder folded into config before injection"
                 );
                 assert!(
-                    root.join(".mcp.json").is_file(),
+                    root.join(".cursor").join("mcp.json").is_file(),
                     "artifacts materialized before the injection step runs"
                 );
                 bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
@@ -2394,7 +2442,7 @@ mod tests {
 
         // The just-materialized artifacts were torn down on the failure path.
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "injection failure left materialized artifacts behind"
         );
     }
@@ -2447,6 +2495,7 @@ mod tests {
     /// decrypted vault secret to the declared path resolved WITHIN the isolated
     /// home (mode 0600), never into the repo tree; teardown removes it.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_inject_target_materializes_and_tears_down() {
         let temp = tempfile::TempDir::new().unwrap();
         let secret = "figd_FILE-SECRET-do-not-leak-4242";
@@ -2532,6 +2581,7 @@ mod tests {
     /// A `file` inject target that would traverse OUT of the isolated home is
     /// refused fail-closed, and no secret is written.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_inject_target_rejects_traversal() {
         // `resolve_sandbox_relative_path` is the security boundary; parse-time
         // validation also rejects these, so exercise the injector helper directly.
@@ -2558,6 +2608,7 @@ mod tests {
     /// and teardown deletes it. Backend-agnostic so it is deterministic
     /// regardless of whether an OS keystore is installed in the test process.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_keychain_inject_target_materializes_and_tears_down() {
         let temp = tempfile::TempDir::new().unwrap();
         let secret = "kc_SECRET-do-not-leak-9999";
@@ -2614,6 +2665,7 @@ mod tests {
     /// The file-backed session keystore backend end-to-end: store → retrievable
     /// value matches → teardown deletes, at mode 0600 under the isolated home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_keystore_file_backend_roundtrip() {
         let temp = tempfile::TempDir::new().unwrap();
         let home = temp.path().join("home");
@@ -2651,6 +2703,7 @@ mod tests {
     /// entry. Proves the OS-keychain path is genuinely exercised (not just the
     /// file fallback), using the same crate `ah-vault` uses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_keystore_os_backend_roundtrip() {
         // Install the in-process mock store so `keyring-core` has a reachable
         // default store (no Secret Service / Keychain needed).
@@ -2706,6 +2759,7 @@ mod tests {
     /// A missing vault secret fails the whole injection closed and leaves no
     /// partially-materialized file/keychain secret behind.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_inject_missing_secret_fails_closed_no_leak() {
         let temp = tempfile::TempDir::new().unwrap();
         // Vault has a DIFFERENT credential than the one the Extra declares.
@@ -2740,6 +2794,7 @@ mod tests {
     /// `allow_network` clamp is out of scope for this unit test — this asserts
     /// the confinement LOGIC and the revocation refusal, which are pure.
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_extra_confined_to_declared_capabilities() {
         use ah_agents::extras_translate::{self, ExtraSource};
 
@@ -2828,6 +2883,7 @@ mod tests {
     /// - Third-party WITH declared egress hosts ⇒ per-host allowlist, network
     ///   kept on but egress restricted (EX8).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trust_tier_maps_to_sandbox_posture() {
         // First-party: nothing clamped.
         let fp = ExtrasSandboxPosture::for_tier(TrustTier::FirstParty, vec![]);
@@ -2898,6 +2954,7 @@ mod tests {
     /// EX8 unit: `declared_egress_hosts` collects only `http`/`sse` MCP hosts
     /// (deduped), ignoring `stdio`/`local` servers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_declared_egress_hosts_from_resolved() {
         let manifest = r#"
 name = "figma"
@@ -2935,6 +2992,7 @@ command = "/usr/bin/tool"
 
     /// EX8 unit: host extraction handles scheme, port, path, userinfo, IPv6.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_egress_host_from_url() {
         assert_eq!(
             egress_host_from_url("https://mcp.figma.com/mcp"),
@@ -2958,6 +3016,7 @@ command = "/usr/bin/tool"
     /// EX7 unit: an Extra introduced by an untrusted (repo) scope makes the
     /// launch third-party; a purely user-scope set stays first-party.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trust_tier_from_launch_scopes() {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().to_path_buf());
@@ -3007,6 +3066,7 @@ command = "/usr/bin/tool"
     /// - a hand-placed Extra with NO sidecar preserves the EX7 config-scope
     ///   signal (trusted scope ⇒ first-party).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trust_tier_factors_publisher_provenance() {
         use ah_extras::provenance::{ExtraProvenance, InstallSource};
 
@@ -3100,7 +3160,9 @@ command = "/usr/bin/tool"
     /// prove `resolve_launch_extras` — the real launch check — REFUSES demo@1.0.0
     /// fail-closed for a local store that still holds that revoked build.
     #[test]
+    #[serial_test::serial(env)]
     fn d4_marketplace_revocation_propagates_and_launch_refuses() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_extras::manage::{self, ExtrasScope, TrustPolicy};
         use ah_extras::{PublisherIdentity, Registry, load_extra};
         use config_core::paths::Paths;

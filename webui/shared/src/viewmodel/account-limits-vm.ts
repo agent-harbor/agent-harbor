@@ -3,14 +3,26 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Account Limits Dashboard ViewModel (`specs/Account-Limits-Dashboard.md`
- * § WebUI dashboard; milestone AL5).
+ * § WebUI dashboard; milestones AL5 and AL11b).
  *
  * Pure, framework-free functions that turn the `GET /api/v1/account-limits`
  * list and its SSE events (`snapshot`, `window_updated`,
  * `credentials_updated`) into view-ready state for the `/portal/account-limits`
  * page: per-provider grouping, the "sort by soonest availability" order,
  * filters, meters with live reset countdowns, credential expiry rows,
- * provenance and collector notes.
+ * provenance and collector notes, and (AL11b) each account's manual refresh:
+ * its Refresh button and the outcome in plain words.
+ *
+ * **Where the data comes from (AL41).** From AL40 the daemon's answers are
+ * the hub's fleet view, relayed, or its local copy when the hub cannot be
+ * read, and every answer carries `view` (spec § "The `view` object").
+ * {@link toViewLine} words it for the page's header: a quiet line for the
+ * hub's view and for a device without a hub, a warning banner for a local
+ * copy, which never reads like the hub's view (spec § "The local fallback
+ * copy"). {@link applyView} follows the stream's `view` event,
+ * {@link applyDeviceStatus} another device's refreshes
+ * (`device_status_updated`), and {@link applyRefreshPushed} the hub's
+ * acknowledgement of a manual refresh (`refresh_pushed`).
  *
  * **Clock.** The server computes freshness and availability at the list's
  * `now_ms`. The page ticks every second, so every function here takes the
@@ -44,6 +56,17 @@ import type {
   AccountLimitWindowUpdated,
   AccountLimits,
   AccountLimitsList,
+  AccountLimitsRefreshAccepted,
+  AccountLastRefresh,
+  AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRecorded,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshPushed,
+  AccountLimitsRefreshStarted,
+  AccountLimitsDeviceStatusUpdated,
+  AccountLimitsSyncStatus,
+  AccountLimitsView,
+  AccountSubscriptionView,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -81,16 +104,322 @@ export interface AccountLimitsState {
   accounts: AccountLimits[];
   /** `server now_ms - local Date.now()` when the newest list or event arrived. */
   clockOffsetMs: number;
+  /** The device daemon's server synchronization (AL16), when it reports one. */
+  syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * Where the accounts come from (AL40, AL41): the hub's view or a marked
+   * local copy. Absent from a daemon older than AL40, whose answer reads as
+   * `local` ({@link toViewLine}).
+   */
+  view?: AccountLimitsView;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
 export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
-  return { accounts: list.accounts, clockOffsetMs: list.now_ms - receivedAtMs };
+  return {
+    accounts: list.accounts,
+    clockOffsetMs: list.now_ms - receivedAtMs,
+    ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+    ...(list.view ? { view: list.view } : {}),
+  };
 }
 
 /** The server's time now, from this browser's clock and the recorded offset. */
 export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
   return localNowMs + state.clockOffsetMs;
+}
+
+/** Apply an SSE `sync_status` (AL16): the daemon's synchronization state. */
+export function applySyncStatus(
+  state: AccountLimitsState,
+  status: AccountLimitsSyncStatus,
+): AccountLimitsState {
+  return { ...state, syncStatus: status };
+}
+
+/** The header line saying where the merged state comes from (AL16). */
+export interface SyncLineModel {
+  /** `ok` (merged from the server), `warning` (unreachable), `muted` (local or connecting). */
+  tone: 'ok' | 'warning' | 'muted';
+  text: string;
+}
+
+/**
+ * The dashboard's sync line (spec § WebUI dashboard, "Sync status"): "Merged
+ * from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+ * showing this device's data", or "This device's data only (no sync
+ * server)". `null` without a status (a server, an older daemon). The CLI
+ * prints the same sentences (`ah credentials status`).
+ */
+export function toSyncLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const server = status.server ?? '?';
+  switch (status.state) {
+    case 'local':
+      return { tone: 'muted', text: "This device's data only (no sync server)" };
+    case 'connected': {
+      const last =
+        status.last_sync_at_ms === undefined
+          ? ''
+          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
+      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+    }
+    case 'unreachable': {
+      const since =
+        status.unreachable_since_ms === undefined
+          ? ''
+          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+      const reason =
+        status.reason === 'device_identity_required'
+          ? " (it refused this device's credential)"
+          : status.reason === 'not_configured'
+            ? ' (not in the [servers] catalog)'
+            : '';
+      return {
+        tone: 'warning',
+        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
+      };
+    }
+    default:
+      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+  }
+}
+
+// =============================================================================
+// Where the data comes from: the hub's view or a local copy (AL41; spec
+// § WebUI dashboard, "The view line", and § "The local fallback copy")
+// =============================================================================
+
+/** How the page receives updates: the stream, polling every 60 s, or neither yet. */
+export type AccountLimitsLiveMode = 'connecting' | 'live' | 'polling';
+
+/**
+ * Apply an SSE `view` (AL40): the data now comes from another origin (the
+ * hub was lost, or is back). The daemon sends a fresh `snapshot` after it,
+ * which replaces the accounts; until then the page already says where they
+ * will come from. Returns a new state; the input is not modified.
+ */
+export function applyView(state: AccountLimitsState, view: AccountLimitsView): AccountLimitsState {
+  return { ...state, view };
+}
+
+/** How the view line reads: `info` for the hub's view and a device without a hub, `warning` for a local copy. */
+export type ViewTone = 'info' | 'warning';
+
+/** The header's line saying where the accounts come from (AL41). */
+export interface ViewLineModel {
+  /** The view's origin; `local` for an answer without one (a daemon older than AL40). */
+  origin: string;
+  tone: ViewTone;
+  /**
+   * A warning banner above the table, not the header's quiet line: every
+   * origin but `hub` and `local_only`, so a local copy is never mistaken for
+   * the hub's view.
+   */
+  banner: boolean;
+  text: string;
+}
+
+const LIVE_WORDS: Record<AccountLimitsLiveMode, string> = {
+  connecting: 'connecting',
+  live: 'live',
+  polling: 'updating every 60 s',
+};
+
+/**
+ * What the hub did, in words, from the view's `reason`: the fixed vocabulary
+ * only, never the hub's response text (spec § Failure modes). An unknown
+ * reason (a later daemon may add one) reads as "could not be read".
+ */
+function hubFailurePhrase(hub: string, reason: string | undefined): string {
+  switch (reason) {
+    case 'unreachable':
+      return `${hub} unreachable`;
+    case 'timeout':
+      return `${hub} not answering`;
+    case 'refused':
+      return `${hub} refused this device's credential`;
+    case 'unavailable':
+      return `${hub} unavailable (server error)`;
+    case 'unsupported':
+      return `${hub} does not serve account limits`;
+    default:
+      return `${hub} could not be read`;
+  }
+}
+
+/**
+ * Which copy the page shows in the hub's place: the merged fleet copy as of
+ * its last merge with the hub, or (`scope: own_device`) this device's own
+ * readings only, because the fleet copy is older than
+ * `credentials.account-limits.fallback-max-age` or there is none. The view
+ * does not carry the bound itself, so the line names the copy's time.
+ */
+function copyPhrase(view: AccountLimitsView, nowMs: number, clock: ClockFormat): string {
+  const asOf = typeof view.as_of_ms === 'number' ? view.as_of_ms : null;
+  if (view.scope === 'own_device') {
+    const fleet =
+      asOf === null
+        ? 'this device has no fleet copy'
+        : `the fleet copy, as of ${formatClockTime(asOf, nowMs, clock)}, is too old to show`;
+    return `showing this device's own readings only (${fleet})`;
+  }
+  return asOf === null
+    ? "showing this device's local copy"
+    : `showing this device's local copy as of ${formatClockTime(asOf, nowMs, clock)}`;
+}
+
+/** Options of {@link toViewLine}. */
+export interface ViewLineOptions {
+  clock?: ClockFormat;
+  /** How the page receives updates; the hub's line says it (`· live`). */
+  live?: AccountLimitsLiveMode;
+}
+
+/**
+ * The page's view line (spec § WebUI dashboard, "The view line"):
+ *
+ * - `hub`: "Fleet view from hub hub-a · live" (info);
+ * - `local_only`: "This device's data only (no hub configured)" (info);
+ * - `local_fallback`: a warning banner naming the hub, what went wrong and
+ *   the copy's time, "Hub hub-a unreachable since 13:02; showing this
+ *   device's local copy as of 12:58", or "… this device's own readings only
+ *   (…)" for `scope: own_device`; a refused credential adds the command that
+ *   fixes it;
+ * - `local` (the copy was asked for, or a daemon older than AL40 sent no
+ *   `view`): a warning banner saying it is this device's copy, not the hub's.
+ *
+ * No line but the hub's says "Fleet view from hub": the fallback is never
+ * presented as the hub's view. Times are friendly local times
+ * ({@link formatClockTime}).
+ */
+export function toViewLine(
+  view: AccountLimitsView | undefined,
+  nowMs: number,
+  options: ViewLineOptions = {},
+): ViewLineModel {
+  const clock = options.clock ?? {};
+  if (view === undefined) {
+    return {
+      origin: 'local',
+      tone: 'warning',
+      banner: true,
+      text: "Showing this device's local copy; this daemon does not report a hub view",
+    };
+  }
+  const hubName = typeof view.hub === 'string' && view.hub !== '' ? view.hub : null;
+  switch (view.origin) {
+    case 'hub': {
+      const live = options.live === undefined ? '' : ` · ${LIVE_WORDS[options.live]}`;
+      return {
+        origin: 'hub',
+        tone: 'info',
+        banner: false,
+        text: `${hubName === null ? 'Fleet view from this hub' : `Fleet view from hub ${hubName}`}${live}`,
+      };
+    }
+    case 'local_only':
+      return {
+        origin: 'local_only',
+        tone: 'info',
+        banner: false,
+        text: "This device's data only (no hub configured)",
+      };
+    case 'local_fallback': {
+      const hub = hubName === null ? 'The hub' : `Hub ${hubName}`;
+      const since =
+        typeof view.hub_unreachable_since_ms === 'number'
+          ? ` since ${formatClockTime(view.hub_unreachable_since_ms, nowMs, clock)}`
+          : '';
+      // A refused credential is the one failure the operator fixes on this
+      // device: name the catalog entry and the command (spec § Failure modes).
+      const fix =
+        view.reason === 'refused'
+          ? `. Check its [servers${hubName === null ? '' : `.${hubName}`}] entry, or run ah login${hubName === null ? '' : ` --server ${hubName}`}`
+          : '';
+      return {
+        origin: 'local_fallback',
+        tone: 'warning',
+        banner: true,
+        text: `${hubFailurePhrase(hub, view.reason)}${since}; ${copyPhrase(view, nowMs, clock)}${fix}`,
+      };
+    }
+    case 'local': {
+      const hub = hubName === null ? 'the hub' : `hub ${hubName}`;
+      return {
+        origin: 'local',
+        tone: 'warning',
+        banner: true,
+        text: `${sentenceStart(copyPhrase(view, nowMs, clock))}, as asked; not ${hub}'s fleet view`,
+      };
+    }
+    default:
+      // An origin this page does not know (a later daemon): say only what is
+      // certain, that it is not the hub's view.
+      return {
+        origin: view.origin,
+        tone: 'warning',
+        banner: true,
+        text: "Showing data that is not the hub's fleet view",
+      };
+  }
+}
+
+/** `text` with its first letter capitalized. */
+function sentenceStart(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * The second header line under the hub's view (spec § WebUI dashboard, "The
+ * view line"; § Failure modes): the AL16 `sync_status` stays only when this
+ * device's own readings are not reaching the hub, which the hub's view cannot
+ * show ("This device's readings have not reached hub hub-a since 13:02"), or
+ * when the hub predates AL39 and drops part of what this device pushes.
+ * `null` otherwise.
+ */
+export function toPushLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const named = typeof status.server === 'string' && status.server !== '';
+  if (status.state === 'unreachable') {
+    const since =
+      status.unreachable_since_ms === undefined
+        ? ''
+        : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+    const why =
+      status.reason === 'device_identity_required' || status.reason === 'refused'
+        ? " (it refused this device's credential)"
+        : status.reason === 'not_configured'
+          ? ' (not in the [servers] catalog)'
+          : '';
+    return {
+      tone: 'warning',
+      text: `This device's readings have not reached ${named ? `hub ${status.server}` : 'the hub'}${since}${why}`,
+    };
+  }
+  if (status.state === 'connected' && status.reason === 'hub_partial') {
+    return {
+      tone: 'warning',
+      text: `${named ? `Hub ${status.server}` : 'The hub'} does not store credential expiry or refresh state; update it`,
+    };
+  }
+  return null;
 }
 
 /** What applying an SSE update did. */
@@ -128,7 +457,7 @@ export function applyWindowUpdated(
   const accounts = state.accounts.slice();
   accounts[index] = { ...account, availability: update.availability, windows };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
 }
@@ -141,9 +470,14 @@ export function applyCredentialsUpdated(
 ): UpdateResult {
   const index = state.accounts.findIndex(account => account.account_id === update.account_id);
   if (index < 0) return { state, applied: false };
-  // The summary is replaced with the event's; an event without one (a
-  // server that predates AL4b) drops it rather than keeping a stale one.
-  const { credential_summary: _stale, ...account } = state.accounts[index]!;
+  // The summary and the subscription view are replaced with the event's; an
+  // event without one (a server that predates AL4b or AL31) drops it rather
+  // than keeping a stale one.
+  const {
+    credential_summary: _stale,
+    subscription: _staleSubscription,
+    ...account
+  } = state.accounts[index]!;
   const accounts = state.accounts.slice();
   accounts[index] = {
     ...account,
@@ -152,11 +486,177 @@ export function applyCredentialsUpdated(
     availability: update.availability,
     credentials: update.credentials,
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
+    ...(update.subscription ? { subscription: update.subscription } : {}),
   };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
+}
+
+// =============================================================================
+// Live refresh activity (AL26; spec § "The fallback chain of an active
+// refresh", "The WebUI refreshes live")
+// =============================================================================
+//
+// The daemon's stale turn is the page's auto-refresh: the page never asks
+// for a refresh on its own (a POST is an operator's refresh, outside AL25's
+// unattended bounds). It follows every refresh from the stream instead:
+// `refresh_started` marks the account as refreshing, `refresh_finished`
+// clears the mark, and `refresh_recorded` replaces its last refresh and last
+// fallback. Each returns a new state; the input is not modified.
+
+/** Replace one account of `state` by `change(account)`; unknown accounts are not applied. */
+function withAccount(
+  state: AccountLimitsState,
+  accountId: string,
+  change: (account: AccountLimits) => AccountLimits,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === accountId);
+  if (index < 0) return { state, applied: false };
+  const accounts = state.accounts.slice();
+  accounts[index] = change(state.accounts[index]!);
+  return { state: { ...state, accounts }, applied: true };
+}
+
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
+/**
+ * The stream's `refresh_started`, of any refresh (an operator's or the
+ * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
+ * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
+ */
+export function applyRefreshActivityStarted(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshStarted,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
+    return {
+      ...account,
+      refreshing: {
+        started_at_ms: event.now_ms,
+        ...(event.collector !== undefined ? { collector: event.collector } : {}),
+        trigger: event.trigger ?? 'manual',
+      },
+    };
+  });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
+}
+
+/**
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
+ */
+export function applyRefreshActivityFinished(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshFinished,
+): UpdateResult {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing === undefined) return account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
+    return rest;
+  });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
+}
+
+/** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
+export function applyRefreshRecorded(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshRecorded,
+  receivedAtMs: number,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    const { last_fallback: _previous, ...rest } = account;
+    return {
+      ...rest,
+      last_refresh: event.last_refresh,
+      ...(event.last_fallback ? { last_fallback: event.last_fallback } : {}),
+    };
+  });
+  return result.applied
+    ? {
+        state: { ...result.state, clockOffsetMs: event.now_ms - receivedAtMs },
+        applied: true,
+      }
+    : result;
+}
+
+/**
+ * The stream's `device_status_updated` (AL39, applied from AL41): a device's
+ * collector state, in-flight refreshes or refresh records changed on the hub.
+ * The event names the accounts only, so the page re-reads them
+ * (`GET /account-limits/{account_id}`, the hub's view through the daemon)
+ * and hands the answers here: each named account takes the re-read
+ * collectors, "Refreshing…" mark, last refresh and last fallback, every
+ * device's, and keeps its windows and facts, which their own events update.
+ *
+ * A refresh this page saw start on this daemon and not yet finish keeps its
+ * mark even when the re-read lacks it: the hub hears of it on this device's
+ * next push, the page heard of it already. `applied` is false when an
+ * account the event names is not in the state, or was not re-read (a new
+ * registry account, or one removed): the caller then re-reads the list.
+ */
+export function applyDeviceStatus(
+  state: AccountLimitsState,
+  event: AccountLimitsDeviceStatusUpdated,
+  reread: readonly AccountLimits[],
+  receivedAtMs: number,
+): UpdateResult {
+  const byId = new Map(reread.map(account => [account.account_id, account]));
+  let next = state;
+  for (const accountId of event.accounts) {
+    const fresh = byId.get(accountId);
+    if (fresh === undefined) return { state, applied: false };
+    const ownRunOpen = Object.keys(state.refreshRuns?.[accountId] ?? {}).length > 0;
+    const result = withAccount(next, accountId, account => {
+      const {
+        refreshing: _refreshing,
+        last_refresh: _lastRefresh,
+        last_fallback: _lastFallback,
+        ...rest
+      } = account;
+      const refreshing = fresh.refreshing ?? (ownRunOpen ? account.refreshing : undefined);
+      return {
+        ...rest,
+        collectors: fresh.collectors,
+        ...(refreshing !== undefined ? { refreshing } : {}),
+        ...(fresh.last_refresh ? { last_refresh: fresh.last_refresh } : {}),
+        ...(fresh.last_fallback ? { last_fallback: fresh.last_fallback } : {}),
+      };
+    });
+    if (!result.applied) return { state, applied: false };
+    next = result.state;
+  }
+  return { state: { ...next, clockOffsetMs: event.now_ms - receivedAtMs }, applied: true };
 }
 
 // =============================================================================
@@ -197,9 +697,112 @@ export function windowStatusAt(window: AccountLimitWindow, nowMs: number): strin
   return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 'unknown' : window.status;
 }
 
+/**
+ * Whether the window is an `overage` that says extra usage is not available:
+ * served `limited` (the provider's `rejected`). It is never a limit the
+ * account waits for (`ah_account_limits::is_extra_usage_unavailable`;
+ * AL-INVALID-FIX), so the card says so instead of drawing a limited meter.
+ */
+export function isExtraUsageUnavailable(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'overage' && window.status === 'limited';
+}
+
 /** Whether the window is a balance (`credits`) rather than a share of a limit. */
 export function isBalanceWindow(window: AccountLimitWindow): boolean {
   return window.window_kind === 'credits';
+}
+
+/**
+ * The scope of an account's banked-reset row (AL27; spec § "Banked resets";
+ * `ah_rest_api_contract::RESET_CREDITS_SCOPE`): a `credits` window whose
+ * `limit_value` is the number of rate-limit resets the provider holds banked.
+ */
+export const RESET_CREDITS_SCOPE = 'reset_credits';
+
+/** Whether the window is the account's banked-reset row (AL27). */
+export function isResetCreditsWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits' && window.scope === RESET_CREDITS_SCOPE;
+}
+
+/**
+ * An account's bankable resets as the card and the dense table show them
+ * (AL27): one form for every provider (`AccountResetCredits`).
+ */
+export interface BankedResetsModel {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s); 0 is a reading. */
+  count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  nextAvailableAtMs: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window: string | null;
+  /** `3 banked` (Codex), `1 available` / `next: 18:00` / `0 available` (Claude). */
+  label: string;
+  /** The provider's field mapping is confirmed; `false` while it is U (Claude). */
+  confirmed: boolean;
+  /** It was not read within its freshness budget. */
+  stale: boolean;
+  /** How long ago it was read: `20m ago`. */
+  age: string;
+  /** Where it was read: `proxy`, `provider API`, `browser`. */
+  source: string;
+}
+
+/**
+ * The limit providers that have bankable resets (AL27; spec § "Banked
+ * resets"): Codex (`openai-chatgpt`, its banked count) and Claude
+ * (`anthropic`, its usable grant).
+ */
+const BANKABLE_RESET_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'openai-chatgpt']);
+
+/**
+ * Whether accounts of `limitProvider` have bankable resets, so that an
+ * account of it without a reading is "not observed yet" rather than "no such
+ * feature" (spec § WebUI dashboard, "Dense table", the Bankable column).
+ */
+export function providerHasBankableResets(limitProvider: string): boolean {
+  return BANKABLE_RESET_PROVIDERS.has(limitProvider);
+}
+
+/**
+ * The account's bankable resets at `nowMs` (AL27), by the contract's rule
+ * (`AccountResetCredits::of`): the banked-reset row of `windows`, whose
+ * count must be a whole number of at least 0. The row is read rather than
+ * `reset_credits`, so that a `window_updated` event (which updates only the
+ * windows) moves it; the served field stands in when the windows lack the
+ * row. `null` for an account with no such reading: one whose provider has no
+ * such feature, or (see {@link providerHasBankableResets}) one whose provider
+ * has it and whose count was not observed yet.
+ */
+export function bankedResetsOf(
+  account: AccountLimits,
+  nowMs: number,
+  clock: ClockFormat = {},
+): BankedResetsModel | null {
+  const row = account.windows.find(isResetCreditsWindow);
+  const served = account.reset_credits;
+  const count = row ? row.limit_value : (served?.available_count ?? null);
+  if (count === null || !Number.isInteger(count) || count < 0) return null;
+  const observedAt = row ? row.observed_at_ms : (served?.observed_at_ms ?? nowMs);
+  const freshness = row ? windowFreshnessAt(row, nowMs) : served?.freshness;
+  const source = row ? row.source : (served?.source ?? '');
+  const next = (row ? row.reset_at_ms : served?.next_available_at_ms) ?? null;
+  const window = (row ? row.label : served?.window) ?? null;
+  const codex = account.limit_provider === 'openai-chatgpt';
+  let label = `${count} ${codex ? 'banked' : 'available'}`;
+  if (count === 0 && next !== null) {
+    const at = formatClockTime(next, nowMs, clock);
+    label = next <= nowMs ? `next: ${at} (passed; not observed since)` : `next: ${at}`;
+  }
+  return {
+    count,
+    nextAvailableAtMs: count === 0 ? next : null,
+    window,
+    label,
+    confirmed: served?.confirmed ?? codex,
+    stale: freshness === 'stale',
+    age: formatAge(Math.max(0, nowMs - observedAt)),
+    source: sourceLabel(source),
+  };
 }
 
 /**
@@ -234,11 +837,427 @@ export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number
 }
 
 // =============================================================================
+// Pacing and the 5-hour underutilization score (AL28, AL-WEBUI-SORT)
+// =============================================================================
+//
+// The arithmetic of `ah_account_limits::pacing` (spec § "Pacing and the
+// underutilization score"), evaluated here over the windows at the render
+// time. The server serves the same figures as `pacing`, computed at the
+// list's `now_ms`; the page evaluates the rule itself so that the order
+// follows time (the expected share grows every second) and `window_updated`
+// events (which carry windows, not the pacing), and so that it works against a
+// server that predates the field. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/vectors.json`) are checked
+// against both implementations.
+
+/**
+ * The floor of the elapsed time the score divides by: one minute
+ * (`ah_account_limits::MIN_PACING_ELAPSED_MS`), so a request in the first
+ * seconds of a window does not score near +infinity.
+ */
+export const MIN_PACING_ELAPSED_MS = MINUTE_MS;
+
+/** How an account's 5-hour pace reads: a finite score, unknown, or depleted (+infinity). */
+export type PacingState = 'paced' | 'unknown' | 'depleted';
+
+/** An account's pacing at one moment (the served `AccountPacing`, evaluated here). */
+export interface PacingModel {
+  state: PacingState;
+  /** `usedFraction / expectedFraction`, 0 when nothing is used; `null` unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; `null` without one. */
+  usedFraction: number | null;
+  /** The elapsed share of the 5-hour window the score divides by (floored, clamped to 1). */
+  expectedFraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account. */
+  depletedWindow: 'rolling_5h' | 'weekly' | null;
+  /** The earliest reset still ahead (banked-reset row excluded), Unix ms. */
+  nearestResetAtMs: number | null;
+}
+
+const FIVE_HOURS_SECONDS = 18_000;
+const SEVEN_DAYS_SECONDS = 604_800;
+const ONE_DAY_SECONDS = 86_400;
+
+/**
+ * A window's length in ms: its stated `window_seconds` (when above 0), else
+ * the kind's period (`rolling_5h` 5 h, `weekly` 7 d, `daily` 1 d); `null` for a
+ * kind with no fixed period and no stated length.
+ */
+export function windowLengthMs(kind: string, windowSeconds: number | null): number | null {
+  let seconds: number | null = windowSeconds !== null && windowSeconds > 0 ? windowSeconds : null;
+  if (seconds === null) {
+    if (kind === 'rolling_5h') seconds = FIVE_HOURS_SECONDS;
+    else if (kind === 'weekly') seconds = SEVEN_DAYS_SECONDS;
+    else if (kind === 'daily') seconds = ONE_DAY_SECONDS;
+  }
+  return seconds === null ? null : seconds * SECOND_MS;
+}
+
+/** `now - (reset - length)`: how much of the window has elapsed, in ms. */
+function elapsedInWindowMs(resetAtMs: number, lengthMs: number, nowMs: number): number {
+  return nowMs - (resetAtMs - lengthMs);
+}
+
+/**
+ * Where the ideal-burn marker of `window` sits at `nowMs`, 0-1: the elapsed
+ * share of the window (`expected_pct = elapsed / length × 100`). Unfloored,
+ * unlike the score's divisor. `null` without a reset time or a known length,
+ * and once the window has rolled over (the next window's start is not known).
+ */
+export function expectedFractionAt(window: AccountLimitWindow, nowMs: number): number | null {
+  if (window.reset_at_ms === null || windowFreshnessAt(window, nowMs) === 'rolled_over') {
+    return null;
+  }
+  const lengthMs = windowLengthMs(window.window_kind, window.window_seconds);
+  if (lengthMs === null) return null;
+  const share = elapsedInWindowMs(window.reset_at_ms, lengthMs, nowMs) / lengthMs;
+  return Math.min(1, Math.max(0, share));
+}
+
+/** Whether `window` is depleted at `nowMs`: `limited`, or at least 100 % used. */
+export function isWindowDepletedAt(window: AccountLimitWindow, nowMs: number): boolean {
+  const used = windowUsedPercentAt(window, nowMs);
+  return (
+    windowStatusAt(window, nowMs) === 'limited' ||
+    (used !== null && Number.isFinite(used) && used >= 100)
+  );
+}
+
+/**
+ * The earliest reset after `nowMs` among `windows`, leaving out the
+ * banked-reset row (its time is a claimable reset's, not a limit's); `null`
+ * when none is ahead.
+ */
+export function nearestResetAtMs(windows: AccountLimitWindow[], nowMs: number): number | null {
+  let nearest: number | null = null;
+  for (const window of windows) {
+    if (isResetCreditsWindow(window)) continue;
+    const reset = window.reset_at_ms;
+    if (reset !== null && reset > nowMs && (nearest === null || reset < nearest)) nearest = reset;
+  }
+  return nearest;
+}
+
+/** The account-wide window of `kind` (scope `""`), if the account has one. */
+function accountWideWindow(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+): AccountLimitWindow | undefined {
+  return windows.find(window => window.window_kind === kind && window.scope === '');
+}
+
+/**
+ * The account's pacing at `nowMs` (spec § "Pacing and the underutilization
+ * score"): `u / e` over its account-wide 5-hour window, with `e` the elapsed
+ * share floored at one minute and clamped to 1; 0 when nothing is used;
+ * `depleted` when the 5-hour or weekly account-wide window is; `unknown`
+ * without a 5-hour reading. The arithmetic of `ah_account_limits::pacing`.
+ */
+export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingModel {
+  const nearestResetAt = nearestResetAtMs(windows, nowMs);
+  const fiveHour = accountWideWindow(windows, 'rolling_5h');
+  const weekly = accountWideWindow(windows, 'weekly');
+  const used = fiveHour ? windowUsedPercentAt(fiveHour, nowMs) : null;
+  const usedFraction = used !== null && Number.isFinite(used) ? Math.max(0, used) / 100 : null;
+
+  let depletedWindow: PacingModel['depletedWindow'] = null;
+  if (fiveHour && isWindowDepletedAt(fiveHour, nowMs)) depletedWindow = 'rolling_5h';
+  else if (weekly && isWindowDepletedAt(weekly, nowMs)) depletedWindow = 'weekly';
+
+  let expectedFraction: number | null = null;
+  if (fiveHour && fiveHour.reset_at_ms !== null) {
+    const lengthMs = windowLengthMs(fiveHour.window_kind, fiveHour.window_seconds);
+    if (lengthMs !== null) {
+      const elapsed = Math.max(
+        elapsedInWindowMs(fiveHour.reset_at_ms, lengthMs, nowMs),
+        MIN_PACING_ELAPSED_MS,
+      );
+      expectedFraction = Math.min(elapsed / lengthMs, 1);
+    }
+  }
+
+  let state: PacingState;
+  let score: number | null = null;
+  if (depletedWindow !== null) {
+    state = 'depleted';
+  } else if (usedFraction === 0) {
+    state = 'paced';
+    score = 0;
+  } else if (usedFraction !== null && expectedFraction !== null) {
+    state = 'paced';
+    score = usedFraction / expectedFraction;
+  } else {
+    state = 'unknown';
+  }
+  return {
+    state,
+    score,
+    usedFraction,
+    expectedFraction,
+    depletedWindow,
+    nearestResetAtMs: nearestResetAt,
+  };
+}
+
+const PACING_RANK: Record<PacingState, number> = { paced: 0, unknown: 1, depleted: 2 };
+
+/**
+ * The underutilization order (`ah_account_limits::pacing_order`): finite
+ * scores ascending, then unknown, then depleted. Equal elements compare
+ * equal; callers break ties by account id.
+ */
+export function comparePacing(a: PacingModel, b: PacingModel): number {
+  const rank = PACING_RANK[a.state] - PACING_RANK[b.state];
+  if (rank !== 0) return rank;
+  return a.score !== null && b.score !== null ? a.score - b.score : 0;
+}
+
+// =============================================================================
+// The depleted groups and the by-provider order (AL45, operator request
+// 2026-11-02; spec § "Pacing and the underutilization score", "Order" and
+// "The other orders")
+// =============================================================================
+//
+// `ah_account_limits::depletion_key`, `depleted_order` and
+// `provider_member_order`, evaluated here at the render time like the pacing.
+// The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json`) are
+// checked against both implementations.
+
+/** The figures the depleted-group and by-provider orders read. */
+export interface DepletionKey {
+  /**
+   * `weekly` when the account-wide weekly window is depleted, whatever the
+   * 5-hour window reads; `rolling_5h` when only the 5-hour window is; `null`
+   * when neither is. (Unlike {@link PacingModel.depletedWindow}, which names
+   * `rolling_5h` when both are.)
+   */
+  group: 'weekly' | 'rolling_5h' | null;
+  /** The depleted window's `reset_at_ms`; `null` when none is stated or nothing is depleted. */
+  resetAtMs: number | null;
+  /** `100 - used_percent` of the weekly window (a negative share counts as 0); `null` without one. */
+  weeklyRemainingPercent: number | null;
+}
+
+/** The {@link DepletionKey} of `windows` at `nowMs` (a rolled-over window is not depleted). */
+export function depletionKeyOf(windows: AccountLimitWindow[], nowMs: number): DepletionKey {
+  const fiveHour = accountWideWindow(windows, 'rolling_5h');
+  const weekly = accountWideWindow(windows, 'weekly');
+  let group: DepletionKey['group'] = null;
+  let resetAtMs: number | null = null;
+  if (weekly && isWindowDepletedAt(weekly, nowMs)) {
+    group = 'weekly';
+    resetAtMs = weekly.reset_at_ms;
+  } else if (fiveHour && isWindowDepletedAt(fiveHour, nowMs)) {
+    group = 'rolling_5h';
+    resetAtMs = fiveHour.reset_at_ms;
+  }
+  const weeklyUsed = weekly ? windowUsedPercentAt(weekly, nowMs) : null;
+  const weeklyRemainingPercent =
+    weeklyUsed !== null && Number.isFinite(weeklyUsed) ? 100 - Math.max(0, weeklyUsed) : null;
+  return { group, resetAtMs, weeklyRemainingPercent };
+}
+
+const DEPLETED_GROUP_RANK = { weekly: 0, rolling_5h: 1, none: 2 } as const;
+
+/**
+ * The order inside the depleted accounts (`ah_account_limits::depleted_order`):
+ * weekly-depleted first by the weekly reset soonest, then 5-hour-depleted by
+ * the 5-hour reset soonest, no stated reset last in its group. Two accounts
+ * that are not depleted compare equal; callers break ties by account id.
+ */
+export function compareDepleted(a: DepletionKey, b: DepletionKey): number {
+  const rank = DEPLETED_GROUP_RANK[a.group ?? 'none'] - DEPLETED_GROUP_RANK[b.group ?? 'none'];
+  if (rank !== 0) return rank;
+  return compareOptional(a.resetAtMs, b.resetAtMs);
+}
+
+/**
+ * The order of one provider's accounts in the by-provider order
+ * (`ah_account_limits::provider_member_order`): {@link compareDepleted}'s
+ * groups first, then the rest by the weekly remaining share, most first, no
+ * weekly reading last. Callers break ties by account id.
+ */
+export function compareProviderMembers(a: DepletionKey, b: DepletionKey): number {
+  const depleted = compareDepleted(a, b);
+  if (depleted !== 0 || a.group !== null) return depleted;
+  const [ra, rb] = [a.weeklyRemainingPercent, b.weeklyRemainingPercent];
+  // Descending: the most remaining first, a missing reading last.
+  if (ra !== null && rb !== null) return rb - ra;
+  return ra === rb ? 0 : ra !== null ? -1 : 1;
+}
+
+// =============================================================================
+// The ETA to a limit (AL44; spec § "Pacing and the underutilization score",
+// "The ETA to a limit")
+// =============================================================================
+//
+// The arithmetic of `ah_account_limits::limit_eta`, evaluated at the render
+// time for the reason the pacing is: the projection moves with the clock and
+// `window_updated` carries windows only. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/eta_vectors.json`) are
+// checked against both implementations.
+
+/** When a window runs out at the current burn rate, in classes (the served `AccountLimitEta.state`). */
+export type LimitEtaState = 'exhausts_at' | 'not_before_reset' | 'limited' | 'idle' | 'unknown';
+
+/** One window's ETA to its limit. */
+export interface LimitEta {
+  state: LimitEtaState;
+  /** `exhausts_at`: the projected exhaustion; `limited`: the reset, when known; else `null`. Unix ms. */
+  atMs: number | null;
+}
+
+/**
+ * The ETA to the limit of `window` at `nowMs`: the burn since the window
+ * opened (`reset_at - length`) reaches 100 % at `start + max(now - start,
+ * 1 min) / u`; `exhausts_at` before the reset, else `not_before_reset`. A
+ * depleted window is `limited` until its reset, `u = 0` (a presumed reset
+ * included) is `idle`, and a window with no share, or a share without a reset
+ * time or a known length, is `unknown`.
+ */
+export function limitEtaOf(window: AccountLimitWindow, nowMs: number): LimitEta {
+  if (isWindowDepletedAt(window, nowMs)) return { state: 'limited', atMs: window.reset_at_ms };
+  const used = windowUsedPercentAt(window, nowMs);
+  if (used === null || !Number.isFinite(used)) return { state: 'unknown', atMs: null };
+  const usedFraction = Math.max(0, used) / 100;
+  if (usedFraction === 0) return { state: 'idle', atMs: null };
+  const lengthMs = windowLengthMs(window.window_kind, window.window_seconds);
+  if (window.reset_at_ms === null || lengthMs === null) return { state: 'unknown', atMs: null };
+  const startMs = window.reset_at_ms - lengthMs;
+  const elapsedMs = Math.max(nowMs - startMs, MIN_PACING_ELAPSED_MS);
+  // Rounded to the millisecond as the server rounds, so a projection that
+  // lands on the reset within floating-point error reads as the reset.
+  const exhaustedAtMs = startMs + Math.round(elapsedMs / usedFraction);
+  return exhaustedAtMs >= window.reset_at_ms
+    ? { state: 'not_before_reset', atMs: null }
+    : { state: 'exhausts_at', atMs: exhaustedAtMs };
+}
+
+// =============================================================================
 // Sorting, filtering and grouping
 // =============================================================================
 
-/** How the page orders accounts. */
-export type AccountLimitsSortMode = 'provider' | 'availability';
+/**
+ * How the page orders accounts (AL28 adds the first four; the set is open:
+ * a new key needs a comparator in {@link compareAccounts}, an entry in
+ * {@link SORT_OPTIONS}, and nothing else):
+ * - `underutilization` (the default): the 5-hour underutilization score,
+ *   most underutilized first; unknown, then depleted, last: weekly-depleted
+ *   by the weekly reset, then 5-hour-depleted by the 5-hour reset (AL45);
+ * - `nearest_reset`: the soonest reset of any window first; none last;
+ * - `alphabetical`: by account id;
+ * - `account_age`: the oldest registry account first; unknown age last;
+ * - `availability`: soonest available (AL5);
+ * - `provider`: grouped by limit provider (AL5); within one, weekly-depleted
+ *   by the weekly reset, then 5-hour-depleted by the 5-hour reset, then the
+ *   most weekly remaining first (AL45).
+ */
+export type AccountLimitsSortMode =
+  | 'underutilization'
+  | 'nearest_reset'
+  | 'alphabetical'
+  | 'account_age'
+  | 'availability'
+  | 'provider';
+
+/** The order the page opens in when no choice was saved. */
+export const DEFAULT_SORT: AccountLimitsSortMode = 'underutilization';
+
+/** The sort choices, in the order the control lists them. */
+export const SORT_OPTIONS: ReadonlyArray<{ value: AccountLimitsSortMode; label: string }> = [
+  { value: 'underutilization', label: '5h underutilization' },
+  { value: 'nearest_reset', label: 'Nearest reset' },
+  { value: 'alphabetical', label: 'Alphabetical' },
+  { value: 'account_age', label: 'Account age (oldest first)' },
+  { value: 'availability', label: 'Soonest available' },
+  { value: 'provider', label: 'By provider' },
+];
+
+/**
+ * The browser-storage key of the chosen sort: the WebUI keeps its
+ * preferences in `localStorage` (as the theme does, `ThemeContext.tsx`).
+ */
+export const SORT_STORAGE_KEY = 'agent-harbor.account-limits.sort';
+
+/**
+ * The sort a stored preference names; the default for nothing stored, or for
+ * a value this page does not know (a later page's key, or an edited one).
+ */
+export function parseSortPreference(stored: string | null | undefined): AccountLimitsSortMode {
+  const known = SORT_OPTIONS.find(option => option.value === stored);
+  return known ? known.value : DEFAULT_SORT;
+}
+
+/** A total order of strings: code-unit order, as the server's `Ord` of strings. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A total order of account ids ({@link compareText}). */
+function compareIds(a: AccountLimits, b: AccountLimits): number {
+  return compareText(a.account_id, b.account_id);
+}
+
+/** Ascending by a key, a missing key last. */
+function compareOptional(a: number | null | undefined, b: number | null | undefined): number {
+  const aKnown = a !== null && a !== undefined;
+  const bKnown = b !== null && b !== undefined;
+  if (aKnown && bKnown) return a - b;
+  return aKnown === bKnown ? 0 : aKnown ? -1 : 1;
+}
+
+/**
+ * Compare two accounts in `sort` at `nowMs`; ties fall to the account id, so
+ * every order is total and deterministic. `provider` compares the limit
+ * provider id first; the page's grouping by label is {@link toDashboardModel}'s.
+ */
+export function compareAccounts(
+  sort: AccountLimitsSortMode,
+  a: AccountLimits,
+  b: AccountLimits,
+  nowMs: number,
+): number {
+  let order = 0;
+  switch (sort) {
+    case 'underutilization':
+      order =
+        comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs)) ||
+        compareDepleted(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
+      break;
+    case 'nearest_reset':
+      order = compareOptional(
+        nearestResetAtMs(a.windows, nowMs),
+        nearestResetAtMs(b.windows, nowMs),
+      );
+      break;
+    case 'account_age':
+      order = compareOptional(a.created_at_ms, b.created_at_ms);
+      break;
+    case 'availability':
+      return compareByAvailability(a, b, nowMs);
+    case 'provider':
+      // The provider id, as `ah_account_limits_hub::dense::sort_accounts`;
+      // the page lays the groups out by label (`toDashboardModel`).
+      order =
+        compareText(a.limit_provider, b.limit_provider) ||
+        compareProviderMembers(depletionKeyOf(a.windows, nowMs), depletionKeyOf(b.windows, nowMs));
+      break;
+    case 'alphabetical':
+      break;
+  }
+  return order !== 0 ? order : compareIds(a, b);
+}
+
+/** `accounts` in `sort` at `nowMs`, as a new array. */
+export function sortAccounts(
+  accounts: AccountLimits[],
+  sort: AccountLimitsSortMode,
+  nowMs: number,
+): AccountLimits[] {
+  return accounts.slice().sort((a, b) => compareAccounts(sort, a, b, nowMs));
+}
 
 /**
  * The availability sort group (spec § Availability, "Sort by soonest
@@ -358,8 +1377,10 @@ const PROVIDER_LABELS: Record<string, string> = {
   xai: 'xAI (Grok)',
   openrouter: 'OpenRouter',
   deepseek: 'DeepSeek',
-  moonshot: 'Moonshot (Kimi)',
+  moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
   zai: 'Z.ai',
+  minimax: 'MiniMax',
   qwen: 'Qwen',
   unknown: 'Other providers',
 };
@@ -367,6 +1388,58 @@ const PROVIDER_LABELS: Record<string, string> = {
 /** A human label for a limit provider; an unknown id is shown as is. */
 export function providerLabel(provider: string): string {
   return PROVIDER_LABELS[provider] ?? provider;
+}
+
+/**
+ * The dense table's provider icon (AL44): a monogram badge in a hue of its
+ * own, named by {@link providerLabel}. Neutral glyphs only, never a
+ * provider's logo or brand artwork; the hue only tells providers apart at a
+ * glance and is never the sole carrier of meaning (the badge's accessible
+ * name is the label).
+ */
+export interface ProviderMarkModel {
+  /** One to two characters: `Cl`, `CG`, `GC`, … */
+  monogram: string;
+  /** An HSL hue, 0-359; `null` for the neutral grey of a provider without a mark. */
+  hue: number | null;
+  /** The accessible name and hover text: the provider's label. */
+  label: string;
+}
+
+const PROVIDER_MARKS: Record<string, { monogram: string; hue: number | null }> = {
+  anthropic: { monogram: 'Cl', hue: 22 },
+  'anthropic-api': { monogram: 'An', hue: 22 },
+  'openai-chatgpt': { monogram: 'CG', hue: 160 },
+  'openai-api': { monogram: 'OA', hue: 160 },
+  'google-code-assist': { monogram: 'GC', hue: 217 },
+  'google-api': { monogram: 'G', hue: 217 },
+  'github-copilot': { monogram: 'Co', hue: 270 },
+  cursor: { monogram: 'Cu', hue: 200 },
+  xai: { monogram: 'xA', hue: 0 },
+  openrouter: { monogram: 'OR', hue: 245 },
+  deepseek: { monogram: 'DS', hue: 230 },
+  moonshot: { monogram: 'Ki', hue: 285 },
+  'kimi-code': { monogram: 'KC', hue: 300 },
+  zai: { monogram: 'Z', hue: 190 },
+  minimax: { monogram: 'MM', hue: 340 },
+  qwen: { monogram: 'Qw', hue: 255 },
+  unknown: { monogram: '?', hue: null },
+};
+
+/**
+ * The icon of a limit provider: its mark, or for a provider without one a
+ * neutral badge with the first two letters or digits of its id (`?` when it
+ * has none).
+ */
+export function providerMark(provider: string): ProviderMarkModel {
+  const known = PROVIDER_MARKS[provider];
+  if (known) return { ...known, label: providerLabel(provider) };
+  const letters = provider.replace(/[^A-Za-z0-9]/g, '').slice(0, 2);
+  return {
+    monogram: letters === '' ? '?' : letters.charAt(0).toUpperCase() + letters.slice(1),
+    hue: null,
+    label: providerLabel(provider),
+  };
 }
 
 // =============================================================================
@@ -387,6 +1460,23 @@ export function formatResetCountdown(ms: number): string {
   return formatCountdown(whole / SECOND_MS);
 }
 
+/**
+ * A compact time to a reset for the dense table (AL28): `45s`, `12m`,
+ * `2h14m`, `3d6h`. The hours-and-minutes form pads the minutes (`2h05m`).
+ */
+export function formatCompactDuration(ms: number): string {
+  const whole = Math.max(0, ms);
+  if (whole < MINUTE_MS) return `${Math.floor(whole / SECOND_MS)}s`;
+  if (whole < HOUR_MS) return `${Math.floor(whole / MINUTE_MS)}m`;
+  if (whole < DAY_MS) {
+    const hours = Math.floor(whole / HOUR_MS);
+    const minutes = Math.floor((whole % HOUR_MS) / MINUTE_MS);
+    return `${hours}h${String(minutes).padStart(2, '0')}m`;
+  }
+  const days = Math.floor(whole / DAY_MS);
+  return `${days}d${Math.floor((whole % DAY_MS) / HOUR_MS)}h`;
+}
+
 /** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
 export function formatAge(ms: number): string {
   if (ms < 5 * SECOND_MS) return 'just now';
@@ -404,26 +1494,63 @@ export interface ClockFormat {
   locale?: string;
 }
 
-/**
- * `atMs` as a wall-clock time: `14:05` on the day of `nowMs`, otherwise with
- * the date (`Oct 19, 14:05`).
- */
-export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
-  const dayKey = new Intl.DateTimeFormat('en-CA', {
-    timeZone: format.timeZone,
+/** The local calendar day of `atMs` in `timeZone`, as a sortable number of days. */
+function localDayNumber(atMs: number, timeZone: string | undefined): number {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  });
-  const sameDay = dayKey.format(atMs) === dayKey.format(nowMs);
+  }).formatToParts(atMs);
+  const part = (type: string) => Number(parts.find(entry => entry.type === type)?.value ?? 0);
+  return Math.round(Date.UTC(part('year'), part('month') - 1, part('day')) / DAY_MS);
+}
+
+/** The local calendar year of `atMs` in `timeZone`. */
+function localYear(atMs: number, timeZone: string | undefined): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric' }).format(atMs);
+}
+
+/**
+ * `atMs` as a friendly local time (AL44; the page shows no raw timestamp):
+ * `14:05` on the day of `nowMs`; the weekday within six days either way
+ * (`Thu 14:05`); otherwise the date (`Oct 19, 14:05`), with the year when it
+ * is not the current one (`Oct 19, 2025, 14:05`). In the browser's time zone
+ * and locale unless `format` names others.
+ */
+export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const days = Math.abs(
+    localDayNumber(atMs, format.timeZone) - localDayNumber(nowMs, format.timeZone),
+  );
+  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
+  let date: Intl.DateTimeFormatOptions = {};
+  if (days >= 1 && days <= 6) date = { weekday: 'short' };
+  else if (days > 6) {
+    date = { month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) };
+  }
   const options: Intl.DateTimeFormatOptions = {
     timeZone: format.timeZone,
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
-    ...(sameDay ? {} : { month: 'short', day: 'numeric' }),
+    ...date,
   };
   return new Intl.DateTimeFormat(format.locale, options).format(atMs);
+}
+
+/**
+ * A calendar date as a friendly local date (AL44): `Oct 21`, with the year
+ * when it is not the current one (`Oct 21, 2025`). For dates without a time
+ * of day (a factor's enrolment, an implausibly distant expiry).
+ */
+export function formatFriendlyDate(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
+  return new Intl.DateTimeFormat(format.locale, {
+    timeZone: format.timeZone,
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  }).format(atMs);
 }
 
 const WINDOW_KIND_LABELS: Record<string, string> = {
@@ -433,7 +1560,7 @@ const WINDOW_KIND_LABELS: Record<string, string> = {
   monthly: 'Monthly',
   per_minute: 'Per minute',
   credits: 'Credits',
-  overage: 'Overage',
+  overage: 'Extra usage',
   other: 'Other',
 };
 
@@ -536,6 +1663,8 @@ export interface ExpiryRowModel {
   /** `in 3d`, `Expired`, `not stated`. */
   value: string;
   severity: UrgencySeverity;
+  /** The expiry as a friendly local time (`Thu 15:00`), for the hover text; `null` when not stated. */
+  at: string | null;
 }
 
 /** One device's credential facts, ready to draw. */
@@ -562,6 +1691,8 @@ export interface ProvenanceModel {
   freshness: WindowFreshness;
   /** The badge text: `fresh`, `stale`, `held`, `reset since`. */
   freshnessLabel: string;
+  /** When the newest observation was made, as a friendly local time (`Thu 15:00`), for the hover text. */
+  observedAt: string;
   deviceId: string;
 }
 
@@ -581,7 +1712,11 @@ export interface AccountCardModel {
   agent: string;
   provider: string;
   providerLabel: string;
+  /** The dense table's provider icon (AL44), named by `providerLabel`. */
+  providerMark: ProviderMarkModel;
   planTier: string | null;
+  /** The plan as the subscription model reads it (AL31), or `null`. */
+  subscription: SubscriptionModel | null;
   availability: AvailabilityModel;
   /** The provider exposes no limits: a state, not an error. */
   noLimitSource: boolean;
@@ -593,7 +1728,32 @@ export interface AccountCardModel {
    * that predates it.
    */
   credentialSummary: CredentialSummaryModel | null;
+  /** Every window but the banked-reset row, which is a count, not a meter. */
   meters: WindowMeterModel[];
+  /**
+   * The account's bankable rate-limit resets (AL27), one form for Codex
+   * (its banked count) and Claude (usable now, or the next availability):
+   * the field the AL-WEBUI-DENSE "Bankable resets" column renders, as its
+   * `label` (`3 banked`, `1 available`, `next: 18:00`). 0 is a reading;
+   * `null` when there is no reading: `bankableSupported` says whether that
+   * is "no such feature" or "not observed yet".
+   */
+  bankableResets: BankedResetsModel | null;
+  /**
+   * Whether the account has bankable resets: it has a reading, or its
+   * provider has the feature ({@link providerHasBankableResets}). With
+   * `bankableResets` `null`, `true` means "no reset count observed yet" and
+   * `false` "this provider reports no bankable resets".
+   */
+  bankableSupported: boolean;
+  /** The dense row's 5-hour bar (AL28), from the account-wide window; `null` without one. */
+  fiveHour: LimitBarModel | null;
+  /** The dense row's weekly bar (AL28), from the account-wide window; `null` without one. */
+  weekly: LimitBarModel | null;
+  /** The 5-hour underutilization score and its inputs (AL28), at the render time. */
+  pacing: PacingModel;
+  /** {@link pacingLabel} of `pacing`. */
+  pacingLabel: string;
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
   credential: CredentialDeviceModel | null;
@@ -601,6 +1761,42 @@ export interface AccountCardModel {
   otherDevices: CredentialDeviceModel[];
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
+  /** What the user should do about the account (AL30), or `null`. */
+  guidance: AccountGuidanceModel | null;
+  /**
+   * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
+   * none runs. The stored reading stays on the card meanwhile.
+   */
+  refreshing: string | null;
+  /**
+   * The account's last refresh (AL26): which path served it and what the
+   * paths before it answered; `null` until a refresh ran in this daemon (and
+   * always from a server).
+   */
+  lastRefresh: RefreshRecordModel | null;
+  /**
+   * The account's most recent refresh that fell back (AL26), when it is not
+   * the last refresh itself; `null` otherwise.
+   */
+  lastFallback: RefreshRecordModel | null;
+  /**
+   * How a setup-token account is kept current (AL25): by a bounded one-token
+   * probe, where an OAuth login would be refreshed for free; `null` for any
+   * other credential.
+   */
+  refreshNote: string | null;
+  /**
+   * The Refresh button and its outcome (AL11b); `null` for an account with no
+   * limit source, which no refresh can read.
+   */
+  refresh: RefreshButtonModel | null;
+  /**
+   * The row's word on a manual refresh (AL44, "Refresh all, per row"):
+   * `queued` while an accepted account waits for its turn, or the short
+   * reason it was not refreshed (`no refresh path`); `null` otherwise, and
+   * once a newer reading arrived.
+   */
+  rowRefreshNote: RowRefreshNoteModel | null;
 }
 
 /** One provider group of cards. */
@@ -612,17 +1808,100 @@ export interface ProviderGroupModel {
 
 /** The whole page. */
 export interface DashboardModel {
-  /** One group per provider in `provider` mode; one unnamed group in `availability` mode. */
+  /** One group per provider in `provider` mode; one unnamed group (`all`) in every other order. */
   groups: ProviderGroupModel[];
   /** Accounts before filtering, for the "N of M" line and the empty states. */
   totalAccounts: number;
   shownAccounts: number;
   providers: Array<{ provider: string; label: string }>;
+  /** Where the accounts come from (AL41): the hub's view, or a local copy as a warning banner. */
+  viewLine: ViewLineModel;
+  /**
+   * Why the table has no rows, said in its body under the column headers
+   * (spec § WebUI dashboard, "One adaptive layout"): the list is being read,
+   * could not be read, holds no account, or no account matches the filters.
+   * `null` while there are rows to show. The table and its headers are drawn
+   * in every case; only this placeholder takes the rows' place.
+   */
+  placeholder: TablePlaceholderModel | null;
+  /**
+   * The second header line (AL16, narrowed by AL41). Under a `view`, only
+   * when this device's own readings are not reaching the hub
+   * ({@link toPushLine}); from a daemon older than AL40, which sends no
+   * `view`, the AL16 sync line ({@link toSyncLine}). `null` when there is
+   * nothing to say.
+   */
+  syncLine: SyncLineModel | null;
+}
+
+/**
+ * Why the dense table has no rows (spec § WebUI dashboard, "One adaptive
+ * layout"): `loading` before the first list arrives, `unavailable` when the
+ * first read failed (the page keeps trying), `empty` for a list without
+ * accounts, `filtered` when the filters hide every account.
+ */
+export type TablePlaceholderKind = 'loading' | 'unavailable' | 'empty' | 'filtered';
+
+/** The table body's placeholder: one full-width row in place of the accounts. */
+export interface TablePlaceholderModel {
+  kind: TablePlaceholderKind;
+  title: string;
+  /** A second, quieter line saying what to do or what happens next; `null` for none. */
+  hint: string | null;
+}
+
+const TABLE_PLACEHOLDERS: Record<TablePlaceholderKind, TablePlaceholderModel> = {
+  loading: { kind: 'loading', title: 'Loading account limits…', hint: null },
+  unavailable: {
+    kind: 'unavailable',
+    title: 'No account limits to show yet',
+    hint: 'The list could not be read; the page keeps trying.',
+  },
+  empty: {
+    kind: 'empty',
+    title: 'No accounts yet',
+    hint: 'Add an agent account on the Credentials page to see its limits here.',
+  },
+  filtered: { kind: 'filtered', title: 'No account matches these filters.', hint: null },
+};
+
+/** The placeholder of `kind` (a fresh copy). */
+export function tablePlaceholder(kind: TablePlaceholderKind): TablePlaceholderModel {
+  return { ...TABLE_PLACEHOLDERS[kind] };
+}
+
+/**
+ * The page before it has a list to show (spec § WebUI dashboard, "One
+ * adaptive layout"): the same dashboard, toolbar, view line region and
+ * table headers as with accounts, its table body the `loading` or
+ * `unavailable` placeholder. There is no `view` yet, so the view line is
+ * a quiet, empty line (origin `pending`): saying "local copy" before the
+ * daemon has answered would be a guess. The region is still drawn, so the
+ * first answer's line is announced in place.
+ */
+export function toPendingDashboardModel(phase: 'loading' | 'unavailable'): DashboardModel {
+  return {
+    groups: [],
+    totalAccounts: 0,
+    shownAccounts: 0,
+    providers: [],
+    viewLine: { origin: 'pending', tone: 'info', banner: false, text: '' },
+    placeholder: tablePlaceholder(phase),
+    syncLine: null,
+  };
 }
 
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
 export interface RenderOptions {
   clock?: ClockFormat;
+  /** Each account's manual refresh, as the page tracks it (AL11b). */
+  refreshStates?: RefreshStates;
+  /** The daemon's server synchronization (AL16). */
+  syncStatus?: AccountLimitsSyncStatus;
+  /** Where the accounts come from (AL41); absent from a daemon older than AL40. */
+  view?: AccountLimitsView;
+  /** How the page receives updates, for the hub's view line (AL41). */
+  live?: AccountLimitsLiveMode;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -678,6 +1957,24 @@ export function toWindowMeterModel(
   if (rolledOver) percentLabel = '0% (presumed)';
   else if (used !== null) percentLabel = `${Math.round(used)}%`;
 
+  // An overage the provider rejected: extra usage is not available, which
+  // is no limit to wait for (AL-INVALID-FIX).
+  if (!rolledOver && isExtraUsageUnavailable(window)) {
+    return {
+      key: `${window.window_kind}:${window.scope}`,
+      label: windowLabel(window),
+      display: 'meter',
+      freshness,
+      tone: 'unknown',
+      barPercent: null,
+      percentLabel: 'not available',
+      usedLabel: null,
+      balanceLabel: null,
+      resetLabel: null,
+      resetClock: null,
+    };
+  }
+
   let usedLabel: string | null = null;
   if (!balance && !rolledOver && window.used !== null && window.limit_value !== null) {
     const unit = window.unit ? ` ${window.unit}` : '';
@@ -697,6 +1994,172 @@ export function toWindowMeterModel(
     resetLabel: balance ? null : resetLabel,
     resetClock: balance ? null : resetClock,
   };
+}
+
+/**
+ * How a window's use compares with its ideal burn (AL28): `under` when the
+ * used share is at or left of the marker, `over` right of it, `depleted` for
+ * a depleted window (drawn full), `unknown` without a share or a marker.
+ */
+export type PaceTone = 'under' | 'over' | 'depleted' | 'unknown';
+
+/**
+ * One limit bar of the dense table's row (AL28, AL-WEBUI-DENSE): the used
+ * share with the ideal-burn marker at the elapsed share of the window, and
+ * the compact time to its reset.
+ */
+export interface LimitBarModel {
+  /** `rolling_5h` or `weekly`. */
+  key: 'rolling_5h' | 'weekly';
+  /** `5h`, `Weekly`. */
+  label: string;
+  /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share. */
+  percent: number | null;
+  /**
+   * `42%`, `0% (presumed)`, `—`: the share in words for the meter's value
+   * and hover text. AL44: the table prints no percentage beside the bar.
+   */
+  percentLabel: string;
+  /** The ideal-burn marker's position, 0-100: `elapsed / length × 100`; `null` when unknown. */
+  expectedPercent: number | null;
+  pace: PaceTone;
+  /** The window's status tone, as the detail's meter shows it. */
+  tone: LimitTone;
+  /** Compact time to the reset (`2h14m`), when one is ahead. */
+  resetIn: string | null;
+  /** The reset as a clock time (`14:05`, `Oct 23, 09:00`), for the hover text. */
+  resetAt: string | null;
+  /** The bar in words, for assistive technology and the hover text. */
+  description: string;
+  /** The window's ETA to its limit (AL44), shown under the bar. */
+  eta: LimitEtaModel;
+}
+
+/**
+ * A window's ETA to its limit, ready to draw (AL44): the compact phrase
+ * under the bar and its hover text.
+ */
+export interface LimitEtaModel {
+  state: LimitEtaState;
+  /** `limit in ~1h40m`, `ok until reset`, `limited`, `idle`; `null` for `unknown`. */
+  label: string | null;
+  /** The sentence with the friendly absolute time; `null` for `unknown`. */
+  title: string | null;
+}
+
+/**
+ * The ETA of `window` (labelled `label`, `5h` or `Weekly`) at `nowMs`, in
+ * the table's words: `limit in ~1h40m` with the time on hover, `ok until
+ * reset`, `limited`, `idle`, or nothing when unknown.
+ */
+export function toLimitEtaModel(
+  window: AccountLimitWindow,
+  label: string,
+  nowMs: number,
+  clock: ClockFormat = {},
+): LimitEtaModel {
+  const eta = limitEtaOf(window, nowMs);
+  const resetAt =
+    window.reset_at_ms === null ? null : formatClockTime(window.reset_at_ms, nowMs, clock);
+  switch (eta.state) {
+    case 'exhausts_at': {
+      const at = eta.atMs ?? nowMs;
+      return {
+        state: eta.state,
+        label: `limit in ~${formatCompactDuration(at - nowMs)}`,
+        title:
+          `At this rate the ${label} limit is reached at ${formatClockTime(at, nowMs, clock)}` +
+          (resetAt === null ? '' : `, before it resets at ${resetAt}`),
+      };
+    }
+    case 'not_before_reset':
+      return {
+        state: eta.state,
+        label: 'ok until reset',
+        title: `At this rate the ${label} window resets${resetAt === null ? '' : ` at ${resetAt}`} before its limit is reached`,
+      };
+    case 'limited':
+      return {
+        state: eta.state,
+        label: 'limited',
+        title:
+          eta.atMs === null
+            ? `The ${label} limit is reached; the reset time is not known`
+            : `The ${label} limit is reached until ${formatClockTime(eta.atMs, nowMs, clock)}`,
+      };
+    case 'idle':
+      return {
+        state: eta.state,
+        label: 'idle',
+        title: `Nothing used in this ${label} window yet`,
+      };
+    default:
+      return { state: eta.state, label: null, title: null };
+  }
+}
+
+const PACE_WORDS: Record<PaceTone, string> = {
+  under: 'under ideal burn',
+  over: 'over ideal burn',
+  depleted: 'depleted',
+  unknown: 'pace unknown',
+};
+
+/** Build the dense row's bar of the account-wide window of `kind` at `nowMs`, or `null`. */
+export function toLimitBarModel(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+  nowMs: number,
+  options: RenderOptions = {},
+): LimitBarModel | null {
+  const window = accountWideWindow(windows, kind);
+  if (!window) return null;
+  const label = kind === 'rolling_5h' ? '5h' : 'Weekly';
+  const rolledOver = windowFreshnessAt(window, nowMs) === 'rolled_over';
+  const used = windowUsedPercentAt(window, nowMs);
+  const depleted = isWindowDepletedAt(window, nowMs);
+  const expected = expectedFractionAt(window, nowMs);
+  const expectedPercent = expected === null ? null : expected * 100;
+  let pace: PaceTone = 'unknown';
+  if (depleted) pace = 'depleted';
+  else if (used !== null && expectedPercent !== null) {
+    pace = used <= expectedPercent ? 'under' : 'over';
+  }
+  const percent = depleted ? 100 : used === null ? null : Math.min(100, Math.max(0, used));
+  let percentLabel = '—';
+  if (rolledOver) percentLabel = '0% (presumed)';
+  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+  else if (depleted) percentLabel = 'limited';
+  const reset = window.reset_at_ms;
+  const resetAhead = reset !== null && reset > nowMs;
+  const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+  const ideal =
+    expectedPercent === null ? '' : `, ideal burn ${Math.round(expectedPercent)}% by now`;
+  return {
+    key: kind,
+    label,
+    percent,
+    percentLabel,
+    expectedPercent,
+    pace,
+    tone: statusTone(windowStatusAt(window, nowMs)),
+    resetIn: resetAhead ? formatCompactDuration(reset - nowMs) : null,
+    resetAt,
+    description: `${label} limit ${percentLabel} used${ideal} (${PACE_WORDS[pace]})`,
+    eta: toLimitEtaModel(window, label.toLowerCase(), nowMs, options.clock),
+  };
+}
+
+/** The pacing in words for the row's detail: `0.40× ideal pace`, `depleted (weekly)`. */
+export function pacingLabel(pacing: PacingModel): string {
+  switch (pacing.state) {
+    case 'paced':
+      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace`;
+    case 'depleted':
+      return `depleted (${pacing.depletedWindow === 'weekly' ? 'weekly' : '5h'})`;
+    default:
+      return 'unknown (no 5h reading)';
+  }
 }
 
 const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
@@ -851,20 +2314,25 @@ function expiryRow(
   label: string,
   atMs: number,
   nowMs: number,
+  clock: ClockFormat,
 ): ExpiryRowModel {
+  // The friendly local time of the expiry, for the hover text (AL44: no raw
+  // timestamp on the page).
+  const at = formatClockTime(atMs, nowMs, clock);
   // Past the countdown horizon the time left is not counted in days, and an
   // access token that far ahead is implausible (`COUNTDOWN_HORIZON_MS`).
   if (atMs - nowMs > COUNTDOWN_HORIZON_MS) {
-    const date = new Date(atMs).toISOString().slice(0, 10);
+    const date = formatFriendlyDate(atMs, nowMs, clock);
     return kind === 'access'
-      ? { kind, label, value: `Implausible (${date})`, severity: 'warn' }
-      : { kind, label, value: 'in >1y', severity: 'ok' };
+      ? { kind, label, value: `Implausible (${date})`, severity: 'warn', at }
+      : { kind, label, value: 'in >1y', severity: 'ok', at };
   }
   // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
   // dashboard reuses its formatting and severity rather than a second rule.
+  // The ISO string is that function's input only, never shown.
   const iso = new Date(atMs).toISOString();
   const now = new Date(nowMs);
-  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now) };
+  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now), at };
 }
 
 /**
@@ -876,24 +2344,33 @@ export function toCredentialDeviceModel(
   facts: AccountCredentialFacts,
   nowMs: number,
   summaryLabel: string | null = null,
+  clock: ClockFormat = {},
 ): CredentialDeviceModel {
   const expiries: ExpiryRowModel[] = [];
   if (facts.access_expires_at_ms !== null) {
-    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs));
+    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs, clock));
   }
   if (facts.refresh_expires_at_ms !== null) {
-    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs));
+    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs, clock));
   } else if (facts.credential_kind === 'rotating-token') {
     // Spec: NULL refresh expiry "is shown as 'not stated'".
-    expiries.push({ kind: 'refresh', label: 'Refresh token', value: 'not stated', severity: 'ok' });
+    expiries.push({
+      kind: 'refresh',
+      label: 'Refresh token',
+      value: 'not stated',
+      severity: 'ok',
+      at: null,
+    });
   }
   if (facts.issued_token_expires_at_ms !== null) {
     expiries.push(
-      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs),
+      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs, clock),
     );
   }
   if (facts.session_expires_at_ms !== null) {
-    expiries.push(expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs));
+    expiries.push(
+      expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs, clock),
+    );
   }
   return {
     deviceId: facts.device_id,
@@ -916,7 +2393,7 @@ export function toCredentialDeviceModel(
     factors: facts.factors.map(factor => ({
       kindLabel: factorKindLabel(factor.kind),
       label: factor.label,
-      enrolledLabel: new Date(factor.enrolled_at).toISOString().slice(0, 10),
+      enrolledLabel: formatFriendlyDate(factor.enrolled_at, nowMs, clock),
     })),
   };
 }
@@ -949,7 +2426,269 @@ export function collectorNote(
   }
   if (outcome === 'drift') return 'Collector needs update (drift)';
   if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
   return null;
+}
+
+/**
+ * What a user should do about an account, shown on its row and dismissible
+ * (spec § WebUI dashboard, "Upgrade and re-authentication guidance";
+ * milestone AL30). It augments the row: the stored
+ * readings stay as they are. At most one per account, the most urgent first.
+ */
+export interface AccountGuidanceModel {
+  /**
+   * `reauth`: the provider refused the credential (401/403, revoked,
+   * expired); `update`: a collector's provider changed its answer's shape
+   * (drift), so Agent Harbor needs an update; `no_source`: Agent Harbor reads
+   * no limits for this kind of account.
+   */
+  kind: 'reauth' | 'update' | 'no_source';
+  /** `error` for reauth, `warning` for update, `info` for no_source. */
+  tone: 'error' | 'warning' | 'info';
+  /** The headline, naming the account. */
+  title: string;
+  /** One sentence: what happened and what it means for the readings. */
+  text: string;
+  /** The command that fixes it, shown as code; `null` when none applies. */
+  command: string | null;
+  /** A page that helps (the provider's key dashboard); `null` when none. */
+  href: string | null;
+  /** The link's text. */
+  hrefLabel: string | null;
+}
+
+/**
+ * Coding-plan providers re-authenticate by minting a new key on their
+ * dashboard and adding it again (`specs/Account-Onboarding.md`); the provider
+ * key `ah accounts add` takes and the dashboard, as
+ * `ah_subscriptions::coding_plan` records them.
+ */
+const KEY_PLAN_REAUTH: Record<string, { provider: string; dashboard: string }> = {
+  moonshot: { provider: 'kimi-platform', dashboard: 'https://platform.moonshot.ai' },
+  'kimi-code': { provider: 'kimi', dashboard: 'https://www.kimi.com/code/console' },
+  zai: { provider: 'zai', dashboard: 'https://z.ai' },
+  minimax: { provider: 'minimax', dashboard: 'https://platform.minimax.io' },
+};
+
+/** Collector outcomes that mean the provider refused the credential. */
+const REFUSED_OUTCOMES = new Set(['invalid', 'signed_out']);
+
+/**
+ * The guidance `account` warrants, or `null` for an account that needs
+ * nothing. Re-authentication outranks an update, which outranks the
+ * no-limit-source note. Built from fields the row already has; it never
+ * reads or shows a credential.
+ */
+export function accountGuidance(account: AccountLimits): AccountGuidanceModel | null {
+  const refused =
+    account.signed_in === 'invalid' ||
+    account.signed_in === 'signed_out' ||
+    account.collectors.some(collector => REFUSED_OUTCOMES.has(collector.last_outcome ?? ''));
+  if (refused) {
+    const plan = KEY_PLAN_REAUTH[account.limit_provider];
+    return {
+      kind: 'reauth',
+      tone: 'error',
+      title: `Re-authenticate ${account.name}`,
+      text:
+        'The provider no longer accepts this account’s credential (it expired or was revoked). ' +
+        'Its limits stop updating until you sign in again; the readings below are the last ones.',
+      command: plan
+        ? `ah accounts add ${plan.provider} --label ${account.name} --replace`
+        : `ah credentials reauth ${account.name}`,
+      href: plan?.dashboard ?? null,
+      hrefLabel: plan ? 'Create a new API key' : null,
+    };
+  }
+  if (account.collectors.some(collector => collector.last_outcome === 'drift')) {
+    return {
+      kind: 'update',
+      tone: 'warning',
+      title: 'Update Agent Harbor to keep these limits accurate',
+      text:
+        `${providerLabel(account.limit_provider)} changed how it reports usage, and this ` +
+        'version cannot read the new answer. The readings below are the last ones it understood.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  if (account.no_limit_source && account.limit_provider === 'unknown') {
+    return {
+      kind: 'no_source',
+      tone: 'info',
+      title: 'No usage limits for this account',
+      text:
+        'Agent Harbor does not read usage limits for this kind of account yet, so none are ' +
+        'shown. The account still works.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  return null;
+}
+
+/** An account's plan as the subscription model reads it (AL31). */
+export interface SubscriptionModel {
+  /** The family's display name (`Grok`, `MiniMax`). */
+  familyLabel: string;
+  /**
+   * The tier to show: the known tier's display name, else the provider's own
+   * string verbatim; `null` when no tier was stated.
+   */
+  tierLabel: string | null;
+  /** Whether the tier is one the model does not know (shown as stated). */
+  tierUnknown: boolean;
+  /** The surfaces one subscription entitles (`Grok`, `Cursor`); empty until observed. */
+  surfaceLabels: string[];
+  /** `Grok · X Premium+`, or `Grok · Plus (unrecognized)`. */
+  label: string;
+}
+
+const FAMILY_LABELS: Record<string, string> = {
+  x: 'X',
+  grok: 'Grok',
+  cursor: 'Cursor',
+  muse: 'Muse',
+  meta: 'Meta AI',
+  google: 'Google',
+  moonshot: 'Kimi API Platform',
+  'kimi-code': 'Kimi Code',
+  zai: 'Z.ai GLM',
+  minimax: 'MiniMax',
+};
+
+/** Display names of the tiers the subscription model knows, by canonical id. */
+const TIER_LABELS: Record<string, string> = {
+  'SuperGrok Heavy': 'SuperGrok Heavy',
+  'x.premium': 'X Premium',
+  'x.premium_plus': 'X Premium+',
+};
+
+/**
+ * The card's view of `subscription`: known tiers by display name, unknown
+ * ones verbatim and marked, never dropped (Subscription-Model rule).
+ */
+export function toSubscriptionModel(
+  subscription: AccountSubscriptionView | undefined,
+): SubscriptionModel | null {
+  if (!subscription) return null;
+  const familyLabel = FAMILY_LABELS[subscription.family] ?? subscription.family;
+  const known = subscription.tier ? (TIER_LABELS[subscription.tier] ?? subscription.tier) : null;
+  const tierLabel = known ?? subscription.raw_tier ?? null;
+  const tierUnknown = known === null && tierLabel !== null;
+  const surfaceLabels = (subscription.surfaces ?? []).map(s => FAMILY_LABELS[s] ?? s);
+  const tierPart =
+    tierLabel === null ? '' : ` · ${tierLabel}${tierUnknown ? ' (unrecognized)' : ''}`;
+  return {
+    familyLabel,
+    tierLabel,
+    tierUnknown,
+    surfaceLabels,
+    label: `${familyLabel}${tierPart}`,
+  };
+}
+
+/** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
+export interface RefreshAttemptModel {
+  collector: string;
+  /** `provider API`, `browser`, `agent output`, `proxy` (the setup-token probe). */
+  sourceLabel: string;
+  /** The outcome in words (`ok`, `error`, `provider throttled`, …). */
+  outcomeLabel: string;
+  /** The failure's fixed code (`status_5xx`), never a message. */
+  errorCode: string | null;
+  /** False for a path passed over (backing off or stopped after a failure). */
+  called: boolean;
+}
+
+/**
+ * An account's last refresh or last fallback, as the card shows it (AL26;
+ * spec § "The fallback chain of an active refresh", "The record of a
+ * refresh"): which path served, and what the paths before it answered.
+ */
+export interface RefreshRecordModel {
+  /** `Last refresh 2m ago via browser, after provider API: error (status_5xx)`. */
+  text: string;
+  /** `ok` when a path served, `warning` when none did. */
+  tone: 'ok' | 'warning';
+  /** The device that ran the refresh (AL41), or `null` when the server does not say. */
+  deviceId: string | null;
+  /** The serving path's source label, or `null` when none served. */
+  source: string | null;
+  /** The serving collector, or `null`. */
+  servedBy: string | null;
+  fellBack: boolean;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: string;
+  finishedAtMs: number;
+  attempts: RefreshAttemptModel[];
+}
+
+function attemptOutcomeLabel(outcome: string): string {
+  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+}
+
+/** What a path answered, in words: `provider API: error (status_5xx)`. */
+function attemptPhrase(attempt: RefreshAttemptModel): string {
+  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
+  const passed = attempt.called ? '' : ', passed over';
+  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+}
+
+/**
+ * The card's model of a refresh record (`label` is `Last refresh` or `Last
+ * fallback`). Only identifiers, outcomes, codes and times are copied.
+ */
+export function toRefreshRecordModel(
+  record: AccountLastRefresh,
+  label: string,
+  nowMs: number,
+): RefreshRecordModel {
+  const attempts: RefreshAttemptModel[] = record.attempts.map(attempt => ({
+    collector: attempt.collector,
+    sourceLabel: sourceLabel(attempt.source),
+    outcomeLabel: attemptOutcomeLabel(attempt.outcome),
+    errorCode: attempt.error_code ?? null,
+    called: attempt.called,
+  }));
+  const age = formatAge(Math.max(0, nowMs - record.finished_at_ms));
+  const served = record.served_by !== undefined && record.source !== undefined;
+  const source = served ? sourceLabel(record.source!) : null;
+  // The paths before the one that served: what the fallback was taken for.
+  const servedIndex = served
+    ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
+    : -1;
+  const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  // AL41: the hub's view holds every device's refreshes, so the line names
+  // the device that ran it (`device_id`, which a server older than AL39 does
+  // not send).
+  const deviceId = record.device_id ?? null;
+  const on = deviceId === null ? '' : ` on ${deviceId}`;
+  let text: string;
+  if (served) {
+    text = `${label} ${age}${on} via ${source}`;
+    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
+  } else {
+    text = `${label} ${age}${on}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+  }
+  return {
+    text,
+    tone: served ? 'ok' : 'warning',
+    deviceId,
+    source,
+    servedBy: record.served_by ?? null,
+    fellBack: record.fell_back,
+    trigger: record.trigger,
+    finishedAtMs: record.finished_at_ms,
+    attempts,
+  };
 }
 
 /** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
@@ -958,7 +2697,10 @@ export function toAccountCardModel(
   nowMs: number,
   options: RenderOptions = {},
 ): AccountCardModel {
-  const windows = orderWindows(account.windows);
+  // The banked-reset row is shown as a count of its own (AL27).
+  const windows = orderWindows(account.windows.filter(window => !isResetCreditsWindow(window)));
+  const bankableResets = bankedResetsOf(account, nowMs, options.clock);
+  const pacing = pacingOf(account.windows, nowMs);
   const newest = account.windows.reduce<AccountLimitWindow | null>(
     (best, window) =>
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
@@ -975,6 +2717,7 @@ export function toAccountCardModel(
         summary && summary.agent_credential.device_id === facts.device_id
           ? summary.agent_credential.label
           : null,
+        options.clock,
       ),
     );
   const collectorNotes = account.collectors
@@ -987,12 +2730,20 @@ export function toAccountCardModel(
     agent: account.agent,
     provider: account.limit_provider,
     providerLabel: providerLabel(account.limit_provider),
+    providerMark: providerMark(account.limit_provider),
     planTier: account.plan_tier,
+    subscription: toSubscriptionModel(account.subscription),
     availability: toAvailabilityModel(account, nowMs),
     noLimitSource: account.no_limit_source,
     noObservations: !account.no_limit_source && account.windows.length === 0,
     credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
+    bankableResets,
+    bankableSupported: bankableResets !== null || providerHasBankableResets(account.limit_provider),
+    fiveHour: toLimitBarModel(account.windows, 'rolling_5h', nowMs, options),
+    weekly: toLimitBarModel(account.windows, 'weekly', nowMs, options),
+    pacing,
+    pacingLabel: pacingLabel(pacing),
     provenance:
       newest === null
         ? null
@@ -1001,18 +2752,54 @@ export function toAccountCardModel(
             age: formatAge(Math.max(0, nowMs - newest.observed_at_ms)),
             freshness: windowFreshnessAt(newest, nowMs),
             freshnessLabel: FRESHNESS_LABELS[windowFreshnessAt(newest, nowMs)],
+            observedAt: formatClockTime(newest.observed_at_ms, nowMs, options.clock),
             deviceId: newest.device_id,
           },
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    guidance: accountGuidance(account),
+    refreshing:
+      account.refreshing === undefined
+        ? null
+        : `Refreshing…${account.refreshing.device_id ? ` on ${account.refreshing.device_id}` : ''} (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    lastRefresh: account.last_refresh
+      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      : null,
+    lastFallback:
+      account.last_fallback &&
+      !(
+        account.last_refresh?.fell_back &&
+        account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
+      )
+        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        : null,
+    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
+    refresh: account.no_limit_source
+      ? null
+      : toRefreshButtonModel(
+          account,
+          options.refreshStates?.[account.account_id],
+          nowMs,
+          options.clock,
+        ),
+    rowRefreshNote: account.no_limit_source
+      ? null
+      : toRowRefreshNote(
+          account,
+          options.refreshStates?.[account.account_id],
+          newest?.observed_at_ms ?? null,
+          nowMs,
+          options.clock,
+        ),
   };
 }
 
 /**
  * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
- * filter, then either group by provider (accounts by id within a group) or
- * list flat in the availability order.
+ * filter, then either group by provider (each group's accounts in the
+ * `provider` order, AL45) or
+ * list flat in the chosen order ({@link compareAccounts}; AL28).
  */
 export function toDashboardModel(
   accounts: AccountLimits[],
@@ -1024,9 +2811,9 @@ export function toDashboardModel(
   const shown = filterAccounts(accounts, filters, nowMs);
   const card = (account: AccountLimits) => toAccountCardModel(account, nowMs, options);
   let groups: ProviderGroupModel[];
-  if (sort === 'availability') {
+  if (sort !== 'provider') {
     groups = [
-      { provider: 'all', label: 'All accounts', cards: sortByAvailability(shown, nowMs).map(card) },
+      { provider: 'all', label: 'All accounts', cards: sortAccounts(shown, sort, nowMs).map(card) },
     ];
   } else {
     const byProvider = new Map<string, AccountLimits[]>();
@@ -1039,10 +2826,7 @@ export function toDashboardModel(
       .map(([provider, members]) => ({
         provider,
         label: providerLabel(provider),
-        cards: members
-          .slice()
-          .sort((a, b) => (a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0))
-          .map(card),
+        cards: sortAccounts(members, 'provider', nowMs).map(card),
       }))
       .sort((a, b) => a.label.localeCompare(b.label));
   }
@@ -1051,6 +2835,745 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+    placeholder:
+      accounts.length === 0
+        ? tablePlaceholder('empty')
+        : shown.length === 0
+          ? tablePlaceholder('filtered')
+          : null,
+    viewLine: toViewLine(options.view, nowMs, {
+      ...(options.clock ? { clock: options.clock } : {}),
+      ...(options.live ? { live: options.live } : {}),
+    }),
+    syncLine:
+      options.view === undefined
+        ? toSyncLine(options.syncStatus, nowMs, options.clock)
+        : toPushLine(options.syncStatus, nowMs, options.clock),
+  };
+}
+
+// =============================================================================
+// Manual refresh (AL11b)
+// =============================================================================
+//
+// The page tracks each account's manual refresh from three sources: its own
+// `POST` (requested, then accepted with a `refresh_id`, refused with a `409`,
+// or failed), and the stream's `refresh_started` / `refresh_finished`, which
+// also report refreshes another client (the CLI, another window, "Refresh
+// all") started. The `POST` and the events race: a fast refresh can finish
+// on the stream before its `202` reaches the page, so an acceptance never
+// replaces the finished state of the same `refresh_id`. Times are on the
+// server's clock (`serverNowMs`), the clock `until_ms` is on.
+
+/** A refresh code the server sends (`refresh_reason` in the REST contract). */
+type RefreshCode = string;
+
+/** One account's manual refresh, as the page knows it. */
+export type AccountRefreshState =
+  /** The page's `POST` is on its way. */
+  | { phase: 'requesting'; sinceMs: number }
+  /**
+   * Accepted or started; `refreshId` is `null` when another refresh holds
+   * the account. `started` once the account's own `refresh_started`
+   * arrived; until then an account of a refresh of several waits for its
+   * turn ("queued", AL44). `sinceMs` is when the result timeout runs from:
+   * the request, then the account's own start, and while it is queued the
+   * last progress of its refresh (any of its accounts starting or finishing).
+   */
+  | { phase: 'running'; refreshId: string | null; sinceMs: number; started?: boolean }
+  /** `refresh_finished`: how it went. */
+  | {
+      phase: 'finished';
+      refreshId: string;
+      outcome: RefreshCode;
+      windows: number;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+      /**
+       * The hub's part (AL41): while the page shows the hub's view, a
+       * refresh that read the account is `waiting` until the daemon's
+       * `refresh_pushed` says the hub has its rows (`acked`) or not
+       * (`failed`). Absent when the page shows a local copy, whose reading
+       * is in once the refresh ends.
+       */
+      push?: 'waiting' | 'acked' | 'failed';
+    }
+  /** A `409`, or an account a refresh of all accounts skipped. */
+  | {
+      phase: 'refused';
+      reason: RefreshCode;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+    }
+  /** The `POST` failed otherwise (a `404`, a `503`, the network). */
+  | { phase: 'failed'; message: string; atMs: number };
+
+/** Every account's refresh, by account id. */
+export type RefreshStates = Readonly<Record<string, AccountRefreshState>>;
+
+/**
+ * How long a running refresh disables its button without hearing back. A
+ * refresh reports on the stream; while the stream is down (the page polls)
+ * or after it reconnected, its `refresh_finished` can be lost, and the button
+ * must not stay disabled for good. The CLI waits as long by default
+ * (`--timeout-seconds 120`).
+ */
+export const REFRESH_RESULT_TIMEOUT_MS = 120 * SECOND_MS;
+
+function withState(
+  states: RefreshStates,
+  accountId: string,
+  state: AccountRefreshState,
+): RefreshStates {
+  return { ...states, [accountId]: state };
+}
+
+/** The page sent `POST /account-limits/{accountId}/refresh`. */
+export function refreshRequested(
+  states: RefreshStates,
+  accountId: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'requesting', sinceMs: nowMs });
+}
+
+/** `running` under `refreshId`, unless that very refresh already finished. */
+function runningUnlessFinished(
+  states: RefreshStates,
+  accountId: string,
+  refreshId: string | null,
+  nowMs: number,
+): RefreshStates {
+  const current = states[accountId];
+  if (current?.phase === 'finished' && refreshId !== null && current.refreshId === refreshId) {
+    return states;
+  }
+  if (current?.phase === 'requesting') {
+    // The result timeout runs from the request.
+    return withState(states, accountId, { phase: 'running', refreshId, sinceMs: current.sinceMs });
+  }
+  if (
+    current?.phase === 'running' &&
+    (refreshId === null || current.refreshId === null || current.refreshId === refreshId)
+  ) {
+    // The same refresh (or one whose id was not known yet): keep its start
+    // time, and learn its id.
+    return refreshId === null || current.refreshId === refreshId
+      ? states
+      : withState(states, accountId, { ...current, refreshId });
+  }
+  return withState(states, accountId, { phase: 'running', refreshId, sinceMs: nowMs });
+}
+
+/**
+ * A `202` to a refresh `POST`, of one account or of all: the accounts it
+ * started are running (or already finished, when their events came first),
+ * an account it skipped because a refresh of it already runs is running, and
+ * every other skipped account is refused with its reason.
+ */
+export function refreshAccepted(
+  states: RefreshStates,
+  accepted: AccountLimitsRefreshAccepted,
+  nowMs: number,
+): RefreshStates {
+  let next = states;
+  for (const accountId of accepted.accounts) {
+    next = runningUnlessFinished(next, accountId, accepted.refresh_id, nowMs);
+  }
+  for (const skipped of accepted.skipped ?? []) {
+    next =
+      skipped.reason === REFRESH_IN_PROGRESS
+        ? runningUnlessFinished(next, skipped.account_id, null, nowMs)
+        : withState(next, skipped.account_id, {
+            phase: 'refused',
+            reason: skipped.reason,
+            untilMs: skipped.until_ms ?? null,
+            detail: skipped.detail ?? null,
+            atMs: nowMs,
+          });
+  }
+  return next;
+}
+
+/** A `409` to `POST /account-limits/{accountId}/refresh`. */
+export function refreshRefused(
+  states: RefreshStates,
+  accountId: string,
+  refused: AccountLimitsRefreshRefused,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, {
+    phase: 'refused',
+    reason: refused.reason,
+    untilMs: refused.until_ms ?? null,
+    detail: refused.detail ?? null,
+    atMs: nowMs,
+  });
+}
+
+/** The `POST` failed; `message` is already in plain words ({@link refreshFailureMessage}). */
+export function refreshFailed(
+  states: RefreshStates,
+  accountId: string,
+  message: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'failed', message, atMs: nowMs });
+}
+
+/**
+ * The accounts of refresh `refreshId` still queued behind its other
+ * accounts: their result timeout restarts at `nowMs`, the refresh's latest
+ * progress (AL44), so the last accounts of a long "Refresh all" are not
+ * given up on while the accounts before them run.
+ */
+function withQueuedProgress(
+  states: RefreshStates,
+  refreshId: string,
+  nowMs: number,
+): RefreshStates {
+  let next = states;
+  for (const [accountId, state] of Object.entries(states)) {
+    if (
+      state.phase === 'running' &&
+      !state.started &&
+      state.refreshId === refreshId &&
+      state.sinceMs < nowMs
+    ) {
+      next = withState(next, accountId, { ...state, sinceMs: nowMs });
+    }
+  }
+  return next;
+}
+
+/** The stream's `refresh_started`, from this page's refresh or anyone else's. */
+export function applyRefreshStarted(
+  states: RefreshStates,
+  event: AccountLimitsRefreshStarted,
+): RefreshStates {
+  // An unattended refresh (AL25) never takes over an operator's refresh
+  // that is being requested or running.
+  const current = states[event.account_id];
+  if (
+    event.trigger !== undefined &&
+    (current?.phase === 'requesting' || current?.phase === 'running')
+  ) {
+    return states;
+  }
+  const next = runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
+  const running = next[event.account_id];
+  if (running?.phase !== 'running' || running.refreshId !== event.refresh_id) return next;
+  // The account's own turn began (AL44): no longer queued, and its result
+  // timeout runs from now.
+  const started = withState(next, event.account_id, {
+    ...running,
+    started: true,
+    sinceMs: event.now_ms,
+  });
+  return event.trigger === undefined
+    ? withQueuedProgress(started, event.refresh_id, event.now_ms)
+    : started;
+}
+
+/** Options of {@link applyRefreshFinished}. */
+export interface RefreshFinishedOptions {
+  /**
+   * The page shows the hub's view (AL41): a refresh that read the account
+   * waits for `refresh_pushed` before its outcome line says the hub has
+   * the reading.
+   */
+  awaitPush?: boolean;
+}
+
+/** The stream's `refresh_finished`. The windows it read arrive as `window_updated`. */
+export function applyRefreshFinished(
+  states: RefreshStates,
+  event: AccountLimitsRefreshFinished,
+  options: RefreshFinishedOptions = {},
+): RefreshStates {
+  // An unattended refresh (AL25: `trigger` set) shows as running while it
+  // runs, and leaves no outcome behind: nobody pressed the button.
+  if (event.trigger !== undefined) {
+    const current = states[event.account_id];
+    if (current?.phase === 'running' && current.refreshId === event.refresh_id) {
+      const { [event.account_id]: _ended, ...rest } = states;
+      return rest;
+    }
+    return states;
+  }
+  return withState(withQueuedProgress(states, event.refresh_id, event.now_ms), event.account_id, {
+    phase: 'finished',
+    refreshId: event.refresh_id,
+    outcome: event.outcome,
+    windows: event.windows,
+    untilMs: event.until_ms ?? null,
+    detail: event.detail ?? null,
+    atMs: event.now_ms,
+    ...(options.awaitPush && event.outcome === 'ok' ? { push: 'waiting' as const } : {}),
+  });
+}
+
+/**
+ * The stream's `refresh_pushed` (AL40, applied from AL41): the daemon pushed
+ * a manual refresh's rows to the hub, and the hub acknowledged them or not.
+ * Only the refresh it names, and only while its outcome waits for it; a
+ * refresh the page did not wait for (a local copy was shown) is unchanged.
+ */
+export function applyRefreshPushed(
+  states: RefreshStates,
+  event: AccountLimitsRefreshPushed,
+): RefreshStates {
+  const current = states[event.account_id];
+  if (
+    current?.phase !== 'finished' ||
+    current.refreshId !== event.refresh_id ||
+    current.push !== 'waiting'
+  ) {
+    return states;
+  }
+  return withState(states, event.account_id, {
+    ...current,
+    push: event.acked ? 'acked' : 'failed',
+  });
+}
+
+/** `refresh_reason::IN_PROGRESS`: a refresh of all accounts skipped a running one. */
+const REFRESH_IN_PROGRESS = 'in_progress';
+
+/** Codes after which no refresh can run until `untilMs`: the button waits. */
+const TIMED_CODES: ReadonlySet<RefreshCode> = new Set(['backoff', 'host_cap', 'throttled']);
+
+/** How a refresh's outcome reads: the tone the View colors it with. */
+export type RefreshTone = 'progress' | 'ok' | 'info' | 'warning' | 'error';
+
+/** The Refresh button of one card and the line under it. */
+export interface RefreshButtonModel {
+  /** `Refresh`, or `Refreshing…` while it runs. */
+  label: string;
+  /** The accessible name: `Refresh limits of work-a (claude)`. */
+  ariaLabel: string;
+  /** No refresh can be asked for now (one runs, or a backoff holds). */
+  disabled: boolean;
+  /** A refresh runs (`aria-busy`). */
+  busy: boolean;
+  /** The outcome in plain words, for the polite live region; `null` when there is none. */
+  status: string | null;
+  tone: RefreshTone | null;
+}
+
+/**
+ * The card note of a setup-token account (AL25; spec § "Staleness-triggered
+ * refresh and the setup-token probe").
+ */
+export const SETUP_TOKEN_REFRESH_NOTE =
+  'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+  'refreshed for free';
+
+/** Whether the account's agent credential is a Claude setup token. */
+function isSetupToken(account: AccountLimits): boolean {
+  return account.credential_summary?.agent_credential.kind === 'setup_token';
+}
+
+/**
+ * A refresh code in plain words, as `ah credentials status --refresh` words
+ * it (`refresh_phrase` in `crates/ah-cli/src/credentials/status.rs`), with
+ * the time a wait ends on the browser's clock. Unknown codes (a later
+ * collector may add some) are named, never guessed at.
+ */
+export function refreshPhrase(
+  account: AccountLimits,
+  code: RefreshCode,
+  untilMs: number | null,
+  detail: string | null,
+  windows: number,
+  nowMs: number,
+  clock: ClockFormat = {},
+): { text: string; tone: RefreshTone } {
+  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  switch (code) {
+    case 'ok':
+      // A setup token's only active path is the probe (AL25).
+      if (isSetupToken(account)) {
+        return {
+          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          tone: 'ok',
+        };
+      }
+      return {
+        text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+        tone: 'ok',
+      };
+    case 'no_collector':
+      if (detail === 'probe_excluded') {
+        return {
+          text:
+            'Not refreshed: probes are turned off for this account ' +
+            '(credentials.account-limits.probe.exclude-accounts)',
+          tone: 'info',
+        };
+      }
+      return isSetupToken(account)
+        ? {
+            text:
+              "No refresh source: a Claude setup token can't read the usage API, and this " +
+              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
+              "account's traffic.",
+            tone: 'info',
+          }
+        : { text: 'No refresh source yet for this account', tone: 'info' };
+    case 'unsupported':
+      // A collector that could not serve the account, or a usage endpoint's
+      // 403 (`no_usage_scope`): the credential may still serve inference.
+      return {
+        text: "No refresh source yet: this credential can't read the provider's usage",
+        tone: 'info',
+      };
+    case 'awaiting_agent_refresh':
+      return {
+        text:
+          'The access token has expired; the agent renews it the next time it runs with ' +
+          'this account',
+        tone: 'info',
+      };
+    case 'credential_unavailable':
+      return {
+        text:
+          detail === 'credential_encrypted'
+            ? "The stored credential is encrypted and the daemon can't open it"
+            : detail === 'credential_missing'
+              ? 'No credential is stored for this account'
+              : detail === 'credential_unhealthy'
+                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
+                : "The stored credential can't be used for a refresh",
+        tone: 'info',
+      };
+    case 'backoff':
+      if (detail === 'probe_min_interval') {
+        return {
+          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          tone: 'warning',
+        };
+      }
+      return { text: `Backing off${until}`, tone: 'warning' };
+    case 'host_cap':
+      return {
+        text: `This device made its calls to the provider this minute; try again${untilMs === null ? ' shortly' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+        tone: 'warning',
+      };
+    case 'throttled':
+      return { text: `The provider asked to wait${until}`, tone: 'warning' };
+    case 'signed_out':
+      return {
+        text:
+          'The provider says the account is signed out; refresh stops until its credential ' +
+          'changes',
+        tone: 'error',
+      };
+    case 'invalid':
+      return {
+        text: 'The provider refused the credential; refresh stops until it changes',
+        tone: 'error',
+      };
+    case 'drift':
+      return {
+        text: "The provider's answer changed shape; the collector needs an update",
+        tone: 'error',
+      };
+    case 'error':
+      return { text: 'The call failed; try again later', tone: 'error' };
+    case 'settings_invalid':
+      return {
+        text: "The daemon's account limits configuration could not be read",
+        tone: 'error',
+      };
+    case REFRESH_IN_PROGRESS:
+      return { text: 'A refresh of this account is already running', tone: 'progress' };
+    default:
+      return { text: `Not refreshed (${code})`, tone: 'warning' };
+  }
+}
+
+/**
+ * Why a refresh `POST` failed, in plain words, from its HTTP status (`null`
+ * when it never got an answer).
+ */
+export function refreshFailureMessage(status: number | null): string {
+  switch (status) {
+    case 401:
+      // The cookie is accepted on a refresh POST only same-origin and with
+      // `X-AH-Requested-With: webui`; a window that reads the list may still
+      // be refused here (a cross-origin dev setup, an expired session).
+      return "The daemon didn't accept this window's sign-in for a refresh; run ah webui --open";
+    case 404:
+      return 'This account is no longer in the credential registry';
+    case 503:
+      return 'No refresh is possible here: refresh runs in the Agent Harbor daemon';
+    case null:
+      return 'Could not reach the daemon to refresh';
+    default:
+      return `The refresh request failed (HTTP ${status})`;
+  }
+}
+
+/**
+ * The outcome line of a refresh that read the account while the page shows
+ * the hub's view (AL41; spec § WebUI dashboard, "The view line"): the
+ * reading is in the hub's view only once the hub acknowledged it, so the
+ * line says so only after `refresh_pushed`. A push that never reports back
+ * (the stream dropped meanwhile) is given up on after
+ * {@link REFRESH_RESULT_TIMEOUT_MS}, like a refresh.
+ */
+function pushPhrase(
+  state: Extract<AccountRefreshState, { phase: 'finished' }>,
+  phrase: { text: string; tone: RefreshTone },
+  nowMs: number,
+): { text: string; tone: RefreshTone } {
+  switch (state.push) {
+    case undefined:
+      return phrase;
+    case 'acked':
+      return { text: `${phrase.text}; the hub has it`, tone: phrase.tone };
+    case 'failed':
+      return {
+        text: `${phrase.text} on this device; the hub has not acknowledged it yet`,
+        tone: 'warning',
+      };
+  }
+  // `waiting`
+  return nowMs - state.atMs >= REFRESH_RESULT_TIMEOUT_MS
+    ? {
+        text: `${phrase.text} on this device; the hub has not confirmed it yet`,
+        tone: 'warning',
+      }
+    : { text: `${phrase.text} on this device; sending it to the hub…`, tone: 'progress' };
+}
+
+/** The Refresh button of `account` at `nowMs` (the server's clock). */
+export function toRefreshButtonModel(
+  account: AccountLimits,
+  state: AccountRefreshState | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): RefreshButtonModel {
+  // The agent too: two agents' accounts can share a name (`claude:work-a`,
+  // `codex:work-a`).
+  const ariaLabel = `Refresh limits of ${account.name} (${account.agent})`;
+  const idle: RefreshButtonModel = {
+    label: 'Refresh',
+    ariaLabel,
+    disabled: false,
+    busy: false,
+    status: null,
+    tone: null,
+  };
+  if (state === undefined) return idle;
+  switch (state.phase) {
+    case 'requesting':
+    case 'running': {
+      if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) {
+        return {
+          ...idle,
+          status: 'No result reached this page; the limits show what is stored',
+          tone: 'warning',
+        };
+      }
+      return {
+        ...idle,
+        label: 'Refreshing…',
+        disabled: true,
+        busy: true,
+        status: 'Refreshing…',
+        tone: 'progress',
+      };
+    }
+    case 'failed':
+      return { ...idle, status: state.message, tone: 'error' };
+    case 'finished':
+    case 'refused': {
+      const code = state.phase === 'finished' ? state.outcome : state.reason;
+      const windows = state.phase === 'finished' ? state.windows : 0;
+      if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) {
+        // The wait is over: the button is back, and a stale "until" is not shown.
+        return idle;
+      }
+      const phrase = refreshPhrase(
+        account,
+        code,
+        state.untilMs,
+        state.detail,
+        windows,
+        nowMs,
+        clock,
+      );
+      const pushed = state.phase === 'finished' ? pushPhrase(state, phrase, nowMs) : phrase;
+      return {
+        ...idle,
+        disabled: TIMED_CODES.has(code) && state.untilMs !== null,
+        status: pushed.text,
+        tone: pushed.tone,
+      };
+    }
+  }
+}
+
+/** The row's word on a manual refresh (AL44, "Refresh all, per row"). */
+export interface RowRefreshNoteModel {
+  /** `queued`, or a short reason: `no refresh path`, `backing off until 14:32`. */
+  text: string;
+  tone: RefreshTone;
+  /** The full sentence, for the hover text and assistive technology. */
+  title: string;
+}
+
+/**
+ * A refresh code in a few words for the dense row (AL44), the short form of
+ * {@link refreshPhrase}; `null` for a code that is no reason not to refresh.
+ */
+function shortRefreshReason(
+  code: RefreshCode,
+  untilMs: number | null,
+  detail: string | null,
+  nowMs: number,
+  clock: ClockFormat,
+): string | null {
+  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  switch (code) {
+    case 'ok':
+    case REFRESH_IN_PROGRESS:
+      return null;
+    case 'no_collector':
+      return detail === 'probe_excluded' ? 'probe turned off' : 'no refresh path';
+    case 'unsupported':
+      return 'no usage access';
+    case 'awaiting_agent_refresh':
+      return 'token expired';
+    case 'credential_unavailable':
+      return 'credential unavailable';
+    case 'backoff':
+      return detail === 'probe_min_interval' ? `probed recently${until}` : `backing off${until}`;
+    case 'host_cap':
+      return `rate-capped${until}`;
+    case 'throttled':
+      return `throttled${until}`;
+    case 'signed_out':
+      return 'signed out';
+    case 'invalid':
+      return 'credential refused';
+    case 'drift':
+      return 'collector outdated';
+    case 'error':
+      return 'refresh failed';
+    case 'settings_invalid':
+      return 'settings unreadable';
+    default:
+      return `not refreshed (${code})`;
+  }
+}
+
+/**
+ * The dense row's word on the account's manual refresh at `nowMs` (AL44):
+ * `queued` while an accepted account of a refresh of several waits for its
+ * turn, or the short reason the account was not refreshed (skipped, refused,
+ * or ended without a reading), with the outcome line's sentence as its
+ * title. `null` when there is nothing to say: no refresh, one that read the
+ * account, one that runs (the row shows "Refreshing…"), a wait that is over,
+ * and once a reading newer than the outcome arrived (`newestObservedAtMs`):
+ * the row's own age then speaks for it.
+ */
+export function toRowRefreshNote(
+  account: AccountLimits,
+  state: AccountRefreshState | undefined,
+  newestObservedAtMs: number | null,
+  nowMs: number,
+  clock: ClockFormat = {},
+): RowRefreshNoteModel | null {
+  if (state === undefined) return null;
+  if (state.phase === 'requesting') return null;
+  if (state.phase === 'running') {
+    if (state.started || account.refreshing !== undefined) return null;
+    if (state.refreshId === null) return null;
+    if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) return null;
+    return {
+      text: 'queued',
+      tone: 'progress',
+      title: 'Waiting for its turn in this refresh (the provider allows six calls a minute)',
+    };
+  }
+  if (newestObservedAtMs !== null && newestObservedAtMs >= state.atMs) return null;
+  if (state.phase === 'failed') {
+    return { text: 'refresh failed', tone: 'error', title: `Not refreshed: ${state.message}` };
+  }
+  const code = state.phase === 'finished' ? state.outcome : state.reason;
+  if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) return null;
+  const text = shortRefreshReason(code, state.untilMs, state.detail, nowMs, clock);
+  if (text === null) return null;
+  const phrase = refreshPhrase(
+    account,
+    code,
+    state.untilMs,
+    state.detail,
+    state.phase === 'finished' ? state.windows : 0,
+    nowMs,
+    clock,
+  );
+  return { text, tone: phrase.tone, title: `Not refreshed: ${phrase.text}` };
+}
+
+/** What the page's "Refresh all" request is doing. */
+export type RefreshAllState =
+  | { phase: 'idle' }
+  | { phase: 'requesting' }
+  | { phase: 'accepted'; started: number; skipped: number }
+  | { phase: 'failed'; message: string };
+
+/** The "Refresh all" button and its summary line. */
+export interface RefreshAllModel {
+  label: string;
+  disabled: boolean;
+  busy: boolean;
+  /** For the polite live region: `Refreshing 2 accounts; 3 not refreshed (see each card)`. */
+  status: string | null;
+}
+
+function accountsPhrase(count: number): string {
+  return `${count} ${count === 1 ? 'account' : 'accounts'}`;
+}
+
+/**
+ * The "Refresh all" button: disabled while its request is on its way and
+ * while any account's refresh runs (each card says how its own went).
+ */
+export function toRefreshAllModel(
+  state: RefreshAllState,
+  states: RefreshStates,
+  nowMs: number,
+): RefreshAllModel {
+  const anyRunning = Object.values(states).some(
+    entry =>
+      (entry.phase === 'requesting' || entry.phase === 'running') &&
+      nowMs - entry.sinceMs < REFRESH_RESULT_TIMEOUT_MS,
+  );
+  const busy = state.phase === 'requesting' || anyRunning;
+  let status: string | null = null;
+  if (state.phase === 'requesting') status = 'Asking the daemon to refresh every account…';
+  else if (state.phase === 'failed') status = state.message;
+  else if (state.phase === 'accepted') {
+    const started =
+      state.started === 0
+        ? 'No account could be refreshed now'
+        : `${anyRunning ? 'Refreshing' : 'Refreshed'} ${accountsPhrase(state.started)}`;
+    status =
+      state.skipped === 0
+        ? started
+        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each row says why)`;
+  }
+  return {
+    label: busy ? 'Refreshing…' : 'Refresh all',
+    disabled: busy,
+    busy,
+    status,
   };
 }
 

@@ -476,12 +476,38 @@ pub async fn preserve_workspace_past_owner(
     }
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
+    // The session-owned record goes *before* the promotion: from here on the
+    // owner's death must not authorize the leak GC to destroy the workspace,
+    // even if the persistent record below cannot be written. Without a record
+    // the workspace is unattributed, which the GC never collects; and the
+    // promoted ledger intent protects it from every tier as well.
+    #[cfg(unix)]
+    let targets = ah_fs_snapshots::zfs_cleanup_targets(cleanup_token).ok();
+    #[cfg(unix)]
+    if let Some(targets) = &targets {
+        ah_fs_snapshots::leak_gc::forget_objects(targets);
+    }
     let intent = ah_fs_snapshots::ZfsProvider::new()
         .promote_workspace_intent_to_persistent(&store, cleanup_token)
         .await
         .with_context(|| {
             format!("failed to preserve the workspace named by cleanup token {cleanup_token}")
         })?;
+    // Persistent now: owner death no longer authorizes its teardown. The
+    // record says so.
+    #[cfg(unix)]
+    if let Some(targets) = &targets {
+        if let Err(error) = ah_fs_snapshots::leak_gc::register_persistent_workspace_targets(
+            &intent.branch_id,
+            targets,
+        ) {
+            tracing::warn!(
+                branch_id = %intent.branch_id,
+                error = %error,
+                "could not record the preserved workspace for the leak GC"
+            );
+        }
+    }
     Ok(Some(intent))
 }
 
@@ -507,8 +533,7 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         .map(|process| process.start_time())
         .ok_or_else(|| anyhow::anyhow!("workspace owner exited before heartbeat handoff"))?;
     let executable = std::env::current_exe().context("cannot locate ah heartbeat executable")?;
-    let mut command = Command::new(executable);
-    command.args([
+    let mut args: Vec<std::ffi::OsString> = [
         "agent",
         "workspace",
         "heartbeat",
@@ -518,15 +543,41 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         &owner_pid.to_string(),
         "--owner-start-time",
         &start_time.to_string(),
-    ]);
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
     if let Some((cleanup_token, exec_path)) = cleanup {
-        command.args([
-            "--cleanup-token",
-            cleanup_token,
-            "--exec-path",
-            &exec_path.to_string_lossy(),
+        args.extend([
+            "--cleanup-token".into(),
+            cleanup_token.into(),
+            "--exec-path".into(),
+            exec_path.as_os_str().to_owned(),
         ]);
+        // Leak-GC fallback for when this worker is lost too (OOM, reboot, a
+        // stop of a scope it could not leave): the closure and its exact
+        // owner, in the per-user owner registry. Best effort — the worker and
+        // the ledger reconciler remain the primary teardown paths.
+        #[cfg(unix)]
+        if cleanup_token.starts_with("zfs:") {
+            if let Err(error) = ah_fs_snapshots::leak_gc::register_session_workspace(
+                branch_id,
+                cleanup_token,
+                owner_pid,
+            ) {
+                tracing::warn!(
+                    branch_id,
+                    error = %error,
+                    "could not register the workspace owner for the leak GC"
+                );
+            }
+        }
     }
+    #[cfg(target_os = "linux")]
+    let scope_escape = crate::sandbox::escape_delegated_scope_prefix("ah-workspace-owner");
+    #[cfg(not(target_os = "linux"))]
+    let scope_escape: Option<Vec<std::ffi::OsString>> = None;
+    let command = owner_heartbeat_command(&executable, &args, scope_escape.as_deref());
     let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -546,6 +597,48 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         }
     });
     Ok(child_id)
+}
+
+/// The owner-liveness worker's command: `executable args…`, behind
+/// `scope_escape` when the owner runs in a delegated `ah sandbox` scope
+/// ([`crate::sandbox::escape_delegated_scope_prefix`]), and in a session of
+/// its own.
+///
+/// The worker is the `SIGKILL` guarantee for its owner's workspace, so it must
+/// not die *with* its owner. Its own session keeps it out of the owner's
+/// process group and terminal: a Ctrl-C, a closed terminal's `SIGHUP` or a
+/// `kill -- -<pgid>` aimed at the owner no longer kills the worker too. The
+/// scope escape keeps it out of the owner's cgroup, which a scope stop kills
+/// wholesale.
+fn owner_heartbeat_command(
+    executable: &Path,
+    args: &[std::ffi::OsString],
+    scope_escape: Option<&[std::ffi::OsString]>,
+) -> Command {
+    let mut command = match scope_escape {
+        Some([program, rest @ ..]) => {
+            let mut command = Command::new(program);
+            command.args(rest).arg(executable);
+            command
+        }
+        _ => Command::new(executable),
+    };
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid` is async-signal-safe; nothing else runs between
+        // fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 impl WorkspaceCleanupArgs {
@@ -619,6 +712,11 @@ impl WorkspaceCleanupArgs {
             zfs.cleanup_workspace_after_intent(&store, &self.cleanup_token)
                 .await
                 .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+            // The closure is gone: its owner record has nothing left to claim.
+            #[cfg(unix)]
+            if let Ok(targets) = ah_fs_snapshots::zfs_cleanup_targets(&self.cleanup_token) {
+                ah_fs_snapshots::leak_gc::forget_objects(&targets);
+            }
         } else {
             provider
                 .cleanup(&self.cleanup_token)
@@ -889,6 +987,7 @@ impl WorkspacePrepareArgs {
                     } else {
                         plan.resource_kind().to_string()
                     };
+                    register_planned_zfs_workspace(branch_id, &plan.targets(), persistent);
                     let (workspace, intent) = zfs
                         .allocate_plan_after_intent_with_kind(
                             store,
@@ -900,6 +999,7 @@ impl WorkspacePrepareArgs {
                         .with_context(|| {
                             format!("Failed to restore starting point '{}'", record.id)
                         })?;
+                    abort_after_zfs_allocation_if_requested();
                     (workspace, Some(intent))
                 } else {
                     let workspace =
@@ -1208,6 +1308,7 @@ impl WorkspacePrepareArgs {
             } else {
                 plan.resource_kind().to_string()
             };
+            register_planned_zfs_workspace(branch_id, &plan.targets(), persistent);
             let (workspace, intent) = zfs
                 .allocate_plan_after_intent_with_kind(
                     store,
@@ -1223,6 +1324,7 @@ impl WorkspacePrepareArgs {
                         &ah_fs_snapshots::Error::provider(error.to_string()),
                     )
                 })?;
+            abort_after_zfs_allocation_if_requested();
             (workspace, Some(intent))
         } else {
             let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy)
@@ -1395,6 +1497,63 @@ async fn rollback_failed_zfs_prepare(
         Err(cleanup_error) => error.context(format!(
             "post-allocation workspace setup failed and ZFS cleanup remains retryable: {cleanup_error}"
         )),
+    }
+}
+
+/// Write-ahead owner record for a session-owned ZFS workspace, written before
+/// its snapshot and clone exist (`specs/Task-Resource-Management.md`
+/// § "Owner death and the leak GC"): if this process is killed between the
+/// allocation and the start of the owner-liveness worker, the leak GC still
+/// finds a record naming the planned objects and their (dead) owner.
+///
+/// The owner is the process the workspace belongs to: this one, or — for an
+/// `ah branch create` run by a launcher (`AH_BRANCH_EPHEMERAL_OWNER`) — the
+/// launcher, its parent, which is also whom the worker is bound to. Best
+/// effort: the registry being unavailable never fails a launch.
+fn register_planned_zfs_workspace(branch_id: &str, targets: &[String], persistent: bool) {
+    #[cfg(unix)]
+    {
+        if persistent {
+            // Never collected by the GC; recorded so that it is not mistaken
+            // for an unattributed leftover once it is old.
+            if let Err(error) =
+                ah_fs_snapshots::leak_gc::register_persistent_workspace_targets(branch_id, targets)
+            {
+                tracing::warn!(
+                    branch_id,
+                    error = %error,
+                    "could not record the persistent workspace for the leak GC"
+                );
+            }
+            return;
+        }
+        let owner = if std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some() {
+            // SAFETY: `getppid` is a thread-safe libc query.
+            u32::try_from(unsafe { libc::getppid() }).unwrap_or_else(|_| std::process::id())
+        } else {
+            std::process::id()
+        };
+        if let Err(error) =
+            ah_fs_snapshots::leak_gc::register_workspace_targets(branch_id, targets, owner)
+        {
+            tracing::warn!(
+                branch_id,
+                error = %error,
+                "could not write the workspace's owner record for the leak GC"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (branch_id, targets, persistent);
+}
+
+/// Test hook: `AH_TEST_ABORT_AFTER_ZFS_ALLOCATION` makes this process abort
+/// (no destructor, no handler — a crash) right after a session-owned ZFS
+/// workspace is allocated and before anything takes ownership of it. The
+/// regression test for the write-ahead owner record drives it.
+fn abort_after_zfs_allocation_if_requested() {
+    if std::env::var_os("AH_TEST_ABORT_AFTER_ZFS_ALLOCATION").is_some() {
+        std::process::abort();
     }
 }
 
@@ -2643,6 +2802,89 @@ mod tests {
     use std::collections::VecDeque;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Field `n` (1-based, as proc(5) numbers them) of `/proc/<pid>/stat`.
+    #[cfg(target_os = "linux")]
+    fn proc_stat_field(pid: u32, n: usize) -> i64 {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+        let rest = &raw[raw.rfind(')').expect("comm end") + 1..];
+        rest.split_whitespace().nth(n - 3).expect("field").parse().expect("number")
+    }
+
+    /// The owner-liveness worker must not die with its owner: it runs in a
+    /// session (and so a process group) of its own, so a Ctrl-C, a terminal
+    /// hangup or a process-group kill aimed at the owner does not reach it
+    /// (`issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_owner_heartbeat_worker_runs_in_a_session_of_its_own() {
+        let me = std::process::id();
+        let mut child = owner_heartbeat_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            None,
+        )
+        .spawn()
+        .expect("spawn");
+        let (session, group) = (
+            proc_stat_field(child.id(), 6),
+            proc_stat_field(child.id(), 5),
+        );
+        let (my_session, my_group) = (proc_stat_field(me, 6), proc_stat_field(me, 5));
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert_eq!(
+            session,
+            i64::from(child.id()),
+            "the worker leads its own session"
+        );
+        assert_ne!(session, my_session);
+        assert_ne!(group, my_group);
+    }
+
+    /// Behind a scope-escape prefix the worker is the prefix's command's
+    /// argument vector, followed by the executable and its own arguments.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_owner_heartbeat_worker_runs_behind_the_scope_escape_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("argv");
+        let child = owner_heartbeat_command(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                format!("printf '%s|' \"$0\" \"$@\" > {}", out.display()).into(),
+                "worker".into(),
+                "--branch-id".into(),
+            ],
+            Some(&["env".into(), "AH_ESCAPED=1".into()]),
+        )
+        .status()
+        .expect("run");
+        assert!(child.success());
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("argv"),
+            "worker|--branch-id|"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_an_ah_sandbox_scope_counts_as_a_delegated_scope() {
+        use crate::sandbox::cgroup_path_is_in_delegated_scope as in_scope;
+        assert!(in_scope(
+            "/user.slice/user-1000.slice/app.slice/ah-sandbox-42-ab.scope/ah-supervisor"
+        ));
+        assert!(in_scope("/user.slice/app.slice/ah-sandbox-1-x.scope"));
+        assert!(!in_scope(
+            "/user.slice/app.slice/ah-workspace-owner-1.scope"
+        ));
+        assert!(!in_scope("/user.slice/app.slice/ah-sandbox-1-x.service"));
+        assert!(!in_scope("/"));
+    }
+
     // `SnapshotDaemonController` and friends only exist on unix (see the
     // module-level gate above); the mock and every test that drives it are
     // gated to match.
@@ -2709,6 +2951,7 @@ mod tests {
     /// The whole defect in one assertion: the owner-liveness worker must read
     /// the ledger, not assume that owner death is deletion authority.
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_death_preserves_a_promoted_workspace_and_releases_a_session_owned_one() {
         use ah_local_db::ResourceIntentState::Running;
 
@@ -2732,6 +2975,7 @@ mod tests {
     /// Two boundaries that would silently turn preservation into a leak or into
     /// a half-destroyed closure.
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_death_teardown_reads_only_this_branch_and_only_live_intents() {
         use ah_local_db::ResourceIntentState::{Running, Terminating};
 
@@ -2811,6 +3055,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_zfs_cleanup_confirms_absence_before_terminal() {
         use ah_local_db::{PoolConfig, ResourceIntentState};
 
@@ -2943,6 +3188,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_starting_point_selector_decodes_encoded_modes() {
         let log_path = create_test_log("workspace-starting-point-selector-decodes-encoded-modes");
         let default_repo = Path::new("/workspace/current");
@@ -3006,6 +3252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_prepare_in_place_guard_allows_explicit_auto_only() {
         let log_path = create_test_log("workspace-prepare-in-place-guard-auto-only");
 
@@ -3077,6 +3324,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloned_linked_worktree_gitdir_is_rehomed_before_task_branch_checkout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("source");
@@ -3180,6 +3428,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_auto_with_cow_provider_resolves_to_cow_without_diagnostic() {
         // (Auto, Auto) on a host where a CoW-capable provider is detected
         // must resolve to that CoW provider (per spec §"Provider Selection
@@ -3198,6 +3447,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_auto_with_only_git_falls_back_with_diagnostic() {
         // (Auto, Auto) when only Git qualifies must fall back to Git AND
         // surface the spec-mandated diagnostic so the user knows their CoW
@@ -3216,6 +3466,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn isolated_with_explicit_git_emits_diagnostic() {
         // `--working-copy isolated --fs-snapshots git` is the headline bug
         // from Issue D: it must keep using Git AND emit the diagnostic so
@@ -3234,6 +3485,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn worktree_with_auto_keeps_legacy_git_mapping() {
         // The original Auto+Worktree → Git mapping must be preserved (the
         // user explicitly opted into worktree mode, so no diagnostic).
@@ -3247,6 +3499,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_provider_is_honored_without_diagnostic() {
         // Explicit non-Git providers must pass through unchanged regardless
         // of the requested working-copy mode.
@@ -3261,6 +3514,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_isolated_autostarts_snapshot_daemon_after_failed_ping() {
         let log_path =
             create_test_log("explicit-zfs-isolated-autostarts-snapshot-daemon-after-failed-ping");
@@ -3295,6 +3549,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn git_isolated_workspace_does_not_probe_snapshot_daemon() {
         let log_path = create_test_log("git-isolated-workspace-does-not-probe-snapshot-daemon");
         let mut controller = FakeSnapshotDaemonController::new([]);
@@ -3325,6 +3580,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_in_place_workspace_does_not_autostart_snapshot_daemon() {
         let log_path = create_test_log("zfs-in-place-workspace-does-not-autostart-snapshot-daemon");
         let mut controller = FakeSnapshotDaemonController::new([]);
@@ -3355,6 +3611,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_autostart_disabled_reports_setup_path() {
         let log_path = create_test_log("zfs-daemon-autostart-disabled-reports-setup-path");
         let mut controller =
@@ -3389,6 +3646,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_autostart_missing_script_reports_manual_setup() {
         let log_path = create_test_log("zfs-daemon-autostart-missing-script-reports-manual-setup");
         let mut controller =
@@ -3421,6 +3679,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn permission_denied_daemon_socket_is_reported_instead_of_a_start_attempt() {
         let mut controller = FakeSnapshotDaemonController::new([Err(
             "daemon socket cannot be inspected: Permission denied (os error 13)".to_string(),
@@ -3453,6 +3712,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn unreachable_daemon_errors_carry_the_ping_failure() {
         let mut controller =
             FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
@@ -3477,6 +3737,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_denial_remedy_depends_on_group_membership() {
         let socket = Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon");
         let dir = Path::new("/run/agentharborfsd");
@@ -3518,6 +3779,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_only_directory_never_recommends_joining_its_group() {
         let message = describe_snapshot_daemon_access_denial(
             Path::new("/var/run/agent-harbor/sock"),
@@ -3537,6 +3799,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_diagnosis_names_the_socket_override() {
         let mut controller = FakeSnapshotDaemonController::new([Err("denied".to_string())]);
         controller.access_denied = Some("this process may not access its socket /x/sock".into());
@@ -3559,6 +3822,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_diagnosis_distinguishes_denied_from_absent() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3595,6 +3859,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_socket_override_failure_does_not_start_default_daemon() {
         let log_path =
             create_test_log("zfs-daemon-socket-override-failure-does-not-start-default-daemon");
@@ -3631,6 +3896,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn snapshot_daemon_start_failure_includes_startup_output() {
         let log_path = create_test_log("snapshot-daemon-start-failure-includes-startup-output");
         let mut controller = FakeSnapshotDaemonController::new([
@@ -3679,6 +3945,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_prepare_error_points_to_snapshot_daemon_setup() {
         assert!(
             UNREACHABLE_DAEMON_ERROR
@@ -3714,6 +3981,7 @@ mod tests {
     /// the Windows build of ah-cli.)
     #[cfg(not(unix))]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_prepare_error_off_unix_never_says_start_the_daemon() {
         assert_eq!(
             privileged_provider_advice(UNREACHABLE_DAEMON_ERROR),
@@ -3756,6 +4024,7 @@ mod tests {
     /// and is what clippy's `assertions_on_constants` asks for.
     #[cfg(all(feature = "zfs", unix))]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_zfs_capable_cli_can_resume_zfs_sessions() {
         const {
             assert!(
@@ -3769,6 +4038,7 @@ mod tests {
     /// user to start or install one is a dead end (observed 2026-10-07 on a
     /// ZFS "out of space" refusal from the installed system service).
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_refusal_by_a_running_daemon_does_not_say_start_the_daemon() {
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::Zfs,
@@ -3790,6 +4060,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn generic_explicit_provider_error_keeps_fallback_hint() {
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::AgentHarborFs,
@@ -3805,6 +4076,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_provider_honors_explicit_agentharborfs_interpose_request() {
         let provider =
             cleanup_provider_for_explicit_request(Some(FsSnapshotsType::AgentHarborFsInterpose))
@@ -3818,6 +4090,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_default_working_copy_is_in_place() {
         // Direct agent launchers (`CommonAgentFlags`) default `--working-copy`
         // to `in-place` for minimal impact when prepending `ah` to an existing
@@ -3844,6 +4117,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_default_fs_snapshots_is_auto() {
         // Per FS-Snapshots-Overview.md §"Configuration" the `--fs-snapshots`
         // flag also defaults to `auto`. Locked-in here to catch accidental

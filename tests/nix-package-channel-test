@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# DBISO-M1 (`just test-nix-package-channel`): the Nix
+# outputs' build channels (specs/Local-State-Channels.md § Build channels,
+# § Rollout order).
+#
+# Every output a fleet pins has a release-channel counterpart: `ah` and
+# `ah-release` (the home CLI), `agent-harbor` and `agent-harbor-release` (the
+# NixOS daemon and the fleet hub, Linux), `agent-harbor-macos-app` and
+# `agent-harbor-macos-app-release` (the macOS app, aarch64-darwin). From a
+# committed tree:
+#
+# * Evaluation, every system: in the derivation closure of each release
+#   output, every Cargo build of a package that links `ah-domain-types` sets
+#   AH_BUILD_CHANNEL=release and no checkout revision; in each dev output's,
+#   none sets `release` (tests/nix_package_channel_closure.py, with the
+#   channel-bearing packages taken from `cargo metadata`). The aarch64-darwin
+#   app is checked this way and at the attribute level, since this host
+#   cannot build it: its bundled CLI is built like `ah-release` (same source,
+#   cargo profile, version, channel and packages) and its same-build CLI is
+#   exactly the darwin `ah-release`.
+# * Builds, this system: `ah` and `agent-harbor` report `channel dev` with a
+#   checkout id derived from the flake revision (the first 12 hex digits of
+#   SHA-256 of `self.rev`); `ah-release` and `agent-harbor-release` report
+#   `channel release` with no checkout id, and `agent-harbor-release` runs the
+#   very `ah-release` build.
+#
+# From a dirty tree, and from a source with no revision at all (a `path:`
+# flake), every release output fails to evaluate, while the dev
+# outputs (the negative control) still evaluate.
+#
+# The committed tree is a throw-away git repository holding a snapshot of
+# this checkout's working tree (tracked and untracked, non-ignored files), so
+# the test exercises the code as it is now, uncommitted changes included, and
+# never commits to or dirties this checkout. Submodules are not copied: the
+# Justfile's `nix` wrapper (scripts/nix-override-shim.sh) points the
+# `platform` input at this checkout's submodule, as for every recipe.
+#
+# This builds the CLI twice (dev and release) plus the release
+# `ah-fs-snapshots-daemon` and remote-session daemon, and assembles both
+# `agent-harbor` packages, whose other parts are shared. Nix's own `max-jobs`
+# and `cores` settings bound the parallelism. The built binaries only print
+# their version, under a scratch HOME and AH_HOME. Full output goes to one
+# log file, whose path and size are printed on failure.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/nix-package-channel.XXXXXX.log")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/ah-nix-package-channel.XXXXXX")"
+trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+fail() {
+  printf 'nix package channel test failed: %s\nlog: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+log() {
+  printf '%s\n' "$*" >>"$log_file"
+}
+
+# --- A committed snapshot of the working tree --------------------------------
+snapshot="${work}/snapshot"
+mkdir -p "$snapshot"
+log "== snapshot of ${root} in ${snapshot}"
+(
+  cd "$root"
+  # Gitlinks (submodules) are directories in the working tree; skip them.
+  mapfile -t gitlinks < <(git ls-files -s | awk '$1 == "160000" { print $4 }')
+  git ls-files -z --cached --others --exclude-standard |
+    while IFS= read -r -d '' path; do
+      for gitlink in "${gitlinks[@]+"${gitlinks[@]}"}"; do
+        [[ "$path" == "$gitlink" ]] && continue 2
+      done
+      # A tracked file deleted in the working tree is not part of it.
+      if [[ -f "$path" || -L "$path" ]]; then
+        printf '%s\0' "$path"
+      fi
+    done |
+    tar --null --files-from=- -cf - | tar -xf - -C "$snapshot"
+) >>"$log_file" 2>&1 || fail "could not snapshot the working tree"
+
+snapshot_git() {
+  git -C "$snapshot" \
+    -c user.name=nix-package-channel-test \
+    -c user.email=nix-package-channel-test@localhost \
+    -c commit.gpgsign=false "$@"
+}
+{
+  # Chained with `&&`: `set -e` does not apply inside a `{ ...; } || fail`
+  # list, so a failed step would otherwise be ignored.
+  # --force: a tracked file can match an ignore pattern (resources/.gitignore
+  # ignores itself); everything copied belongs in the snapshot.
+  snapshot_git init --quiet --initial-branch=snapshot &&
+    snapshot_git add --all --force . &&
+    snapshot_git commit --quiet -m "nix-package-channel-test snapshot"
+} >>"$log_file" 2>&1 || fail "could not commit the snapshot"
+# Lock the snapshot's `platform` input to the same source the Justfile's
+# `nix` wrapper overrides it with. Nix leaves `self.rev` out of a flake whose
+# lock file an override changes without writing it (observed with Nix 2.32),
+# so without this the default package would fall back to the NAR hash and
+# the revision-derived checkout id could not be checked. A pinner's flake
+# locks this flake by revision, so it always has `self.rev`.
+if declare -F ah_platform_source_ref >/dev/null && [[ -n "${AH_PLATFORM_DIR:-}" ]]; then
+  {
+    # Chained with `&&`, as above: ah_platform_source_ref fails, leaving
+    # AH_PLATFORM_OVERRIDE_REF unset, when the submodule checkout differs
+    # from the gitlink, and that must reach `fail` with the log path.
+    ah_platform_source_ref &&
+      command nix flake lock "git+file://${snapshot}" \
+        --override-input platform "${AH_PLATFORM_OVERRIDE_REF:-}" &&
+      snapshot_git add --all --force . &&
+      snapshot_git commit --quiet --allow-empty -m "lock platform to the local submodule"
+  } >>"$log_file" 2>&1 || fail "could not lock the snapshot's platform input"
+fi
+rev="$(snapshot_git rev-parse HEAD)"
+expected_checkout="$(printf '%s' "$rev" | sha256sum | cut -c1-12)"
+flake="git+file://${snapshot}"
+log "== snapshot revision ${rev}; expected dev checkout id ${expected_checkout}"
+
+# --- Evaluation: the channel of every Cargo build in each output -------------
+metadata="${work}/cargo-metadata.json"
+log "== cargo metadata of ${root}"
+# The snapshot is the working tree, so its Cargo graph is this checkout's;
+# the checkout also has the platform submodule that the workspace needs.
+cargo metadata --format-version 1 --offline --all-features \
+  --manifest-path "${root}/Cargo.toml" >"$metadata" 2>>"$log_file" ||
+  fail "cargo metadata failed"
+
+drv_of() {
+  local attr="$1"
+  nix eval --raw "${flake}#${attr}.drvPath" 2>>"$log_file" ||
+    fail "nix eval .#${attr}.drvPath failed"
+}
+
+expect_closure_channel() {
+  local attr="$1" expect="$2" drv
+  drv="$(drv_of "$attr")"
+  log "== closure of ${attr} (${drv}) must be ${expect}"
+  python3 "${root}/tests/nix_package_channel_closure.py" \
+    --drv "$drv" --label "$attr" --expect "$expect" \
+    --cargo-metadata "$metadata" >>"$log_file" 2>&1 ||
+    fail "${attr}: a Cargo build in its closure has the wrong channel (see the FAIL lines)"
+}
+
+for system in x86_64-linux aarch64-linux; do
+  expect_closure_channel "packages.${system}.ah" dev
+  expect_closure_channel "packages.${system}.agent-harbor" dev
+  expect_closure_channel "packages.${system}.ah-release" release
+  expect_closure_channel "packages.${system}.agent-harbor-release" release
+done
+expect_closure_channel packages.aarch64-darwin.ah dev
+expect_closure_channel packages.aarch64-darwin.agent-harbor-macos-app dev
+expect_closure_channel packages.aarch64-darwin.ah-release release
+expect_closure_channel packages.aarch64-darwin.agent-harbor-macos-app-release release
+
+# The macOS app's bundled CLI and its same-build CLI, at the attribute level.
+# Each check names itself, so a failure says which one.
+log "== aarch64-darwin app attributes"
+darwin_failures="$(nix eval --raw "${flake}#packages.aarch64-darwin" --apply '
+  p:
+  let
+    text = builtins.unsafeDiscardStringContext;
+    release = p.ah-release;
+    app = p.agent-harbor-macos-app-release;
+    cli = app.cliBinaries;
+    devApp = p.agent-harbor-macos-app;
+    flags = drv: builtins.filter builtins.isString (builtins.split " " (toString drv.drvAttrs.cargoBuildFlags));
+    packagesOf = drv:
+      let f = flags drv; n = builtins.length f; in
+      builtins.filter (x: x != null) (builtins.genList (i:
+        if (builtins.elemAt f i == "--package" || builtins.elemAt f i == "-p") && i + 1 < n
+        then builtins.elemAt f (i + 1) else null) n);
+    checks = {
+      "the release app carries AH_BUILD_CHANNEL=release" = app.drvAttrs.AH_BUILD_CHANNEL or "" == "release";
+      "the bundled CLI is built with AH_BUILD_CHANNEL=release" = cli.drvAttrs.AH_BUILD_CHANNEL or "" == "release";
+      "the bundled CLI has no checkout revision" = !(cli.drvAttrs ? AH_BUILD_CHECKOUT_REVISION);
+      "ah-release is built with AH_BUILD_CHANNEL=release" = release.drvAttrs.AH_BUILD_CHANNEL or "" == "release";
+      "ah-release has no checkout revision" = !(release.drvAttrs ? AH_BUILD_CHECKOUT_REVISION);
+      "the bundled CLI and ah-release build the same source" = text cli.drvAttrs.src == text release.drvAttrs.src;
+      "the bundled CLI and ah-release use the same cargo profile" = cli.drvAttrs.cargoBuildType == release.drvAttrs.cargoBuildType;
+      "the bundled CLI and ah-release carry the same version" = cli.version == release.version && app.version == release.version;
+      "the bundled CLI builds every package ah-release builds" = builtins.all (pkg: builtins.elem pkg (packagesOf cli)) (packagesOf release);
+      "the same-build CLI is ah-release/bin/.ah-wrapped" = text app.sameBuildCliExecutable == "${text release.outPath}/bin/.ah-wrapped";
+      "the app depends on that very ah-release derivation" = builtins.hasAttr (text release.drvPath) (builtins.getContext app.sameBuildCliExecutable);
+      "the dev app is unchanged: dev bundled CLI" = devApp.cliBinaries.drvAttrs.AH_BUILD_CHANNEL or "" == "dev";
+      "the dev app is unchanged: same-build CLI is ah" = text devApp.sameBuildCliExecutable == "${text p.ah.outPath}/bin/.ah-wrapped";
+      "the dev app is unchanged: no channel marker" = !(devApp.drvAttrs ? AH_BUILD_CHANNEL);
+    };
+    failed = builtins.filter (name: !checks.${name}) (builtins.attrNames checks);
+  in
+  builtins.concatStringsSep "\n" failed
+' 2>>"$log_file")" || fail "nix eval of the aarch64-darwin app attributes failed"
+if [[ -n "$darwin_failures" ]]; then
+  log "$darwin_failures"
+  fail "aarch64-darwin app: $(printf '%s' "$darwin_failures" | paste -sd ';' -)"
+fi
+
+# --- Build and ask each package for its version -------------------------------
+scratch_home="${work}/home"
+mkdir -p "$scratch_home/ah-home"
+
+build() {
+  local attr="$1" out
+  log "== nix build ${flake}#${attr}"
+  out="$(nix build "${flake}#${attr}" --no-link --print-out-paths 2>>"$log_file")" ||
+    fail "nix build .#${attr} failed"
+  log "   -> ${out}"
+  printf '%s\n' "$out"
+}
+
+version_of() {
+  local attr="$1" out="$2"
+  HOME="$scratch_home" AH_HOME="$scratch_home/ah-home" "${out}/bin/ah" --version 2>>"$log_file" ||
+    fail "${attr}: ah --version failed"
+}
+
+expect_dev() {
+  local attr="$1" out version
+  out="$(build "$attr")"
+  version="$(version_of "$attr" "$out")"
+  log "${attr}: ah --version: ${version}"
+  [[ "$version" == *"channel dev, checkout ${expected_checkout}"* ]] ||
+    fail "${attr} must report 'channel dev, checkout ${expected_checkout}', got: ${version}"
+}
+
+expect_release() {
+  local attr="$1" out version
+  out="$(build "$attr")"
+  version="$(version_of "$attr" "$out")"
+  log "${attr}: ah --version: ${version}"
+  [[ "$version" == *"channel release"* ]] ||
+    fail "${attr} must report 'channel release', got: ${version}"
+  [[ "$version" != *"checkout"* ]] ||
+    fail "${attr}: a release-channel build carries no checkout id, got: ${version}"
+  printf '%s\n' "$out"
+}
+
+expect_dev ah
+expect_dev agent-harbor
+ah_release_out="$(expect_release ah-release)"
+agent_harbor_release_out="$(expect_release agent-harbor-release)"
+# The daemon and the hub run the very `ah` a fleet installs as its home CLI.
+nix-store --query --requisites "$agent_harbor_release_out" 2>>"$log_file" |
+  grep -Fxq "$ah_release_out" ||
+  fail "agent-harbor-release does not contain the ah-release build ${ah_release_out}"
+
+# --- A dirty tree --------------------------------------------------------------
+printf '\n' >>"${snapshot}/release-refs.toml"
+for attr in packages.x86_64-linux.ah-release packages.x86_64-linux.agent-harbor-release \
+  packages.aarch64-darwin.agent-harbor-macos-app-release; do
+  log "== dirty tree: nix eval ${flake}#${attr}.drvPath must fail"
+  if refusal="$(nix eval --raw "${flake}#${attr}.drvPath" 2>&1)"; then
+    log "$refusal"
+    fail "${attr} evaluated from a dirty tree"
+  fi
+  log "$refusal"
+  [[ "$refusal" == *"refuses a dirty tree"* ]] ||
+    fail "${attr} failed on a dirty tree, but not with the dirty-tree refusal"
+done
+for attr in packages.x86_64-linux.ah packages.x86_64-linux.agent-harbor \
+  packages.aarch64-darwin.agent-harbor-macos-app; do
+  log "== dirty tree: nix eval ${flake}#${attr}.drvPath must succeed (negative control)"
+  nix eval --raw "${flake}#${attr}.drvPath" >>"$log_file" 2>&1 ||
+    fail "the dev output ${attr} must still evaluate from a dirty tree"
+done
+
+# --- A source without a committed revision ------------------------------------
+# A `path:` flake has neither `self.rev` nor `self.dirtyRev`, so a check of
+# `dirtyRev` alone would take it for a clean commit. Without its `.git`, the
+# snapshot is exactly such a source.
+rm -rf "${snapshot}/.git"
+path_flake="path:${snapshot}"
+for attr in packages.x86_64-linux.ah-release packages.x86_64-linux.agent-harbor-release \
+  packages.aarch64-darwin.agent-harbor-macos-app-release; do
+  log "== no revision: nix eval ${path_flake}#${attr}.drvPath must fail"
+  if refusal="$(nix eval --raw "${path_flake}#${attr}.drvPath" 2>&1)"; then
+    log "$refusal"
+    fail "${attr} evaluated from a source without a committed revision"
+  fi
+  log "$refusal"
+  [[ "$refusal" == *"refuses a source without a committed revision"* ]] ||
+    fail "${attr} failed on a source without a revision, but not with the no-revision refusal"
+done
+log "== no revision: nix eval ${path_flake}#packages.x86_64-linux.ah.drvPath must succeed (negative control)"
+nix eval --raw "${path_flake}#packages.x86_64-linux.ah.drvPath" >>"$log_file" 2>&1 ||
+  fail "the dev output ah must still evaluate from a source without a revision"
+
+printf 'ok: ah and agent-harbor are channel dev (checkout %s); ah-release, agent-harbor-release and (by evaluation) agent-harbor-macos-app-release are channel release; release outputs refuse a dirty tree and a source without a revision\n' \
+  "$expected_checkout"

@@ -127,6 +127,36 @@ pub fn child_env(config: &AgentLaunchConfig, name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The Claude Code config directory the agent's process uses, where a
+/// resumed session is carried ([`carry_claude_session`]): this launch's own
+/// `CLAUDE_CONFIG_DIR` when it sets one; otherwise, for an isolated home,
+/// `<home>/.claude` (the launcher keeps an inherited `CLAUDE_CONFIG_DIR` from
+/// the agent, so the managed home's configuration and credentials are the
+/// ones it reads, and a sandbox drops it from the agent's environment anyway);
+/// otherwise the inherited `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+///
+/// Before, an inherited `CLAUDE_CONFIG_DIR` was always taken: an `ah server`
+/// started with one carried a relaunched session there while its isolated,
+/// sandboxed agent looked in `<home>/.claude`, and `claude --resume` answered
+/// "No conversation found".
+pub fn claude_config_dir(config: &AgentLaunchConfig, isolated_home: bool) -> PathBuf {
+    let from_launch = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|value| !value.as_os_str().is_empty());
+    if let Some(dir) = from_launch {
+        return dir;
+    }
+    if isolated_home {
+        return child_home(config, true).join(".claude");
+    }
+    child_env(config, "CLAUDE_CONFIG_DIR")
+        .unwrap_or_else(|| child_home(config, false).join(".claude"))
+}
+
 /// The `HOME` the agent's process runs with: `config.home_dir` when the
 /// adapter sets `HOME` to it (`sets_home`), else the inherited one, either
 /// way unless this launch's own `env_vars` name another.
@@ -732,6 +762,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn install_creates_keeps_a_continuation_and_refuses_other_content() {
         let temp = tempfile::tempdir().expect("tempdir");
         let destination = temp.path().join("a/b/session.jsonl");
@@ -751,6 +782,7 @@ mod tests {
     /// directory: not one outside it, not one reached through `..`, and not
     /// one inside it that is a symlink to a file outside.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_seeded_session_file_outside_the_workspace_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -786,10 +818,46 @@ mod tests {
         }
     }
 
+    /// A resumed Claude Code session goes where the agent reads its
+    /// configuration: an isolated home's `.claude` even when the launcher
+    /// inherited a `CLAUDE_CONFIG_DIR` (the agent does not get it), the
+    /// launch's own `CLAUDE_CONFIG_DIR` when it names one, and for a host
+    /// home the inherited one.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_resumed_claude_session_goes_to_the_config_dir_the_agent_reads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("agents/claude");
+        let operator = temp.path().join("operator/.claude");
+        let previous = std::env::var_os("CLAUDE_CONFIG_DIR");
+        // SAFETY: serialised with every other env-mutating test (`serial(env)`).
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &operator) };
+        let mut config = AgentLaunchConfig::new(&home);
+        config.home_dir = home.clone();
+        let isolated = claude_config_dir(&config, true);
+        let host = claude_config_dir(&config, false);
+        config.env_vars.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            temp.path().join("launch").display().to_string(),
+        ));
+        let launch = claude_config_dir(&config, true);
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+        assert_eq!(isolated, home.join(".claude"));
+        assert_eq!(host, operator);
+        assert_eq!(launch, temp.path().join("launch"));
+    }
+
     /// The adapters re-check the path they are handed: `..` components are
     /// refused, and a Codex rollout's destination below `sessions/` is built
     /// from plain names only.
     #[test]
+    #[serial_test::parallel(env)]
     fn traversal_in_the_seeded_session_path_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("ws/.codex/sessions/rollout-x.jsonl");
@@ -809,6 +877,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_session_lands_under_the_slug_of_the_launch_cwd_with_that_cwd_recorded() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("work space");
@@ -845,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_session_lands_in_the_project_chats_of_the_launch_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -879,6 +949,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_rollout_keeps_its_path_below_sessions() {
         let temp = tempfile::tempdir().expect("tempdir");
         let relative =
@@ -908,6 +979,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_session_is_registered_for_the_launch_cwd_beside_other_projects() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -943,6 +1015,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_session_directory_is_copied_with_its_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -1027,6 +1100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_session_is_imported_beside_the_stores_other_sessions() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1070,6 +1144,7 @@ mod tests {
     /// that session, imports the seeded one beside it, and goose's open
     /// connection sees the import.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_session_is_imported_into_a_store_in_wal_use() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1121,6 +1196,7 @@ mod tests {
     /// [`crate::test_support::plant_unsafe_trigger`]). A store that is not a
     /// database is refused by `quick_check` and left unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_carry_writes_the_store_through_hardened_open() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1183,6 +1259,7 @@ mod tests {
     /// store's own `messages.id` sequence. The oracle is a plain connection
     /// because it re-creates the pre-SDS2 code; nothing here is planted.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_carry_matches_the_attach_import_it_replaced() {
         use rusqlite::types::Value;
 
@@ -1323,6 +1400,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_store_requiring_a_column_the_seed_lacks_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1349,6 +1427,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_document_folds_the_ids_back_into_the_rows() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db = temp.path().join("opencode.db");

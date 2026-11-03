@@ -89,6 +89,38 @@ together with their trust state (`ah_agents::agent_compaction::launch`), rather
 than `--dangerously-bypass-hook-trust`, which would also run any hook a repository
 ships. `PreCompact` and `PostCompact` carry `trigger` (`manual` / `auto`).
 
+### Hook trust follows a relocated `CODEX_HOME`
+
+The user's own hooks (`$CODEX_HOME/hooks.json`, `[hooks]` in
+`$CODEX_HOME/config.toml`) are trusted under keys naming those files by
+absolute path, `CODEX_HOME` canonicalized (`codex-rs/utils/home-dir`). When
+Agent Harbor runs Codex with a `CODEX_HOME` other than the one the user
+reviewed their hooks in, holding the same files, every trusted hook would
+have a new key and no state: Codex 0.165 then opens "Hooks need review" at
+the start of an interactive session (`codex-rs/tui/src/startup_hooks_review.rs`)
+and a non-interactive one skips the hooks. Three launches do this: an isolated
+session home, which copies the user's `config.toml` into its `.codex`; a
+remote-mode launch on a held login, whose session-scoped `held-login-<id>/`
+links every entry of the prepared directory
+([Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md), decision
+Q101); and a local host-home launch with a stored account, whose projection
+`.codex` links every entry of the caller's but `auth.json`
+([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home),
+decision Q109).
+
+All three carry the user's trust with them (`ah_agents::codex_hook_trust`): each
+`hooks.state` entry of the relocated `config.toml` whose source is
+`config.toml` or `hooks.json` directly in the directory the files came from
+(the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)
+is re-keyed onto the same file in the relocated home, its recorded hash
+unchanged, and handed to Codex in the session-flags layer, merged into the
+launch's one `-c hooks={…}` override. Nothing is written, and only a hook
+whose identity is exactly the one the user trusted runs; a new or changed
+hook, and every hook a repository ships, still needs review. A host-home
+launch on the caller's own `CODEX_HOME` needs no carry. Agent Harbor's own
+`-c` hooks are trusted as described above, and on Codex 0.165 a plain
+launch installs none (the notification hook is verified for 0.162.1 only).
+
 Compaction is triggered by `/compact` in the TUI or `thread/compact/start` on the
 app-server, and is reported as a `contextCompaction` thread item. `compact_prompt`
 replaces the summarization prompt of a **local** compaction; with a provider that
@@ -429,6 +461,48 @@ Main config: `~/.codex/config.toml` (shared by CLI + IDE extension)
 
 Officially supported approach: authenticate once (on a machine with browser access) and copy `$CODEX_HOME/auth.json` to the target machine/container.
 
+### Other agents that sign in with ChatGPT
+
+OpenCode signs in to ChatGPT with **this CLI's OAuth client** (`app_EMoamEEZ73f0CkXaXp7hrann`), the
+same loopback and device-code flows, and the same `chatgpt.com/backend-api/codex/responses`
+endpoint, so its tokens are interchangeable with a Codex login. Amp links ChatGPT on its own
+servers and holds no OpenAI token on the device. The comparison, and what it changes for Agent
+Harbor, is in
+[Credential-Minting-and-Sync.md § ChatGPT Sign-In](../Credential-Minting-and-Sync.md#chatgpt-sign-in-codex-opencode-and-amp-compared).
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.codex/auth.json` (`auth_mode: chatgpt`, `tokens`). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Codex's Responses WebSocket fails through the listener (`502`) and Codex falls back to HTTPS after five reconnects (about 7 s), which is the probe's routing, not a credential effect. **Sessions:** `codex exec` (headless), the TUI, and `codex app-server` (JSON-RPC over stdio: `initialize`, `thread/start`, `turn/start`).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/codex.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions          | native-file, 503   | native-file, 401       | native-file, next turn |
+| ----------------- | ------------------ | ---------------------- | ---------------------- |
+| 0.137.0 – 0.162.1 | kept A (4 retries) | no retry (turn failed) | kept A                 |
+
+| Versions | second-session-login, 503            | second-session-login, 401                | second-session-login, next turn | programmatic, 503      | programmatic, 401      | programmatic, next turn |
+| -------- | ------------------------------------ | ---------------------------------------- | ------------------------------- | ---------------------- | ---------------------- | ----------------------- |
+| 0.154.0  | kept A (4 retries) (revoked a login) | no retry (turn failed) (revoked a login) | kept A (revoked a login)        | kept A (4 retries)     | no retry (turn failed) | B                       |
+| 0.162.1  | kept A (4 retries) (revoked a login) | no retry (turn failed) (revoked a login) | kept A (revoked a login)        | no retry (turn failed) | no retry (turn failed) | B                       |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Codex never re-reads `auth.json` for a retry of a `503`.
+- A `401` makes Codex reload `auth.json` only if it names the same ChatGPT account (`reload_if_account_id_matches`, `codex-rs/login/src/auth/manager.rs`); another account fails the turn: "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+- The TUI's next turn keeps the old login: Codex has no file watcher; an outside change is not observed until `reload()`.
+- **Second-session login** (`codex login --device-auth`): it **revokes the previous login first** (`POST auth.openai.com/oauth/revoke` with the old account's token), then completes the device-code login; the running session keeps the old login. With real accounts the revocation kills the old account's token family for every holder.
+- **Programmatic** (`account/login/start` `chatgptDeviceCode` on the session's own `app-server`): between turns the login completes, `account/updated` is sent, and the next turn carries the new account. Sent while a turn is pending, 0.162.1 fails that turn ("Fatal error: application network permission was revoked").
+- **UI login:** not available; the TUI has `/logout` only.
+- The Nix-built Codex 0.157.0 and later TUI exits at start ("this CLI has no complete local package") until started with `--no-daemon`, as its error says; those TUI runs record the flag in their `configuration.command`.
+
+**Selected strategy:** Every measured version: **M6** (proxy-side substitution) in the pending turn. From the next turn **M4** where Codex is embedded through `app-server` (no Agent Harbor launch does so today), else M6.
+
+**Needs a real test account:** Confirming that `codex login`'s revocation invalidates the previous ChatGPT login at the provider (two ChatGPT test accounts).
+
 ### Skill Files
 
 Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.
@@ -467,3 +541,25 @@ Agent Harbor's `supports_skills()` returns `true` for Codex. When `--use-desktop
 - **Logging locations differ by mode:**
   - Interactive TUI logs to `~/.codex/log/codex-tui.log` and honors `RUST_LOG`
   - Exec mode defaults to `RUST_LOG=error` and prints inline
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `codex resume <id>`; the id is the rollout's `session_meta` thread id and cannot be set by a flag (§ Session continuation). Verified in code (`session_forker.rs`).           |
+| `quit`             | assumption: `/quit` at the idle prompt.                                                                                                                                       |
+| `idle_prompt`      | the `›` composer line with the model line below (verified, 0.165.0, lab).                                                                                                     |
+| `turn_end_report`  | the `notify` `agent-turn-complete` hook and the rollout's `task_complete` (`NativeTurnSettle`, which also tracks pending tools in code) (in code; not observed in this work). |
+| `sub_agent_report` | assumption: none.                                                                                                                                                             |
+| `background_store` | assumption: background terminals are recorded in the rollout.                                                                                                                 |
+| `watcher_classes`  | assumption: every command runs through the command relay, so background terminals appear as relay keepers.                                                                    |
+| `rearm`            | the resume summary names background terminals.                                                                                                                                |
+| `quirks`           | none recorded.                                                                                                                                                                |
+| `tested_versions`  | none yet.                                                                                                                                                                     |

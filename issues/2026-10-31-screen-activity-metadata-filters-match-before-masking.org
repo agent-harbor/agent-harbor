@@ -1,0 +1,50 @@
+#+TITLE: Screen-activity metadata filters match before masking
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor, SDS17 review (code reading of =crates/ah-rest-server/src/handlers/screen_activity.rs= and =crates/ah-screen-archive/src/index.rs=; not reproduced by a test)
+  :area: crates/ah-screen-archive/src/index.rs (=ScreenActivityIndex::query=), crates/ah-rest-server/src/handlers/screen_activity.rs (=search=)
+  :related: issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org
+  :END:
+
+* Observed
+
+  =ScreenActivityIndex::query= applies the =app=, =window=, =url=, =session=
+  and capture-time filters in SQL over the stored, unmasked columns, and the
+  daemon masks the entry only afterwards (=serve_entry=). SDS17 closed the
+  free-text oracle — a masked free-text query is now re-matched over the masked
+  columns in an in-memory FTS5, so a search for a masked secret is neither
+  matched nor quoted (test =screen_activity_masked_secret_is_neither_matched_nor_quoted=).
+  The =app=/=window=/=url= substring filters are not re-checked against the
+  masked text, so an agent whose content is always masked can still test a
+  guessed substring against an unmasked column: an entry is returned exactly
+  when a guessed substring of (say) a window title or URL matches, even if that
+  text would be masked in the result.
+
+  Today a window title or URL is unlikely to be secret-shaped, so the practical
+  leak is small; it is recorded because it is the same class of gap the SDS8
+  review already filed for chat-history participant and partition filters, and
+  the SDS17 free-text fix made the asymmetry explicit.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= → "content is filtered before it is
+  indexed" ("a masked secret can be neither matched nor quoted"), and
+  =specs/Screen-Activity-Archive.md= § "Layer 3: storage" (the index is built
+  "as =history.sqlite= does (SDS3)"). For a masked read, every filter — not
+  only the free-text query — should see what the reader sees.
+
+* Suggested direction
+
+  Apply the =app=/=window=/=url= substring filters to the masked columns too
+  (re-check the surviving candidates in the handler after masking, alongside
+  the free-text re-match that =retain_matching_after_mask= already does), or
+  refuse a filter value that the masking would itself mask. Mirror whatever
+  resolution the chat-history issue lands, so the two surfaces stay consistent.
+
+* Related
+
+  - issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org
+  - milestones/2026-10-16-Sensitive-Data-Sources.milestones.org § SDS17

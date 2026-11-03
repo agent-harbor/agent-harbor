@@ -1,0 +1,6 @@
+{
+  "currentTier": {"id": "standard-tier", "name": "Fixture Tier", "userDefinedCloudaicompanionProject": false},
+  "allowedTiers": [{"id": "standard-tier", "isDefault": true}],
+  "paidTier": {"id": "g1-pro-tier"},
+  "cloudaicompanionProject": "fixture-project-al24"
+}

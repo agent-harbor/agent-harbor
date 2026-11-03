@@ -447,17 +447,16 @@ impl RemoteAgentCatalog {
                     supports_custom_settings: true,
                     capabilities: claude_capabilities.clone(),
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Claude)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: claude_acp_cmd.clone(),
             },
-            // Codex (quality default) (latest)
+            // Codex (latest)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Codex,
                     version: "latest".to_string(),
                 },
-                display_name: "Codex (quality default)".to_string(),
+                display_name: "Codex".to_string(),
                 description: "OpenAI's Codex CLI agent for code assistance".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
@@ -469,8 +468,7 @@ impl RemoteAgentCatalog {
                     supports_custom_settings: true,
                     capabilities: codex_capabilities.clone(),
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: codex_acp_cmd.clone(),
             },
             // GitHub Copilot CLI
@@ -494,8 +492,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::FileEditing,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Copilot)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
             },
             // Google Gemini (experimental)
@@ -520,8 +517,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Gemini)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
             },
             // OpenCode - native ACP agent (launches as `opencode-local acp`)
@@ -548,10 +544,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(
-                    AgentSoftware::Opencode,
-                )
-                .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "opencode-local".into(),
                     args: vec!["acp".to_string()],
@@ -578,10 +571,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::FileEditing,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(
-                    AgentSoftware::CursorCli,
-                )
-                .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
             },
             // Goose - native ACP agent (launches as `goose acp`)
@@ -609,8 +599,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Goose)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
@@ -671,8 +660,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Amp)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
             },
             // AntiGravity CLI
@@ -699,10 +687,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(
-                    AgentSoftware::AntiGravity,
-                )
-                .unwrap_or_else(|| "default".to_string()),
+                default_model: "default".to_string(),
                 // agy exposes no ACP transport.
                 acp_stdio_launch_command: None,
             },
@@ -894,15 +879,14 @@ impl LocalAgentCatalog {
             // Fall through to static defaults if probe fails
         }
 
-        // Provider discovery supplies explicit choices; the offline fallback must
-        // use the same configurable policy as launches, never a stale model list.
-        let model = ah_domain_types::model_defaults::agent_model(*software)
-            .unwrap_or_else(|| "default".to_string());
+        // Provider discovery supplies explicit choices; the offline fallback
+        // offers only the agent's own default, never a model Agent Harbor picked.
+        let model = "default".to_string();
         (
             vec![ModelInfo {
                 model_id: model.clone(),
-                name: model,
-                description: Some("Configured quality default".to_string()),
+                name: "Default".to_string(),
+                description: Some("The agent's own default model".to_string()),
             }],
             self.get_acp_launch_command(software),
         )
@@ -1402,6 +1386,7 @@ mod tests {
     /// The bridge's generic default uses the policy label; explicitly named
     /// older model families keep their own labels.
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_default_model_id_maps_to_claude_quality_default() {
         let config = LocalAgentCatalogConfig {
             executable_paths: vec![],

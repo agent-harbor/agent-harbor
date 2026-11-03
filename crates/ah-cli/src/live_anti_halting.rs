@@ -94,11 +94,28 @@ pub fn settings_from_resolved(resolved: &serde_json::Value) -> AntiHaltingSettin
     settings
 }
 
+/// Which spelling of the `[anti_halting]` table this resolved document is
+/// read through, or `None` when it carries neither.
+///
+/// The snake spelling wins outright when both are present — the whole other
+/// table is dropped, not merged — so a consumer that re-reads any part of
+/// this configuration from somewhere else (the policy floor reads the
+/// `investigator` keys back out of the provenance) must read the **same**
+/// spelling, or it can reintroduce a value the merged read discarded.
+#[must_use]
+pub fn anti_halting_table_key(resolved: &serde_json::Value) -> Option<&'static str> {
+    if resolved.get(ANTI_HALTING_KEY).is_some() {
+        Some(ANTI_HALTING_KEY)
+    } else if resolved.get(ANTI_HALTING_KEBAB_KEY).is_some() {
+        Some(ANTI_HALTING_KEBAB_KEY)
+    } else {
+        None
+    }
+}
+
 /// The `[anti_halting]` table of the configuration's file layers.
 fn file_settings(resolved: &serde_json::Value) -> AntiHaltingSettings {
-    let Some(table) =
-        resolved.get(ANTI_HALTING_KEY).or_else(|| resolved.get(ANTI_HALTING_KEBAB_KEY))
-    else {
+    let Some(table) = anti_halting_table_key(resolved).and_then(|key| resolved.get(key)) else {
         return AntiHaltingSettings::default();
     };
     report_notices(table);
@@ -498,6 +515,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_live_monitor_setup_follows_configuration_and_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Resolve the session database into a scratch directory, never the
         // operator's: the channel is opened only on a database that exists.
         let home = tempfile::tempdir().expect("scratch AH_HOME");
@@ -623,6 +641,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_process_timeouts_resolve_through_the_configuration_chain() {
+        let _env = crate::test_env::EnvSnapshot::take();
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {

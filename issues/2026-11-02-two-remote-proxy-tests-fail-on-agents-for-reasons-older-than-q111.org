@@ -1,0 +1,89 @@
+#+TITLE: Two =llm-api-proxy= integration tests fail on =agents= for reasons that predate decision Q111: the setup-token test still expects no placeholder descriptor (stale since Q99), and the Cursor outbound-guard test no longer finds the guard's line in the proxy's output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ b724e01a4ae (agents), nixos-ci-bare-004, while fixing issues/2026-10-31-the-remote-proxy-answers-a-host-refusal-with-502-refuses-opencode-zen-inference-and-names-no-provider-for-an-api-key-account.org
+  :area: crates/llm-api-proxy/tests/remote_claude.rs (claude_api_keys_and_setup_tokens_are_presented_without_custody), crates/llm-api-proxy/tests/remote_cursor.rs (an_unrouted_exchange_is_refused_by_the_outbound_guard), crates/ah-credentials/src/outbound_guard.rs
+  :END:
+
+  Found by running every remote-proxy integration binary while changing the
+  refusal statuses (Q111). Neither test touches the code that change touched,
+  and both failures are explained by earlier commits; they are recorded here
+  rather than fixed in passing.
+
+* Observed
+
+** =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody=
+
+  The test opens a capture session on the setup-token account =claude-setup=
+  (=CLAUDE_CODE_OAUTH_TOKEN=) and checks that the answer carries no
+  =placeholder=:
+
+  #+begin_example
+  claude capture session: {"account":"claude-setup", …, "placeholder":{"shape":"claude-oauth-token"}, …}
+  FAILURE: claude-setup: no placeholder descriptor
+  #+end_example
+
+  The answer carries =claude-oauth-token= on purpose since commit =0c836583779=
+  (2026-10-28, "run Claude on a setup token as a subscription", decision Q99):
+  the device's Claude Code runs the setup token as a placeholder
+  =CLAUDE_CODE_OAUTH_TOKEN=. The test (last changed in =e340bd86dd0=,
+  2026-10-24) was not updated with that decision. Its remaining checks (the
+  token presented as =Authorization: Bearer=, nothing to refresh on
+  =platform.claude.com=) still hold, so the stale assertion is the only
+  failure.
+
+** =remote_cursor::an_unrouted_exchange_is_refused_by_the_outbound_guard=
+
+  With =api2.cursor.sh= left unrouted, the proxy's own API-key exchange is
+  refused by the test outbound guard (=AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY=)
+  and the device gets =503 remote_proxy_cursor_exchange_unavailable=, which
+  the test confirms:
+
+  #+begin_example
+  ok: the unrouted exchange fails closed (503 {"error":"remote_proxy_cursor_exchange_unavailable","message":"the proxy host cannot exchange the API key of its cursor-cli account \"cursor-key\" now (endpoint unreachable: connect); retry shortly"})
+  FAILURE: the proxy log names the guard and the host it refused
+  #+end_example
+
+  The test then expects the proxy's stdout/stderr to contain the guard's
+  variable name and =api2.cursor.sh= (=outbound_guard.rs= logs them with
+  =tracing::error!= when it refuses to resolve a host, and the exchange error
+  chain used to carry them). The proxy's output no longer contains either.
+  The guard still refuses (the =503= proves it); what changed is how the
+  refusal is logged or how the exchange error is rendered ("endpoint
+  unreachable: connect" names neither the guard nor the host). Not
+  investigated further here.
+
+* Expected
+
+  - specs/Remote-LLM-Proxy-Placeholder-Logins.md § Decisions, Q99: a setup
+    token account is presented to the device as the =claude-oauth-token=
+    placeholder shape. The test should assert that descriptor for
+    =claude-setup= and none for =claude-key=.
+  - specs/Remote-LLM-Proxy-Cursor.md names
+    =an_unrouted_exchange_is_refused_by_the_outbound_guard= as the proof that
+    the proxy's own exchange fails closed under the guard. The guard's refusal
+    should stay observable in the proxy's log (the host it refused, so an
+    operator can route it), or the test should assert the observable form the
+    log now has.
+
+* Reproduction
+
+  In the agent-harbor dev shell on Linux:
+
+  #+begin_example
+  just test-rust-package-focused llm-api-proxy -E 'binary(remote_claude) | binary(remote_cursor)'
+  #+end_example
+
+  Both fail as above at =b724e01a4ae= with nothing of Q111 applied (the
+  assertions they fail on do not concern a status code).
+
+* Related
+
+  - issues/2026-10-31-the-remote-proxy-answers-a-host-refusal-with-502-refuses-opencode-zen-inference-and-names-no-provider-for-an-api-key-account.org
+    (the work that found them; decision Q111 in
+    specs/Remote-LLM-Proxy-Held-Logins.md).
+  - specs/Remote-LLM-Proxy-Placeholder-Logins.md (Q99),
+    specs/Remote-LLM-Proxy-Cursor.md (the outbound guard test).

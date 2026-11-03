@@ -1,7 +1,7 @@
 ---
 title: Milestone Files Specification
 status: Draft
-last_updated: 2026-10-06
+last_updated: 2026-10-21
 ---
 
 # Milestone Files Specification
@@ -19,6 +19,9 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 - Establish clear patterns for agent session workflows
 - Support the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) orchestration
 - Eliminate superfluous sections through strict linting
+- ☐ Be the durable record of what a campaign changed, structured so that a reviewer's
+  view — spec changes, then tests, then implementation details, then code — is
+  extracted from the file rather than generated ([Review Record](#review-record))
 
 ## File Naming and Location
 
@@ -120,6 +123,9 @@ Milestone files have a strict structure with **exactly these sections** in order
 *** Deliverables
     - [ ] Deliverable 1
     - [ ] Deliverable 2
+
+*** Spec Changes
+    (Populated when the milestone changes a spec; see Review Record)
 
 *** Verification
     - test_name: <greppable_test_name>
@@ -359,13 +365,14 @@ wiki directory, the supervisor updates the detail page only.
 
 Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
 
-| Property              | Required | Description                                                                                                                         |
-| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                            |
-| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                |
-| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                    |
-| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                           |
-| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations |
+| Property              | Required | Description                                                                                                                                                                                                                               |
+| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                  |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                      |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                          |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                 |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations                                                                                                       |
+| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned |
 
 ### Introduction Section Properties
 
@@ -545,7 +552,7 @@ Each verification entry MUST have core identification and status properties, and
 
 ### Verification Pointer Forms
 
-A `test_name` is one of exactly four forms. The form is decided by the value
+A `test_name` is one of exactly six forms. The form is decided by the value
 itself, in the order listed; there is no other classification rule, and in
 particular **the presence of whitespace in a `test_name` carries no meaning**.
 
@@ -616,12 +623,38 @@ affordance for authors, not part of the pointer syntax.
    field and `ah lint --status-gate`, not this check, are what assert that a
    test actually runs and passes.
 
-4. **Rust pointer.** Otherwise: `test_name` is a Rust test function name and
+4. **C# pointer.** `file` names a `.cs` file. `test_name` is the name of a
+   test method declared in that file: an NUnit `[Test]`/`[TestCase]`, xUnit
+   `[Fact]`/`[Theory]` or MSTest `[TestMethod]` method, all of which are
+   ordinary methods. It must appear as a declaration, its return type
+   (`void`, `Task` or `ValueTask`, optionally generic such as `Task<int>`)
+   followed by `<name>(`; a call site does not resolve, and the attribute is
+   not required (as `#[test]` is not for form 6). A `.`-qualified prefix
+   (`Namespace.Class.Method`, as `dotnet test --filter` spells it) is
+   accepted; only the final segment is matched. A display name
+   (`DisplayName =`, `TestName =`) is not a pointer: name the method. The
+   scan is lexical, as form 3's is: a declaration inside a comment still
+   resolves. Two kinds of test method are not resolvable, because their
+   return type is not one of those named: an NUnit test that returns a
+   value for `ExpectedResult`, and one whose generic return type contains
+   parentheses (a tuple, `Task<(int, string)>`). Point at either with a
+   command pointer (form 1).
+
+5. **Shell pointer.** `file` names a `.sh` or `.bash` file. `test_name` is a
+   function the script defines, in either syntax bash accepts: `<name>()`
+   (whitespace allowed before the parentheses) or `function <name>` (with or
+   without `()`), at the start of a line after optional indentation. A name
+   that appears only in a comment, or only as a command, does not resolve.
+   A script that is itself one test, with no function per check, is pointed
+   at with a command pointer (form 1), such as `bash harness/run-eval.sh`; a
+   `file` given with it is validated for existence.
+
+6. **Rust pointer.** Otherwise: `test_name` is a Rust test function name and
    must appear in `file` as `fn <name>(` or `async fn <name>(`. A `::`-path
    prefix (e.g. `spec::tests::test_thing`) is accepted; only the final segment
    is matched against the function definition.
 
-Forms 2–4 are all _test pointers_: `file` is mandatory for them once `status`
+Forms 2–6 are all _test pointers_: `file` is mandatory for them once `status`
 is non-`pending` and test-existence checking is enabled, and the linter fails
 if the named test cannot be found in the named file. Only form 1 waives `file`.
 
@@ -645,6 +678,9 @@ Test names must be:
    - `just` for Justfile targets (e.g., `just test-fuse-basic-ops`)
    - TypeScript/JavaScript pointers take **no** prefix: the pointer is the
      `it()`/`describe()` title verbatim, so that the linter can find it.
+   - C# and shell pointers are the method or function name as declared, in
+     the convention of the file's own test suite (C# methods are commonly
+     PascalCase).
 
 **Examples:**
 
@@ -714,6 +750,87 @@ Milestones serve as authoritative acceptance boundaries. A passing test suite pr
 
   When mocks are used, declare `allowed_mocks` with the rationale.
 
+## Review Record
+
+☐ Proposed (2026-10-21). A milestones file is the record a reviewer reads to learn
+what a campaign changed, in the order a reviewer cares about it:
+
+1. **Spec changes** — the most important, and never to be missed.
+2. **Tests** — what was developed, which pass and which fail.
+3. **Implementation details** — the architecture of the change.
+4. **Code** — rarely read in full.
+
+Agents already maintain these facts as part of their work, so the record costs no
+extra tokens, and it outlives the sessions that wrote it as the long-term account of
+what the campaign changed. The task-details sidebar
+([WebUI-PRD.md → Review sidebar](../specs/WebUI-PRD.md#review-sidebar)) and the
+inbox are built from it by a parser, never by a model.
+
+Each of the four is one milestone subsection:
+
+| Reviewer's view        | Subsection                   | What it holds                                                                                                                                                            |
+| ---------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Spec changes           | `*** Spec Changes`           | One entry per spec file the milestone changed (below)                                                                                                                    |
+| Tests                  | `*** Verification`           | The tests the milestone developed or relies on, with their status (unchanged format)                                                                                     |
+| Implementation details | `*** Implementation Details` | The architecture of the change: components added or changed, how data and control flow between them, decisions taken and their reasons, deviations from the spec or plan |
+| Code                   | `*** Key Source Files`       | The files that carry the change, each with what it does; the view adds the actual diff                                                                                   |
+
+### `*** Spec Changes`
+
+```org
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: Manager Roles; Triggers
+      summary: Splits the Manager into a fleet manager and campaign managers, and wakes them on events instead of a timer.
+      commits: 9f1c2ab 77d0e14
+      approval: approved 2026-10-21 by operator (feedback fb-81c2)
+```
+
+| Field      | Required | Meaning                                                                                                                                                           |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                           |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                         |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                     |
+| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph)           |
+
+The value grammar is the Verification entries' (raw to end-of-line). A spec file
+changed in several commits of one milestone has one entry listing all of them; a
+spec changed by two milestones has an entry in each.
+
+**Approval.** A spec change the operator has not approved is not done.
+`approval: pending` is how a milestone says so, and the agent asks for the approval
+with an async feedback request that names the entry — it reaches the operator
+through the ordinary [inbox](../specs/Inbox-Prioritization.md). The response's
+feedback id is what `approved` cites, so the claim can be checked. Under
+`[milestones] spec-approval = "required"` (the default) the completion gate refuses
+a milestone with a `pending` entry; `"advisory"` reports it and closes.
+
+### What the gates enforce
+
+`ah milestone check` and `ah milestone complete` take `--diff-base <REV>`, the
+commit the milestone's work started from (loops pass the one recorded with
+`milestone_started`; [Task-Orchestration-SDK.md → appendMilestoneEntry](../specs/Task-Orchestration-SDK.md#appendmilestoneentry)).
+With it, the completion gate adds these rules, each a deterministic comparison of
+the file with `git diff <REV>..HEAD`:
+
+1. Every changed file under the project's spec roots (default `specs/`) has a
+   `*** Spec Changes` entry in this milestone, and every entry names a changed file.
+2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`.
+3. No entry is `pending` when `spec-approval = "required"`.
+4. Every test file the diff adds is the `file` of at least one Verification entry of
+   this milestone.
+5. Every source file the diff adds outside the spec roots and test directories is
+   listed in `*** Key Source Files`.
+6. `*** Implementation Details` is non-empty when the diff changes anything outside
+   the spec roots.
+
+A failing rule names the file and the rule, so the agent can fix the record in one
+step. Without `--diff-base` the gate checks the structure only, as before. The
+[milestone review prompts](../ah-lib/workflows/milestone-execution/review.md) also ask each
+reviewer to check that the record says what the diff does — the part no
+comparison can check: a summary that misstates a spec change is a blocking finding.
+
 ## Section Lifecycle
 
 ### Initial State (Planning Phase)
@@ -782,6 +899,7 @@ Every agent session working on a milestone file MUST follow this pattern:
 2. Run verification tests and update their status
 3. Add implementation details as decisions are made
 4. Add key source files as code is written
+5. ☐ Add or extend a `*** Spec Changes` entry in the same commit as each spec change, and ask for approval of any change that is not editorial
 
 ### 3. Session End (MANDATORY)
 
@@ -843,6 +961,7 @@ The linter enforces that **only these sections** are present:
 ### Milestone Subsections (under each `** M<N>: <Name>`)
 
 - `*** Deliverables` (required)
+- `*** Spec Changes` (required once the milestone changed a spec; see [Review Record](#review-record))
 - `*** Verification` (required)
 - `*** Modules to Study & Entry Points` (strongly recommended for non-trivial milestones)
 - `*** Implementation Details` (optional, required when milestone started)
@@ -878,6 +997,14 @@ prefix, so parenthetical qualifiers like `Verification (E.3)` or
 
 The `ah lint` command validates milestone files (dispatched by the `.milestones.org` extension). It is also run automatically by the pre-commit hook.
 
+### Declarative Org-Document Schema & `oq` (`ah-lib/specs/milestones-file.schema.toml`)
+
+Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbor (`crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`), general-purpose Org-mode querying, lossless in-place AST mutation, and declarative schema validation belong in **`oq`** (`github.com/agent-harbor/oq` — a standalone public repository providing the `oq` CLI, `oq-core` Rust crate, and WASM/TS bindings as the `jq`/`yq`/`taplo` equivalent for Org-mode documents). Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for `.ah/manager-journal/**/*.org`), and validates and queries both via **`oq`** (`oq validate --schema <schema.toml>`, `oq query`, `oq set`):
+
+- **Clean separation between general Org tooling (`oq`) and Agent Harbor**: `oq` provides general-purpose `jq`-style path queries (`oq '.sections["Milestones"].children[] | select(.properties.status == "in_progress")'`), lossless in-place property/checkbox/list mutations (`oq -i`), and schema enforcement (`oq validate --schema`), while Agent Harbor simply supplies its domain schemas (`milestones-file.schema.toml` and `manager-journal.schema.toml`).
+- **Single source of truth across Rust, TypeScript, and agent shell commands**: Title suffixes, required/allowed top-level sections (`* Document`, `* Introduction`, `* Milestones`, `* Milestone Index`, `* Milestone Groups`, `* References`), required/optional `:PROPERTIES:` drawer keys and value patterns/enums (`:status:` in `planned | in_progress | partially_completed | completed | blocked`, `:last_updated:` `YYYY-MM-DD`, `:manager:` `@<alias>`), required milestone subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, `Goal`, `Current Reality`, `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`, `Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-entry schemas (`*** Verification` and `*** Spec Changes` fields) are declared once in `ah-lib/specs/milestones-file.schema.toml`.
+- **Workspace extensibility without recompiling Rust**: Because `ah-lib/specs/milestones-file.schema.toml` is loaded through `ah-lib-loader` and passed to `oq`, a workspace or `--ah-lib-overlay` can declare additional project-specific properties or subsection prefixes without modifying or recompiling `ah-cli`.
+
 ### Validation Rules
 
 #### Property Syntax Validation
@@ -894,6 +1021,7 @@ The `ah lint` command validates milestone files (dispatched by the `.milestones.
 3. `* Milestones` section exists
 4. Each milestone has required subsections (Deliverables, Verification)
 5. No superfluous sections exist
+6. ☐ `*** Spec Changes` entries have `spec`, `summary`, `commits` and `approval`, and `approval` uses one of its three forms
 
 #### Test Name Validation
 
@@ -903,7 +1031,7 @@ structure and vocabulary only. Rules 1 and 2 below therefore describe
 `--check-tests` behaviour; rules 3–5 apply always.
 
 1. For test pointers (see [Verification Pointer Forms](#verification-pointer-forms),
-   forms 2–4) with `status: passing` or `status: failing`:
+   forms 2–6) with `status: passing` or `status: failing`:
    - `file` property MUST be present
    - `file` MUST name exactly one path, and that path MUST exist in the repository
    - `test_name` MUST resolve within the specified `file`, per that pointer's form

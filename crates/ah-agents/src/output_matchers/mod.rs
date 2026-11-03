@@ -50,9 +50,9 @@
 //! Each agent implementation (e.g., [`ClaudeCodeOutputMatcher`]) provides patterns tailored
 //! to that agent's terminal output format.
 //!
-//! The matchers are used by the SessionViewer to determine optimal placement of snapshot
-//! indicators in the gutter, creating a clear visual association between snapshots and
-//! the tool executions that triggered them.
+//! The matchers are used by the SessionViewer to determine the line a snapshot (a moment)
+//! belongs to, so the branch point it marks lines up with the tool execution that
+//! triggered it.
 //!
 //! # Agent Message Detection
 //!
@@ -343,6 +343,7 @@ mod tests {
 
     /// Verifies get_matcher_for_agent returns correct matcher types.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_matcher_for_agent() {
         // Test Claude Code matcher
         let matcher = get_matcher_for_agent(&AgentType::ClaudeCode);
@@ -381,6 +382,7 @@ mod tests {
 
     /// Verifies find_indicator_line_default finds empty lines correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_indicator_line_default_finds_empty_line() {
         let mut terminal = TerminalState::new(24, 80);
 
@@ -397,6 +399,7 @@ mod tests {
 
     /// Verifies find_indicator_line_default falls back to snapshot line.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_indicator_line_default_falls_back_to_snapshot_line() {
         let mut terminal = TerminalState::new(24, 80);
 
@@ -414,6 +417,7 @@ mod tests {
 
     /// Verifies find_indicator_line_default handles whitespace-only lines.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_indicator_line_default_handles_whitespace() {
         let mut terminal = TerminalState::new(24, 80);
 

@@ -12,12 +12,15 @@
 
 import { Title } from '@solidjs/meta';
 import { PortalDashboard } from '~/components/portal';
+import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
 
 export default function PortalDashboardPage() {
   return (
-    <>
-      <Title>Dashboard - Agent Harbor Portal</Title>
-      <PortalDashboard />
-    </>
+    <HostedOnlyRoute areaLabel="The tenant portal dashboard">
+      <>
+        <Title>Dashboard - Agent Harbor Portal</Title>
+        <PortalDashboard />
+      </>
+    </HostedOnlyRoute>
   );
 }

@@ -754,6 +754,7 @@ mod tests {
     /// A step written twice keeps what its earlier line held when the later
     /// line leaves it blank, and takes what the later line sets.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_step_written_twice_keeps_every_field_any_line_set() {
         let folded = overlay(&[
             json!({"step_index": 3, "type": "VIEW_FILE", "status": "RUNNING", "content": "x"}),
@@ -769,6 +770,7 @@ mod tests {
     /// Blank store fields are filled and marked; a field the store holds is
     /// never replaced; a type mismatch fills nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_what_the_store_lost_is_filled() {
         let transcript = overlay(&[
             json!({"step_index": 0, "type": "USER_INPUT", "content": "prompt"}),
@@ -818,6 +820,7 @@ mod tests {
     /// A cleared planner step gets back the calls no later store step
     /// records; the recorded ones keep their real IDs on their own steps.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_cleared_planner_step_gets_back_only_unrecorded_calls() {
         let transcript = overlay(&[json!({
             "step_index": 0, "type": "PLANNER_RESPONSE",
@@ -851,6 +854,7 @@ mod tests {
     /// Transcript steps the store does not hold are added in a complete
     /// read, in index order, and only from `from_index` on.
     #[test]
+    #[serial_test::parallel(env)]
     fn steps_only_the_transcript_holds_are_added_in_order() {
         let transcript = overlay(&[
             json!({"step_index": 1, "type": "SYSTEM_MESSAGE"}),
@@ -897,6 +901,7 @@ mod tests {
     /// result steps (and the arguments) decide, and the regained call is the
     /// same.
     #[test]
+    #[serial_test::parallel(env)]
     fn two_calls_of_one_tool_are_told_apart_when_only_one_is_recorded() {
         let first = json!({"name": "view_file", "args": {"AbsolutePath": "\"/w/a.txt\""}});
         let second = json!({"name": "view_file", "args": {"AbsolutePath": "\"/w/b.txt\""}});
@@ -953,6 +958,7 @@ mod tests {
     /// other evidence, the recorded call accounts for the first and only the
     /// second is regained, so neither is announced twice.
     #[test]
+    #[serial_test::parallel(env)]
     fn arguments_match_through_a_cut_and_leftovers_pair_in_call_order() {
         let long = "x".repeat(3000);
         let kept = cut_text(&long[..2048], 952, "").trim_end_matches('\n').to_string();
@@ -997,6 +1003,7 @@ mod tests {
     /// (and so regained) are exactly `max(t - r, 0)`, `t` being the
     /// transcript calls of that tool and `r` the recorded ones.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_call_is_regained_exactly_when_no_recorded_call_accounts_for_it() {
         let tools = ["x", "y"];
         let arguments = [json!({"P": "1"}), json!({"P": "2"})];
@@ -1078,6 +1085,7 @@ mod tests {
     /// announces (a background command an earlier step started) records
     /// that call, not one of the cleared planner step's, which is regained.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_call_another_planner_step_announces_accounts_for_no_cleared_call() {
         let transcript = overlay(&[json!({
             "step_index": 1, "type": "PLANNER_RESPONSE",
@@ -1111,6 +1119,7 @@ mod tests {
     /// `\n<truncated N bytes>\n`, an argument's first 2 KiB before
     /// `\n<truncated N bytes>`. Anything else is not a cut.
     #[test]
+    #[serial_test::parallel(env)]
     fn agys_cut_is_recognized_by_its_exact_shape() {
         let ascii = "a".repeat(2048);
         let cut = cut_text(&ascii, 5000, &ascii);
@@ -1146,6 +1155,7 @@ mod tests {
     /// store step, regained as a call, attached to the step that ran it, or
     /// added from the transcript; a field the transcript lists stays listed.
     #[test]
+    #[serial_test::parallel(env)]
     fn fields_an_older_agy_cut_silently_are_listed_as_truncated() {
         let ascii = "a".repeat(2048);
         let cut = cut_text(&ascii, 5000, &ascii);

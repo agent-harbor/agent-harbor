@@ -45,10 +45,18 @@ pub const SESSION_REPORT_FILE_NAME: &str = "report.md";
 /// variable is unset, as there.
 #[must_use]
 pub fn session_recordings_root() -> PathBuf {
+    data_subdirectory("AH_RECORDINGS_DIR", "recordings")
+}
+
+/// `$<override_var>`, else `AH_HOME/<name>`, else
+/// `<data_dir>/agent-harbor[/<worktree suffix>]/<name>`: where this user's
+/// Agent Harbor keeps one kind of per-session data. An empty variable is
+/// unset.
+pub(crate) fn data_subdirectory(override_var: &str, name: &str) -> PathBuf {
     let non_empty =
         |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    non_empty("AH_RECORDINGS_DIR")
-        .or_else(|| non_empty("AH_HOME").map(|home| home.join("recordings")))
+    non_empty(override_var)
+        .or_else(|| non_empty("AH_HOME").map(|home| home.join(name)))
         .unwrap_or_else(|| {
             let base = dirs::data_dir()
                 .or_else(|| {
@@ -60,7 +68,7 @@ pub fn session_recordings_root() -> PathBuf {
                 Some(suffix) => base.join(suffix),
                 None => base,
             };
-            base.join("recordings")
+            base.join(name)
         })
 }
 
@@ -113,6 +121,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_s_report_file_sits_in_its_recording_directory() {
         let root = Path::new("/state/recordings");
         assert_eq!(
@@ -128,6 +137,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_id_that_would_leave_the_recordings_root_has_no_report_file() {
         let root = Path::new("/state/recordings");
         for hostile in ["", ".", "..", "a/b", "a\\b", "../x", "/abs", "a\0b"] {

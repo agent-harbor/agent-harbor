@@ -386,6 +386,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_read() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -407,6 +408,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_shell() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -421,6 +423,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_write() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -437,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_edit() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -447,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_task() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -457,6 +462,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_todos() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -471,6 +477,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_non_tool_lines() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -483,6 +490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_start_with_ansi() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -502,6 +510,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_tool_end() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -526,6 +535,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_is_agent_message() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -557,6 +567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_extract_message_content() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -583,6 +594,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_is_tool_output() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -609,6 +621,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_find_indicator_line() {
         let matcher = OpenCodeOutputMatcher::new();
         let mut terminal = TerminalState::new(24, 80);
@@ -632,6 +645,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_agent_type() {
         let matcher = OpenCodeOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::OpenCode);
@@ -642,6 +656,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_is_tool_related() {
         assert!(OpenCodeOutputMatcher::is_tool_related("Read file.txt"));
         assert!(OpenCodeOutputMatcher::is_tool_related("Shell ls"));
@@ -652,6 +667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_is_message_line() {
         // Message lines
         assert!(OpenCodeOutputMatcher::is_message_line("This is a message"));
@@ -666,6 +682,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_extract_message() {
         assert_eq!(
             OpenCodeOutputMatcher::extract_message("Hello world"),
@@ -684,6 +701,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_unicode_content() {
         let matcher = OpenCodeOutputMatcher::new();
 
@@ -703,6 +721,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_custom_search_lines() {
         let matcher = OpenCodeOutputMatcher::with_max_search_lines(10);
         assert_eq!(matcher.max_search_lines, 10);

@@ -886,6 +886,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_grant_is_bound_to_one_credential_and_expires() {
         let grants = StepUpGrants::new();
         let now = Instant::now();
@@ -922,6 +923,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_attempt_limiter_locks_out_after_five_failures() {
         let limiter = AttemptLimiter::new();
         let now = Instant::now();
@@ -936,6 +938,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn running_attempts_count_until_they_succeed_and_unsettled_ones_are_released() {
         let limiter = AttemptLimiter::new();
         let now = Instant::now();
@@ -961,6 +964,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_passphrase_verifier_persists_owner_only_and_verifies() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("step-up-factors.json");
@@ -991,6 +995,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_first_factor_enrollment_lands_only_while_none_is_enrolled() {
         let store = StepUpFactorStore::in_memory();
         store
@@ -1022,7 +1027,42 @@ mod tests {
         assert!(store.verify_passphrase("second invented passphrase").expect("verify"));
     }
 
+    /// The placeholder a sandbox launch writes where no factor file exists
+    /// (`ah_domain_types::agent_harbor_state::EMPTY_STEP_UP_FACTORS`, SDS7
+    /// review) loads as an empty, usable store, exactly like a missing file:
+    /// not corrupt (which would refuse every step-up), nothing enrolled, and
+    /// first-factor enrollment still open to the user.
     #[test]
+    #[serial_test::parallel(env)]
+    fn the_sandbox_placeholder_factor_file_is_an_empty_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ah_domain_types::agent_harbor_state::STEP_UP_FACTORS_FILE_NAME);
+        std::fs::write(
+            &path,
+            ah_domain_types::agent_harbor_state::EMPTY_STEP_UP_FACTORS,
+        )
+        .expect("write");
+        let store = StepUpFactorStore::open(path.clone());
+        assert!(!store.is_corrupt());
+        assert!(!store.any_enrolled());
+        assert!(!store.has_passphrase());
+        assert!(store.passkeys().is_empty());
+        assert!(
+            !store.verify_passphrase("correct horse battery").expect("verify"),
+            "the placeholder verifies nothing"
+        );
+        store
+            .set_passphrase_as("correct horse battery", Enrollment::FirstFactor)
+            .expect("first-factor enrollment over the placeholder");
+        assert!(
+            StepUpFactorStore::open(path)
+                .verify_passphrase("correct horse battery")
+                .expect("verify")
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn a_corrupt_factor_file_verifies_nothing_and_enrolls_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("step-up-factors.json");
@@ -1041,6 +1081,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_passkey_registers_and_steps_up_once_per_challenge() {
         let challenges = PasskeyChallenges::new();
         let store = StepUpFactorStore::in_memory();
@@ -1162,6 +1203,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_assertion_from_another_origin_or_relying_party_is_refused() {
         let challenges = PasskeyChallenges::new();
         let now = Instant::now();
@@ -1262,6 +1304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_assertion_without_the_user_present_flag_is_refused() {
         let key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1315,6 +1358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_expired_passkey_challenge_is_refused() {
         let challenges = PasskeyChallenges::new();
         let now = Instant::now();
@@ -1365,6 +1409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_localhost_is_a_passkey_relying_party() {
         assert!(passkey_relying_party("localhost").is_ok());
         assert!(passkey_relying_party("LOCALHOST:8080").is_ok());

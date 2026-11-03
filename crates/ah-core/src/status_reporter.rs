@@ -156,6 +156,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_reporter_task_completed() {
         let reporter = test_reporter(NotificationPreferences::default());
         let event = AgentStatusEvent::Completed {
@@ -168,6 +169,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_reporter_task_failed() {
         let reporter = test_reporter(NotificationPreferences::default());
         let event = AgentStatusEvent::Failed {
@@ -180,6 +182,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_suppression_min_urgency() {
         let prefs = NotificationPreferences {
             min_urgency: Some(Urgency::High),
@@ -219,6 +222,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_suppression_category_filter() {
         let mut categories = HashSet::new();
         categories.insert("task_failed".to_string());
@@ -245,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_heartbeat_default_delivered() {
         let reporter = test_reporter(NotificationPreferences::default());
         let event = AgentStatusEvent::Heartbeat {
@@ -255,6 +260,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_to_message_mapping() {
         let reporter = test_reporter(NotificationPreferences::default());
 

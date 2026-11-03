@@ -717,7 +717,83 @@ pub enum ControlMessage {
 
     /// Server→executor: no token was issued.
     RecordingUploadTokenRefused(RecordingUploadTokenRefused),
+
+    /// Executor→server: issue a `session_import` token for importing this
+    /// executor's native agent sessions. See [`IssueSessionImportToken`]. The
+    /// gateway answers with [`ControlMessage::RecordingUploadTokenIssued`] or
+    /// [`ControlMessage::RecordingUploadTokenRefused`].
+    IssueSessionImportToken(IssueSessionImportToken),
+
+    /// Executor→server: store one batch of this executor's account-limit
+    /// observations (Account Limits AL17). The gateway answers on the same
+    /// stream with [`ControlMessage::AccountLimitObservationsReported`] or
+    /// [`ControlMessage::AccountLimitObservationsRefused`], and stores the
+    /// observations under the connection's SVID-proven executor id and
+    /// organization, never under an id the payload names. See
+    /// [`ah_executor_control_proto::account_limits`].
+    ReportAccountLimitObservations(ah_executor_control_proto::ReportAccountLimitObservations),
+
+    /// Server→executor: the batch is committed (the cumulative ack).
+    AccountLimitObservationsReported(ah_executor_control_proto::AccountLimitObservationsReported),
+
+    /// Server→executor: nothing of the batch was stored.
+    AccountLimitObservationsRefused(ah_executor_control_proto::AccountLimitObservationsRefused),
+
+    /// Executor→server: this executor renewed its SVID and now holds the one
+    /// with the named serial. See [`SvidRenewed`]. The gateway answers on the
+    /// same stream with [`ControlMessage::SvidRenewalAccepted`] or
+    /// [`ControlMessage::SvidRenewalRefused`].
+    SvidRenewed(SvidRenewed),
+
+    /// Server→executor: the connection now answers for the renewed SVID.
+    SvidRenewalAccepted(SvidRenewalAccepted),
+
+    /// Server→executor: the connection keeps answering for the SVID it
+    /// presented, and is closed when that one stops being active.
+    SvidRenewalRefused(SvidRenewalRefused),
 }
+
+/// The QUIC application close code a gateway closes an executor's connection
+/// with when the SVID the connection answers for is no longer active: it was
+/// revoked or it expired (`specs/Executor-Enrollment.md` §3.1.1, "A live
+/// connection follows its SVID"). The close reason is
+/// [`HELLO_ACK_SVID_NOT_ACTIVE`], so the executor's next `Hello` meets the
+/// same, expected refusal.
+pub const SVID_NOT_ACTIVE_CLOSE_CODE: u32 = 0x5356_4944;
+
+/// The executor renewed its SVID over the enrollment endpoint
+/// (`specs/Executor-Enrollment.md` §3.7, "Renewal") and tells the gateway
+/// that terminates its connection which serial it holds now.
+///
+/// The gateway adopts the serial for this connection only when it is an
+/// active issuance of the very identity the connection authenticated as: the
+/// same executor id, SPIFFE id, organization and scope. It then rebinds its
+/// lease to the serial, so placement and every later check read the renewed
+/// SVID, and the connection outlives the old certificate's expiry. Nothing
+/// else about the connection changes; the next reconnect presents the new
+/// certificate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewed {
+    /// The renewed SVID's serial (lowercase hex, no separators).
+    pub serial_hex: String,
+}
+
+/// An accepted [`SvidRenewed`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewalAccepted {}
+
+/// A refused [`SvidRenewed`]. Every refusal carries the same `code`
+/// ([`SVID_RENEWED_REFUSED_CODE`]); the reason is audited on the gateway.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvidRenewalRefused {
+    pub code: String,
+}
+
+/// The code of every [`SvidRenewalRefused`].
+pub const SVID_RENEWED_REFUSED_CODE: &str = "svid_renewed_refused";
 
 /// Redeem the single-use credential reference an `ExecuteAgent` command
 /// carries (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived
@@ -785,6 +861,21 @@ pub struct CredentialRedemptionRefused {
 pub struct IssueRecordingUploadToken {
     pub session_id: String,
 }
+
+/// Ask the gateway for a recording-upload token with the `session_import`
+/// scope (Fleet-Session-Archive.md §3, "Authentication").
+///
+/// Sent by the executor on a fresh bidirectional stream of its own
+/// SVID-authenticated connection; the gateway answers with
+/// [`RecordingUploadTokenIssued`] or [`RecordingUploadTokenRefused`] on the
+/// same stream. It has no fields: the token names no session, and the gateway
+/// takes the executor id, the organization and the owner from the
+/// connection's validated SVID, never from the peer. The token lets the
+/// executor register its imported sessions (`POST /api/v1/sessions/import`)
+/// and upload their recordings, and nothing else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueSessionImportToken {}
 
 /// The token an [`IssueRecordingUploadToken`] produced, presented as
 /// `Authorization: AhRecordingToken <token>` on the session's recording
@@ -907,6 +998,17 @@ impl ControlMessage {
             ControlMessage::IssueRecordingUploadToken(_) => None,
             ControlMessage::RecordingUploadTokenIssued(_) => None,
             ControlMessage::RecordingUploadTokenRefused(_) => None,
+            ControlMessage::IssueSessionImportToken(_) => None,
+            // Bound to the connection's validated SVID, like a redemption: the
+            // gateway stores the observations under the SVID's organization.
+            ControlMessage::ReportAccountLimitObservations(_) => None,
+            ControlMessage::AccountLimitObservationsReported(_) => None,
+            ControlMessage::AccountLimitObservationsRefused(_) => None,
+            // A renewal names a serial the gateway checks against the
+            // connection's own validated identity; it carries no tenant.
+            ControlMessage::SvidRenewed(_) => None,
+            ControlMessage::SvidRenewalAccepted(_) => None,
+            ControlMessage::SvidRenewalRefused(_) => None,
         }
     }
 
@@ -962,6 +1064,13 @@ impl ControlMessage {
             ControlMessage::IssueRecordingUploadToken(_) => Ok(()),
             ControlMessage::RecordingUploadTokenIssued(_) => Ok(()),
             ControlMessage::RecordingUploadTokenRefused(_) => Ok(()),
+            ControlMessage::IssueSessionImportToken(_) => Ok(()),
+            ControlMessage::ReportAccountLimitObservations(_) => Ok(()),
+            ControlMessage::AccountLimitObservationsReported(_) => Ok(()),
+            ControlMessage::AccountLimitObservationsRefused(_) => Ok(()),
+            ControlMessage::SvidRenewed(_) => Ok(()),
+            ControlMessage::SvidRenewalAccepted(_) => Ok(()),
+            ControlMessage::SvidRenewalRefused(_) => Ok(()),
         }
     }
 }
@@ -1045,6 +1154,65 @@ mod tests {
         let refused = ControlMessage::RecordingUploadTokenRefused(RecordingUploadTokenRefused {
             code: "recording_upload_refused".to_string(),
         });
+        let json = serde_json::to_string(&refused).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            refused
+        );
+    }
+
+    /// Fleet-Session-Archive FSA4: the session-import token request has no
+    /// fields and carries no tenant; its wire tag is stable.
+    #[test]
+    fn session_import_token_request_round_trips_without_fields() {
+        let ask = ControlMessage::IssueSessionImportToken(IssueSessionImportToken {});
+        let json = serde_json::to_string(&ask).expect("serialize");
+        assert_eq!(json, r#"{"type":"issue-session-import-token"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            ask
+        );
+        assert_eq!(ask.org_id(), None);
+        assert!(ask.validate_tenant("any-org").is_ok());
+    }
+
+    /// Account Limits AL17: the executor's report and its two answers keep
+    /// their wire tags and carry no tenant (the connection's SVID is the only
+    /// authority for the organization and the device).
+    #[test]
+    fn account_limit_report_messages_round_trip_without_a_tenant() {
+        let report = ControlMessage::ReportAccountLimitObservations(
+            ah_executor_control_proto::ReportAccountLimitObservations {
+                executor_id: "exec-1".to_string(),
+                batch: serde_json::json!({"sent_at_ms": 5, "observations": []}),
+            },
+        );
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(
+            json.contains("\"type\":\"report-account-limit-observations\""),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            report
+        );
+        assert_eq!(report.org_id(), None);
+        assert!(report.validate_tenant("any-org").is_ok());
+        let reported = ControlMessage::AccountLimitObservationsReported(
+            ah_executor_control_proto::AccountLimitObservationsReported {
+                acked_through_seq: 3,
+                clock_skew_ms: -40,
+                accepted: Vec::new(),
+            },
+        );
+        let json = serde_json::to_string(&reported).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"type":"account-limit-observations-reported","ackedThroughSeq":3,"clockSkewMs":-40}"#
+        );
+        let refused = ControlMessage::AccountLimitObservationsRefused(
+            ah_executor_control_proto::AccountLimitObservationsRefused::local_seq_conflict(9),
+        );
         let json = serde_json::to_string(&refused).expect("serialize");
         assert_eq!(
             serde_json::from_str::<ControlMessage>(&json).expect("decode"),

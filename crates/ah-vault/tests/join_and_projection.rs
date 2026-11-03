@@ -105,6 +105,109 @@ fn a_grant_for_another_device_or_an_existing_vault_is_refused() {
     ));
 }
 
+/// A host holding a copy of A's `umk.json` (no device record of its own) is
+/// initialized but not a device; a grant of A's vault makes it one, under its
+/// own passphrase, keeping its sealed objects and its sync ledger
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy host's vault
+/// device, decision Q49).
+#[test]
+fn a_host_holding_a_copied_vault_joins_that_vault() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    a.seal_registry_credential("work", "claude", br#"{"token":"invented-secret-value"}"#)
+        .unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(b_vault.join("objects")).unwrap();
+    let a_vault = dir_a.path().join("credentials").join("vault");
+    std::fs::copy(a_vault.join("umk.json"), b_vault.join("umk.json")).unwrap();
+    let id = object_id("work", "claude");
+    std::fs::copy(
+        a_vault.join("objects").join(format!("{id}.json")),
+        b_vault.join("objects").join(format!("{id}.json")),
+    )
+    .unwrap();
+    let ledger = "# kept by the copied vault\n";
+    std::fs::write(b_vault.join("sync-state.toml"), ledger).unwrap();
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    assert!(
+        b.is_initialized() && !b.is_device(),
+        "a copy is not a device"
+    );
+    assert_eq!(
+        b.vault_fingerprint().unwrap(),
+        a.vault_fingerprint().unwrap()
+    );
+
+    let generated = generate_device();
+    let device_id = generated.id.clone();
+    let request = new_enrollment_request(&generated, "device-b");
+    let grant = a.approve_enrollment_grant(&request, &request.computed_fingerprint()).unwrap();
+    b.join_with_grant(generated, &grant, PASS_B).unwrap();
+    assert!(b.is_device());
+    assert_eq!(b.read_this_device().unwrap().id, device_id);
+    assert!(a.read_devices().unwrap().contains(&device_id), "A knows B");
+    assert_eq!(
+        std::fs::read_to_string(b_vault.join("sync-state.toml")).unwrap(),
+        ledger,
+        "the ledger of the copy is kept"
+    );
+    b.lock();
+    assert!(
+        b.unlock(PASS_A).is_err(),
+        "the copied wrapping was replaced"
+    );
+    b.unlock(PASS_B).unwrap();
+    let plaintext = b.open_object(&id).unwrap();
+    assert!(contains(&plaintext, b"invented-secret-value"));
+
+    // Once a device, it never joins again.
+    let again = generate_device();
+    let request = new_enrollment_request(&again, "device-b-again");
+    let grant = a.approve_enrollment_grant(&request, &request.computed_fingerprint()).unwrap();
+    assert!(matches!(
+        b.join_with_grant(again, &grant, PASS_B),
+        Err(VaultError::AlreadyExists)
+    ));
+}
+
+/// A grant of another vault than the copy a host holds is refused and
+/// changes nothing (decision Q49).
+#[test]
+fn a_host_holding_a_copied_vault_refuses_a_grant_of_another_vault() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    let dir_other = tempfile::tempdir().unwrap();
+    let mut other = Vault::open(dir_other.path().join("credentials"));
+    other.create_first_device("another-vault-passphrase", "other").unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(&b_vault).unwrap();
+    let copied = dir_a.path().join("credentials").join("vault").join("umk.json");
+    std::fs::copy(&copied, b_vault.join("umk.json")).unwrap();
+    let before = std::fs::read(b_vault.join("umk.json")).unwrap();
+
+    let generated = generate_device();
+    let request = new_enrollment_request(&generated, "device-b");
+    let grant = other
+        .approve_enrollment_grant(&request, &request.computed_fingerprint())
+        .unwrap();
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    let refused = b.join_with_grant(generated, &grant, PASS_B);
+    assert!(
+        matches!(&refused, Err(VaultError::Malformed(reason)) if reason.contains("another vault")),
+        "{refused:?}"
+    );
+    assert!(!b.is_device());
+    assert_eq!(std::fs::read(b_vault.join("umk.json")).unwrap(), before);
+    assert!(!b_vault.join("devices.json").exists());
+}
+
 #[test]
 fn a_tampered_grant_is_refused() {
     let dir_a = tempfile::tempdir().unwrap();

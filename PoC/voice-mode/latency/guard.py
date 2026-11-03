@@ -1,0 +1,350 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Measurement validity for the latency bench (bench.py): one bench per host,
+one client per talker, and idle hosts.
+
+A latency number is only worth keeping when nothing else competed for the
+machines that produced it:
+
+- **One bench per host.** `BenchLock` is an exclusive `flock(2)` on
+  `~/.cache/agent-harbor/voice-poc/latency/bench.lock`; a second bench on the
+  same host refuses to start and names the holder. The kernel releases the
+  lock when the holder exits, however it exits, so a crashed bench never
+  leaves a stale lock behind.
+- **One client per talker.** The talker serves its connections one model job
+  at a time, so a second client (another bench on another host, the talker's
+  own `test_client.py --bench`, a live conductor) delays every stage of the
+  measured run. Our talker reports its client count (`GET /health`,
+  `session.x_clients`, `x.talker.clients` events; ../talker/README.md).
+  The bench waits until the talker has no client before a run, and rejects
+  a run during which the conductor saw more than one.
+- **Idle hosts.** `IdleThreshold` is the definition of "idle" the plan's rule
+  "discard runs taken under load" needs (README.md, "Measurement
+  validity"). Runs outside it are rejected and run again.
+- **A clean talker.** When a run exhausts the talker's GPU memory (the
+  8000-token context cases do), the talker is left short of memory, and a
+  later run hits CUDA OOM too: the talker recovers (`oom_recovery`), rebuilds
+  the conversation (`replay`) and answers up to ~1 s late. `talker_recovery()`
+  counts both in a run's x.talker.timing events, and `IdleThreshold` rejects
+  a run that saw them but had no reply fail for lack of memory itself (the
+  OOM was an earlier run's); its rerun starts on the talker that run just
+  recovered. A run whose own reply ran out of memory is the measurement (the
+  OOM is the finding) and stays.
+
+Everything here is the standard library only, so the results checker
+(check_results.py) can use it without the conductor's venv.
+"""
+
+# cspell:ignore loadavg getloadavg ncpu nproc noheader nounits memorystatus
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+# --------------------------------------------------------------------------
+# one bench per host
+# --------------------------------------------------------------------------
+
+
+class BenchBusy(RuntimeError):
+    """Another bench holds the host's bench lock."""
+
+
+class BenchLock:
+    """An exclusive, non-blocking flock on `path`, held for the life of the
+    object (use it as a context manager). The lock file records the holder
+    (pid, host, start time, command line) so that a refused bench can say who
+    is running."""
+
+    def __init__(self, path: Path, argv: list[str] | None = None):
+        self.path = Path(path)
+        self.argv = argv or []
+        self._fd: int | None = None
+
+    def acquire(self) -> "BenchLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = self.holder()
+            os.close(fd)
+            raise BenchBusy(f"another latency bench is running on this host (lock {self.path}, holder "
+                            f"{json.dumps(holder) if holder else 'unknown'}); benches must not overlap") from None
+        except BaseException:
+            os.close(fd)
+            raise
+        owner = {"pid": os.getpid(), "host": socket.gethostname(), "started": time.time(), "argv": self.argv}
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, (json.dumps(owner) + "\n").encode(), 0)
+        self._fd = fd
+        return self
+
+    def holder(self) -> dict | None:
+        try:
+            return json.loads(self.path.read_text() or "null")
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def release(self) -> None:
+        if self._fd is not None:
+            # Closing the descriptor releases the flock. The file stays: removing
+            # it here would race with a bench that has just opened it.
+            os.close(self._fd)
+            self._fd = None
+
+    def __enter__(self) -> "BenchLock":
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+# --------------------------------------------------------------------------
+# one client per talker
+# --------------------------------------------------------------------------
+
+
+def health_url(talker_url: str) -> str:
+    """ws://host:port/any/path -> http://host:port/health (the talker answers it on its WebSocket port)."""
+    u = urlparse(talker_url)
+    scheme = "https" if u.scheme == "wss" else "http"
+    return f"{scheme}://{u.hostname}:{u.port or (443 if scheme == 'https' else 80)}/health"
+
+
+def talker_health(talker_url: str, timeout: float = 5) -> dict:
+    """The talker's GET /health: {"status": "ok", "model": ..., "clients": N}.
+
+    On failure: {"error": ...}, with "up": True when something answered on the
+    port but not with our health document (an older talker, another server)."""
+    try:
+        with urllib.request.urlopen(health_url(talker_url), timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+        if not isinstance(data, dict) or not isinstance(data.get("clients"), int):
+            return {"error": f"not a talker health document: {str(data)[:120]}", "up": True}
+        return data
+    except urllib.error.HTTPError as e:
+        return {"error": f"HTTP {e.code} (no /health: an older talker?)", "up": True}
+    except (OSError, ValueError) as e:
+        return {"error": str(e) or type(e).__name__}
+
+
+# --------------------------------------------------------------------------
+# host load
+# --------------------------------------------------------------------------
+
+# kern.memorystatus_vm_pressure_level (xnu, osfmk/kern/kern_memorystatus.h):
+# 1 normal, 2 warning, 4 critical. Activity Monitor's "memory pressure" colour.
+MEMORY_PRESSURE = {1: "normal", 2: "warning", 4: "critical"}
+
+
+def _run(argv, timeout):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def host_load() -> dict:
+    """This host's load: load average (1/5/15 min), logical CPUs, memory
+    pressure level (macOS) and the free-memory percentage memory_pressure(1) reports."""
+    snap = {"host": socket.gethostname(), "at": round(time.time(), 3),
+            "loadavg": [round(x, 2) for x in os.getloadavg()], "ncpu": os.cpu_count()}
+    try:
+        level = int(_run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], 5).stdout.strip())
+        snap["memory_pressure"] = MEMORY_PRESSURE.get(level, f"level {level}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        snap["memory_pressure"] = "unknown"
+    try:
+        out = _run(["memory_pressure", "-Q"], 10).stdout
+        for line in out.splitlines():
+            if "free percentage" in line:
+                snap["memory_free_pct"] = int(line.rsplit(":", 1)[1].strip().rstrip("%"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return snap
+
+
+# Read-only: /proc/loadavg, nproc and two nvidia-smi queries.
+SERVER_PROBE = ("cat /proc/loadavg; nproc; "
+                "nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits; "
+                "echo apps; nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits")
+
+
+def parse_server_probe(host: str, out: str) -> dict:
+    lines = [ln.strip() for ln in out.strip().splitlines()]
+    load = lines[0].split()
+    snap = {"host": host, "loadavg": [float(x) for x in load[:3]], "ncpu": int(lines[1]), "gpus": []}
+    i = 2
+    while i < len(lines) and lines[i] != "apps":
+        idx, util, used, total = (int(x.strip()) for x in lines[i].split(","))
+        snap["gpus"].append({"index": idx, "util_pct": util, "mem_used_mib": used, "mem_total_mib": total})
+        i += 1
+    snap["compute_apps"] = len([ln for ln in lines[i + 1:] if ln])
+    return snap
+
+
+def server_load(host: str, timeout: float = 20) -> dict:
+    """A fleet host's load over ssh (read-only): load average, CPUs, per-GPU
+    utilisation and memory, and the number of GPU compute processes.
+    {"host", "error"} when ssh fails."""
+    t = time.time()
+    try:
+        r = _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, SERVER_PROBE], timeout)
+        if r.returncode != 0:
+            return {"host": host, "at": round(t, 3), "error": (r.stderr.strip() or f"ssh exit {r.returncode}")[:200]}
+        return dict(parse_server_probe(host, r.stdout), at=round(t, 3))
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as e:
+        return {"host": host, "at": round(t, 3), "error": str(e)[:200] or type(e).__name__}
+
+
+# --------------------------------------------------------------------------
+# a clean talker
+# --------------------------------------------------------------------------
+
+# x.talker.timing stages with which the talker reports rebuilding model state
+# (../talker/README.md, "Extension: x.talker.timing events").
+RECOVERY_STAGES = ("oom_recovery", "replay")
+
+
+def is_oom(message: str | None) -> bool:
+    """A failed response's error message is a CUDA out-of-memory error
+    (torch.OutOfMemoryError: "CUDA out of memory. Tried to allocate ...")."""
+    return "out of memory" in (message or "").lower()
+
+
+def talker_recovery(report: dict) -> dict:
+    """What a conductor report (--report-json) says about the talker's model
+    state during the run: how often it recovered from CUDA OOM and replayed
+    a conversation (x.talker.timing, every one in the run's event log, not
+    only those of the measured utterance), and how many of its replies failed
+    with OOM."""
+    out = {"oom_recoveries": 0, "replays": 0, "oom_failures": 0}
+    for e in report.get("events") or []:
+        if e.get("stage") == "talker_timing" and e.get("timing") in RECOVERY_STAGES:
+            out["oom_recoveries" if e["timing"] == "oom_recovery" else "replays"] += 1
+        elif e.get("stage") == "talker_response_failed":
+            if is_oom(((e.get("details") or {}).get("error") or {}).get("message")):
+                out["oom_failures"] += 1
+    return out
+
+
+# --------------------------------------------------------------------------
+# what "idle" means
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class IdleThreshold:
+    """When a run counts (README.md, "Measurement validity").
+
+    Conductor host (m4: 16 logical CPUs):
+    - the 1-minute load average is at most `load_fraction` × logical CPUs
+      (4.0 on m4), before the run and after it;
+    - macOS memory pressure is "normal", before and after;
+    - the conductor's real-time feeding fell behind by at most
+      `feed_lag_max` seconds (the direct evidence that the host kept up).
+    Talker host (gpu-server-002):
+    - its 1-minute load average is at most `server_load_fraction` × its CPUs
+      (not oversubscribed; the talker runs at nice -20), before and after;
+    - before the run every GPU is at most `gpu_util_max` % busy (the talker
+      and STT are idle between runs, so anything above that is another job);
+    - the talker reports no client before the run, and exactly one (the
+      conductor) throughout it;
+    - the talker did not recover from CUDA OOM or replay a conversation
+      during the run, unless one of the run's own replies ran out of memory
+      (`recovery_reasons`).
+    """
+
+    load_fraction: float = 0.25
+    memory_pressure: str = "normal"
+    feed_lag_max: float = 0.1
+    server_load_fraction: float = 1.0
+    gpu_util_max: int = 10
+    max_talker_clients: int = 1
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+    def host_reasons(self, snap: dict | None, when: str) -> list[str]:
+        if not snap or "loadavg" not in snap:
+            return [f"m4 load {when}: not recorded"]
+        out = []
+        limit = self.load_fraction * snap["ncpu"]
+        if snap["loadavg"][0] > limit:
+            out.append(f"conductor host load {when} {snap['loadavg'][0]:.2f} > {limit:.2f}")
+        if snap.get("memory_pressure") != self.memory_pressure:
+            out.append(f"conductor host memory pressure {when} {snap.get('memory_pressure')}")
+        return out
+
+    def server_reasons(self, snap: dict | None, when: str, check_gpu: bool) -> list[str]:
+        if not snap or "loadavg" not in snap:
+            return [f"talker host load {when}: not recorded ({(snap or {}).get('error', 'missing')})"]
+        out = []
+        limit = self.server_load_fraction * snap["ncpu"]
+        if snap["loadavg"][0] > limit:
+            out.append(f"talker host load {when} {snap['loadavg'][0]:.2f} > {limit:.2f}")
+        if check_gpu:
+            busy = [g for g in snap.get("gpus", []) if g["util_pct"] > self.gpu_util_max]
+            if busy:
+                out.append(f"talker host GPU busy {when}: " +
+                           ", ".join(f"GPU {g['index']} {g['util_pct']}%" for g in busy))
+        return out
+
+    def talker_reasons(self, health_before: dict | None, clients_max) -> list[str]:
+        out = []
+        if not health_before or "clients" not in health_before:
+            out.append(f"talker client count before the run unknown ({(health_before or {}).get('error')})")
+        elif health_before["clients"] != 0:
+            out.append(f"talker had {health_before['clients']} other client(s) before the run")
+        if not isinstance(clients_max, int):
+            out.append("talker did not report its client count during the run")
+        elif clients_max > self.max_talker_clients:
+            out.append(f"talker had {clients_max} clients during the run (benches overlapped)")
+        return out
+
+    def recovery_reasons(self, recovery: dict | None) -> list[str]:
+        """A run measured on a talker still recovering from an earlier run's
+        out-of-memory (`talker_recovery()`; the module docstring)."""
+        if not isinstance(recovery, dict) or not all(
+                isinstance(recovery.get(k), int) for k in ("oom_recoveries", "replays", "oom_failures")):
+            return ["talker recovery not recorded"]
+        if (recovery["oom_recoveries"] or recovery["replays"]) and not recovery["oom_failures"]:
+            return [f"talker recovered from an earlier run's GPU out-of-memory during the run "
+                    f"({recovery['oom_recoveries']} OOM recoveries, {recovery['replays']} replays)"]
+        return []
+
+    def run_reasons(self, bench: dict, meta: dict | None) -> list[str]:
+        """Why a finished run does not count (empty: it counts)."""
+        out = []
+        if bench.get("rc") != 0:
+            out.append(f"conductor exit {bench.get('rc')}")
+        out += self.host_reasons(bench.get("load_before"), "before")
+        out += self.host_reasons(bench.get("load_after"), "after")
+        out += self.server_reasons(bench.get("server_before"), "before", check_gpu=True)
+        out += self.server_reasons(bench.get("server_after"), "after", check_gpu=False)
+        meta = meta or {}
+        out += self.talker_reasons(bench.get("talker_health_before"), meta.get("talker_clients_max"))
+        lag = meta.get("feed_lag_max")
+        if not isinstance(lag, (int, float)):
+            out.append("conductor feed lag not recorded")
+        elif lag > self.feed_lag_max:
+            out.append(f"conductor feed lag {lag:.3f} s > {self.feed_lag_max} s")
+        out += self.recovery_reasons(bench.get("talker_recovery"))
+        return out
+
+    def ready_reasons(self, host: dict, server: dict, health: dict) -> list[str]:
+        """Why a run should not start now (empty: start it)."""
+        out = self.host_reasons(host, "now") + self.server_reasons(server, "now", check_gpu=True)
+        if "clients" not in health:
+            out.append(f"talker health: {health.get('error')}")
+        elif health["clients"] != 0:
+            out.append(f"talker has {health['clients']} client(s) connected")
+        return out

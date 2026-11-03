@@ -36,6 +36,10 @@
 //! invalid (milestone AL10), that verdict replaces the derived `signed_in`
 //! until the account's credential files change or a collector succeeds
 //! again, so the periodic recomputation does not undo it.
+//!
+//! **A reported plan.** A plan tier a provider API collector recorded
+//! (milestone AL12b) is kept while the local metadata names none and the
+//! credential's kind is unchanged (`keep_reported_plan`).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -99,20 +103,61 @@ pub async fn recompute_credential_facts(
         if let Some(verdict) = collector_verdict(registry, &collectors, &facts.account_id) {
             facts.signed_in = verdict;
         }
-        let facts = &facts;
-        let unchanged = stored_rows.iter().any(|stored| {
-            stored.account_id == facts.account_id
-                && stored.device_id == facts.device_id
-                && same_facts(stored, facts)
+        // What this recomputation would store over `stored`, this device's
+        // row of the account: `None` when it would change nothing.
+        let update = |stored: Option<&ah_account_limits::CredentialFacts>| {
+            let mut update = facts.clone();
+            keep_reported_plan(&mut update, stored);
+            (!stored.is_some_and(|stored| same_facts(stored, &update))).then_some(update)
+        };
+        let stored = stored_rows.iter().find(|stored| {
+            stored.account_id == facts.account_id && stored.device_id == facts.device_id
         });
-        if unchanged {
+        // The snapshot read above spares an unchanged account a write
+        // transaction; a changed one is merged again on the locked row, so a
+        // plan the refresh scheduler recorded since the snapshot is kept, not
+        // blanked (milestone AL12b review).
+        if update(stored).is_none() {
             continue;
         }
-        if store.upsert_credential_facts(org_id, facts, now.timestamp_millis()).await? {
+        if store
+            .merge_credential_facts(
+                org_id,
+                &facts.account_id,
+                &facts.device_id,
+                now.timestamp_millis(),
+                update,
+            )
+            .await?
+        {
             report.stored += 1;
         }
     }
     Ok(report)
+}
+
+/// Keep the plan tier of `stored`, this device's stored row of the account,
+/// when the local metadata names none and the credential is of the same kind
+/// (milestone AL12b). A provider API collector records the plan its usage
+/// answer names (ChatGPT's `plan_type`, the Code Assist tier), which the
+/// stored credential of a Gemini login never states; without this, the next
+/// recomputation would blank it until the following collection. A plan the
+/// metadata does name (Claude's `subscriptionType`, a Codex id token's plan)
+/// is taken as derived.
+fn keep_reported_plan(
+    derived: &mut ah_account_limits::CredentialFacts,
+    stored: Option<&ah_account_limits::CredentialFacts>,
+) {
+    if derived.plan_tier.is_some() {
+        return;
+    }
+    derived.plan_tier = stored
+        .filter(|stored| {
+            stored.account_id == derived.account_id
+                && stored.device_id == derived.device_id
+                && stored.credential_kind == derived.credential_kind
+        })
+        .and_then(|stored| stored.plan_tier.clone());
 }
 
 /// A refresh collector's verdict on `account_id`'s sign-in state (milestone
@@ -274,6 +319,7 @@ mod tests {
     /// skips lock and temporary files, does not follow a symbolic-link cycle
     /// and stops at the depth bound; a rewrite changes the fingerprint.
     #[test]
+    #[serial_test::parallel(env)]
     fn watched_paths_are_bounded_and_skip_links_and_temporary_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = CredentialsConfig {
@@ -331,12 +377,16 @@ mod tests {
             last_outcome: Some(outcome),
             last_error_code: None,
             updated_at_ms: at,
+            refused_requests: Vec::new(),
+            last_variant: None,
+            exercise: Default::default(),
         }
     }
 
     /// A collector's signed-out verdict holds until the credential files
     /// change or a collector succeeds after it.
     #[test]
+    #[serial_test::parallel(env)]
     fn collector_verdict_holds_until_the_credential_changes() {
         use ah_account_limits::{CollectorOutcome, SignedInState};
         let dir = tempfile::tempdir().expect("tempdir");

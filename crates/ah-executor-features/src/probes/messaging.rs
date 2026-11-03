@@ -17,7 +17,7 @@ use std::time::Duration;
 
 /// Version discovery is optional probe metadata, so an installed desktop app
 /// must not be able to stall executor feature discovery indefinitely.
-const SIGNAL_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const SIGNAL_VERSION_TIMEOUT: Duration = super::TOOL_COMMAND_TIMEOUT;
 
 // ---------------------------------------------------------------------
 // iMessage (macOS only)
@@ -158,18 +158,18 @@ async fn read_signal_version() -> Option<String> {
     use tokio::process::Command;
     let mut command = Command::new("signal-desktop");
     command.arg("--version");
-    read_signal_version_output(&mut command, SIGNAL_VERSION_TIMEOUT).await
+    read_signal_version_output(command, SIGNAL_VERSION_TIMEOUT).await
 }
 
 async fn read_signal_version_output(
-    command: &mut tokio::process::Command,
+    command: tokio::process::Command,
     deadline: Duration,
 ) -> Option<String> {
     // `signal-desktop --version` can enter Electron startup and hang on a busy
-    // or display-less host. Ensure cancellation also terminates the child
-    // instead of leaving an orphan behind after the timeout future is dropped.
-    command.kill_on_drop(true);
-    let out = tokio::time::timeout(deadline, command.output()).await.ok()?.ok()?;
+    // or display-less host. The bounded probe kills it — with the Electron
+    // processes it started — at the deadline, and also when the runner drops
+    // this future at its own timeout.
+    let out = super::tool_output(command, deadline).await?;
     if !out.status.success() {
         return None;
     }
@@ -314,7 +314,7 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         assert_eq!(
-            read_signal_version_output(&mut command, Duration::from_millis(50)).await,
+            read_signal_version_output(command, Duration::from_millis(50)).await,
             None
         );
         assert!(

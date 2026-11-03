@@ -67,7 +67,19 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "384526e0a763e4ed081fc372bcd14ff4f4e1578ede39752c9f076bc3e35e1f9e";
+  # Moved for bd442f4bee, which added `@electron/fuses` (^1.8.0, the fuse
+  # flipper `electron-app/build-resources/flip-fuses.cjs` requires) to
+  # electron-app's devDependencies without a yarn.lock entry or a repin, and
+  # so broke evaluation on `agents`. The review this assertion exists to
+  # force: the dependency SET changed -- yarn.lock gains `@electron/fuses@1.8.0`
+  # and widens two existing descriptors (`chalk@^4.1.1`, `minimist@^1.2.5`)
+  # that resolve to the versions already locked -- so the offline cache's
+  # CONTENT changed and the fixed-output hash below moved with this pin.
+  # `scripts/hooks/check-webui-deps-fingerprint.py` recomputes this value at
+  # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
+  # pushed commit, so the next such change is refused there; both name
+  # `just repin-webui-deps`, which moves every pin in one step.
+  expectedDependencyManifestFingerprint = "605805f67c68fea70180312a16e98ffc02e6b5636183f3787a9da3d8ddb7af2f";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -92,7 +104,7 @@ let
   # Kept minimal so the expensive network fetch only re-runs when deps change.
   webuiDepsSrc =
     assert lib.assertMsg (dependencyManifestFingerprint == expectedDependencyManifestFingerprint)
-      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; repin the fingerprint and fixed-output cache together";
+      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; run `just repin-webui-deps` to repin the fingerprint and fixed-output cache together";
     pkgs.runCommandLocal "ah-webui-deps-src" { } ''
       mkdir -p "$out"
       cp ${../package.json} "$out/package.json"
@@ -166,9 +178,10 @@ let
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
-    # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
-    # any workspace dependency set changes.
-    outputHash = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU=";
+    # it with the fingerprint whenever yarn.lock or any workspace dependency set
+    # changes: `just repin-webui-deps` does both (it builds this with
+    # lib.fakeHash and pins the reported value).
+    outputHash = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------
@@ -215,4 +228,13 @@ in
   # the same yarn workspace offline from the same fixed-output cache. Exporting
   # them adds no derivation and leaves the two above unchanged.
   inherit nodejs yarn webuiBuildSrc;
+  # Both pins and the evaluated fingerprint, readable WITHOUT tripping the
+  # assertion above: `scripts/repin-webui-deps.sh` repins from them, and the
+  # `webui-deps-pin` pre-push hook compares them, so a push that moves an
+  # input without a repin fails in seconds instead of at a downstream build.
+  dependencyPins = {
+    fingerprint = dependencyManifestFingerprint;
+    expectedFingerprint = expectedDependencyManifestFingerprint;
+    cacheHash = webui-csr-deps.outputHash;
+  };
 }

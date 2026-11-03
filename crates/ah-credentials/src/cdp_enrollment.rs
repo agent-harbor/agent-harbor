@@ -152,6 +152,7 @@ impl ChromiumLaunch {
         })
     }
 
+    #[cfg(any(unix, test))]
     fn args(&self) -> Vec<String> {
         let mut args = vec![
             "--remote-debugging-pipe".to_string(),
@@ -347,6 +348,7 @@ impl CdpBrowser {
         ))
     }
 
+    #[cfg(unix)]
     fn attach_to_page(&self) -> Result<String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -776,6 +778,7 @@ impl Drop for CdpBrowser {
 }
 
 /// Split the browser's output into NUL-delimited messages until EOF.
+#[cfg(unix)]
 fn read_messages(mut reader: std::io::PipeReader, tx: std::sync::mpsc::Sender<RawMessage>) {
     use std::io::Read;
 

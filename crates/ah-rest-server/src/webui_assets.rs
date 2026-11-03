@@ -8,6 +8,16 @@
 //! Axum router as a fallback after the `/api/v1/` routes, so the REST API
 //! remains reachable while the webui is served at the root path.
 //!
+//! ## Reserved prefixes
+//!
+//! A path under a reserved prefix (`/api/`, `/.well-known/`; see
+//! [`RESERVED_PREFIXES`]) that neither a route nor a WebUI file answers is a
+//! JSON `404` (`application/problem+json`), never the SPA's `index.html`
+//! (`specs/REST-Service/API.md` § Reserved paths and the WebUI fallback,
+//! decision Q105). Machine clients request those paths, and a `200
+//! text/html` answer reads to them as a document that exists but does not
+//! parse.
+//!
 //! ## Development override
 //!
 //! Set the `AH_WEBUI_DIR` environment variable to a filesystem path to serve
@@ -123,8 +133,8 @@ async fn serve_embedded(uri: Uri) -> impl IntoResponse {
         return not_found_response();
     }
 
-    if is_api_request(path) {
-        return api_not_found_response(uri.path());
+    if is_reserved_request(path) {
+        return reserved_not_found_response(uri.path());
     }
 
     // SPA fallback: serve index.html for paths that don't match a static file
@@ -155,8 +165,8 @@ async fn serve_filesystem(root: PathBuf, uri: Uri) -> impl IntoResponse {
         None => return not_found_response(),
     }
 
-    if is_api_request(raw_path) {
-        return api_not_found_response(uri.path());
+    if is_reserved_request(raw_path) {
+        return reserved_not_found_response(uri.path());
     }
 
     let index_path = root.join("index.html");
@@ -181,9 +191,19 @@ fn is_static_asset_request(path: &str) -> bool {
         )
 }
 
-fn is_api_request(path: &str) -> bool {
+/// The path prefixes (without the leading `/`) the SPA fallback never
+/// answers (decision Q105): the REST API, and the well-known URIs of RFC 8615
+/// (<https://www.rfc-editor.org/rfc/rfc8615>), such as
+/// `/.well-known/agent-harbor/*`.
+pub const RESERVED_PREFIXES: &[&str] = &["api", ".well-known"];
+
+/// Whether `path` (with or without its leading `/`) is a reserved prefix or
+/// lies under one ([`RESERVED_PREFIXES`]).
+pub fn is_reserved_request(path: &str) -> bool {
     let path = path.trim_start_matches('/');
-    path == "api" || path.starts_with("api/")
+    RESERVED_PREFIXES.iter().any(|prefix| {
+        path == *prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -219,8 +239,8 @@ fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
 
 /// Handler returned when no webui assets are available at all.
 async fn no_assets_handler(uri: Uri) -> impl IntoResponse {
-    if is_api_request(uri.path()) {
-        return api_not_found_response(uri.path());
+    if is_reserved_request(uri.path()) {
+        return reserved_not_found_response(uri.path());
     }
 
     html_response(StatusCode::NOT_FOUND, NO_ASSETS_HTML)
@@ -231,12 +251,20 @@ fn not_found_response() -> Response<Body> {
     html_response(StatusCode::NOT_FOUND, NOT_FOUND_HTML)
 }
 
-fn api_not_found_response(path: &str) -> Response<Body> {
+/// The JSON `404` of a reserved path that no route and no WebUI file
+/// answers (decision Q105).
+fn reserved_not_found_response(path: &str) -> Response<Body> {
+    let segment = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    let detail = if segment == "api" {
+        "API route not found"
+    } else {
+        "well-known resource not found on this server"
+    };
     let body = json!({
         "type": "about:blank",
         "title": "Not Found",
         "status": StatusCode::NOT_FOUND.as_u16(),
-        "detail": "API route not found",
+        "detail": detail,
         "instance": path,
     })
     .to_string();
@@ -382,7 +410,9 @@ mod tests {
     /// When no embedded assets exist and `AH_WEBUI_DIR` is not set, the
     /// fallback handler should return a helpful "not available" page.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_no_assets_returns_helpful_html() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("no_assets_returns_helpful_html");
 
@@ -431,12 +461,62 @@ mod tests {
             serde_json::from_slice(&body).expect("API fallback body should be JSON");
         log.record(&format!("api fallback body: {}", body_json));
         assert_eq!(body_json["instance"], "/api/v1/definitely-missing");
+
+        // Decision Q105: a well-known path is reserved the same way, with
+        // the embedded assets or without any.
+        let path = "/.well-known/agent-harbor/proxy-ca.json";
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&body).expect("well-known fallback body should be JSON");
+        log.record(&format!("well-known fallback body: {}", body_json));
+        assert_eq!(body_json["instance"], path);
+    }
+
+    /// The reserved prefixes match whole path segments only.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn reserved_prefixes_match_whole_segments() {
+        for reserved in [
+            "/api",
+            "/api/",
+            "/api/v1/x",
+            "//api/v1/x",
+            "/.well-known",
+            "/.well-known/",
+            "/.well-known/agent-harbor/proxy-ca.json",
+            "//.well-known/agent-harbor/proxy-ca.json",
+            "api/v1",
+        ] {
+            assert!(is_reserved_request(reserved), "{reserved}");
+        }
+        for spa in [
+            "/",
+            "/apiary",
+            "/apis/x",
+            "/.well-knownish",
+            "/sessions/api",
+            // Matched as sent, case-sensitive and not percent-decoded, as the
+            // API routes are matched.
+            "/API/v1/x",
+            "/%2Ewell-known/x",
+        ] {
+            assert!(!is_reserved_request(spa), "{spa}");
+        }
     }
 
     /// Verify that the `AH_WEBUI_DIR` override serves files from the
     /// filesystem instead of the embedded assets.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_serves_from_filesystem() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override");
 
@@ -522,7 +602,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_serves_vinxi_build_assets() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override_vinxi_assets");
 
@@ -561,7 +643,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_missing_build_asset_returns_404() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override_missing_build_asset");
 
@@ -582,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_normalize_webui_path_maps_vinxi_build_prefix() {
         assert_eq!(
             normalize_webui_path("_build/assets/runtime.js"),
@@ -597,6 +682,7 @@ mod tests {
     /// Verify that `has_embedded_assets()` returns a boolean without panicking,
     /// regardless of whether the webui has been built.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_has_embedded_assets_does_not_panic() {
         let mut log = TestLog::new("has_embedded_assets");
         let result = has_embedded_assets();
@@ -608,6 +694,7 @@ mod tests {
     /// Verify that the embedded asset struct compiles and iterates without
     /// errors even when the folder is missing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_embedded_asset_iteration_is_safe() {
         let mut log = TestLog::new("embedded_asset_iteration");
         let count = WebUiAssets::iter().count();

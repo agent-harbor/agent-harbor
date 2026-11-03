@@ -15,6 +15,7 @@ export * from './naming.js';
 export * from './plan.js';
 export * from './refinement-cli.js';
 export * from './template.js';
+export * from './graph.js';
 
 export interface WorkflowOptions {
   name: string;

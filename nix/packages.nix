@@ -18,6 +18,16 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin isx86_64;
+      # The cargo flags that link the Secret Service into `ah` and
+      # `llm-api-proxy` on Linux (`ah-cli`'s `vault-os-keychain` feature,
+      # `ah-vault`'s `os-keychain-native`): the vault's `os-keychain` unlock
+      # and the proxy CA keys of RLP-AREQ3 use it where a Secret Service runs
+      # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody, decision
+      # Q52). macOS and Windows link their keystore unconditionally.
+      linuxSecretServiceFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/vault-os-keychain"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -75,6 +85,7 @@
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
         "sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
+        "openssl-src-300.6.1+3.6.3" = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
       };
 
       # Keep all workspace Rust packages on the same registry and git-source
@@ -130,11 +141,12 @@
         inherit (pkgs.pkgsStatic.buildPackages) perl;
       };
 
-      # nixpkgs renamed this package from `claude-code-acp` to
-      # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
-      # revisions remain evaluable while newer revisions pick up the renamed
-      # package.
-      claude-code-acp-package = pkgs.claude-code-acp or pkgs.claude-agent-acp;
+      # The upstream claude-agent-acp npm package, as nix/package-sets/tools.nix
+      # selects it (the overlay's newer nixpkgs, either name). Only the
+      # portable build reads it directly: it repackages the npm content for a
+      # system Node.js. Everything that runs the adapter from the Nix store
+      # uses `claude-code-acp-bin` below, which wraps the pinned Claude Code.
+      claude-code-acp-upstream = config.legacyPackages.claude-code-acp-upstream;
 
       # Rust workspace source files
       # NOTE: Must include ALL workspace.members from Cargo.toml
@@ -159,6 +171,56 @@
       # from this one value; nix/macos-app.nix fails evaluation if
       # electron-app/package.json ever disagrees with it.
       agentHarborVersion = cargoToml.workspace.package.version;
+
+      # Build channel and checkout id (specs/Local-State-Channels.md § Build
+      # channels, DBISO-M1). The `ah-domain-types` build script compiles them
+      # into the binary from `AH_BUILD_CHANNEL` and
+      # `AH_BUILD_CHECKOUT_REVISION`. The default outputs are `dev` builds whose
+      # checkout id is derived from the flake revision (`self.rev`, else
+      # `self.dirtyRev`). A source without git metadata has neither, and nor
+      # does a clean tree evaluated with an `--override-input` that changes
+      # the lock without writing it (the Justfile's `platform` override,
+      # scripts/nix-override-shim.sh); those fall back to the NAR hash, which
+      # still names exactly one source tree.
+      # `ah-release` (below) is the release-channel output. Setting the
+      # revision makes these derivations differ per commit, by design.
+      flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
+      devChannelEnv = {
+        AH_BUILD_CHANNEL = "dev";
+        AH_BUILD_CHECKOUT_REVISION = flakeRevision;
+      };
+
+      # The release channel, shared by every release-channel output
+      # (`ah-release`, `agent-harbor-release`, `agent-harbor-macos-app-release`)
+      # and by each channel-bearing component inside them, so they all refuse
+      # a dirty tree (`self.dirtyRev`) the same way: an uncommitted tree is
+      # never a release (DBISO-AREQ11). A source with no `self.rev` at all is
+      # refused too: a `path:` flake, a tarball or a git repository without
+      # commits has neither `rev` nor `dirtyRev`, so it would otherwise pass
+      # as clean although nothing says it is a committed revision. (A pinner's
+      # flake locks this one by revision, so it always has `self.rev`.)
+      # `what` names the output, or the component of one, in the refusal. The
+      # refusal sits in the variable, not around the derivation, so
+      # `nix flake show` still lists the outputs while building or
+      # instantiating them fails.
+      releaseChannelEnv = what: {
+        AH_BUILD_CHANNEL =
+          if inputs.self ? dirtyRev then
+            throw "${what} refuses a dirty tree (${inputs.self.dirtyRev}): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default output without `-release`, which is a dev build."
+          else if !(inputs.self ? rev) then
+            throw "${what} refuses a source without a committed revision (no `self.rev`: a `path:` flake, a tarball, a repository without commits, or a lock file changed by an unwritten `--override-input`): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Build it from a `git+` or `github:` reference to a commit, or build the default output without `-release`, which is a dev build."
+          else
+            "release";
+      };
+      # `drv` (a workspace Rust derivation) built for the release channel. A
+      # release build has no checkout id, so a dev derivation's
+      # `AH_BUILD_CHECKOUT_REVISION` is dropped.
+      withReleaseChannel =
+        what: drv:
+        drv.overrideAttrs (old: {
+          env =
+            (builtins.removeAttrs (old.env or { }) [ "AH_BUILD_CHECKOUT_REVISION" ]) // releaseChannelEnv what;
+        });
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
       memberToPath = member: ../. + "/${member}";
@@ -186,6 +248,11 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-credentials embeds the credential-switching strategy table with
+        # `include_str!` (crates/ah-credentials/src/switch_strategy.rs). Select
+        # only the table: the per-agent measurement logs beside it are not
+        # build inputs.
+        ../agent-credential-switching/strategy.toml
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -584,6 +651,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -602,7 +670,9 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
-        ];
+        ]
+        # The Secret Service on Linux, as in `ah-binary` below.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -610,6 +680,41 @@
           mainProgram = "ah";
         };
       };
+
+      # The postInstall of an `ah` package (see `ah-binary`), bundling the
+      # static-musl remote-session daemon `daemon`, and the passthru naming
+      # that daemon. Linux packages ship the daemon built for their own host
+      # architecture. The daemon derivation supports both x86_64 and aarch64,
+      # so every Linux image can provision remote sessions without an
+      # architecture-specific download fallback. Shared by `ah-binary` and
+      # `ah-release`, each of which bundles the daemon of its own channel.
+      # ("Selectors above" in the script means `ah-binary`'s cargoBuildFlags;
+      # the script text is kept as it was so that `ah` stays the same
+      # derivation.)
+      ahPostInstall =
+        daemon:
+        ''
+          wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
+
+          # The command-trace shim, beside the capture proxy's `../lib`,
+          # where `ah` and the proxy look for it. It is built on its own
+          # because cargo's `--bin` selectors above would skip its cdylib.
+          mkdir -p "$out/lib"
+          install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
+          test -x "$out/bin/llm-api-proxy"
+        ''
+        + pkgs.lib.optionalString isLinux ''
+          mkdir -p $out/libexec/agent-harbor
+          cp ${daemon}/bin/ah-remote-session-daemon \
+            $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
+          chmod 0755 $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
+        '';
+      remoteSessionDaemonPassthru =
+        daemon:
+        pkgs.lib.optionalAttrs isLinux {
+          remoteSessionDaemon = daemon;
+          inherit remoteSessionDaemonArtifact;
+        };
 
       # Build the ah binary from the workspace (wrapped with sandbox-tools path)
       # This version includes a wrapper script that sets AH_SANDBOX_TOOLS_DIR
@@ -663,7 +768,15 @@
           "llm-api-proxy"
           "--bin"
           "llm-api-proxy"
-        ];
+        ]
+        # Link the Secret Service on Linux (macOS and Windows always link
+        # their OS keystore). Built in this one cargo invocation, the feature
+        # also reaches `llm-api-proxy`, whose proxy CA keys then go to the
+        # Secret Service where one runs instead of a `ca-key.pem` file
+        # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
+        # decision Q52). The store's libdbus is vendored (built from source
+        # by `libdbus-sys`), so no system library is added.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
@@ -671,6 +784,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         # Wrap for sandbox-tool discovery, and bundle the portable static-musl
         # remote-session daemon into a discoverable libexec location so
@@ -682,36 +796,35 @@
         # carries or advertises the x86_64 artifact. The default (glibc) daemon
         # build is dynamically linked against the Nix ld-linux and cannot exec
         # on a stock remote, which is exactly the gap this closes.
-        postInstall = ''
-          wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
-
-          # The command-trace shim, beside the capture proxy's `../lib`,
-          # where `ah` and the proxy look for it. It is built on its own
-          # because cargo's `--bin` selectors above would skip its cdylib.
-          mkdir -p "$out/lib"
-          install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
-          test -x "$out/bin/llm-api-proxy"
-        ''
-        # Linux packages ship the static-musl daemon built for their own host
-        # architecture. The derivation below supports both x86_64 and aarch64,
-        # so every Linux image can provision remote sessions without an
-        # architecture-specific download fallback.
-        + pkgs.lib.optionalString isLinux ''
-          mkdir -p $out/libexec/agent-harbor
-          cp ${ah-remote-session-daemon-musl}/bin/ah-remote-session-daemon \
-            $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
-          chmod 0755 $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
-        '';
-        passthru = pkgs.lib.optionalAttrs isLinux {
-          remoteSessionDaemon = ah-remote-session-daemon-musl;
-          inherit remoteSessionDaemonArtifact;
-        };
+        postInstall = ahPostInstall ah-remote-session-daemon-musl;
+        passthru = remoteSessionDaemonPassthru ah-remote-session-daemon-musl;
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI";
           license = licenses.mit;
           mainProgram = "ah";
         };
       };
+
+      # The release-channel `ah` (specs/Local-State-Channels.md § Build
+      # channels): `ah-binary` built with AH_BUILD_CHANNEL=release, so it uses
+      # the release state roots and carries no checkout id. A Nix build cannot
+      # see git history, so selecting this output is the pinner's statement
+      # that the revision is on a release ref (release-refs.toml); fleets pin
+      # it. It refuses to evaluate for a dirty tree (`releaseChannelEnv`).
+      # On Linux it bundles the remote-session daemon built for the release
+      # channel too, so no binary in it is a dev build. `agent-harbor-release`
+      # and the macOS app's `agent-harbor-macos-app-release` are built on this
+      # very derivation.
+      releaseOutputName = output: "packages.${pkgs.stdenv.hostPlatform.system}.${output}";
+      ah-remote-session-daemon-musl-release = withReleaseChannel "${releaseOutputName "ah-release"} (its bundled ah-remote-session-daemon)" ah-remote-session-daemon-musl;
+      ah-release = (withReleaseChannel (releaseOutputName "ah-release") ah-binary).overrideAttrs (old: {
+        postInstall = ahPostInstall ah-remote-session-daemon-musl-release;
+        passthru =
+          (old.passthru or { }) // remoteSessionDaemonPassthru ah-remote-session-daemon-musl-release;
+        meta = old.meta // {
+          description = "Agent Harbor CLI (release channel)";
+        };
+      });
 
       # Build the ah-fs-snapshot-daemon binary from the workspace
       ah-fs-snapshot-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
@@ -914,22 +1027,46 @@
       # Internal build artifact: symlinkJoin with all CLI components.
       # M2: This is no longer exposed as a separate package. It is used internally
       # by the unified agent-harbor derivation below.
-      agent-harbor-cli-internal = pkgs.symlinkJoin {
-        name = "agent-harbor-cli-internal";
-        paths = [
-          ah-binary
-          ah-fs-snapshot-daemon-binary
-          agentharborfs-interpose-shim-binary
-          sandbox-tools
-          # M20: AI tools moved to agent-harbor-ai-tools package
-        ];
+      # `mkAgentHarborCliInternal`, `mkAgentHarborCli` and `mkAgentHarbor` take
+      # the channel-bearing binaries as arguments, so the dev `agent-harbor` and
+      # the release-channel `agent-harbor-release` are assembled by the same
+      # code from the binaries of their own channel; `nameSuffix` tells the two
+      # apart in the store.
+      mkAgentHarborCliInternal =
+        {
+          nameSuffix ? "",
+          ah,
+          fsSnapshotsDaemon,
+        }:
+        pkgs.symlinkJoin {
+          name = "agent-harbor-cli-internal${nameSuffix}";
+          paths = [
+            ah
+            fsSnapshotsDaemon
+            agentharborfs-interpose-shim-binary
+            sandbox-tools
+            # M20: AI tools moved to agent-harbor-ai-tools package
+          ];
+        };
+      agent-harbor-cli-internal = mkAgentHarborCliInternal {
+        ah = ah-binary;
+        fsSnapshotsDaemon = ah-fs-snapshot-daemon-binary;
       };
 
       # M2: agent-harbor-cli is retained as an internal build artifact for backward
       # compatibility but is no longer exposed as a separate installable package.
       # Users should install agent-harbor (unified) instead.
-      agent-harbor-cli =
-        pkgs.runCommand "agent-harbor-cli"
+      agent-harbor-cli = mkAgentHarborCli { cliInternal = agent-harbor-cli-internal; };
+      mkAgentHarborCli =
+        {
+          nameSuffix ? "",
+          cliInternal,
+        }:
+        let
+          # The build script below names its inputs as before the split.
+          agent-harbor-cli-internal = cliInternal;
+        in
+        pkgs.runCommand "agent-harbor-cli${nameSuffix}"
           {
             nativeBuildInputs = [ pkgs.makeWrapper ];
             passthru = {
@@ -1031,8 +1168,23 @@
       #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
-      agent-harbor =
+      agent-harbor = mkAgentHarbor {
+        cli = agent-harbor-cli;
+        cliInternal = agent-harbor-cli-internal;
+      };
+      mkAgentHarbor =
+        {
+          nameSuffix ? "",
+          descriptionSuffix ? "",
+          # Extra derivation attributes: the release output's channel marker.
+          extraAttrs ? { },
+          cli,
+          cliInternal,
+        }:
         let
+          # The build script below names its inputs as before the split.
+          agent-harbor-cli = cli;
+          agent-harbor-cli-internal = cliInternal;
           ah-lib-path = ../ah-lib;
 
           # M3: Hard runtime dependencies for computer-use features. Keep this
@@ -1065,42 +1217,48 @@
           # on PATH"), so a stock host cannot run a sandboxed session at all.
           sandboxHardDeps = pkgs.lib.optionals isLinux [ pkgs.slirp4netns ];
 
-          # GuiAssert — the desktop substrate `ah desktop --substrate
-          # guiassert` drives through `crates/ah-desktop-guiassert`
+          # GuiAssert — the desktop substrate `ah desktop` drives through
+          # `crates/ah-desktop-guiassert` (the default on Linux since GA5a,
+          # `--substrate guiassert` elsewhere)
           # (specs/Computer-Use/GuiAssert-Substrate.md § Packaging). Linking
           # it into `$out/bin` puts the pinned `guiassert` on the `ah`
           # wrapper's PATH, so the bare name the binding resolves by default
           # (`ah_desktop_guiassert::config::DEFAULT_BINARY`) needs no host
-          # install. Additive only: the native substrate stays the default,
-          # and `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
+          # install: on Linux a missing `guiassert` is the default failing
+          # (an error naming this package, the dev shell, `AH_GUIASSERT_BIN`
+          # and `--substrate native`, never a native fallback), so the
+          # package must carry it. `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
           # system this flake declares, so unlike `vmSessionHardDeps` this is
           # not Linux-gated. The fixture build is a test tool and stays in the
           # dev shell only.
           guiassertHardDeps = [ inputs'.guiassert.packages.guiassert ];
         in
-        pkgs.runCommand "agent-harbor"
-          {
-            passthru = {
-              # All component packages that make up this unified package
-              components = {
-                fs = agent-harbor-fs;
-                cli = agent-harbor-cli;
-                ai-tools = agent-harbor-ai-tools; # M20
+        pkgs.runCommand "agent-harbor${nameSuffix}"
+          (
+            extraAttrs
+            // {
+              passthru = {
+                # All component packages that make up this unified package
+                components = {
+                  fs = agent-harbor-fs;
+                  cli = agent-harbor-cli;
+                  ai-tools = agent-harbor-ai-tools; # M20
+                };
+                # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
+                runtimeDependencies =
+                  agent-harbor-fs.passthru.runtimeDependencies
+                  ++ computerUseHardDeps
+                  ++ vmSessionHardDeps
+                  ++ sandboxHardDeps
+                  ++ guiassertHardDeps;
               };
-              # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
-              runtimeDependencies =
-                agent-harbor-fs.passthru.runtimeDependencies
-                ++ computerUseHardDeps
-                ++ vmSessionHardDeps
-                ++ sandboxHardDeps
-                ++ guiassertHardDeps;
-            };
-            meta = with pkgs.lib; {
-              description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
-              license = licenses.agpl3Only;
-              mainProgram = "ah";
-            };
-          }
+              meta = with pkgs.lib; {
+                description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)${descriptionSuffix}";
+                license = licenses.agpl3Only;
+                mainProgram = "ah";
+              };
+            }
+          )
           ''
             mkdir -p $out/bin $out/share/agent-harbor
 
@@ -1145,6 +1303,40 @@
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
           '';
+
+      # The release-channel `agent-harbor` (specs/Local-State-Channels.md
+      # § Rollout order): what the NixOS modules that run `ah` (the
+      # fleet hub's `services.agent-harbor.fleet-hub.package`, `ah server start`) of a fleet that pins
+      # `ah-release` run. Assembled by `mkAgentHarbor` like `agent-harbor`, from
+      # the release-channel builds of its channel-bearing binaries (those
+      # linking `ah-domain-types`): `ah`, `llm-api-proxy`, `ah-command-relay`
+      # and the bundled remote-session daemon come from `ah-release` itself,
+      # the very derivation a fleet installs as its home CLI, and
+      # `ah-fs-snapshots-daemon` is rebuilt for the release channel. The
+      # AgentHarborFS binaries, the interpose shim, sandbox-tools and the AI
+      # tools link no channel and are shared with `agent-harbor`
+      # (tests/nix-package-channel-test checks both halves of that against
+      # the dependency graph). The derivation carries `AH_BUILD_CHANNEL` as a
+      # marker, which also refuses a dirty tree.
+      agent-harbor-release =
+        let
+          what = releaseOutputName "agent-harbor-release";
+          cliInternal = mkAgentHarborCliInternal {
+            nameSuffix = "-release";
+            ah = ah-release;
+            fsSnapshotsDaemon = withReleaseChannel "${what} (its ah-fs-snapshots-daemon)" ah-fs-snapshot-daemon-binary;
+          };
+        in
+        mkAgentHarbor {
+          nameSuffix = "-release";
+          descriptionSuffix = " (release channel)";
+          extraAttrs = releaseChannelEnv what;
+          inherit cliInternal;
+          cli = mkAgentHarborCli {
+            nameSuffix = "-release";
+            inherit cliInternal;
+          };
+        };
 
       # POSIX filesystem test suite
       pjdfstest = pkgs.stdenv.mkDerivation {
@@ -1250,6 +1442,11 @@
         cp ${ah-musl}/bin/ah $out/bin/ah
       '';
 
+      ah-portable-release = pkgs.runCommand "ah-portable-release" { } ''
+        mkdir -p $out/bin
+        cp ${withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl}/bin/ah $out/bin/ah
+      '';
+
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       ah-fs-snapshots-daemon-portable = pkgs.runCommand "ah-fs-snapshots-daemon-portable" { } ''
@@ -1257,6 +1454,13 @@
         # Use the musl static build - fully self-contained, no external dependencies
         cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
       '';
+
+      ah-fs-snapshots-daemon-portable-release =
+        pkgs.runCommand "ah-fs-snapshots-daemon-portable-release" { }
+          ''
+            mkdir -p $out/bin
+            cp ${withReleaseChannel (releaseOutputName "ah-fs-snapshots-daemon-portable-release") ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+          '';
 
       # Portable agentharborfs-daemon for native Linux packages and SC27 Ubuntu
       # base images. The daemon has no Nix-only runtime dependencies; strip
@@ -1286,6 +1490,11 @@
         cp ${llm-api-proxy-musl}/bin/llm-api-proxy $out/bin/llm-api-proxy
       '';
 
+      llm-api-proxy-portable-release = pkgs.runCommand "llm-api-proxy-portable-release" { } ''
+        mkdir -p $out/bin
+        cp ${withReleaseChannel (releaseOutputName "llm-api-proxy-portable-release") llm-api-proxy-musl}/bin/llm-api-proxy $out/bin/llm-api-proxy
+      '';
+
       # ==========================================================================
       # M16: Third-Party AI Coding Agents for Bundled Packages
       # ==========================================================================
@@ -1302,51 +1511,16 @@
       # the official binary cache instead of compiling pinned upstream agent
       # flakes locally.
       # ==========================================================================
-      # nixpkgs's claude-agent-acp wrapper has a bug — it tries to inject
-      # CLAUDE_CODE_EXECUTABLE via `wrapProgram --prefix`, but `--prefix`
-      # expects a 3-arg form (VAR SEP VALUE); the 2-arg form silently drops
-      # the value, leaving the wrapper without any env override. As a result
-      # the Node SDK falls back to the package's bundled native `claude`
-      # binary, which is linked against `/lib64/ld-linux-x86-64.so.2`. On
-      # NixOS that path is the stub-ld that refuses to run dynamically linked
-      # executables, so claude exits 127 the moment claude-agent-acp tries to
-      # spawn it — observed as the matrix-test EPIPE crash inside
-      # @anthropic-ai/claude-agent-sdk/sdk.mjs ProcessTransport.write.
-      #
-      # Re-wrap explicitly with `--set` so the SDK always finds the
-      # properly-patched `claude` from `pkgs.claude-code`.
-      # Keep the upstream version in the package name so callers that parse
-      # the binary path for a version string (e.g. the matrix harness's
-      # `detect_agent_version`, which expects `<name>-<version>` in the Nix
-      # store path) still see the real version.
-      claude-code-acp-bin = pkgs.symlinkJoin {
-        name = "${claude-code-acp-package.pname or "claude-agent-acp"}-${
-          claude-code-acp-package.version or "0"
-        }";
-        paths = [ claude-code-acp-package ];
-        nativeBuildInputs = [ pkgs.makeWrapper ];
-        postBuild = ''
-          for prog in claude-agent-acp claude-code-acp; do
-            if [ -L "$out/bin/$prog" ]; then
-              real=$(readlink -f "$out/bin/$prog")
-              rm "$out/bin/$prog"
-              makeWrapper "$real" "$out/bin/$prog" \
-                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
-            fi
-          done
-        '';
-      };
-      claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
-        mkdir -p "$out/bin"
-        if [ -x "${claude-code-acp-bin}/bin/claude-code-acp" ]; then
-          ln -s "${claude-code-acp-bin}/bin/claude-code-acp" "$out/bin/claude-code-acp"
-        elif [ -x "${claude-code-acp-bin}/bin/claude-agent-acp" ]; then
-          ln -s "${claude-code-acp-bin}/bin/claude-agent-acp" "$out/bin/claude-code-acp"
-        else
-          echo "missing claude-code-acp or claude-agent-acp in ${claude-code-acp-bin}/bin" >&2
-          exit 1
-        fi
-      '';
+      # The adapter and its `claude-code-acp` alias are the ones
+      # nix/package-sets/tools.nix defines for the dev shell (`aiCodingAgents`):
+      # one definition, wrapped with `--set CLAUDE_CODE_EXECUTABLE` pointing at
+      # the pinned `claude-code-default` (nix/agent-versions.nix). A second
+      # wrapper here used to point at nixpkgs' own `claude-code`, so the
+      # installed packages ran a different, older Claude Code than the dev
+      # shell. The `claude-agent-acp-pinned-claude-code` check holds every
+      # packaged adapter to the pin.
+      claude-code-acp-bin = config.legacyPackages.claude-code-acp-package;
+      claude-code-acp-alias = config.legacyPackages.claude-code-acp-alias;
 
       ai-coding-agents = pkgs.symlinkJoin {
         name = "ai-coding-agents";
@@ -1414,7 +1588,7 @@
       # Total size: ~65MB (mostly npm dependencies)
       claude-code-acp-portable =
         let
-          claude-code-acp = claude-code-acp-package;
+          claude-code-acp = claude-code-acp-upstream;
         in
         pkgs.runCommand "claude-code-acp-portable"
           {
@@ -1571,6 +1745,9 @@
             alsa-lib.dev
             alsa-lib.out
           ];
+
+          # A dev-channel build, like the default `ah` (see devChannelEnv).
+          env = devChannelEnv;
 
           # Static linking flags
           PKG_CONFIG_ALL_STATIC = "1";
@@ -2240,6 +2417,35 @@
           sandbox-tools-portable
           ;
       };
+      # The release-channel app (specs/Local-State-Channels.md § Rollout
+      # order), the one a fleet pins beside `ah-release`. Its same-build CLI is
+      # `ah-release` of this system, the very derivation a fleet installs as its
+      # home CLI. Its bundled CLI (`cliBinaries`) is `ah-binary-unwrapped` with
+      # the same `withReleaseChannel` that makes `ah-release` from `ah-binary`:
+      # one source, one cargo profile, AH_BUILD_CHANNEL=release and no checkout
+      # revision, so both report `channel release` with no checkout id. It
+      # cannot be the `ah-release` derivation itself: that one is wrapped and
+      # compiles in a /nix/store sandbox-tools default, and the bundle needs a
+      # relocatable CLI (nix/macos-app.nix). tests/nix-package-channel-test
+      # checks this at evaluation.
+      macosAppRelease = import ./macos-app.nix {
+        inherit
+          pkgs
+          lib
+          inputs
+          webuiCsr
+          agentHarborVersion
+          ah-command-trace-shim-binary
+          sandbox-tools-portable
+          ;
+        ah-binary = ah-release;
+        ah-binary-unwrapped = withReleaseChannel "${releaseOutputName "agent-harbor-macos-app-release"} (its bundled CLI)" ah-binary-unwrapped;
+        variant = {
+          nameSuffix = "-release";
+          descriptionSuffix = " (release channel)";
+          extraAttrs = releaseChannelEnv (releaseOutputName "agent-harbor-macos-app-release");
+        };
+      };
       isAarch64Darwin = pkgs.stdenv.hostPlatform.system == "aarch64-darwin";
 
     in
@@ -2259,6 +2465,9 @@
         agentharborfs-interpose-shim-binary = agentharborfs-interpose-shim-binary;
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;
+        # The WebUI dependency fingerprint and its pins, evaluated without the
+        # assertion in nix/webui-csr.nix (see `dependencyPins` there).
+        webuiDependencyPins = webuiCsr.dependencyPins;
       };
 
       checks = {
@@ -2269,12 +2478,164 @@
           touch "$out"
         '';
 
+        # Every packaged `claude-agent-acp` adapter runs the repository's
+        # pinned Claude Code (`claude-code-default` in nix/agent-versions.nix),
+        # not whichever `claude-code` nixpkgs happens to ship. An adapter that
+        # wraps another Claude Code runs a version nobody measured, and one
+        # below the current models' floor fails every session on them
+        # (issues/2026-11-02-the-pinned-claude-code-is-below-current-models-floor-and-the-release-acp-adapters-wrap-older-ones.org).
+        #
+        # The adapters checked are the ones each consumer installs:
+        #   - the `aiCodingAgents` entries that carry an adapter (the dev
+        #     shell, `ah-agents` and the SC28 devcontainer images take that
+        #     list as is);
+        #   - `ai-coding-agents`, and the `ai-tools` component of
+        #     `agent-harbor` and `agent-harbor-release` (read from passthru, so
+        #     the check builds the AI tools only, not the Rust workspace).
+        # `claude-code-acp-portable` is out of scope: it runs on a
+        # distribution's own Node.js outside the Nix store and wraps no
+        # `claude` at all.
+        #
+        # The adapter is a chain of makeWrapper scripts ending in the Node
+        # entry point; the check follows it the way the shell would: an
+        # unconditional `export VAR='x'` (`--set`) replaces the value, a
+        # `${VAR-'x'}` default (`--set-default`, what nixpkgs' own wrapper
+        # writes) applies only while it is unset. Any other mention of the
+        # variable in a wrapper layer fails the check rather than being
+        # guessed at.
+        claude-agent-acp-pinned-claude-code =
+          let
+            expected = "${config.legacyPackages.claude-code-default-package}/bin/claude";
+            # Only entries that can carry an adapter, so the check does not
+            # realise every agent in the list (windsurf, crush, ...). The
+            # adapter's derivations are named after it (`claude-agent-acp-*`,
+            # `claude-code-acp-bin-alias`).
+            devShellAdapters = lib.filter (
+              p: lib.hasInfix "acp" (p.name or "")
+            ) config.legacyPackages.aiCodingAgents;
+            adapterRoots = [
+              {
+                label = "ai-coding-agents";
+                path = ai-coding-agents;
+                required = true;
+              }
+              {
+                label = "agent-harbor ai-tools";
+                path = agent-harbor.passthru.components.ai-tools;
+                required = true;
+              }
+              {
+                label = "agent-harbor-release ai-tools";
+                path = agent-harbor-release.passthru.components.ai-tools;
+                required = true;
+              }
+            ]
+            # codex-acp matches the filter too and carries no Claude adapter.
+            ++ map (p: {
+              label = "aiCodingAgents ${p.name}";
+              path = p;
+              required = false;
+            }) devShellAdapters;
+          in
+          pkgs.runCommand "claude-agent-acp-pinned-claude-code-check" { } ''
+            set -euo pipefail
+            expected='${expected}'
+            failures=0
+            checked=0
+
+            # Prints the CLAUDE_CODE_EXECUTABLE the adapter at $1 ends up
+            # with, or `<unset>`; returns 1 on a wrapper layer it cannot read.
+            effective_claude_code_executable() {
+              local layer value="" set=0 next line
+              local q="'"
+              local re_set="^export CLAUDE_CODE_EXECUTABLE=$q([^$q]*)$q\$"
+              local re_default="^export CLAUDE_CODE_EXECUTABLE=[$][{]CLAUDE_CODE_EXECUTABLE-$q([^$q]*)$q[}]\$"
+              layer="$(readlink -f "$1")"
+              while [ -f "$layer" ] && head -n1 "$layer" | grep -q '^#!.*/bash'; do
+                while IFS= read -r line; do
+                  if [[ $line =~ $re_set ]]; then
+                    value="''${BASH_REMATCH[1]}"
+                    set=1
+                  elif [[ $line =~ $re_default ]]; then
+                    if [ "$set" = 0 ]; then
+                      value="''${BASH_REMATCH[1]}"
+                      set=1
+                    fi
+                  elif [[ $line == *CLAUDE_CODE_EXECUTABLE* ]]; then
+                    echo "unrecognised CLAUDE_CODE_EXECUTABLE line in $layer: $line" >&2
+                    return 1
+                  fi
+                done < "$layer"
+                next="$(sed -n 's|^exec .*"\(/nix/store/[^"]*\)".*|\1|p' "$layer" | tail -n1)"
+                [ -n "$next" ] || break
+                layer="$(readlink -f "$next")"
+              done
+              if [ "$set" = 1 ]; then printf '%s\n' "$value"; else echo '<unset>'; fi
+            }
+
+            # $3 = 1 when the root must carry an adapter.
+            check_root() {
+              local label="$1" root="$2" required="$3" prog actual found=0
+              for prog in claude-agent-acp claude-code-acp; do
+                [ -e "$root/bin/$prog" ] || continue
+                found=1
+                checked=$((checked + 1))
+                if ! actual="$(effective_claude_code_executable "$root/bin/$prog")"; then
+                  failures=$((failures + 1))
+                  continue
+                fi
+                if [ "$actual" != "$expected" ]; then
+                  echo "FAIL $label: bin/$prog runs CLAUDE_CODE_EXECUTABLE=$actual" >&2
+                  failures=$((failures + 1))
+                else
+                  echo "ok   $label: bin/$prog"
+                fi
+              done
+              if [ "$found" = 0 ] && [ "$required" = 1 ]; then
+                echo "FAIL $label: $root carries neither claude-agent-acp nor claude-code-acp" >&2
+                failures=$((failures + 1))
+              fi
+            }
+
+            ${lib.concatMapStringsSep "\n" (
+              r: "check_root ${lib.escapeShellArg r.label} ${r.path} ${if r.required then "1" else "0"}"
+            ) adapterRoots}
+
+            if [ "$failures" != 0 ]; then
+              echo "$failures of $checked packaged claude-agent-acp adapters do not run the pinned claude-code-default ($expected)" >&2
+              exit 1
+            fi
+            echo "$checked adapters run $expected" > "$out"
+          '';
+
         # Keep the hermetic production WebUI path in the check matrix. This
         # catches stale fixed-output Yarn caches whenever workspace
         # dependencies change, before a downstream NixOS closure build does.
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        # Compile the production custody crate against musl's ancillary-header
+        # field widths and execute the real recvmsg/SCM_RIGHTS kernel tests.
+        # The rest of the crate's integration suite runs natively via just;
+        # its external keyring/Nix-store fixtures do not belong in this sandbox.
+        key-custody-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-key-custody-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "ah-key-custody"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "ah-key-custody"
+            "--test"
+            "ancillary_messages"
+          ];
+          doCheck = true;
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {
@@ -2576,7 +2937,12 @@
         webui-csr-deps = webuiCsr.webui-csr-deps;
 
         # Cross-platform binaries (available on Linux and macOS)
+        # `ah` (and `default`) is a dev-channel build; `ah-release` is the
+        # release-channel build fleets pin (DBISO-M1). Likewise
+        # `agent-harbor-release` (Linux) and `agent-harbor-macos-app-release`
+        # (aarch64-darwin) below.
         ah = ah-binary;
+        inherit ah-release;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -2617,11 +2983,14 @@
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;
         agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         ah-portable = ah-portable;
+        inherit ah-portable-release;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
+        inherit ah-fs-snapshots-daemon-portable-release;
         agent-harbor-fs = agent-harbor-fs;
         # M2: agent-harbor-cli removed from public outputs (merged into agent-harbor)
         agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
+        inherit agent-harbor-release;
         docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
         docker-image-admin-api = docker-image-admin-api;
@@ -2656,6 +3025,7 @@
         ah-remote-session-daemon-musl = ah-remote-session-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;
+        inherit llm-api-proxy-portable-release;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
@@ -2673,6 +3043,7 @@
       # Silicon only, like the DMG (scripts/build-macos-electron-app.sh).
       // lib.optionalAttrs isAarch64Darwin {
         inherit (macosApp) agent-harbor-macos-app;
+        agent-harbor-macos-app-release = macosAppRelease.agent-harbor-macos-app;
       };
 
     };

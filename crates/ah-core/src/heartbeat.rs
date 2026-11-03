@@ -174,6 +174,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_ok_suppressed() {
         let reporter = test_reporter();
         let scheduler = HeartbeatScheduler::new(
@@ -187,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_ok_long_delivered() {
         let reporter = test_reporter();
         // Create a summary longer than ok_max_len (300)
@@ -207,6 +209,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_alert_delivered() {
         let reporter = test_reporter();
         let scheduler = HeartbeatScheduler::new(
@@ -224,6 +227,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_error_delivered() {
         let reporter = test_reporter();
         let scheduler = HeartbeatScheduler::new(
@@ -238,6 +242,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_defaults() {
         let config = HeartbeatConfig::default();
         assert_eq!(config.interval_secs, 1800);
@@ -247,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_custom_ok_max_len() {
         let config = HeartbeatConfig {
             ok_max_len: 50,
@@ -268,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_ok_at_boundary_suppressed() {
         // Exactly at ok_max_len - 1 should be suppressed (< 300)
         let reporter = test_reporter();
@@ -287,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_ok_at_boundary_delivered() {
         // Exactly at ok_max_len (300) should NOT be suppressed (< 300 is false)
         let reporter = test_reporter();
@@ -306,6 +314,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_serialization() {
         let config = HeartbeatConfig::default();
         let json = serde_json::to_string(&config).unwrap();
@@ -316,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_deserialization_defaults() {
         let json = "{}";
         let config: HeartbeatConfig = serde_json::from_str(json).unwrap();
@@ -325,6 +335,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_result_serialization() {
         let ok = HeartbeatResult::Ok("all good".to_string());
         let json = serde_json::to_string(&ok).unwrap();
@@ -344,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_suppressed_with_reporter_min_urgency() {
         // Even if the reporter has min_urgency set to High, a short Ok is suppressed
         // at the heartbeat level (never reaches the reporter).

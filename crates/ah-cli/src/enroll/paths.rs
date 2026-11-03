@@ -190,7 +190,9 @@ mod tests {
     /// directories, the old resolver returns the decoy on unix and the real
     /// profile on Windows — never the isolated home.
     #[test]
+    #[serial_test::serial(env)]
     fn default_state_dir_stays_inside_an_isolated_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 
@@ -227,6 +229,7 @@ mod tests {
     /// directory each process happens to have — a silent divergence with a
     /// perfectly valid-looking config file behind it.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_for_host_honours_the_configured_state_dir_and_rejects_ambiguous_values() {
         use std::path::{Path, PathBuf};
 

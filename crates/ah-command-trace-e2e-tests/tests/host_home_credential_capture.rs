@@ -20,6 +20,11 @@
 //!   backend, so no real provider is reached; it does not turn capture on.
 //! - Credentials are fake, and HOME (`HOME` and `_AH_TEST_HOME`) and `AH_HOME`
 //!   are temporary directories.
+//!
+//! Unix only: every scenario here is a Unix test (the launcher's PTY and the
+//! command-trace shim), so off Unix the file has no tests and is compiled out.
+
+#![cfg(unix)]
 
 #[path = "support/capture_ahr.rs"]
 mod capture_ahr;
@@ -73,6 +78,10 @@ const LOGGED_ENV: &[&str] = &[
     "AH_REQUEST_CAPTURE_ACTIVE",
 ];
 
+/// agy's host login in its own `StoredToken` shape (`auth_method` and an
+/// OAuth `token`), carrying [`HOST_MARKER`].
+const AGY_HOST_LOGIN: &str = r#"{"auth_method":"consumer","token":{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}}"#;
+
 /// One agent of the no-prompt test.
 struct Agent {
     launcher: &'static str,
@@ -118,7 +127,68 @@ const AGENTS: &[Agent] = &[
         ),
         stored: |index| serde_json::json!({"api_key": format!("xai-{STORED_MARKER}-{index}"), "credential_source": "XAI_API_KEY"}),
     },
+    // HL6: opencode and amp get the stored account; HL12: agy too, through a
+    // HOME that mirrors the caller's.
+    Agent {
+        launcher: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        host_login: (
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            // agy's own `StoredToken` shape, which a one-shot launch's login
+            // check validates (HL11).
+            AGY_HOST_LOGIN,
+        ),
+        // agy's own `StoredToken` shape, as `ah credentials import agy`
+        // stores it.
+        stored: |index| {
+            serde_json::json!({
+                "auth_method": "consumer",
+                "token": {
+                    "access_token": format!("ya29.{STORED_MARKER}-{index}"),
+                    "refresh_token": format!("1//{STORED_MARKER}-{index}"),
+                    "token_type": "Bearer",
+                    "expiry": "2100-01-01T00:00:00Z"
+                }
+            })
+        },
+    },
+    Agent {
+        launcher: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        host_login: (
+            ".local/share/opencode/auth.json",
+            r#"{"openai":{"type":"api","key":"sk-hl5-host-login"}}"#,
+        ),
+        stored: |index| {
+            serde_json::json!({"anthropic": {
+                "type": "api",
+                "key": format!("sk-ant-api03-{STORED_MARKER}-{index}")
+            }})
+        },
+    },
+    Agent {
+        launcher: "amp",
+        binary_env: "AH_AMP_BINARY",
+        host_login: (
+            ".local/share/amp/secrets.json",
+            r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl5-host-login"}"#,
+        ),
+        stored: |index| serde_json::json!({"AMP_API_KEY": format!("sgamp_user_{STORED_MARKER}-{index}")}),
+    },
 ];
+
+/// The registry's agent for a launcher of [`AGENTS`].
+fn credentials_agent(launcher: &str) -> ah_credentials::AgentSoftware {
+    match launcher {
+        "claude" => ah_credentials::AgentSoftware::Claude,
+        "codex" => ah_credentials::AgentSoftware::Codex,
+        "grok" => ah_credentials::AgentSoftware::Grok,
+        "agy" => ah_credentials::AgentSoftware::AntiGravity,
+        "opencode" => ah_credentials::AgentSoftware::Opencode,
+        "amp" => ah_credentials::AgentSoftware::Amp,
+        other => panic!("no registry agent for {other}"),
+    }
+}
 
 /// A launch's isolated world: a git workspace, a temporary HOME and
 /// `AH_HOME`, and the stand-in agent with its logs.
@@ -132,6 +202,9 @@ struct World {
     cwd_log: PathBuf,
     /// The stand-in's argv at its last invocation, one argument per line.
     argv_log: PathBuf,
+    /// agy only: what the stand-in found as its login under its `HOME` at its
+    /// last launch ([`write_login_reading_agy`]).
+    agy_login_log: PathBuf,
 }
 
 impl World {
@@ -202,9 +275,13 @@ impl World {
             },
         )
         .expect("install the stand-in agent");
+        let agy_login_log = temp.path().join("agy-login.log");
         let stand_in = match sender {
             Some(sender) => {
                 write_credential_sending_claude(&temp.path().join("sender"), &fake, sender)
+            }
+            None if launcher == "agy" => {
+                write_login_reading_agy(&temp.path().join("agy"), &fake, &agy_login_log)
             }
             None => fake,
         };
@@ -217,6 +294,7 @@ impl World {
             env_log,
             cwd_log,
             argv_log,
+            agy_login_log,
         }
     }
 
@@ -309,6 +387,18 @@ impl World {
         env
     }
 
+    /// What the agy stand-in found under its `HOME` at its last launch:
+    /// `cli`, `jetski` (the two token files) and `markers` (`yes` when both
+    /// keyring-unavailable markers were there).
+    fn agy_login(&self) -> BTreeMap<String, String> {
+        std::fs::read_to_string(&self.agy_login_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
     /// The stand-in's argv at its last invocation (the launch).
     fn stand_in_argv(&self) -> Vec<String> {
         std::fs::read_to_string(&self.argv_log)
@@ -365,6 +455,7 @@ impl World {
             "AH_REQUEST_CAPTURE_ORIGINS",
             "AH_REQUEST_CAPTURE_BACKEND",
             "AH_REQUEST_CAPTURE_OUT_DIR",
+            "AH_REQUEST_CAPTURE_CODEX_API_KEY",
             "AH_NOTIFICATION_SOCKET",
             "LLM_API_PROXY",
             "ANTHROPIC_BASE_URL",
@@ -392,16 +483,23 @@ impl World {
     }
 }
 
+/// A launch environment: the variables set, and the variables removed.
+type LaunchEnv = (Vec<(String, String)>, Vec<&'static str>);
+
 /// How a launch ended.
 struct Outcome {
     /// `None` when it was still running at the timeout and was killed.
     success: Option<bool>,
     /// stdout and stderr (or the terminal's output) together.
     output: String,
+    /// stdout alone, byte for byte (a pipe, or the file a launch on a
+    /// terminal sent it to). Empty for a launch whose stdout is the
+    /// terminal, whose output is all in `output`.
+    stdout: Vec<u8>,
     log_path: PathBuf,
 }
 
-/// Run `ah args` with stdin not a terminal (`/dev/null`).
+/// Run `ah args` with stdin not a terminal (`/dev/null`) and stdout a pipe.
 async fn run_without_terminal(
     world: &World,
     args: &[String],
@@ -428,12 +526,14 @@ async fn run_without_terminal(
             Outcome {
                 success: Some(output.status.success()),
                 output: text,
+                stdout: output.stdout,
                 log_path,
             }
         }
         Err(_) => Outcome {
             success: None,
             output: String::new(),
+            stdout: Vec::new(),
             log_path,
         },
     }
@@ -449,6 +549,22 @@ fn run_on_terminal(
     limit: Duration,
     label: &str,
 ) -> Outcome {
+    run_on_terminal_driven(world, args, env, limit, label, None, |_| {})
+}
+
+/// [`run_on_terminal`], with stdout sent to `stdout_file` when given (stdin
+/// and stderr stay on the terminal, as for `ah ... > file` typed at a shell)
+/// and `drive` run on its own thread with a function that types bytes on the
+/// terminal. With `stdout_file`, [`Outcome::stdout`] is that file's content.
+fn run_on_terminal_driven(
+    world: &World,
+    args: &[String],
+    env: (Vec<(String, String)>, Vec<&'static str>),
+    limit: Duration,
+    label: &str,
+    stdout_file: Option<&Path>,
+    drive: impl FnOnce(&dyn Fn(&[u8])) + Send + 'static,
+) -> Outcome {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     let log_path = unique_log(label);
@@ -460,7 +576,17 @@ fn run_on_terminal(
             pixel_height: 0,
         })
         .expect("allocate a pseudo-terminal");
-    let mut cmd = CommandBuilder::new(ah_path());
+    let mut cmd = match stdout_file {
+        Some(file) => {
+            // The shell only redirects stdout and then becomes `ah`.
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "out=$1; shift; exec \"$@\" > \"$out\"", "sh"]);
+            cmd.arg(file.as_os_str());
+            cmd.arg(ah_path().as_os_str());
+            cmd
+        }
+        None => CommandBuilder::new(ah_path()),
+    };
     cmd.args(args);
     cmd.cwd(&world.workspace);
     for key in env.1 {
@@ -501,6 +627,19 @@ fn run_on_terminal(
             }
         });
     }
+    {
+        let writer = Arc::clone(&writer);
+        // Not tracked either: a driver still waiting when the launch ends
+        // gives up on its own.
+        std::thread::spawn(move || {
+            drive(&|bytes: &[u8]| {
+                if let Ok(mut writer) = writer.lock() {
+                    let _ = writer.write_all(bytes);
+                    let _ = writer.flush();
+                }
+            });
+        });
+    }
 
     let deadline = Instant::now() + limit;
     let success = loop {
@@ -519,14 +658,21 @@ fn run_on_terminal(
     // Let the reader drain what the launch printed last.
     std::thread::sleep(Duration::from_millis(300));
     let text = String::from_utf8_lossy(&output.lock().expect("terminal output")).into_owned();
+    let stdout = stdout_file
+        .map(|file| std::fs::read(file).unwrap_or_default())
+        .unwrap_or_default();
     std::fs::write(
         &log_path,
-        format!("--- terminal ---\n{text}\n--- outcome ---\n{success:?}\n"),
+        format!(
+            "--- terminal ---\n{text}\n--- stdout file ---\n{}\n--- outcome ---\n{success:?}\n",
+            String::from_utf8_lossy(&stdout)
+        ),
     )
     .expect("write terminal log");
     Outcome {
         success,
         output: text,
+        stdout,
         log_path,
     }
 }
@@ -743,11 +889,7 @@ async fn run_without_account(
     let is_claude = agent.launcher == "claude";
     let world = World::new(agent.launcher, is_claude.then_some(sender.as_path()));
     if stored_accounts {
-        let credentials_agent = match agent.launcher {
-            "claude" => ah_credentials::AgentSoftware::Claude,
-            "codex" => ah_credentials::AgentSoftware::Codex,
-            _ => ah_credentials::AgentSoftware::Grok,
-        };
+        let credentials_agent = credentials_agent(agent.launcher);
         world
             .store_accounts(&[
                 (
@@ -847,11 +989,7 @@ fn assert_ran_without_prompting(run: &NoAccountRun) {
         !run.stand_in_env.is_empty(),
         "the stand-in agent ran; {context}"
     );
-    assert_eq!(
-        run.stand_in_env.get("HOME").map(PathBuf::from),
-        Some(run.world.home.clone()),
-        "the agent runs with the caller's HOME; {context}"
-    );
+    assert_runs_with_callers_home(&run.world, &run.stand_in_env, context);
     for (name, value) in &run.stand_in_env {
         assert!(
             !value.contains(MANAGED_SETUP_TOKEN),
@@ -862,6 +1000,49 @@ fn assert_ran_without_prompting(run: &NoAccountRun) {
             "{name} carries a copy of the host login; {context}"
         );
     }
+}
+
+/// The agent runs with the caller's HOME: the HOME itself, or for agy given a
+/// stored account (HL12), the projection's mirror of it, whose entries are
+/// links to the caller's.
+fn assert_runs_with_callers_home(
+    world: &World,
+    stand_in_env: &BTreeMap<String, String>,
+    context: &str,
+) {
+    let home = stand_in_env.get("HOME").map(PathBuf::from);
+    let projections = world.ah_home.join("host-home-credentials");
+    let mirrored = home.as_ref().is_some_and(|home| {
+        home.starts_with(&projections) && home.file_name().is_some_and(|name| name == "home")
+    });
+    assert!(
+        home.as_ref() == Some(&world.home) || (mirrored && world.agy_login_log.exists()),
+        "the agent runs with the caller's HOME (agy: its projection's mirror of it), not \
+         {home:?}; {context}"
+    );
+}
+
+/// The agy stand-in read the stored account's login (`marker` in both token
+/// files) under a projected HOME kept off the keyring.
+fn assert_agy_read_the_stored_account(world: &World, marker: &str, context: &str) {
+    let login = world.agy_login();
+    for file in ["cli", "jetski"] {
+        assert!(
+            login.get(file).is_some_and(|token| token.contains(marker)),
+            "agy's {file} token file holds the stored account ({marker}): {login:?}; {context}"
+        );
+    }
+    assert_eq!(
+        login.get("markers").map(String::as_str),
+        Some("yes"),
+        "agy's keyring markers are in its HOME; {context}"
+    );
+    assert!(
+        login.get("home").is_some_and(|home| {
+            Path::new(home).starts_with(world.ah_home.join("host-home-credentials"))
+        }),
+        "agy's HOME is the account's projection: {login:?}; {context}"
+    );
 }
 
 /// The agent got one of the stored accounts, chosen without a prompt, through
@@ -898,7 +1079,7 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
                 "CODEX_HOME is the account's projection directory; {context}"
             );
         }
-        _ => {
+        "grok" => {
             assert!(
                 env("XAI_API_KEY").contains(STORED_MARKER),
                 "Grok gets an auto-selected stored account's key; {context}"
@@ -908,6 +1089,22 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
                 "GROK_HOME is the account's projection directory; {context}"
             );
         }
+        "opencode" => {
+            assert!(
+                env("OPENCODE_AUTH_CONTENT").contains(STORED_MARKER),
+                "OpenCode gets an auto-selected stored account as its auth content; {context}"
+            );
+        }
+        "amp" => {
+            assert!(
+                env("AMP_API_KEY").contains(STORED_MARKER),
+                "Amp gets an auto-selected stored account's token; {context}"
+            );
+        }
+        // HL12: agy runs with a HOME mirroring the caller's, whose token
+        // files are the auto-selected account's.
+        "agy" => assert_agy_read_the_stored_account(&run.world, STORED_MARKER, context),
+        other => panic!("no expectation for {other}"),
     }
     assert!(
         run.world.projection_homes().is_empty(),
@@ -920,7 +1117,8 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
 /// dotfiles `ai --ah-lite` wrapper gives it) never shows the "Select account"
 /// picker. It chooses an account by the Multi-Account Selection Policy and
 /// projects it: the agent starts and, for Claude, the provider sees the
-/// auto-selected account's token. For claude, codex and grok.
+/// auto-selected account's token. For claude, codex, grok, opencode and amp
+/// (HL6), and agy (HL12, through a HOME that mirrors the caller's).
 ///
 /// Before HL5 the pseudo-terminal run stopped at the picker until the
 /// timeout.
@@ -996,9 +1194,9 @@ enum MatrixCarrier {
         credential: &'static str,
         config_dir: Option<&'static str>,
     },
-    /// No host-home carrier: the agent keeps its own host login, and nothing
-    /// Agent Harbor stores reaches it.
-    HostLogin,
+    /// agy (HL12): a HOME of its own mirroring the caller's, whose token
+    /// files hold the stored account.
+    AgyHome,
 }
 
 /// One agent of the composition matrix: what the dotfiles `ai --ah-lite`
@@ -1059,48 +1257,33 @@ const MATRIX: &[MatrixAgent] = &[
         binary_env: "AH_ANTIGRAVITY_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::AntiGravity,
         print_args: &["--dangerously-skip-permissions", "-p", "hi"],
-        host_login: (
-            ".gemini/antigravity-cli/antigravity-oauth-token",
-            r#"{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
-        ),
-        stored: |index| {
-            serde_json::json!({
-                "access_token": format!("ya29.{STORED_MARKER}-{index}"),
-                "refresh_token": format!("1//{STORED_MARKER}-{index}"),
-                "token_type": "Bearer",
-                "expiry": "2100-01-01T00:00:00Z"
-            })
-        },
-        carrier: MatrixCarrier::HostLogin,
+        host_login: (AGENTS[3].host_login.0, AGENTS[3].host_login.1),
+        stored: |index| (AGENTS[3].stored)(index),
+        carrier: MatrixCarrier::AgyHome,
     },
     MatrixAgent {
         launcher: "opencode",
         binary_env: "AH_OPENCODE_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::Opencode,
         print_args: &["run", "hi"],
-        host_login: (
-            ".local/share/opencode/auth.json",
-            r#"{"openai":{"type":"api","key":"sk-hl5-host-login"}}"#,
-        ),
-        stored: |index| {
-            serde_json::json!({"anthropic": {
-                "type": "api",
-                "key": format!("sk-ant-api03-{STORED_MARKER}-{index}")
-            }})
+        host_login: (AGENTS[4].host_login.0, AGENTS[4].host_login.1),
+        stored: |index| (AGENTS[4].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "OPENCODE_AUTH_CONTENT",
+            config_dir: None,
         },
-        carrier: MatrixCarrier::HostLogin,
     },
     MatrixAgent {
         launcher: "amp",
         binary_env: "AH_AMP_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::Amp,
         print_args: &["-x", "hi"],
-        host_login: (
-            ".local/share/amp/secrets.json",
-            r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl5-host-login"}"#,
-        ),
-        stored: |index| serde_json::json!({"AMP_API_KEY": format!("sgamp_user_{STORED_MARKER}-{index}")}),
-        carrier: MatrixCarrier::HostLogin,
+        host_login: (AGENTS[5].host_login.0, AGENTS[5].host_login.1),
+        stored: |index| (AGENTS[5].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "AMP_API_KEY",
+            config_dir: None,
+        },
     },
 ];
 
@@ -1132,11 +1315,7 @@ const MATRIX: &[MatrixAgent] = &[
 async fn host_home_launch_composition_matrix() {
     let sender = https_origin_client_path();
     for agent in MATRIX {
-        let explicit_runs: &[Option<&str>] = match agent.carrier {
-            MatrixCarrier::HostLogin => &[None],
-            _ => &[None, Some("one")],
-        };
-        for explicit in explicit_runs {
+        for explicit in [None, Some("one")] {
             let account = explicit.map(|suffix| format!("{}-{suffix}", agent.launcher));
             let label = format!(
                 "composition-{}-{}",
@@ -1224,11 +1403,7 @@ async fn host_home_launch_composition_matrix() {
                 "the launch finishes on its own and succeeds (None: still running at the \
                  timeout); {context}"
             );
-            assert_eq!(
-                stand_in_env.get("HOME").map(PathBuf::from),
-                Some(world.home.clone()),
-                "the agent runs with the caller's HOME; {context}"
-            );
+            assert_runs_with_callers_home(&world, &stand_in_env, &context);
             let cwd = std::fs::read_to_string(&world.cwd_log).unwrap_or_default();
             assert_eq!(
                 Path::new(cwd.trim()).canonicalize().ok(),
@@ -1307,26 +1482,13 @@ async fn host_home_launch_composition_matrix() {
                         );
                     }
                 }
-                MatrixCarrier::HostLogin => {
-                    let ah_home = world.ah_home.display().to_string();
-                    for (name, value) in &stand_in_env {
-                        assert!(
-                            !value.contains(STORED_MARKER),
-                            "{name} carries a stored credential, but {} has no host-home \
-                             carrier; {context}",
-                            agent.launcher
-                        );
-                        assert!(
-                            !value.starts_with(&ah_home),
-                            "{name} points into AH_HOME: {value}; {context}"
-                        );
-                    }
+                MatrixCarrier::AgyHome => {
+                    assert_agy_read_the_stored_account(&world, &marker, &context);
                 }
             }
             for (name, value) in &stand_in_env {
                 assert!(
-                    !value.contains(HOST_MARKER)
-                        || matches!(agent.carrier, MatrixCarrier::HostLogin),
+                    !value.contains(HOST_MARKER),
                     "{name} carries a copy of the host login; {context}"
                 );
             }
@@ -1337,6 +1499,210 @@ async fn host_home_launch_composition_matrix() {
             );
         }
     }
+}
+
+/// How long a one-shot launch with no login may take to fail. It is refused
+/// before the agent starts, so this only bounds a launch that waits instead.
+const NO_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// HL11 (the first `ai --ah-lite` fleet matrix): the composition matrix's rows
+/// for a host with no login for the agent, which
+/// `host_home_launch_composition_matrix` (it always writes one) does not
+/// cover. The launch is the same: the wrapper's one-shot arguments, stdin not
+/// a terminal, no stored account and no login in the temporary HOME. Not
+/// applicable: claude and grok, whose launchers have no one-shot login check
+/// (the matrix measured grok exiting at once with "not signed in", and
+/// claude's failure was account selection, filed separately).
+///
+/// - codex: refused before the agent starts, fast, with the no-login message;
+///   the stand-in never runs the prompt. Before the fix the launch went to
+///   OpenAI with `ah-mock-api-key` (here: the stand-in ran and the launch
+///   succeeded).
+/// - agy, on a host with no D-Bus session bus (so `agy` has no keyring
+///   either): refused the same way. Fails with the pre-launch check removed
+///   (the stand-in runs).
+/// - amp: there is no reliable file to check (its login store is not known),
+///   so the launch starts; the stand-in prints amp's real device-login prompt
+///   and waits, and the recorder stops it and fails fast with the message.
+///   Fails with the output watch removed (still running at the timeout).
+/// - opencode: no credential is valid (OpenCode Zen); the launch runs and
+///   succeeds, and says that it will use OpenCode Zen over the network.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn host_home_launch_composition_matrix_without_a_host_login() {
+    let mut failures = Vec::new();
+    for launcher in ["codex", "agy", "amp", "opencode"] {
+        let agent = MATRIX.iter().find(|agent| agent.launcher == launcher).expect("matrix agent");
+        let label = format!("no-host-login-{launcher}");
+        let world = World::new(launcher, None);
+        let stand_in = match launcher {
+            "amp" => write_login_prompt_stand_in(
+                &world,
+                launcher,
+                "No API key found. Starting login flow...\nTo log in, visit:\n\n\
+                 https://ampcode.com/auth/cli/device?user_code=HL11-TEST\n\n\
+                 Waiting for confirmation in the browser...\n",
+            ),
+            _ => world.stand_in.clone(),
+        };
+        let runtime_dir = world.workspace.parent().expect("temp root").join("runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+        let mut extra = vec![
+            (agent.binary_env, stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+        ];
+        // No session bus: neither Agent Harbor nor `agy` can reach a keyring,
+        // so the token files decide.
+        extra.push(("XDG_RUNTIME_DIR", runtime_dir.display().to_string()));
+        let (set, mut removed) = world.launch_env(&extra);
+        removed.extend(["DBUS_SESSION_BUS_ADDRESS", "AH_DISABLE_KEYCHAIN_FALLBACK"]);
+        let mut args = world.launch_args(launcher, None);
+        args.push("--".to_string());
+        args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+        let started = Instant::now();
+        let outcome =
+            run_without_terminal(&world, &args, (set, removed), NO_LOGIN_TIMEOUT, &label).await;
+        let elapsed = started.elapsed();
+        let argv = world.stand_in_argv();
+        append_fixture_log(
+            &outcome.log_path,
+            &format!("\n--- elapsed ---\n{elapsed:?}\n--- stand-in argv ---\n{argv:#?}\n"),
+        );
+        let context = format!("{label}; log={}", outcome.log_path.display());
+        let print_args: Vec<String> =
+            agent.print_args.iter().map(|arg| (*arg).to_string()).collect();
+        // Every row runs, and every failed check is reported together.
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{what}; {context}"));
+            }
+        };
+        match launcher {
+            "codex" | "agy" => {
+                check(
+                    outcome.success == Some(false),
+                    "a one-shot launch with no login fails on its own (None: still running at \
+                     the timeout)",
+                );
+                let expected = if launcher == "codex" {
+                    ah_agents::codex::NO_LOGIN_REFUSAL.to_string()
+                } else {
+                    "agy: no login found (checked OS keyring".to_string()
+                };
+                check(
+                    outcome.output.contains(&expected),
+                    "the failure names what was checked and how to log in",
+                );
+                check(
+                    !argv.ends_with(&print_args),
+                    "the agent must never be started with the prompt",
+                );
+            }
+            "amp" => {
+                check(
+                    outcome.success == Some(false),
+                    "the launch stopped at amp's login prompt fails on its own (None: still \
+                     running at the timeout)",
+                );
+                check(
+                    outcome.output.contains(
+                        "ah: amp has no login on this host; run `amp login` on this host, or \
+                         export AMP_API_KEY",
+                    ),
+                    "the failure says how to log in",
+                );
+            }
+            _ => {
+                check(
+                    outcome.success == Some(true),
+                    "opencode without a credential runs",
+                );
+                check(
+                    outcome.output.contains(ah_agents::opencode::NO_PROVIDER_CREDENTIAL_WARNING),
+                    "the launch says it will use OpenCode Zen",
+                );
+                check(argv.ends_with(&print_args), "the agent ran the prompt");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// HL11: the recorder's login-prompt watch. agy has a valid host login, so
+/// the pre-launch check lets it start, but the stand-in prints the login
+/// prompt the fleet matrix saw ("Please visit the following URL to
+/// authorize") on stderr and waits. The launch must fail well within the
+/// bound with the no-login message instead of waiting for the caller's
+/// timeout. Fails with the output watch removed from the recorder (still
+/// running at the timeout).
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_launch_stopped_at_a_login_prompt_fails_fast() {
+    let agent = MATRIX.iter().find(|agent| agent.launcher == "agy").expect("agy");
+    let world = World::new("agy", None);
+    world.write_home_file(agent.host_login.0, agent.host_login.1);
+    let stand_in = write_login_prompt_stand_in(
+        &world,
+        "agy",
+        "Please visit the following URL to authorize this application: \
+         https://accounts.google.com/o/oauth2/auth?fixture=hl11\n",
+    );
+    let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+    let env = world.launch_env(&[
+        (agent.binary_env, stand_in.display().to_string()),
+        ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+    ]);
+    let mut args = world.launch_args("agy", None);
+    args.push("--".to_string());
+    args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+    let started = Instant::now();
+    let outcome =
+        run_without_terminal(&world, &args, env, NO_LOGIN_TIMEOUT, "agy-login-prompt").await;
+    let context = format!(
+        "elapsed {:?}; log={}",
+        started.elapsed(),
+        outcome.log_path.display()
+    );
+    assert_eq!(
+        outcome.success,
+        Some(false),
+        "the launch fails on its own (None: still running at the timeout); {context}"
+    );
+    assert!(
+        outcome.output.contains(
+            "ah: agy has no login on this host; run `agy` once on this host and complete its \
+             browser sign-in"
+        ),
+        "the failure says how to log in; {context}"
+    );
+}
+
+/// A stand-in for `launcher` at `<world>/login-prompt/<launcher>` that answers
+/// `--version`, and otherwise logs its argv like `fake_agent_cli`, prints
+/// `prompt` on stdout and stderr, and waits as an agent at a browser login
+/// does.
+#[cfg(unix)]
+fn write_login_prompt_stand_in(world: &World, launcher: &str, prompt: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = world.workspace.parent().expect("temp root").join("login-prompt");
+    std::fs::create_dir_all(&dir).expect("create stand-in dir");
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' --version '*|*' -v '*) echo 0.0.0; exit 0 ;; esac\n\
+         printf '%s\\n' \"$@\" > {argv}\nprintf '%s' {prompt}\nprintf '%s' {prompt} >&2\n\
+         exec sleep 300\n",
+        argv = quote(&world.argv_log.display().to_string()),
+        prompt = quote(prompt),
+    );
+    let path = dir.join(launcher);
+    std::fs::write(&path, script).expect("write login-prompt stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make stand-in executable");
+    path
 }
 
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
@@ -1385,4 +1751,747 @@ exit $status
 #[cfg(not(unix))]
 fn write_credential_sending_claude(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
     fake.to_path_buf()
+}
+
+/// Write an agy stand-in at `dir/agy` that runs `fake` with its arguments
+/// (keeping its logs) and, for a launch, records in `log` what agy would read
+/// as its login under its `HOME`: `home`, the data root its `--app_data_dir`
+/// selects (`root`, default `antigravity-cli`), the two token files (`cli`,
+/// the CLI stack's in that root, and `jetski`), whether both keyring-unavailable
+/// markers that stack and the login stack read are there (`markers`). Run with
+/// a projected stored account (its `HOME` is under `host-home-credentials`),
+/// it then does what a working agy does there: it rotates its token in the
+/// CLI token file ([`AGY_ROTATED_MARKER`]) and writes conversation state in
+/// its data root.
+#[cfg(unix)]
+fn write_login_reading_agy(dir: &Path, fake: &Path, log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).expect("create agy stand-in dir");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let rotated = serde_json::json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": format!("ya29.{AGY_ROTATED_MARKER}"),
+            "refresh_token": "1//rotated",
+            "token_type": "Bearer",
+            "expiry": "2101-01-01T00:00:00Z"
+        }
+    })
+    .to_string();
+    let script = format!(
+        r#"#!/bin/sh
+{fake} "$@" || exit $?
+case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
+root=antigravity-cli
+prev=
+for arg in "$@"; do
+  case "$prev" in --app_data_dir|-app_data_dir) root=$arg ;; esac
+  case "$arg" in --app_data_dir=*|-app_data_dir=*) root=${{arg#*=}} ;; esac
+  prev=$arg
+done
+cli="$HOME/.gemini/$root/antigravity-oauth-token"
+markers=no
+[ -f "$HOME/.gemini/cache/antigravity-keyring-unavailable" ] && \
+  [ -f "$HOME/.gemini/$root/cache/antigravity-keyring-unavailable" ] && markers=yes
+{{
+  printf 'home: %s\n' "$HOME"
+  printf 'root: %s\n' "$root"
+  printf 'cli: %s\n' "$(cat "$cli" 2>/dev/null | tr -d '\n')"
+  printf 'jetski: %s\n' "$(cat "$HOME/.gemini/jetski-standalone-oauth-token" 2>/dev/null | tr -d '\n')"
+  printf 'markers: %s\n' "$markers"
+}} > {log}
+case "$HOME" in
+  */host-home-credentials/*)
+    printf '%s' '{rotated}' > "$cli"
+    mkdir -p "$HOME/.gemini/$root/conversations"
+    printf 'hl12' > "$HOME/.gemini/$root/conversations/hl12-e2e.pb"
+    ;;
+esac
+echo hi
+"#,
+        fake = quote(fake),
+        log = quote(log),
+    );
+    let path = dir.join("agy");
+    std::fs::write(&path, script).expect("write agy stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make agy stand-in executable");
+    path
+}
+
+#[cfg(not(unix))]
+fn write_login_reading_agy(_dir: &Path, fake: &Path, _log: &Path) -> PathBuf {
+    fake.to_path_buf()
+}
+
+/// The access token the agy stand-in rotates a projected login to.
+const AGY_ROTATED_MARKER: &str = "hl12-rotated-agy-login";
+
+/// HL12 (the second `ai --ah-lite` fleet matrix): on a host with no agy login
+/// of its own, a one-shot host-home agy launch said "no login found" although
+/// the registry held an agy account. agy now gets the stored account like
+/// claude does: an explicit `--account`, else an active account chosen by the
+/// selection policy without a prompt, with stdin not a terminal and no D-Bus
+/// session bus (so the token files decide).
+///
+/// For one stored account and for several, implicit and explicit, the launch
+/// succeeds; agy's HOME is the account's projection, both token files hold
+/// the account and the keyring markers are there; the caller's HOME gains no
+/// agy login; the token agy rotated is re-imported into the account; the
+/// conversation state agy wrote is moved into the caller's HOME; and the
+/// projection is gone. With its own login and no stored account, agy keeps
+/// the host login.
+///
+/// Fails with agy removed from the host-home carriers: the implicit launches
+/// are refused before agy starts ("agy: no login found"), and the explicit
+/// ones with the projection refusal.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agy_host_home_launch_projects_a_stored_account_when_the_host_has_no_login() {
+    let agent = MATRIX.iter().find(|agent| agent.launcher == "agy").expect("agy");
+    let mut failures = Vec::new();
+    let cases: [(usize, Option<&str>, bool); 5] = [
+        (1, None, false),
+        (2, None, false),
+        (2, Some("agy-two"), false),
+        (1, Some("agy-one"), false),
+        // The host's own login, and no stored account.
+        (0, None, true),
+    ];
+    for (stored, account, host_login) in cases {
+        let label = format!(
+            "hl12-agy-{stored}-accounts-{}-{}",
+            account.unwrap_or("implicit"),
+            if host_login {
+                "host-login"
+            } else {
+                "no-host-login"
+            }
+        );
+        let world = World::new("agy", None);
+        let names = ["agy-one", "agy-two"];
+        let accounts: Vec<_> = (0..stored)
+            .map(|index| {
+                (
+                    names[index].to_string(),
+                    agent.credentials_agent,
+                    (agent.stored)(index + 1),
+                )
+            })
+            .collect();
+        if !accounts.is_empty() {
+            world.store_accounts(&accounts).await;
+        }
+        if host_login {
+            world.write_home_file(agent.host_login.0, agent.host_login.1);
+        }
+        let runtime_dir = world.workspace.parent().expect("temp root").join("runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+        let (set, mut removed) = world.launch_env(&[
+            (agent.binary_env, world.stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+            ("XDG_RUNTIME_DIR", runtime_dir.display().to_string()),
+        ]);
+        removed.extend(["DBUS_SESSION_BUS_ADDRESS", "AH_DISABLE_KEYCHAIN_FALLBACK"]);
+        let mut args = world.launch_args("agy", account);
+        args.push("--".to_string());
+        args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+        let outcome =
+            run_without_terminal(&world, &args, (set, removed), NO_LOGIN_TIMEOUT, &label).await;
+        let login = world.agy_login();
+        append_fixture_log(
+            &outcome.log_path,
+            &format!("\n--- agy login ---\n{login:#?}\n"),
+        );
+        let context = format!("{label}; log={}", outcome.log_path.display());
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{what}; {context}"));
+            }
+        };
+        check(
+            outcome.success == Some(true),
+            "the launch succeeds without a prompt (None: still running at the timeout)",
+        );
+        check(
+            !outcome.output.contains("Select account"),
+            "no account picker",
+        );
+        if host_login {
+            check(
+                login.get("home").map(PathBuf::from) == Some(world.home.clone()),
+                "with no stored account agy runs with the caller's HOME",
+            );
+            check(
+                login.get("cli").is_some_and(|token| token.contains(HOST_MARKER)),
+                "with no stored account agy reads the host login",
+            );
+            continue;
+        }
+        let marker = match account {
+            Some("agy-one") => format!("{STORED_MARKER}-1"),
+            Some(_) => format!("{STORED_MARKER}-2"),
+            None => STORED_MARKER.to_string(),
+        };
+        let projected = login.get("home").is_some_and(|home| {
+            Path::new(home).starts_with(world.ah_home.join("host-home-credentials"))
+        });
+        check(projected, "agy's HOME is the account's projection");
+        for file in ["cli", "jetski"] {
+            check(
+                login.get(file).is_some_and(|token| token.contains(&marker)),
+                &format!("agy's {file} token file holds the stored account ({marker})"),
+            );
+        }
+        check(
+            login.get("markers").map(String::as_str) == Some("yes"),
+            "agy's keyring markers are in its HOME",
+        );
+        check(
+            !world.home.join(".gemini/antigravity-cli/antigravity-oauth-token").exists()
+                && !world.home.join(".gemini/jetski-standalone-oauth-token").exists(),
+            "the caller's HOME gains no agy login",
+        );
+        check(
+            std::fs::read_to_string(
+                world.home.join(".gemini/antigravity-cli/conversations/hl12-e2e.pb"),
+            )
+            .is_ok_and(|state| state == "hl12"),
+            "the conversation state agy wrote is moved into the caller's HOME",
+        );
+        check(
+            world.projection_homes().is_empty(),
+            "the projection is removed when the session ends",
+        );
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(world.ah_home.join("credentials")),
+            ..Default::default()
+        };
+        let mut rotated = 0;
+        for name in names.iter().take(stored) {
+            let stored = ah_credentials::storage::read_account_credentials(
+                &config,
+                &ah_credentials::Account::new((*name).to_string(), agent.credentials_agent),
+                None,
+            )
+            .await
+            .expect("read the stored agy account");
+            if stored.to_string().contains(AGY_ROTATED_MARKER) {
+                rotated += 1;
+                if let Some(account) = account {
+                    check(
+                        *name == account,
+                        "the rotated token goes back to the account the launch used",
+                    );
+                }
+            }
+        }
+        check(
+            rotated == 1,
+            "the token agy rotated is re-imported into its account",
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The caller's agy settings in the HL13 test, in both data roots.
+const AGY_CALLER_SETTINGS: &str =
+    r#"{"model":"caller-model","trustedWorkspaces":["/caller-trusted-workspace"]}"#;
+
+/// HL13 (AGYFIX, the HL12 pin on a fleet host): `ai --ah-lite -p ... agy`
+/// still failed with agy's "authentication failed or timed out" and "ah: agy
+/// has no login on this host" although the host's registry held an active
+/// agy account. `ai` runs agy with `--app_data_dir=antigravity`, which moves
+/// agy's CLI state root, token file included, to `~/.gemini/antigravity`;
+/// the HL12 projection wrote the login only to `antigravity-cli`, so agy
+/// 1.3.5 found none and asked for a browser sign-in (reproduced with a real
+/// stored account and the real agy). The projection now writes the login and
+/// a keyring marker into the routinely named data roots too.
+///
+/// With one stored account, no host login, stdin not a terminal and no D-Bus
+/// session bus, through `--app_data_dir=antigravity` (implicit account) and
+/// `--app_data_dir antigravity` (explicit `--account`): the launch succeeds,
+/// agy's `antigravity` token file holds the account and its markers are
+/// there, the caller's settings in both roots are byte-identical afterwards,
+/// the caller gains no agy login, the conversation state agy wrote in its data
+/// root is moved into the caller's, the token agy rotated there is
+/// re-imported and the projection is gone. A data root the projection does
+/// not serve (`--app_data_dir=custom-root`) is refused before agy starts with
+/// a message naming `--app_data_dir`, and the projection is released.
+///
+/// Fails with the projection writing the login to `antigravity-cli` only (the
+/// HL12 behaviour): agy's `antigravity` token file is empty.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agy_host_home_launch_reaches_the_data_root_app_data_dir_selects() {
+    let agent = MATRIX.iter().find(|agent| agent.launcher == "agy").expect("agy");
+    let mut failures = Vec::new();
+    let cases: [(Option<&str>, &[&str]); 3] = [
+        (None, &["--app_data_dir=antigravity"]),
+        (Some("agy-one"), &["--app_data_dir", "antigravity"]),
+        (None, &["--app_data_dir=custom-root"]),
+    ];
+    for (account, data_root_args) in cases {
+        let refused = data_root_args.iter().any(|arg| arg.contains("custom-root"));
+        let label = format!(
+            "hl13-agy-{}-{}",
+            account.unwrap_or("implicit"),
+            data_root_args.join("-").trim_start_matches('-').replace('=', "-")
+        );
+        let world = World::new("agy", None);
+        world
+            .store_accounts(&[(
+                "agy-one".to_string(),
+                agent.credentials_agent,
+                (agent.stored)(1),
+            )])
+            .await;
+        for root in ["antigravity-cli", "antigravity"] {
+            world.write_home_file(
+                &format!(".gemini/{root}/settings.json"),
+                AGY_CALLER_SETTINGS,
+            );
+        }
+        let runtime_dir = world.workspace.parent().expect("temp root").join("runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+        let (set, mut removed) = world.launch_env(&[
+            (agent.binary_env, world.stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+            ("XDG_RUNTIME_DIR", runtime_dir.display().to_string()),
+        ]);
+        removed.extend(["DBUS_SESSION_BUS_ADDRESS", "AH_DISABLE_KEYCHAIN_FALLBACK"]);
+        let mut args = world.launch_args("agy", account);
+        args.push("--".to_string());
+        args.push("--dangerously-skip-permissions".to_string());
+        args.extend(data_root_args.iter().map(|arg| (*arg).to_string()));
+        args.extend(["-p".to_string(), "hi".to_string()]);
+        let outcome =
+            run_without_terminal(&world, &args, (set, removed), NO_LOGIN_TIMEOUT, &label).await;
+        let login = world.agy_login();
+        append_fixture_log(
+            &outcome.log_path,
+            &format!("\n--- agy login ---\n{login:#?}\n"),
+        );
+        let context = format!("{label}; log={}", outcome.log_path.display());
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{what}; {context}"));
+            }
+        };
+        check(
+            world.projection_homes().is_empty(),
+            "the projection is gone when the launch ends",
+        );
+        if refused {
+            check(outcome.success == Some(false), "the launch fails");
+            check(
+                outcome.output.contains("--app_data_dir=custom-root makes agy read its login"),
+                "the refusal names --app_data_dir and the data root",
+            );
+            check(login.is_empty(), "agy is not started");
+            continue;
+        }
+        check(
+            outcome.success == Some(true),
+            "the launch succeeds without a prompt (None: still running at the timeout)",
+        );
+        check(
+            login.get("root").map(String::as_str) == Some("antigravity"),
+            "agy runs in the data root its --app_data_dir names",
+        );
+        check(
+            login.get("home").is_some_and(|home| {
+                Path::new(home).starts_with(world.ah_home.join("host-home-credentials"))
+            }),
+            "agy's HOME is the account's projection",
+        );
+        let marker = format!("{STORED_MARKER}-1");
+        check(
+            login.get("cli").is_some_and(|token| token.contains(&marker)),
+            "agy's token file in its data root holds the stored account",
+        );
+        check(
+            login.get("markers").map(String::as_str) == Some("yes"),
+            "the keyring markers of agy's data root are in its HOME",
+        );
+        for root in ["antigravity-cli", "antigravity"] {
+            check(
+                std::fs::read_to_string(world.home.join(format!(".gemini/{root}/settings.json")))
+                    .is_ok_and(|settings| settings == AGY_CALLER_SETTINGS),
+                &format!("the caller's {root} settings are unchanged"),
+            );
+            check(
+                !world.home.join(format!(".gemini/{root}/antigravity-oauth-token")).exists(),
+                &format!("the caller's {root} data root gains no agy login"),
+            );
+        }
+        check(
+            !world.home.join(".gemini/jetski-standalone-oauth-token").exists(),
+            "the caller's HOME gains no agy login",
+        );
+        check(
+            std::fs::read_to_string(
+                world.home.join(".gemini/antigravity/conversations/hl12-e2e.pb"),
+            )
+            .is_ok_and(|state| state == "hl12"),
+            "the conversation state agy wrote in its data root is moved into the caller's",
+        );
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(world.ah_home.join("credentials")),
+            ..Default::default()
+        };
+        let stored = ah_credentials::storage::read_account_credentials(
+            &config,
+            &ah_credentials::Account::new("agy-one".to_string(), agent.credentials_agent),
+            None,
+        )
+        .await
+        .expect("read the stored agy account");
+        check(
+            stored.to_string().contains(AGY_ROTATED_MARKER),
+            "the token agy rotated in its data root is re-imported into the account",
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// HL12 (the second fleet matrix): `opencode run` printed nothing for 300 s
+/// and the 120 s silence diagnostic only warned. A one-shot launch of an agent
+/// whose one-shot mode streams its output now fails at the silence with a
+/// message saying what it was waiting on; an agent whose one-shot mode prints
+/// only at the end of its turn is not stopped on silence alone. Three
+/// launches run side by side, stdin not a terminal:
+///
+/// - opencode `run` whose stand-in prints nothing: stopped, the launch exits
+///   non-zero soon after 120 s with the message. Fails with the silence only
+///   reported again (still running at the bound).
+/// - opencode `run` whose stand-in prints a step every 15 s for 150 s: it is
+///   working, is never stopped, and succeeds.
+/// - claude `-p` whose stand-in is silent for 150 s and then answers, as
+///   `claude -p` does on a long turn: reported once, not stopped, succeeds.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_silence_stops_only_an_agent_that_streams_its_output() {
+    const BOUND: Duration = Duration::from_secs(200);
+    let silent_opencode = SilenceRow::new("opencode", "exec sleep 300\n");
+    let working_opencode = SilenceRow::new(
+        "opencode",
+        "i=0\nwhile [ $i -lt 10 ]; do sleep 15; i=$((i+1)); echo \"| step $i\"; done\necho hi\n",
+    );
+    let silent_claude = SilenceRow::new("claude", "sleep 150\necho hi\n");
+    let started = Instant::now();
+    let (silent, working, claude) = tokio::join!(
+        silent_opencode.run(BOUND, "hl12-silent-opencode"),
+        working_opencode.run(BOUND, "hl12-working-opencode"),
+        silent_claude.run(BOUND, "hl12-silent-claude"),
+    );
+    let mut failures = Vec::new();
+    let mut check = |ok: bool, what: &str, outcome: &(Outcome, Duration)| {
+        if !ok {
+            failures.push(format!(
+                "{what} (after {:?}); log={}",
+                outcome.1,
+                outcome.0.log_path.display()
+            ));
+        }
+    };
+    check(
+        silent.0.success == Some(false),
+        "the silent opencode launch fails on its own (None: still running at the bound)",
+        &silent,
+    );
+    check(
+        silent.1 < Duration::from_secs(200),
+        "the silent opencode launch fails soon after the 120 s silence",
+        &silent,
+    );
+    check(
+        silent.0.output.contains(
+            "ah: opencode printed nothing for 120 s in a one-shot launch; it was waiting on its \
+             model provider's first response",
+        ),
+        "the failure says what opencode was waiting on",
+        &silent,
+    );
+    check(
+        working.0.success == Some(true),
+        "the opencode launch that keeps printing is not stopped and succeeds",
+        &working,
+    );
+    check(
+        !working.0.output.contains("printed nothing"),
+        "the working opencode launch gets no silence diagnostic",
+        &working,
+    );
+    check(
+        claude.0.success == Some(true),
+        "the silent claude -p launch is not stopped and succeeds",
+        &claude,
+    );
+    check(
+        claude
+            .0
+            .output
+            .contains("ah: claude has printed nothing for 120 s in a one-shot launch"),
+        "the silent claude -p launch is reported",
+        &claude,
+    );
+    assert!(
+        failures.is_empty(),
+        "{} (all three ran together in {:?})",
+        failures.join("\n"),
+        started.elapsed()
+    );
+}
+
+/// A one-shot launch whose stdout is a pipe or a file hands the caller the
+/// agent's bytes and nothing else (`specs/CLI/direct-launchers.md` § "One-shot
+/// launches end after the answer"). The headless recorder's terminal handling
+/// is for a terminal: the restore at its teardown (leave the alternate screen,
+/// mouse tracking off, full scrolling region), the re-dump of a full-screen
+/// agent's frames for a dead tmux pane, and the mirror's alternate-screen
+/// emulation all wrote bytes after or into the answer
+/// (`issues/2026-10-31-a-one-shot-launch-ends-its-answer-with-terminal-reset-escapes-on-a-pipe.org`).
+/// Three claude `-p` stand-ins, stdin `/dev/null` and stdout a pipe:
+///
+/// - one that prints its answer: the teardown's restore was appended;
+/// - one that redraws from the top-left corner, as a full-screen agent does:
+///   its frames were dumped again after the answer;
+/// - one that draws on the alternate screen before answering: the mirror
+///   dropped the switches and wrote a redraw of the main screen in their place.
+///
+/// On a terminal (`--no-viewer`, so the same headless recorder) the teardown
+/// still restores the terminal's modes.
+///
+/// The PTY the agent runs on may turn its `\n` into `\r\n`; that is the
+/// agent's terminal, not Agent Harbor adding to the answer, so line endings
+/// are compared after folding `\r\n` back.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_launch_on_a_pipe_writes_only_the_agents_bytes() {
+    /// The restore the headless teardown writes on a terminal.
+    const RESTORE: &str = "\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
+    // (what the row is, the stand-in's body, what it writes to its stdout)
+    let rows: [(&str, &str, &str); 3] = [
+        ("plain answer", "printf 'hi\\n'\n", "hi\n"),
+        (
+            "redrawn frames",
+            "printf '\\033[Hworking\\n'\nprintf '\\033[Hhi\\n'\n",
+            "\x1b[Hworking\n\x1b[Hhi\n",
+        ),
+        (
+            "alternate screen",
+            "printf '\\033[?1049h\\033[Hbusy\\033[?1049l'\nprintf 'hi\\n'\n",
+            "\x1b[?1049h\x1b[Hbusy\x1b[?1049lhi\n",
+        ),
+    ];
+    let stand_ins: Vec<SilenceRow> =
+        rows.iter().map(|(_, body, _)| SilenceRow::new("claude", body)).collect();
+    let labels: Vec<String> = (0..rows.len()).map(|i| format!("one-shot-pipe-bytes-{i}")).collect();
+    let outcomes = futures::future::join_all(stand_ins.iter().zip(&labels).map(|(row, label)| {
+        let (args, env) = quiet_shim(row.one_shot_launch());
+        async move { run_without_terminal(&row.world, &args, env, LAUNCH_TIMEOUT, label).await }
+    }))
+    .await;
+
+    let mut failures = Vec::new();
+    for ((what, _, expected), outcome) in rows.iter().zip(&outcomes) {
+        let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+        if outcome.success != Some(true) {
+            failures.push(format!(
+                "{what}: the launch succeeds (got {:?}); log={}",
+                outcome.success,
+                outcome.log_path.display()
+            ));
+        }
+        if stdout != *expected {
+            failures.push(format!(
+                "{what}: stdout is the agent's bytes and nothing else\n  expected {expected:?}\n  \
+                 got      {stdout:?}\n  log={}",
+                outcome.log_path.display()
+            ));
+        }
+    }
+
+    let terminal_row = SilenceRow::new("claude", "printf 'hi\\n'\n");
+    let (mut args, env) = quiet_shim(terminal_row.one_shot_launch());
+    args.insert(1, "--no-viewer".to_string());
+    let on_terminal = tokio::task::block_in_place(|| {
+        run_on_terminal(
+            &terminal_row.world,
+            &args,
+            env,
+            LAUNCH_TIMEOUT,
+            "one-shot-terminal-restore",
+        )
+    });
+    let answer_at = on_terminal.output.find("hi");
+    let restore_at = on_terminal.output.rfind(RESTORE);
+    if on_terminal.success != Some(true)
+        || answer_at.is_none()
+        || restore_at.is_none()
+        || restore_at < answer_at
+    {
+        failures.push(format!(
+            "on a terminal the launch succeeds and restores the terminal after the answer \
+             (success {:?}, answer at {answer_at:?}, restore at {restore_at:?}); log={}",
+            on_terminal.success,
+            on_terminal.log_path.display()
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A headless launch typed at a terminal with its stdout sent to a file
+/// (`ah claude --no-viewer > out`) keeps the terminal for the keys and the
+/// file for the agent's bytes. The overlay key (`--overlay-key`, F2) has
+/// nowhere to draw the overlay, so it reaches the agent like any other key
+/// (`specs/ah-agent-record.md` § 7.2). It used to open the overlay into the
+/// file: the alternate-screen switch, mouse capture and the rendered session
+/// viewer went to `out`, and the invisible overlay took the keys typed after
+/// it
+/// (`issues/2026-11-02-the-headless-overlay-key-draws-the-viewer-into-a-redirected-stdout.org`).
+///
+/// The stand-in reads six bytes from its terminal and prints them in hex: F2
+/// (`ESC [ 1 2 ~`) and an `x` typed after it.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal() {
+    const KEYS: &[u8] = b"\x1b[12~x";
+    let row = SilenceRow::new(
+        "claude",
+        "stty -echo -icanon min 1 time 0\nprintf 'ready\\n'\n\
+         echo got $(head -c 6 | od -An -tx1)\n",
+    );
+    let (mut args, env) = quiet_shim(row.interactive_launch());
+    args.insert(1, "--no-viewer".to_string());
+    let out = row.world.workspace.parent().expect("temp root").join("out");
+    let driver_out = out.clone();
+    let outcome = tokio::task::block_in_place(|| {
+        run_on_terminal_driven(
+            &row.world,
+            &args,
+            env,
+            LAUNCH_TIMEOUT,
+            "overlay-key-stdout-file",
+            Some(&out),
+            move |type_keys| {
+                // Type once the agent is reading its terminal, as a person
+                // would after seeing it start.
+                let deadline = Instant::now() + LAUNCH_TIMEOUT;
+                while Instant::now() < deadline {
+                    let ready = std::fs::read(&driver_out)
+                        .is_ok_and(|bytes| bytes.windows(5).any(|window| window == b"ready"));
+                    if ready {
+                        std::thread::sleep(Duration::from_millis(500));
+                        type_keys(KEYS);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+        )
+    });
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    let expected = "ready\ngot 1b 5b 31 32 7e 78\n";
+    assert!(
+        outcome.success == Some(true) && stdout == expected,
+        "the launch succeeds, the agent gets F2 and the key after it, and the file holds only \
+         the agent's bytes\n  success  {:?}\n  expected {expected:?}\n  got      \"{}\" ({} bytes)\n  \
+         log={}",
+        outcome.success,
+        stdout.chars().take(400).collect::<String>().escape_default(),
+        outcome.stdout.len(),
+        outcome.log_path.display()
+    );
+}
+
+/// `launch` with the command-trace shim's and stackable-hooks' debug logs off.
+/// The test runner exports `STACKABLE_HOOKS_LOG=1`, and a debug shim then logs
+/// to the agent's stdout, which [`one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`]
+/// compares byte for byte.
+fn quiet_shim((args, mut env): (Vec<String>, LaunchEnv)) -> (Vec<String>, LaunchEnv) {
+    for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+        env.0.push((key.to_string(), "0".to_string()));
+    }
+    (args, env)
+}
+
+/// One launch of [`one_shot_silence_stops_only_an_agent_that_streams_its_output`]:
+/// a stand-in `launcher` that answers `--version` and otherwise runs `body`.
+struct SilenceRow {
+    world: World,
+    launcher: &'static str,
+    stand_in: PathBuf,
+}
+
+impl SilenceRow {
+    fn new(launcher: &'static str, body: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let world = World::new(launcher, None);
+        let agent = AGENTS.iter().find(|agent| agent.launcher == launcher).expect("agent");
+        world.write_home_file(agent.host_login.0, agent.host_login.1);
+        world.write_home_file(".claude.json", r#"{"hasCompletedOnboarding":true}"#);
+        let dir = world.workspace.parent().expect("temp root").join("silence");
+        std::fs::create_dir_all(&dir).expect("create stand-in dir");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' --version '*|*' -v '*) echo 0.0.0; exit 0 ;; esac\n\
+             printf '%s\\n' \"$@\" > '{argv}'\n{body}",
+            argv = world.argv_log.display(),
+        );
+        let stand_in = dir.join(launcher);
+        std::fs::write(&stand_in, script).expect("write the stand-in");
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+        Self {
+            world,
+            launcher,
+            stand_in,
+        }
+    }
+
+    async fn run(&self, bound: Duration, label: &str) -> (Outcome, Duration) {
+        let (args, env) = self.one_shot_launch();
+        let started = Instant::now();
+        let outcome = run_without_terminal(&self.world, &args, env, bound, label).await;
+        (outcome, started.elapsed())
+    }
+
+    /// The one-shot launch of the stand-in: `ah`'s arguments and environment.
+    fn one_shot_launch(&self) -> (Vec<String>, LaunchEnv) {
+        let (mut args, env) = self.interactive_launch();
+        let print_args = MATRIX
+            .iter()
+            .find(|agent| agent.launcher == self.launcher)
+            .expect("matrix agent")
+            .print_args;
+        args.push("--".to_string());
+        args.extend(print_args.iter().map(|arg| (*arg).to_string()));
+        (args, env)
+    }
+
+    /// The launch of the stand-in with no prompt to print an answer for, as
+    /// an interactive session is started.
+    fn interactive_launch(&self) -> (Vec<String>, LaunchEnv) {
+        let binary_env = AGENTS
+            .iter()
+            .find(|agent| agent.launcher == self.launcher)
+            .expect("agent")
+            .binary_env;
+        let ahr_path = self.world.workspace.parent().expect("temp root").join("session.ahr");
+        let env = self.world.launch_env(&[
+            (binary_env, self.stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+        ]);
+        (self.world.launch_args(self.launcher, None), env)
+    }
 }

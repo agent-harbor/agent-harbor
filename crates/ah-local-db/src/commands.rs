@@ -1078,6 +1078,36 @@ impl<'a> CommandStore<'a> {
         Ok(state)
     }
 
+    /// The verb and payload of the command `command_id`, when it is a command
+    /// for `executor_id` of `org_id`: what the gateway delivered, read back so
+    /// that a later request on the same connection can be checked against it.
+    /// A session-scoped executor identity may redeem only its own session's
+    /// credentials (Executor-Enrollment §3.1.1), and the session a grant is
+    /// for is the session its command's request names. The gateway runs it
+    /// on its own login, whose policy on `commands` is organization-agnostic,
+    /// so the executor and the organization are part of the predicate.
+    pub async fn delivery_of(
+        &self,
+        command_id: &str,
+        executor_id: &str,
+        org_id: &str,
+    ) -> CommandResult<Option<(String, Option<String>)>> {
+        let sql = portable(
+            self.pool,
+            "SELECT verb, payload FROM commands \
+             WHERE command_id = ? AND executor_id = ? AND CAST(org_id AS TEXT) = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(command_id)
+            .bind(executor_id)
+            .bind(org_id)
+            .fetch_optional(self.pool)
+            .await?;
+        row.map(|row| -> CommandResult<_> { Ok((row.try_get("verb")?, row.try_get("payload")?)) })
+            .transpose()
+    }
+
     /// Read a command's recorded result blob.
     pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
         let mut tx = self.begin_operation().await?;
@@ -1506,6 +1536,43 @@ mod tests {
             "a peer reclaims the dead gateway's expired claim"
         );
         assert_eq!(c.unwrap().attempt_count, 2, "attempt bumped on redelivery");
+    }
+
+    /// A live gateway keeps its claim on a long call alive: an extended claim
+    /// survives the reclaim pass that would otherwise redeliver it, while a
+    /// stale owner — whose claim a peer already took — extends nothing.
+    #[tokio::test]
+    async fn an_extended_claim_is_not_reclaimed_and_only_its_owner_extends_it() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("long", "e1")).await.unwrap();
+        // Claimed with an already-expired TTL: without a keep-alive the next
+        // pass would reclaim it.
+        store.claim_next_for("A", &owns("e1"), -10).await.unwrap().expect("A claims");
+        assert!(store.mark_sent("long", "A").await.unwrap());
+        assert!(store.renew_claim("long", "A", 60).await.unwrap());
+        assert!(
+            store.claim_next_for("B", &owns("e1"), 60).await.unwrap().is_none(),
+            "an extended claim is not reclaimed and redelivered"
+        );
+        assert_eq!(
+            store.state_of("long").await.unwrap(),
+            Some(CommandState::Sent)
+        );
+        assert!(
+            !store.renew_claim("long", "B", 60).await.unwrap(),
+            "only the claim's owner extends it"
+        );
+
+        // Once A's claim lapses and B takes it, A extends nothing.
+        store.set_claim_deadline_for_test("long", -10).await.unwrap();
+        store.claim_next_for("B", &owns("e1"), 60).await.unwrap().expect("B re-claims");
+        assert!(!store.renew_claim("long", "A", 60).await.unwrap());
+        store.mark_succeeded("long", Some("{}"), "B").await.unwrap();
+        assert!(
+            !store.renew_claim("long", "B", 60).await.unwrap(),
+            "a finished command holds no claim to extend"
+        );
     }
 
     /// Fix #3: after a peer reclaims + re-claims an expired-claim command, the

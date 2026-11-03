@@ -212,6 +212,7 @@ mod tests {
     /// platform default, otherwise it is decoration and the daemon overflows
     /// again. Touching 10 MiB proves the enlargement is real.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_entrypoint_thread_has_more_stack_than_the_platform_default() {
         let touched =
             run_on_entrypoint_stack("entrypoint-stack-probe", || consume_stack(PROBE_DEPTH))
@@ -222,6 +223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_value_is_returned_from_the_entrypoint_thread() {
         let value = run_on_entrypoint_stack("entrypoint-value-probe", || 7u32 * 6)
             .expect("spawn entrypoint thread");
@@ -229,6 +231,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn panics_propagate_to_the_caller() {
         let outcome = std::panic::catch_unwind(|| {
             run_on_entrypoint_stack("entrypoint-panic-probe", || {

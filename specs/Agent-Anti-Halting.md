@@ -36,6 +36,12 @@ match file.write_all(&data) {
 
 **Lint rule:** Anti-halting modules should use `#![deny(clippy::unwrap_used, clippy::expect_used)]`.
 
+**Text is UTF-8, not bytes.** The OutputGuard analyses arbitrary agent output. Slicing a `&str` at a byte offset (`&s[..n]`, `split_at`, `truncate`, an offset computed on one string applied to another) panics when the offset lands inside a multi-byte character — an em dash in a Claude session did exactly that and aborted the session (2026-10-31). Work in `char`s, split on `char` patterns, or use `str::get`. `ah-output-guard` enforces this outside its tests with `#![deny(clippy::string_slice, clippy::indexing_slicing)]`.
+
+**Containment on the live path.** A panic that escapes the OutputGuard must still not end the session. The live monitor (`AntiHaltingMonitor`) runs every guard operation under `catch_unwind`; when one panics it logs the panic once, retires that command's guard, and keeps monitoring the command without it (a command's stop then reports only its byte count). The next command gets a fresh guard.
+
+Containment only works where panics unwind. The workspace's release profile sets `panic = "abort"`, under which a panic aborts the process before anything can catch it, so in shipped builds the no-panic rule and its lints above are the protection; containment covers unwinding builds (development and tests) and any future change of the profile.
+
 #### 2. Bounded Loops with Wall-Clock Deadlines
 
 **Rule:** Every "loop until resolved" pattern must have:
@@ -1834,6 +1840,24 @@ Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`), the
 conclusion goes to the queue or rides the `[AH-ANTI-HALT]` tool result instead. While the
 concluded command keeps running, its reminders follow on the backoff schedule.
 
+**Evidence bundles are kept out of Git.** The default evidence directory is in the session's
+working tree on purpose — the bundle path is what the `follow_up` hands the agent, which reads
+it from inside its sandbox — but a bundle is session diagnostics, never part of the user's
+work: it must not appear in `git status`, and `git add -A` must not stage it. Before
+persisting a bundle the monitor writes a `.gitignore` containing `*` at the evidence
+directory's root (`ArtifactStore::keep_out_of_git`), which ignores the bundles and the file
+itself. A self-ignoring file is used rather than an entry in the repository's `info/exclude`
+because it runs no `git` process and writes nothing outside the evidence directory: it applies
+to whichever repository the directory is in — a linked worktree, a `GIT_DIR` layout or a nested
+repository alike, where `info/exclude` lives in a Git directory that may be shared with other
+worktrees or lie outside the sandbox — it keeps working if the repository is initialised later,
+it ignores nothing else under `.ah/` (which holds tracked repository configuration such as
+`.ah/config.toml`), and in an evidence directory outside any working tree it is a harmless extra
+file. An evidence directory that already has a `.gitignore` (an earlier bundle's, or the
+user's own) is left as it is, and one that is itself a working tree's root (holds `.git`) is
+never given `*`. Failing to write the file is logged and does not stop the bundle from being
+persisted (Safety Invariant 3).
+
 What calls it is `AntiHaltingMonitor::check_hang_conditions`
 (`crates/ah-command-trace-server/src/anti_halting/monitor.rs`), which the owner of the monitor
 calls periodically. When the command passes its deadline the check starts the
@@ -2001,14 +2025,16 @@ relays every trace notification to it, so no bridge shadows another.
 - **Configuration.** The `[anti_halting]` table (§ "Configuration", resolved through the standard
   chain). `enabled = false`, or `--no-monitoring`, starts no monitor (the bridge still traces). A
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
-  (`--repo`). The session's queue is resolved the way `ah agent monitor` resolves it —
-  `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the REST executor hands each session's
-  recorder its database and the session's organization in those variables, replacing any operator
-  override of them (with a warning). A server whose database is not a SQLite file (PostgreSQL, or in
-  memory) keeps no agent notification queue at all — the queue is a SQLite store — so the executor
-  tells the recorder (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records
-  conclusions but publishes them nowhere, saying so once, rather than into a default database the
-  session's readers never open.
+  (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
+  conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
+  `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
+  REST executor hands each session's recorder its database and the session's organization in
+  those variables, replacing any operator override of them (with a warning). A server whose
+  database is not a SQLite file (PostgreSQL, or in memory) keeps no agent notification queue at
+  all — the queue is a SQLite store — so the executor tells the recorder
+  (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records conclusions but
+  publishes them nowhere, saying so once, rather than into a default database the session's
+  readers never open.
 - **Shim safety.** The shim is never injected into an image that cannot take it — neither by
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;

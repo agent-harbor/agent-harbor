@@ -14,7 +14,7 @@
    `$AH_SESSION_ARTIFACTS_DIR`, never `/tmp`: the sandbox's private `/tmp` is
    discarded at session end.
 4. **Blocked? Say so now.** With an upstream server, ask the parent using
-   `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker and needed help>"`.
+   `ah agent command message "$AH_PARENT_SESSION_ID" --message "<blocker and needed help>"`.
    Peer replies arrive asynchronously; `--await` does not park for a parent.
    Wait for its reply if interactive. In `--print` mode, send, write an
    `outcome: blocked` report naming the needed help, and end the turn so the

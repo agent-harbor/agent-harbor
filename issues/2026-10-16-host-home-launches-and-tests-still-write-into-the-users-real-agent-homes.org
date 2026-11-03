@@ -91,6 +91,23 @@
     tests (=Hl5Fixture::host_agent_state= in
     =crates/ah-cli/src/agent/start_tests.rs=).
 
+* Update 2026-10-26 (HL14, GROKTEST)
+
+  - Item 1 is fixed. A host-home Grok launch without an AH-owned
+    =GROK_HOME= in its launch environment no longer prepares the caller's
+    =~/.grok= at all (=GrokAgent::prepare_session_grok_home_for_launch=):
+    no =config.toml= (neither the minimal automation config nor the
+    =--llm-api= / capture endpoint and model entries) and no =auth.json=
+    copy. The endpoint reaches Grok through the =GROK_*_BASE_URL= variables
+    only, and =--always-approve= stays a flag. Launches with =--account=
+    (HL5 projection) and isolated launches are unchanged.
+  - The suite-level canary suggested below exists:
+    =scripts/check-real-agent-homes.sh=, run by =scripts/run-test-suite.sh=
+    around every =just test-*= run, fails the run when the real
+    =~/.grok/config.toml= (passwd home, =$HOME= and =_AH_TEST_HOME=) was
+    created, changed or removed.
+  - Items 2 and 3 are unchanged, so the issue stays open.
+
 * Expected
 
   specs/3rd-Party-Agents/Grok-Build.md (credentials): "AH does not mutate the

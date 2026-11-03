@@ -1,0 +1,123 @@
+#+TITLE: Test and dev-shell cargo runs don't set CARGO_INCREMENTAL=0, so every session regrows the shared cargo-target with per-session incremental artifacts (the clippy hook already disables it)
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-02
+  :area: =scripts/run-test-suite.sh= (the test entrypoint) and the dev shell (=nix/devshell.nix= shellHook) — neither exports =CARGO_INCREMENTAL=0=, unlike the clippy pre-commit hook which does
+  :END:
+
+* Resolution (2026-11-03 — filed in error; no change wanted)
+
+  This issue's premise is wrong. The project ALREADY disables incremental for
+  test and CI runs, at the correct layer, and deliberately does NOT force it in
+  the interactive dev shell. The report missed =CARGO_DEBUG_ENV=:
+
+  - =Justfile:390=: =CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV',
+    'CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0')=, inserted immediately
+    before =cargo nextest run= in every test recipe — =test-rust= (:1007),
+    =test-rust-single= (:1049), =test-rust-package= (:1090),
+    =test-rust-package-focused=. CI runs tests through these recipes, so test
+    AND CI runs already run with =CARGO_INCREMENTAL=0=.
+  - A documented per-invocation opt-out exists for iterating on a single test
+    (=Justfile:389=): =AH_CARGO_DEBUG_ENV='CARGO_PROFILE_DEV_DEBUG=2
+    CARGO_INCREMENTAL=1' just test-rust-single foo=.
+  - =scripts/run-test-suite.sh= is a generic resource-isolation WRAPPER; the
+    caller sets the build env, which is the right layering — baking the flag
+    into the wrapper would force it on every consumer, including iteration.
+  - The dev shell intentionally leaves =CARGO_INCREMENTAL= unset so an
+    interactive =cargo build=/=cargo check= keeps incremental for the local
+    edit loop; forcing it off there would penalize normal development for no
+    disk benefit the test-recipe default does not already provide.
+  - Cargo targets are already worktree-specific: =CARGO_TARGET_DIR=
+    <base>/ah/cargo-target/$_ah_ws_id=, =_ah_ws_id= = sha256-of-canonical-path
+    (=nix/devshell.nix:739,768=). The =dd58b402= regrowth came from
+    path-preserved =--home-isolation host= clones intentionally hashing to the
+    canonical id to reuse its warm cache, plus the large test-harness binaries
+    in =debug/deps= (the dominant per-run footprint, orthogonal to incremental).
+
+  No change to =run-test-suite.sh= or the dev shell is wanted. If shared-host
+  target growth needs bounding, the lever is GC/reaping of =debug/deps= artifacts
+  (see =issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org=
+  and =issues/2026-10-20-...=), not disabling incremental.
+
+* Observed
+
+  On a shared dev host (gpu-server-002), =/home= dropped from ~157 GB to ~17 GB
+  free in about three hours. ~260 GB had been written to
+  =~/.cache/ah/cargo-target=, overwhelmingly **debug incremental** artifacts in
+  the active target root =dd58b402a3382b74= — the =ah_cli= and =ah_rest_server=
+  dependency graphs account for roughly 0.7 GB of incremental data *per build
+  session*. Pruning the stale incremental data reclaimed ~45 GB.
+
+  The shared cargo-target is deliberately shared across worktrees/branches/host
+  (so branch clones build warm). The downside is that every test or dev build
+  writes its own incremental compilation graph into it, and those graphs
+  accumulate: the shared root keeps regrowing on every host, session after
+  session, with data that is pure build-time scratch.
+
+  This is not cosmetic. It fills the volume mid-run, and Cargo/rustc do not
+  report the failure as a disk problem — =run-test-suite.sh= itself documents
+  (its disk pre-flight, ~line 846) that a full suite "writes tens of GB" and
+  that a part-way fill surfaces as =LLVM ERROR: IO failure on output stream= or
+  a misleading link/"Permission denied" error. In this session the same disk
+  exhaustion (ENOSPC) caused a managed agent session to lose an hour of
+  uncommitted work when its clone was reaped — see
+  =issues/2026-11-02-a-session-in-a-filter-driver-repo-is-reaped-with-its-uncommitted-work-silently-lost.org=.
+
+* Root cause
+
+  Debug builds default to =CARGO_INCREMENTAL=1=. Incremental compilation is a
+  local edit/rebuild optimisation; for **test and CI runs** the incremental
+  graph is disposable scratch that buys little and costs ~0.7 GB per crate
+  dep-graph per session, multiplied across every worktree and host that shares
+  the target root.
+
+  The project already recognises this — but only in one place. The clippy
+  pre-commit hook sets it explicitly (=.pre-commit-config.yaml:520-522=):
+  #+begin_quote
+  # `os error 112: there is not enough space` rather than into
+  # anything about the code. Turning it off costs a lint run nothing.
+  export CARGO_INCREMENTAL=0
+  #+end_quote
+
+  The two other heavy cargo entry points do NOT:
+  - =scripts/run-test-suite.sh= — the test-suite entrypoint (it exports a large
+    env block, lines ~122-230, and runs a disk pre-flight, but never sets
+    =CARGO_INCREMENTAL=); and
+  - the dev shell =nix/devshell.nix= shellHook (it exports many env vars but not
+    =CARGO_INCREMENTAL=), so an interactive =cargo test=/=cargo build= from the
+    dev shell writes incremental data into the shared target.
+
+  Incremental is not disabled globally either (no =.cargo/config.toml= or
+  =Cargo.toml= profile setting), so these paths get the default =1=.
+
+* Expected
+
+  Test and CI cargo runs, and dev-shell cargo runs, should set
+  =CARGO_INCREMENTAL=0=, for exactly the reason the clippy hook already states:
+  the incremental graph buys a batch/test run nothing and its scratch fills the
+  shared volume. The clippy hook is the in-repo precedent; test and dev runs
+  should match it.
+
+* Suggested direction
+
+  1. =scripts/run-test-suite.sh=: =export CARGO_INCREMENTAL=0= in the env-setup
+     block (alongside the existing exports, ~lines 122-230, or in the disk
+     pre-flight section ~846), so every suite run through the wrapper disables
+     it — same one line, same comment, as =.pre-commit-config.yaml:522=.
+  2. =nix/devshell.nix= shellHook: =export CARGO_INCREMENTAL=0= with the other
+     env exports, so interactive and scripted cargo runs from the dev shell do
+     not regrow the shared target. (If a developer wants incremental for a tight
+     local edit loop, they can re-enable it per-shell; the default on a shared
+     host should be off.)
+  3. Optionally document the choice next to =CARGO_TARGET_DIR= in
+     =nix/devshell.nix= (~lines 736-739, which already discuss the shared target
+     and its size) so the rationale is discoverable.
+
+* Cross-references
+  - =.pre-commit-config.yaml:520-522= (the clippy hook's existing CARGO_INCREMENTAL=0 + rationale)
+  - =issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org= (bounding the root; this issue attacks the regrowth at its source)
+  - =issues/2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org=
+  - =issues/2026-11-01-the-disk-preflights-remedy-list-is-unusable-the-stray-reaper-sees-nothing-and-the-deps-sweep-has-no-dry-run.org=
+  - =issues/2026-11-02-a-session-in-a-filter-driver-repo-is-reaped-with-its-uncommitted-work-silently-lost.org= (a concrete harm the disk exhaustion caused)

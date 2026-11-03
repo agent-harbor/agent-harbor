@@ -1,0 +1,1060 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Leader key, command palette and inbox keys of the live recorder's native
+//! view (`specs/ah-agent-record.md` §6.0.5, LRK-AREQ1..7;
+//! `specs/TUI-Keyboard-Shortcuts.md` "The Leader Key in the Live Recorder").
+//!
+//! Layer: the real `SwitchableSession` the live `ah agent record` viewer
+//! builds (`SwitchableSession::for_live_recording`), driven with key events
+//! and rendered into a `TestBackend`, no TTY. The real binary in tmux is
+//! covered by `ah-cli`'s `recorder_terminal_input_e2e` (`recorder_leader_*`).
+//!
+//! # The API these tests expect (written before the implementation)
+//!
+//! In `ah_tui::settings`:
+//! - `KeyboardOperation::AhLeader` (config name `ah-leader`), default binding
+//!   `Ctrl+^`; `KeyBinding::from_string("Ctrl+^")` and `"Ctrl+6"` both parse
+//!   and match the key crossterm reports for byte 0x1E
+//!   (`KeyCode::Char('6')` + `CONTROL`). The matcher's `Display` is `Ctrl+^`.
+//! - `KeymapConfig::ah_leader: Option<Vec<KeyMatcher>>` (override).
+//! - `KeyboardOperation::InboxNext` / `InboxPrev` (`inbox-next` `Alt+]`,
+//!   `inbox-prev` `Alt+[`).
+//!
+//! In `ah_tui::switchable`:
+//! ```ignore
+//! pub enum LiveKeyOutcome {
+//!     /// Write these bytes to the agent's PTY.
+//!     Forward(Vec<u8>),
+//!     /// Native ⇄ Agent Activity flipped.
+//!     Toggled,
+//!     /// An Agent Harbor command the recorder loop performs (close session,
+//!     /// focus dashboard, scrolling, search, ...), reached by leader + key or
+//!     /// from the palette.
+//!     Operation(KeyboardOperation),
+//!     /// Inbox navigation ran on the attached source (no leader needed).
+//!     Inbox(InboxStep),
+//!     /// The key drove the Agent Activity view.
+//!     Activity(AgentSessionMsg),
+//!     /// The recorder took the key and nothing else happens: the leader
+//!     /// itself, Esc in leader mode, a discarded follower, palette editing.
+//!     Consumed,
+//! }
+//! pub enum InboxStep { Next, Prev }                 // Debug, Clone, Copy, PartialEq, Eq
+//! pub trait InboxSource: Send {
+//!     fn count(&self) -> usize;                     // the `N` of `‹ N ›`
+//!     fn step(&mut self, step: InboxStep);
+//! }
+//! pub struct PaletteEntry {                         // Debug, Clone
+//!     pub operation: KeyboardOperation,
+//!     pub name: String,   // the operation's description
+//!     pub keys: String,   // full sequence: "Ctrl+^ F4"; inbox: "Alt+]"
+//! }
+//! pub struct CommandPalette { .. }
+//! impl CommandPalette {
+//!     pub fn query(&self) -> &str;
+//!     pub fn entries(&self) -> Vec<&PaletteEntry>;  // filtered, palette order
+//!     pub fn selected(&self) -> Option<&PaletteEntry>;
+//! }
+//! impl SwitchableSession {
+//!     /// The live recorder's key router. `app_cursor` is the agent's DECCKM
+//!     /// (`TermFeatures::app_cursor_1`), used to encode forwarded keys with
+//!     /// `terminal::key_event_to_bytes_with_features`.
+//!     pub fn handle_live_key<S: TerminalModeSwitch>(
+//!         &mut self, key: KeyEvent, app_cursor: bool, switch: &mut S,
+//!     ) -> io::Result<LiveKeyOutcome>;
+//!     pub fn leader_pending(&self) -> bool;
+//!     pub fn palette(&self) -> Option<&CommandPalette>;
+//!     pub fn set_inbox_source(&mut self, source: Option<Box<dyn InboxSource>>);
+//! }
+//! ```
+//! The native footer of a `for_live_recording` session renders the leader
+//! caption (`Ctrl+^ to execute AH commands`) itself; the recorder no longer
+//! sets `close_session_hint`. A click on the footer's `‹` / `›` (through the
+//! existing `handle_mouse_click`) steps the inbox source.
+
+use std::cell::RefCell;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use ah_recorder::TerminalState;
+use ah_tui::settings::{KeyBinding, KeyboardOperation, KeymapConfig, Settings};
+use ah_tui::switchable::{
+    InboxSource, InboxStep, LiveKeyOutcome, SwitchableSession, TerminalModeSwitch,
+};
+use ah_tui::terminal::{TerminalConfig, key_event_to_bytes_with_features};
+use ah_tui::theme::Theme;
+use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
+use ah_tui::view_model::autocomplete::AutocompleteDependencies;
+use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+// ---------------------------------------------------------------------------
+// Logging (AGENTS.md "Test writing guidelines")
+// ---------------------------------------------------------------------------
+
+/// A per-test log file; on a panic its path and size are printed.
+struct TestLog {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah_tui_test_logs");
+        std::fs::create_dir_all(&dir).expect("create log dir");
+        let path = dir.join(format!("{name}-{}.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create log");
+        Self { file, path }
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", text.as_ref());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.file.flush();
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RecordingSwitch {
+    ops: Vec<(&'static str, bool)>,
+}
+
+impl TerminalModeSwitch for RecordingSwitch {
+    fn set_alternate_screen(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("alt", on));
+        Ok(())
+    }
+    fn set_mouse_capture(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("mouse", on));
+        Ok(())
+    }
+    fn set_bracketed_paste(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("paste", on));
+        Ok(())
+    }
+}
+
+const WIDTH: u16 = 160;
+const HEIGHT: u16 = 30;
+
+fn make_native(settings: &Settings) -> SessionViewerViewModel {
+    use ah_core::WorkspaceFilesEnumerator;
+    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(ah_repo::VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let autocomplete_deps = Arc::new(AutocompleteDependencies {
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        settings: settings.clone(),
+    });
+    let task_entry = SessionViewerViewModel::build_task_entry_view_model(
+        &autocomplete_deps,
+        "live-leader",
+        None,
+        &Theme::default(),
+    );
+    let terminal_state = TerminalState::new_with_scrollback(HEIGHT, WIDTH, 100_000);
+    SessionViewerViewModel::new(
+        task_entry,
+        Rc::new(RefCell::new(terminal_state)),
+        WIDTH,
+        HEIGHT,
+        autocomplete_deps,
+        SessionViewerMode::LiveRecording,
+        Theme::default(),
+    )
+}
+
+fn live_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: false,
+        mouse_capture: false,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+/// The session the live recorder builds (`record.rs`
+/// `build_live_switchable_session`), without the close hint the recorder set
+/// before §6.0.5.
+fn live_session(settings: Settings) -> SwitchableSession {
+    let native = make_native(&settings);
+    let activity = AgentSessionViewModel::new(
+        "live-leader",
+        Vec::new(),
+        20,
+        settings.clone(),
+        None,
+        Theme::default(),
+    );
+    SwitchableSession::for_live_recording(
+        native,
+        activity,
+        live_config(),
+        settings,
+        Theme::default(),
+        Some("Claude".to_string()),
+    )
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// What crossterm reports for byte 0x1E (Ctrl+^ / Ctrl+6).
+fn leader() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL)
+}
+
+fn alt(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+}
+
+fn bytes_of(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
+    key_event_to_bytes_with_features(&key, app_cursor).expect("key has an encoding")
+}
+
+fn press(
+    log: &mut TestLog,
+    session: &mut SwitchableSession,
+    switch: &mut RecordingSwitch,
+    key: KeyEvent,
+) -> LiveKeyOutcome {
+    let outcome = session.handle_live_key(key, false, switch).expect("handle_live_key");
+    log.line(format!(
+        "{key:?} -> {outcome:?} (active={:?}, leader={}, palette={})",
+        session.active(),
+        session.leader_pending(),
+        session.palette().is_some()
+    ));
+    outcome
+}
+
+fn type_text(
+    log: &mut TestLog,
+    session: &mut SwitchableSession,
+    switch: &mut RecordingSwitch,
+    text: &str,
+) {
+    for c in text.chars() {
+        let outcome = press(log, session, switch, key(KeyCode::Char(c)));
+        assert!(
+            matches!(outcome, LiveKeyOutcome::Consumed),
+            "typing {c:?} into the palette must not reach the agent: {outcome:?}"
+        );
+    }
+}
+
+fn render(session: &mut SwitchableSession) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+    session.render(&mut terminal).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            out.push_str(buffer.cell((x, y)).unwrap().symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn footer(session: &mut SwitchableSession) -> String {
+    render(session).lines().last().unwrap_or_default().trim_end().to_string()
+}
+
+fn forwarded(outcome: &LiveKeyOutcome) -> Option<&[u8]> {
+    match outcome {
+        LiveKeyOutcome::Forward(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ2: the leader binding
+// ---------------------------------------------------------------------------
+
+/// `keys:ah-leader` defaults to Ctrl+^, which is the key crossterm reports for
+/// 0x1E (Ctrl+6); both spellings parse to it, and it displays as `Ctrl+^`.
+#[test]
+fn lrk_leader_defaults_to_ctrl_caret_in_both_spellings() {
+    let mut log = TestLog::new("lrk_leader_defaults_to_ctrl_caret_in_both_spellings");
+    let keymap = KeymapConfig::default();
+    assert!(
+        keymap.matches(KeyboardOperation::AhLeader, &leader()),
+        "the default leader matches Ctrl+6 (0x1E)"
+    );
+    let shown = keymap.get_bindings_display(KeyboardOperation::AhLeader);
+    log.line(format!("display: {shown:?}"));
+    assert_eq!(shown.first().map(String::as_str), Some("Ctrl+^"));
+    for spelling in ["Ctrl+^", "Ctrl+6"] {
+        let matcher = KeyBinding::from_string(spelling)
+            .unwrap_or_else(|e| panic!("{spelling} parses: {e:?}"))
+            .to_matcher()
+            .unwrap_or_else(|e| panic!("{spelling} has a matcher: {e:?}"));
+        assert!(matcher.matches(&leader()), "{spelling} matches 0x1E");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ1 / LRK-AREQ3 / LRK-AREQ6: key routing in the native view
+// ---------------------------------------------------------------------------
+
+/// Bare keys are the agent's, `?` and F4 included; the leader is not written
+/// and the key after it is resolved as an Agent Harbor command; leader leader
+/// writes one 0x1E; leader + an unbound key writes nothing.
+#[test]
+fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
+    let mut log = TestLog::new("lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    assert!(session.active().is_native());
+
+    // Bare keys reach the agent, encoded as the recorder encodes every key.
+    for bare in [
+        key(KeyCode::Char('?')),
+        key(KeyCode::F(4)),
+        key(KeyCode::F(10)),
+        key(KeyCode::F(6)),
+        key(KeyCode::F(1)),
+        key(KeyCode::PageUp),
+        KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('a')),
+    ] {
+        let outcome = press(&mut log, &mut session, &mut sw, bare);
+        assert_eq!(
+            forwarded(&outcome),
+            Some(bytes_of(bare, false).as_slice()),
+            "bare {bare:?} must be written to the agent: {outcome:?}"
+        );
+        assert!(
+            session.active().is_native(),
+            "{bare:?} must not switch views"
+        );
+        assert!(session.palette().is_none() && !session.native().show_shortcut_help());
+    }
+    // The agent's DECCKM decides the encoding.
+    let up = key(KeyCode::Up);
+    let outcome = session.handle_live_key(up, true, &mut sw).unwrap();
+    assert_eq!(forwarded(&outcome), Some(&b"\x1bOA"[..]), "{outcome:?}");
+
+    // Leader, then F4: switch to the Activity view; neither key is written.
+    let outcome = press(&mut log, &mut session, &mut sw, leader());
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(session.leader_pending(), "the leader enters leader mode");
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_activity());
+    assert!(!session.leader_pending());
+
+    // In the Activity view a bare F4 returns (keys are Agent Harbor's there).
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_native());
+    // ... and so does leader F4.
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(session.active().is_activity());
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_native());
+
+    // Leader, then ?: the command palette, not the shortcut help.
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(session.palette().is_some(), "leader ? opens the palette");
+    assert!(!session.native().show_shortcut_help());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(session.palette().is_none(), "Esc closes the palette");
+
+    // Leader, leader: one 0x1E for the agent.
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, leader());
+    assert_eq!(forwarded(&outcome), Some(&[0x1e_u8][..]), "{outcome:?}");
+    assert!(!session.leader_pending());
+
+    // Leader, then an unbound key: discarded, never the agent's.
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('x')));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(!session.leader_pending(), "any key leaves leader mode");
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('x')));
+    assert_eq!(
+        forwarded(&outcome),
+        Some(&b"x"[..]),
+        "a second x is the agent's"
+    );
+
+    // Leader, then Esc: leader mode ends, Esc is not written.
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(!session.leader_pending());
+
+    // Leader, then F10: the close command for the recorder loop.
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(10)));
+    assert!(
+        matches!(
+            outcome,
+            LiveKeyOutcome::Operation(KeyboardOperation::CloseSessionToDashboard)
+        ),
+        "{outcome:?}"
+    );
+
+    // No view switch reconfigured the terminal.
+    assert!(sw.ops.is_empty(), "{:?}", sw.ops);
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ5: the status row names the leader
+// ---------------------------------------------------------------------------
+
+/// The native row ends with `Ctrl+^ to execute AH commands`; the switch stays
+/// a click target without a key; leader mode lists the followers in order.
+#[test]
+fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
+    let mut log =
+        TestLog::new("lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    let idle = footer(&mut session);
+    log.line(format!("idle: {idle:?}"));
+    assert!(
+        idle.ends_with("Ctrl+^ to execute AH commands"),
+        "the native row ends with the leader caption: {idle:?}"
+    );
+    assert!(idle.contains("Switch to AH TUI"), "{idle:?}");
+    assert!(!idle.contains("F4 Switch to AH TUI"), "{idle:?}");
+    assert!(!idle.contains("F10 Close session"), "{idle:?}");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let leader_row = footer(&mut session);
+    log.line(format!("leader: {leader_row:?}"));
+    let followers = [
+        "? All commands",
+        "F4 Switch to AH TUI",
+        "F10 Close session",
+        "F6 Views",
+        "PgUp/PgDn Scroll",
+        "Esc Cancel",
+    ];
+    let mut at = 0;
+    for follower in followers {
+        let found = leader_row[at..]
+            .find(follower)
+            .unwrap_or_else(|| panic!("leader row lists `{follower}` in order: {leader_row:?}"));
+        at += found + follower.len();
+    }
+
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+    let back = footer(&mut session);
+    assert!(back.ends_with("Ctrl+^ to execute AH commands"), "{back:?}");
+    assert!(!back.contains("? All commands"), "{back:?}");
+}
+
+/// An overridden `ah-leader` (and toggle) shows its own keys, and the old
+/// default is the agent's again.
+#[test]
+fn lrk_status_row_follows_a_leader_override() {
+    let mut log = TestLog::new("lrk_status_row_follows_a_leader_override");
+    let matcher = |s: &str| KeyBinding::from_string(s).unwrap().to_matcher().unwrap();
+    let keymap = KeymapConfig {
+        ah_leader: Some(vec![matcher("F12")]),
+        toggle_agent_activity_ui: Some(vec![matcher("F7")]),
+        ..KeymapConfig::default()
+    };
+    let settings = Settings {
+        keymap: Some(keymap),
+        ..Settings::default()
+    };
+    let mut session = live_session(settings);
+    let mut sw = RecordingSwitch::default();
+
+    let idle = footer(&mut session);
+    log.line(format!("idle: {idle:?}"));
+    assert!(idle.ends_with("F12 to execute AH commands"), "{idle:?}");
+    assert!(!idle.contains("Ctrl+^"), "{idle:?}");
+
+    let outcome = press(&mut log, &mut session, &mut sw, leader());
+    assert_eq!(
+        forwarded(&outcome),
+        Some(&[0x1e_u8][..]),
+        "Ctrl+^ is no longer the leader, so it is the agent's: {outcome:?}"
+    );
+
+    press(&mut log, &mut session, &mut sw, key(KeyCode::F(12)));
+    assert!(session.leader_pending());
+    let leader_row = footer(&mut session);
+    log.line(format!("leader: {leader_row:?}"));
+    assert!(leader_row.contains("F7 Switch to AH TUI"), "{leader_row:?}");
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(7)));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ4: the command palette
+// ---------------------------------------------------------------------------
+
+/// Leader ? lists every command with its full key sequence; typing filters by
+/// name, Down/Up move, Enter runs the selection (the toggle flips views).
+#[test]
+fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
+    let mut log = TestLog::new("lrk_palette_filters_by_name_and_enter_runs_the_toggle");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let palette = session.palette().expect("leader ? opens the palette");
+    let all: Vec<_> = palette.entries().into_iter().cloned().collect();
+    log.line(format!("all entries: {all:#?}"));
+    let toggle = all
+        .iter()
+        .find(|e| e.operation == KeyboardOperation::ToggleAgentActivityUi)
+        .expect("the palette lists the view toggle");
+    assert_eq!(toggle.keys, "Ctrl+^ F4");
+    let close = all
+        .iter()
+        .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
+        .expect("the palette lists close session");
+    assert_eq!(close.keys, "Ctrl+^ F10");
+    assert_eq!(
+        palette.selected().map(|e| e.operation),
+        all.first().map(|e| e.operation),
+        "the selection starts on the first command"
+    );
+    let screen = render(&mut session);
+    log.line(format!("palette open:\n{screen}"));
+    assert!(screen.contains(&toggle.name) && screen.contains("Ctrl+^ F4"));
+
+    // Down / Up move the selection.
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Down));
+    assert_eq!(
+        session.palette().unwrap().selected().map(|e| e.operation),
+        all.get(1).map(|e| e.operation)
+    );
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Up));
+    assert_eq!(
+        session.palette().unwrap().selected().map(|e| e.operation),
+        all.first().map(|e| e.operation)
+    );
+
+    // Typing narrows the list, case-insensitively, to names holding every word.
+    type_text(&mut log, &mut session, &mut sw, "ACTIVITY");
+    let palette = session.palette().unwrap();
+    assert_eq!(palette.query(), "ACTIVITY");
+    let narrowed: Vec<_> = palette.entries().into_iter().cloned().collect();
+    log.line(format!("narrowed: {narrowed:#?}"));
+    assert!(!narrowed.is_empty() && narrowed.len() < all.len());
+    assert!(narrowed.iter().all(|e| e.name.to_lowercase().contains("activity")));
+    assert_eq!(
+        palette.selected().map(|e| e.operation),
+        Some(KeyboardOperation::ToggleAgentActivityUi),
+        "the selection stays on a listed command"
+    );
+    let screen = render(&mut session);
+    log.line(format!("palette narrowed:\n{screen}"));
+    assert!(
+        screen.contains("ACTIVITY"),
+        "the search field shows the query"
+    );
+    assert!(
+        !screen.contains(&close.name),
+        "close session is filtered out"
+    );
+
+    // Backspace edits the search.
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Backspace));
+    assert_eq!(session.palette().unwrap().query(), "ACTIVIT");
+
+    // Enter runs the toggle and closes the palette.
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.palette().is_none());
+    assert!(session.active().is_activity());
+}
+
+/// The selection follows the search, and Enter on "close" hands the close
+/// command to the recorder loop; Esc closes the palette with no effect.
+#[test]
+fn lrk_palette_runs_close_session_and_esc_cancels() {
+    let mut log = TestLog::new("lrk_palette_runs_close_session_and_esc_cancels");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert!(session.palette().is_none() && session.active().is_native());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    type_text(&mut log, &mut session, &mut sw, "close session");
+    assert_eq!(
+        session.palette().unwrap().selected().map(|e| e.operation),
+        Some(KeyboardOperation::CloseSessionToDashboard)
+    );
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+    assert!(
+        matches!(
+            outcome,
+            LiveKeyOutcome::Operation(KeyboardOperation::CloseSessionToDashboard)
+        ),
+        "{outcome:?}"
+    );
+    assert!(session.palette().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ7: inbox keys and buttons
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct FakeInbox {
+    count: usize,
+    steps: Arc<Mutex<Vec<InboxStep>>>,
+}
+
+impl InboxSource for FakeInbox {
+    fn count(&self) -> usize {
+        self.count
+    }
+    fn step(&mut self, step: InboxStep) {
+        self.steps.lock().unwrap().push(step);
+    }
+}
+
+/// Without an inbox source Alt+] / Alt+[ are the agent's and the row has no
+/// inbox segment; the palette does not list them.
+#[test]
+fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
+    let mut log = TestLog::new("lrk_inbox_keys_are_the_agents_without_an_inbox_source");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    for k in [alt(']'), alt('[')] {
+        let outcome = press(&mut log, &mut session, &mut sw, k);
+        assert_eq!(
+            forwarded(&outcome),
+            Some(bytes_of(k, false).as_slice()),
+            "{outcome:?}"
+        );
+    }
+    let row = footer(&mut session);
+    log.line(format!("row: {row:?}"));
+    assert!(!row.contains('‹') && !row.contains('›'), "{row:?}");
+    // The leader caption is there even so.
+    assert!(row.ends_with("Ctrl+^ to execute AH commands"), "{row:?}");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let ops: Vec<_> = session.palette().unwrap().entries().iter().map(|e| e.operation).collect();
+    assert!(!ops.contains(&KeyboardOperation::InboxNext), "{ops:?}");
+}
+
+/// With an inbox source attached, Alt+] / Alt+[ step it without the leader,
+/// the row shows `‹ N ›`, a click on `›` steps it too, and the palette lists
+/// the inbox commands with their bare keys.
+#[test]
+fn lrk_inbox_keys_and_buttons_need_no_leader_with_a_source() {
+    let mut log = TestLog::new("lrk_inbox_keys_and_buttons_need_no_leader_with_a_source");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let inbox = FakeInbox {
+        count: 3,
+        ..FakeInbox::default()
+    };
+    let steps = Arc::clone(&inbox.steps);
+    session.set_inbox_source(Some(Box::new(inbox)));
+
+    let outcome = press(&mut log, &mut session, &mut sw, alt(']'));
+    assert!(
+        matches!(outcome, LiveKeyOutcome::Inbox(InboxStep::Next)),
+        "{outcome:?}"
+    );
+    let outcome = press(&mut log, &mut session, &mut sw, alt('['));
+    assert!(
+        matches!(outcome, LiveKeyOutcome::Inbox(InboxStep::Prev)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *steps.lock().unwrap(),
+        vec![InboxStep::Next, InboxStep::Prev]
+    );
+
+    let screen = render(&mut session);
+    let row = screen.lines().last().unwrap_or_default().to_string();
+    log.line(format!("row: {row:?}"));
+    assert!(row.contains("‹ 3 ›"), "the inbox segment: {row:?}");
+    let next_col = row.chars().position(|c| c == '›').expect("the › button is drawn") as u16;
+    session.handle_mouse_click(next_col, HEIGHT - 1, &mut sw).unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        vec![InboxStep::Next, InboxStep::Prev, InboxStep::Next],
+        "a click on › steps to the next inbox item"
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let entries: Vec<_> = session.palette().unwrap().entries().into_iter().cloned().collect();
+    let next = entries
+        .iter()
+        .find(|e| e.operation == KeyboardOperation::InboxNext)
+        .expect("the palette lists inbox next while available");
+    assert_eq!(next.keys, "Alt+]");
+    assert!(session.active().is_native());
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ4: every command is in the palette and reachable after the leader
+// ---------------------------------------------------------------------------
+
+/// The recorded-changes modal (`keys:show-recorded-changes`, Ctrl+Shift+S) and
+/// the three-line scrolls (`keys:scroll-up-three-lines` /
+/// `keys:scroll-down-three-lines`, Ctrl+Up/Ctrl+Down) are keymap commands like
+/// the others: bare, they are the agent's; after the leader they run; the
+/// palette lists them; and the snapshot navigation on Ctrl+Shift+Up/Down is
+/// not taken for a three-line scroll.
+#[test]
+fn lrk_recorded_changes_and_three_line_scrolls_are_palette_commands() {
+    let mut log = TestLog::new("lrk_recorded_changes_and_three_line_scrolls_are_palette_commands");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+    let ctrl_shift = |code| KeyEvent::new(code, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+
+    let cases = [
+        (
+            ctrl_shift(KeyCode::Char('S')),
+            KeyboardOperation::ShowRecordedChanges,
+        ),
+        (ctrl(KeyCode::Up), KeyboardOperation::ScrollUpThreeLines),
+        (ctrl(KeyCode::Down), KeyboardOperation::ScrollDownThreeLines),
+        (
+            ctrl_shift(KeyCode::Up),
+            KeyboardOperation::MoveToPreviousSnapshot,
+        ),
+        (
+            ctrl_shift(KeyCode::Down),
+            KeyboardOperation::MoveToNextSnapshot,
+        ),
+    ];
+    for (k, operation) in cases {
+        let outcome = press(&mut log, &mut session, &mut sw, k);
+        assert!(
+            matches!(outcome, LiveKeyOutcome::Forward(_)),
+            "bare {k:?} is the agent's: {outcome:?}"
+        );
+        press(&mut log, &mut session, &mut sw, leader());
+        let outcome = press(&mut log, &mut session, &mut sw, k);
+        assert_eq!(
+            outcome,
+            LiveKeyOutcome::Operation(operation),
+            "leader {k:?} runs {operation:?}"
+        );
+    }
+
+    // The recorder loop runs the operation on the native view model: the
+    // recorded-changes command opens the modal.
+    assert!(!session.native().changes_modal_open());
+    session.native_mut().run_operation(KeyboardOperation::ShowRecordedChanges);
+    assert!(session.native().changes_modal_open());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let entries: Vec<_> = session.palette().unwrap().entries().into_iter().cloned().collect();
+    log.line(format!("entries: {entries:#?}"));
+    for (operation, keys) in [
+        (
+            KeyboardOperation::ShowRecordedChanges,
+            "Ctrl+^ Ctrl+Shift+S",
+        ),
+        (KeyboardOperation::ScrollUpThreeLines, "Ctrl+^ Ctrl+Up"),
+        (KeyboardOperation::ScrollDownThreeLines, "Ctrl+^ Ctrl+Down"),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e.operation == operation)
+            .unwrap_or_else(|| panic!("the palette lists {operation:?}: {entries:#?}"));
+        assert_eq!(entry.keys, keys, "{entry:?}");
+    }
+}
+
+/// Every command the palette lists runs from it: Enter on each one yields the
+/// command (or, for the session's own commands, its effect), never a key for
+/// the agent.
+#[test]
+fn lrk_palette_runs_every_listed_command() {
+    let mut log = TestLog::new("lrk_palette_runs_every_listed_command");
+    let mut sw = RecordingSwitch::default();
+    let listed: Vec<KeyboardOperation> = {
+        let mut session = live_session(Settings::default());
+        press(&mut log, &mut session, &mut sw, leader());
+        press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+        session.palette().unwrap().entries().iter().map(|e| e.operation).collect()
+    };
+    for (index, operation) in listed.iter().enumerate() {
+        let mut session = live_session(Settings::default());
+        press(&mut log, &mut session, &mut sw, leader());
+        press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+        for _ in 0..index {
+            press(&mut log, &mut session, &mut sw, key(KeyCode::Down));
+        }
+        assert_eq!(
+            session.palette().unwrap().selected().map(|e| e.operation),
+            Some(*operation)
+        );
+        let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+        assert!(
+            !matches!(outcome, LiveKeyOutcome::Forward(_)),
+            "{operation:?} from the palette must not write to the agent: {outcome:?}"
+        );
+        assert!(
+            session.palette().is_none(),
+            "{operation:?} closes the palette"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ5: the status row's width budget
+// ---------------------------------------------------------------------------
+
+fn footer_at(session: &mut SwitchableSession, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
+    session.render(&mut terminal).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut row = String::new();
+    for x in 0..width {
+        row.push_str(buffer.cell((x, HEIGHT - 1)).unwrap().symbol());
+    }
+    row.trim_end().to_string()
+}
+
+/// A live session whose status row carries every indicator: halts, recorded
+/// changes and their disk use, the scroll position (the agent printed more
+/// than a screen) and `Context: N%`.
+fn busy_live_session() -> SwitchableSession {
+    let mut session = live_session(Settings::default());
+    for i in 0..300 {
+        session.feed_pty_bytes(format!("line {i}\r\n").as_bytes());
+    }
+    session.native_mut().set_snapshot_count(3);
+    session
+}
+
+/// At 120 columns, without the inbox segment, the status row shows every
+/// indicator, `Context: N%`, the switch affordance and the leader caption;
+/// narrower rows first shorten the caption to `<leader> AH commands`, then the
+/// affordance to `AH TUI`, before an indicator is cut off; wide rows show the
+/// full forms.
+#[test]
+fn lrk_status_row_keeps_every_indicator_at_120_columns() {
+    let mut log = TestLog::new("lrk_status_row_keeps_every_indicator_at_120_columns");
+    let mut session = busy_live_session();
+    let wide = footer_at(&mut session, 160);
+    log.line(format!("160: {wide:?}"));
+    let scroll = wide
+        .split_whitespace()
+        .find(|w| w.contains('/') && w.chars().all(|c| c.is_ascii_digit() || c == '/'))
+        .unwrap_or_else(|| panic!("the scroll indicator is shown: {wide:?}"))
+        .to_string();
+    let indicators = [
+        "halts prevented",
+        "changes recorded",
+        " MB",
+        scroll.as_str(),
+        "Context: ",
+    ];
+    let shows_indicators = |row: &str| {
+        indicators.iter().all(|i| row.contains(i))
+            && row.split("Context: ").nth(1).is_some_and(|rest| {
+                rest.trim_start().chars().take_while(char::is_ascii_digit).count() > 0
+                    && rest.contains('%')
+            })
+    };
+    assert!(shows_indicators(&wide), "{wide:?}");
+    assert!(wide.contains("Switch to AH TUI"), "{wide:?}");
+    assert!(wide.ends_with("Ctrl+^ to execute AH commands"), "{wide:?}");
+
+    let at_120 = footer_at(&mut session, 120);
+    log.line(format!("120: {at_120:?}"));
+    assert!(
+        shows_indicators(&at_120),
+        "every indicator and Context: N% at 120 columns: {at_120:?}"
+    );
+    assert!(at_120.contains("Switch to AH TUI"), "{at_120:?}");
+    assert!(
+        at_120.ends_with("Ctrl+^ to execute AH commands") || at_120.ends_with("Ctrl+^ AH commands"),
+        "{at_120:?}"
+    );
+
+    // Narrowing column by column: the caption shortens first, then the
+    // affordance, and the indicators stay whole while both short forms fit.
+    let mut saw_short_caption = false;
+    let mut saw_short_affordance = false;
+    for width in (60..=120).rev() {
+        let row = footer_at(&mut session, width);
+        log.line(format!("{width}: {row:?}"));
+        let full_caption = row.ends_with("Ctrl+^ to execute AH commands");
+        let short_caption = row.ends_with("Ctrl+^ AH commands");
+        assert!(full_caption || short_caption, "{width}: {row:?}");
+        let full_affordance = row.contains("Switch to AH TUI");
+        if full_caption {
+            assert!(
+                full_affordance && !saw_short_caption,
+                "{width}: the caption shortens before the affordance: {row:?}"
+            );
+        } else {
+            saw_short_caption = true;
+        }
+        if !full_affordance {
+            assert!(
+                short_caption && row.contains(" AH TUI "),
+                "{width}: {row:?}"
+            );
+            saw_short_affordance = true;
+        } else {
+            assert!(
+                !saw_short_affordance,
+                "{width}: the affordance does not grow back as the row narrows: {row:?}"
+            );
+        }
+        if shows_indicators(&row) {
+            continue;
+        }
+        assert!(
+            short_caption && !full_affordance,
+            "{width}: an indicator was cut off before both short forms: {row:?}"
+        );
+    }
+    assert!(saw_short_caption && saw_short_affordance);
+}
+
+/// A paste while the palette is open goes into its search, one after the
+/// leader ends leader mode and is dropped; otherwise the recorder handles it
+/// as before (it is the agent's).
+#[test]
+fn lrk_paste_goes_to_the_palette_search_or_is_dropped_after_the_leader() {
+    let mut log =
+        TestLog::new("lrk_paste_goes_to_the_palette_search_or_is_dropped_after_the_leader");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    assert!(
+        !session.handle_live_paste("echo hi\n"),
+        "no leader: the agent's"
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    assert!(
+        session.handle_live_paste("echo hi\n"),
+        "after the leader: dropped"
+    );
+    assert!(!session.leader_pending(), "a paste ends leader mode");
+    assert!(session.palette().is_none());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    assert!(session.handle_live_paste("close\r\nsession"));
+    let palette = session.palette().expect("the palette stays open");
+    assert_eq!(palette.query(), "close  session");
+    assert_eq!(
+        palette.selected().map(|e| e.operation),
+        Some(KeyboardOperation::CloseSessionToDashboard)
+    );
+}
+
+/// In the Agent Activity view keys are Agent Harbor's already, so a follower
+/// acts as the bare key does there (it drives the Activity view, not the
+/// hidden native view), the leader twice writes nothing, leader F10 still
+/// closes the session, and a native-view command run from the palette shows
+/// the native view first.
+#[test]
+fn lrk_leader_in_the_activity_view_acts_as_the_bare_key() {
+    let mut log = TestLog::new("lrk_leader_in_the_activity_view_acts_as_the_bare_key");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(session.active().is_activity());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::PageUp));
+    assert!(
+        !matches!(
+            outcome,
+            LiveKeyOutcome::Operation(_) | LiveKeyOutcome::Forward(_)
+        ),
+        "leader PgUp drives the Activity view: {outcome:?}"
+    );
+    assert!(session.active().is_activity());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, leader());
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Consumed,
+        "nothing reaches the agent"
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(10)));
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Operation(KeyboardOperation::CloseSessionToDashboard)
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    assert!(
+        session.palette().is_some(),
+        "leader ? opens the palette here too"
+    );
+    type_text(&mut log, &mut session, &mut sw, "recorded changes");
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Operation(KeyboardOperation::ShowRecordedChanges)
+    );
+    assert!(
+        session.active().is_native(),
+        "the native view's command shows the native view"
+    );
+    assert!(sw.ops.is_empty(), "{:?}", sw.ops);
+}

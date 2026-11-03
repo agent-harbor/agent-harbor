@@ -387,6 +387,15 @@ pub mod test_utils {
         received: Arc<std::sync::Mutex<Vec<Request>>>,
     }
 
+    /// How long [`ExecCheckServer::stop`] waits for the server thread before
+    /// it reports a failure instead of waiting on.
+    ///
+    /// The thread's work after the shutdown signal is bounded by the accept
+    /// loop's own 100 ms poll plus a Tokio runtime drop, so this is two
+    /// orders of magnitude of headroom — a budget that is exceeded means
+    /// something is wedged, not slow.
+    pub const STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
     impl ExecCheckServer {
         /// Bind `socket_path` and serve `policy` until [`stop`](Self::stop)
         /// or drop. Returns once the socket accepts a connection, so a caller
@@ -472,17 +481,45 @@ pub mod test_utils {
                 .collect()
         }
 
-        /// Stop serving and wait for the thread, then remove the socket file,
-        /// so a later connect fails the way a dead server's does.
-        pub fn stop(&mut self) {
+        /// Stop serving and wait **up to [`STOP_BUDGET`]** for the thread,
+        /// then remove the socket file, so a later connect fails the way a
+        /// dead server's does.
+        ///
+        /// Calling this twice is a no-op the second time; so is calling it
+        /// after a `stop` that timed out.
+        ///
+        /// # Errors
+        ///
+        /// The server thread did not end within [`STOP_BUDGET`], or ended by
+        /// panicking. Either is a failure of the server, not a condition to
+        /// continue past: a caller that owns a veto whose server will not
+        /// stop has no veto, and must fail rather than proceed.
+        ///
+        /// It deliberately does **not** block until the thread ends. An
+        /// unbounded `JoinHandle::join` on a teardown path is what left 22
+        /// orphaned safety-harness test processes parked in `futex_do_wait`
+        /// for 2 days 19 hours, holding their temporary directories open;
+        /// see `milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`
+        /// § S4.
+        pub fn stop(&mut self) -> Result<(), String> {
             if let Some(shutdown) = self.shutdown.take() {
                 let _ = shutdown.send(());
             }
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
+            let outcome = match self.thread.take() {
+                Some(thread) => ah_proc_contain::join_within(
+                    thread,
+                    STOP_BUDGET,
+                    &format!(
+                        "the exec-check server thread on {}",
+                        self.socket_path.display()
+                    ),
+                ),
+                // Already stopped.
+                None => Ok(()),
+            };
             #[cfg(unix)]
             let _ = std::fs::remove_file(&self.socket_path);
+            outcome
         }
 
         #[cfg(unix)]
@@ -514,7 +551,17 @@ pub mod test_utils {
 
     impl Drop for ExecCheckServer {
         fn drop(&mut self) {
-            self.stop();
+            // Fail closed, and fail visibly: a server that would not stop is
+            // reported as the failure it is. Not while already unwinding,
+            // where a second panic aborts the process and destroys the
+            // original failure's message.
+            if let Err(error) = self.stop() {
+                if std::thread::panicking() {
+                    error!(error = %error, "exec-check server would not stop");
+                } else {
+                    panic!("{error}");
+                }
+            }
         }
     }
 

@@ -305,6 +305,77 @@ async fn servers_proxy_cli_issues_lists_revokes_and_mints_service_token() {
     );
     assert!(String::from_utf8_lossy(&table.stdout).contains("proxy-1"));
 
+    // Account Limits AL17: `--scope account-limits:write` mints the token the
+    // remote proxy reports limit windows with; the scope is listed, an
+    // unknown scope is refused before the server is called, and only the
+    // scoped token may post observations.
+    let scoped = cli.json(
+        &mut log,
+        &[
+            "servers",
+            "proxy",
+            "--server",
+            "home",
+            "service-token",
+            "mint",
+            "--name",
+            "proxy-limits",
+            "--scope",
+            "account-limits:write",
+        ],
+    );
+    let scoped_token = scoped["token"].as_str().expect("scoped token").to_string();
+    let scoped_id = scoped["token_id"].as_str().expect("scoped token id").to_string();
+    let services = cli.json(
+        &mut log,
+        &[
+            "servers", "proxy", "--server", "home", "tokens", "list", "--kind", "service",
+        ],
+    );
+    let scopes_of = |id: &str| -> Vec<Value> {
+        services["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .find(|token| token["token_id"] == id)
+            .and_then(|token| token["scopes"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    assert_eq!(scopes_of(&scoped_id), vec![json!("account-limits:write")]);
+    let unknown_scope = cli.run(
+        &mut log,
+        &[
+            "servers",
+            "proxy",
+            "--server",
+            "home",
+            "service-token",
+            "mint",
+            "--name",
+            "proxy-admin",
+            "--scope",
+            "admin",
+        ],
+    );
+    assert!(
+        !unknown_scope.status.success(),
+        "an unknown scope is refused"
+    );
+    let empty_batch =
+        json!({"sent_at_ms": chrono::Utc::now().timestamp_millis(), "observations": []});
+    for (token, expected) in [(&scoped_token, 200), (&service, 403)] {
+        let status = reqwest::Client::new()
+            .post(format!("{base}/api/v1/account-limits/observations:batch"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&empty_batch)
+            .send()
+            .await
+            .expect("post a batch")
+            .status()
+            .as_u16();
+        assert_eq!(status, expected, "a batch with the service token");
+    }
+
     // Revoke one token.
     let second_id = second["token_id"].as_str().expect("token id");
     let revoked = cli.json(

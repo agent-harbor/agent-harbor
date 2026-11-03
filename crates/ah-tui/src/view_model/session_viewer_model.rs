@@ -26,7 +26,7 @@ use ah_rest_api_contract::types::{
     ReclaimSessionFsSnapshotsResponse, SessionFsSnapshot, SessionSnapshotFootprint,
 };
 use chrono::Utc;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Modifier, Style};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -111,7 +111,41 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
     KeyboardOperation::MoveToPreviousLine, // Up arrow — agent prompt history
     KeyboardOperation::MoveToNextField, // Tab — agent tab completion, Codex prompt queue
     KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
+    // Enter — submits the agent's prompt and confirms its dialogs (folder
+    // trust, permission prompts). The live viewer has no current item to
+    // activate (click-to-open runs in the post-record viewer), and consuming
+    // Enter here left a recorded agent unable to accept any input (FC4 UXFIX,
+    // HL15 of the Host-Home Launch Composition milestones).
+    KeyboardOperation::ActivateCurrentItem,
 ];
+
+/// The session-viewer command bound to `key` that the viewer resolves ahead of
+/// its minor modes, whatever has the focus: `keys:show-recorded-changes`
+/// (Ctrl+Shift+S) and `keys:scroll-up-three-lines` /
+/// `keys:scroll-down-three-lines` (Ctrl+Up/Down). A cursor-key matcher also
+/// accepts Shift, so a key bound to snapshot navigation (Ctrl+Shift+Up/Down)
+/// is left to it rather than taken as a three-line scroll.
+fn focus_independent_operation(
+    keymap: &crate::settings::KeymapConfig,
+    key: &KeyEvent,
+) -> Option<KeyboardOperation> {
+    if keymap.matches(KeyboardOperation::ShowRecordedChanges, key) {
+        return Some(KeyboardOperation::ShowRecordedChanges);
+    }
+    let snapshot_navigation = [
+        KeyboardOperation::MoveToPreviousSnapshot,
+        KeyboardOperation::MoveToNextSnapshot,
+    ];
+    if snapshot_navigation.iter().any(|op| keymap.matches(*op, key)) {
+        return None;
+    }
+    [
+        KeyboardOperation::ScrollUpThreeLines,
+        KeyboardOperation::ScrollDownThreeLines,
+    ]
+    .into_iter()
+    .find(|op| keymap.matches(*op, key))
+}
 
 /// Best-effort switch the tmux client back to the dashboard window.
 ///
@@ -195,8 +229,6 @@ pub fn build_dashboard_switch_command(socket: &str) -> String {
 pub enum SessionViewerMouseAction {
     /// Click on a specific line in the terminal output
     ClickLine(usize),
-    /// Click on the gutter area
-    ClickGutter,
     /// Footer switch affordance click — flip to the Agent Activity UI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
@@ -204,6 +236,36 @@ pub enum SessionViewerMouseAction {
     /// (Session-Viewer-UI-Extensions M5). Carries the index into the view
     /// model's terminal [`link_spans`](SessionViewerViewModel::link_spans).
     OpenFileLink(usize),
+    /// Click on the live recorder's leader caption: enter leader mode, so the
+    /// follower list is discoverable by mouse (`specs/ah-agent-record.md`
+    /// §6.0.5 LRK-AREQ8).
+    EnterLeader,
+    /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
+    InboxPrev,
+    InboxNext,
+}
+
+/// What the live recorder's native status row shows besides the session
+/// health (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and LRK-AREQ7). Set by
+/// the switchable session before every render; `None` outside the live
+/// recorder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveStatusRow {
+    /// `<leader> to execute AH commands`, drawn at the right edge; a click
+    /// on it enters leader mode. `None` when the leader has no binding.
+    pub leader_caption: Option<String>,
+    /// The caption's short form, `<leader> AH commands`, drawn when the row
+    /// is too narrow for the full one.
+    pub leader_caption_short: Option<String>,
+    /// The switch affordance's short form (` AH TUI `), drawn when the row is
+    /// too narrow even with the short caption.
+    pub switch_affordance_short: Option<String>,
+    /// While leader mode is active: the followers that replace the whole row,
+    /// in order, truncated from the right to fit.
+    pub leader_followers: Option<Vec<String>>,
+    /// The inbox item count while an inbox source is attached: the `N` of the
+    /// clickable `‹ N ›` segment.
+    pub inbox_count: Option<usize>,
 }
 
 /// UI messages for the SessionViewer interface
@@ -227,31 +289,6 @@ pub enum SessionViewerMsg {
     Tick,
     /// Application lifecycle events
     Quit,
-}
-
-/// Gutter position options
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GutterPosition {
-    Left,
-    Right,
-    None,
-}
-
-/// Gutter display configuration
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GutterConfig {
-    pub position: GutterPosition,
-    pub show_line_numbers: bool,
-}
-
-impl GutterConfig {
-    /// Width in columns required by the gutter configuration
-    pub fn width(&self) -> usize {
-        match self.position {
-            GutterPosition::None => 0,
-            GutterPosition::Left | GutterPosition::Right => 2, // Always 3 columns: 1 for left space, 1 for snapshot indicator, 1 for right space
-        }
-    }
 }
 
 /// Search mode state for incremental search
@@ -363,9 +400,6 @@ pub struct SessionViewerViewModel {
     /// Status bar state
     pub status_bar: StatusBarViewModel,
 
-    /// Gutter configuration
-    pub gutter_config: GutterConfig,
-
     /// Terminal recording state (shared with viewer)
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
 
@@ -465,6 +499,15 @@ pub struct SessionViewerViewModel {
     /// loop (which owns the keymap); empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     pub switch_affordance_label: String,
+
+    /// The live recorder's status-row additions (leader caption, leader-mode
+    /// followers, inbox segment); `None` elsewhere.
+    pub live_status: Option<LiveStatusRow>,
+
+    /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+    /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
+    /// the left of the status row while the relay is degraded. `None` otherwise.
+    pub relay_notice: Option<String>,
 
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
@@ -579,7 +622,6 @@ impl SessionViewerViewModel {
     pub fn new(
         task_entry: TaskEntryViewModel,
         recording_terminal_state: Rc<RefCell<TerminalState>>,
-        gutter_config: GutterConfig,
         terminal_cols: u16,
         terminal_rows: u16,
         autocomplete_dependencies: std::sync::Arc<AutocompleteDependencies>,
@@ -617,7 +659,6 @@ impl SessionViewerViewModel {
                 status_message: None,
                 exit_confirmation_message: None,
             },
-            gutter_config,
             recording_terminal_state,
             autocomplete: InlineAutocomplete::with_dependencies(autocomplete_dependencies.clone()),
             autocomplete_dependencies,
@@ -641,6 +682,8 @@ impl SessionViewerViewModel {
             session_id: None,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            live_status: None,
+            relay_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),
@@ -883,14 +926,11 @@ impl SessionViewerViewModel {
         Some((abs_line, abs_col))
     }
 
-    /// Calculate the display area columns (terminal width minus horizontal padding and gutter)
+    /// The display area columns: the agent's terminal gets the viewer's whole
+    /// width. Nothing is drawn beside it (`specs/ah-agent-record.md` §6), so
+    /// the recorder sizes the agent's PTY to this width.
     pub fn display_cols(&self) -> u16 {
-        const LEFT_PADDING: u16 = 2; // Left padding
-        const RIGHT_PADDING: u16 = 2; // Right padding (3 spaces as requested)
         self.terminal_cols
-            .saturating_sub(LEFT_PADDING)
-            .saturating_sub(RIGHT_PADDING)
-            .saturating_sub(self.gutter_config.width() as u16)
     }
 
     /// Get the dimensions of the recorded terminal content
@@ -968,22 +1008,14 @@ impl SessionViewerViewModel {
             return true;
         }
 
-        // Ctrl+Shift+S opens the recorded-changes management modal.
-        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        {
-            return true;
-        }
-
-        // Ctrl+Up/Down (without Shift) are always handled as 3-line scroll
-        // from tmux mouse wheel. Claim them so record.rs doesn't forward to PTY.
-        // Ctrl+Shift+Up/Down are snapshot navigation and handled by SESSION_VIEWER_MODE.
-        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
-        {
-            return true;
-        }
-
         let settings = crate::Settings::default();
+
+        // `keys:show-recorded-changes` (Ctrl+Shift+S) and the three-line
+        // scrolls (Ctrl+Up/Down, from tmux's mouse-wheel bindings) work
+        // regardless of focus.
+        if focus_independent_operation(&settings.keymap(), key).is_some() {
+            return true;
+        }
 
         // Check TERMINAL_NAVIGATION_MODE
         if let Some(op) = TERMINAL_NAVIGATION_MODE.resolve_key_to_operation(key, &settings) {
@@ -1067,13 +1099,13 @@ impl SessionViewerViewModel {
             return vec![];
         }
 
-        // Ctrl+Shift+S opens the recorded-changes management modal. Handled as a
-        // raw key (like Ctrl+Up/Down below) so it works regardless of focus.
-        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        {
-            self.open_changes_modal();
-            return vec![];
+        let settings = crate::Settings::default();
+
+        // `keys:show-recorded-changes` (Ctrl+Shift+S) opens the recorded-changes
+        // management modal, regardless of focus.
+        let focus_independent = focus_independent_operation(&settings.keymap(), &key);
+        if focus_independent == Some(KeyboardOperation::ShowRecordedChanges) {
+            return self.run_operation(KeyboardOperation::ShowRecordedChanges);
         }
 
         // Clear exit confirmation on any non-ESC key
@@ -1082,19 +1114,15 @@ impl SessionViewerViewModel {
             self.status_bar.exit_confirmation_message = None;
         }
 
-        // Ctrl+Up/Down (without Shift) → 3-line scroll. Triggered by tmux
+        // `keys:scroll-up-three-lines` / `keys:scroll-down-three-lines`
+        // (Ctrl+Up/Down) → 3-line scroll, regardless of focus. Triggered by tmux
         // WheelUpPane/WheelDownPane bindings which send C-Up/C-Down to
         // alternate-screen panes (where tmux copy-mode has no scrollback buffer).
-        // We must NOT intercept Ctrl+Shift+Up/Down, which are used for snapshot navigation.
-        if key.modifiers == KeyModifiers::CONTROL {
-            match key.code {
-                KeyCode::Up => return self.handle_mouse_scroll_up(),
-                KeyCode::Down => return self.handle_mouse_scroll_down(),
-                _ => {}
-            }
+        // Ctrl+Shift+Up/Down stay snapshot navigation
+        // (`focus_independent_operation`).
+        if let Some(operation) = focus_independent {
+            return self.run_operation(operation);
         }
-
-        let settings = crate::Settings::default();
 
         // Try terminal navigation operations first (always available, even when task entry is focused).
         // In LiveRecording mode, agent-passthrough keys (Up/Down) are skipped so they reach the PTY.
@@ -1292,7 +1320,16 @@ impl SessionViewerViewModel {
             }
         }
 
-        // Handle session viewer specific operations
+        self.run_operation(operation)
+    }
+
+    /// Run a session-viewer command (scrolling, snapshot navigation, search,
+    /// the instruction overlay, focus dashboard) on its own, without a key:
+    /// the bare key's behaviour, also reached in the live recorder as the
+    /// leader's follower or from its command palette
+    /// (`specs/ah-agent-record.md` §6.0.5). Operations the viewer has no
+    /// handling for do nothing.
+    pub fn run_operation(&mut self, operation: KeyboardOperation) -> Vec<super::Msg> {
         match operation {
             KeyboardOperation::MoveToNextSnapshot | KeyboardOperation::MoveToNextLine => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
@@ -1393,6 +1430,12 @@ impl SessionViewerViewModel {
                 switch_to_dashboard_window();
                 return vec![];
             }
+            KeyboardOperation::ShowRecordedChanges => {
+                self.open_changes_modal();
+                return vec![];
+            }
+            KeyboardOperation::ScrollUpThreeLines => return self.handle_mouse_scroll_up(),
+            KeyboardOperation::ScrollDownThreeLines => return self.handle_mouse_scroll_down(),
             _ => {}
         }
 
@@ -1934,21 +1977,6 @@ impl SessionViewerViewModel {
         }
     }
 
-    /// Find nearest snapshot for provided row index
-    pub fn find_nearest_snapshot(&self, row_index: usize) -> Option<Snapshot> {
-        let recording_state = self.recording_terminal_state.borrow();
-        let snapshots = recording_state.all_snapshots();
-
-        if let Some(snapshot) = snapshots.iter().find(|s| s.line.0 == row_index) {
-            return Some(snapshot.clone());
-        }
-
-        snapshots
-            .iter()
-            .min_by_key(|s| (s.line.0 as i64 - row_index as i64).abs())
-            .cloned()
-    }
-
     /// Start instruction overlay seeded with optional text
     pub fn start_instruction_overlay(&mut self, id_suffix: &str, text: Option<String>) {
         let task_entry = Self::build_task_entry_view_model(
@@ -2323,15 +2351,6 @@ impl SessionViewerViewModel {
             branch_ahead_behind: None,
             working_tree_dirty: false,
             branch_missing: false,
-        }
-    }
-}
-
-impl Default for GutterConfig {
-    fn default() -> Self {
-        Self {
-            position: GutterPosition::Left,
-            show_line_numbers: false,
         }
     }
 }

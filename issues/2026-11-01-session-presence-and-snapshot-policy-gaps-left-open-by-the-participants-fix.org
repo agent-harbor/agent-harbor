@@ -1,0 +1,42 @@
+#+TITLE: Session presence and snapshot-policy gaps left open by the participants fix
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor 989ab64039
+  :area: crates/ah-rest-server/src/session_presence.rs, crates/ah-rest-server/src/handlers/sessions.rs (session_participants, list_session_fs_snapshots), crates/ah-cli/src/session_cmd.rs
+  :END:
+
+* Context
+
+  989ab64039 (fix(sessions): list the owner and attachments, and explain
+  empty participants and snapshots) fixed the case where
+  =ah session participants= and =snapshots= printed nothing for an attached
+  session without snapshots. It left the questions below undecided; each
+  needs a product decision.
+
+* Open questions
+
+  The fix does not decide these; each needs a product decision.
+
+  - Only the launch's =--fs-snapshots= flag is recorded (its clap default is
+    =auto=). A policy that disables snapshots by configuration alone leaves
+    =snapshotsDisabled= false, and the CLI says "no snapshots recorded yet".
+  - The launch terminal is inferred from the session row's
+    =role = "foreground-launch"= while the session is not terminal; it is not
+    observed presence.
+  - An attachment made through a local session socket (an =ah session attach=
+    that finds one, rather than the daemon's WebSocket) holds no presence
+    guard and is not listed. A direct session has no such socket, so the
+    case in this issue is covered.
+  - On an executor (non-direct) session the hub lists only the attachments it
+    serves itself, not the ones made on the executor.
+  - =DELETE= and =PATCH= of the synthetic Owner return 404. Whether the Owner
+    can be removed or downgraded at all is not specified.
+  - Version skew: a daemon older than this change cannot read the
+    =participants= and =fsSnapshots= requests and drops them, so the hub
+    answers =503 origin_no_answer= after its 30 s answer timeout, where it
+    used to answer an empty roster. A CLI talking to an older server gets no
+    =attachments= field and prints "no terminal is attached to this session"
+    whatever is attached.

@@ -129,6 +129,53 @@ fn render_header(
     render_agent_harbor_ascii_logo(frame, content_area, theme);
 }
 
+/// The "Limits" header button (milestone AL43; `specs/TUI-PRD.md`
+/// § Simplified Task-Centric Layout): the top-right corner of the dashboard,
+/// the header row beside the draft card's tab, with the key that opens the
+/// page. Drawn only when the dashboard has an account limits source, so a
+/// dashboard without one shows no button that would do nothing.
+fn render_limits_button(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view_model: &ViewModel,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
+    theme: &Theme,
+) {
+    if !view_model.account_limits_available() || area.height == 0 {
+        return;
+    }
+    let key = view_model
+        .settings
+        .keymap()
+        .get_bindings_display(crate::settings::KeyboardOperation::OpenAccountLimits)
+        .into_iter()
+        .next();
+    let label = match key {
+        Some(key) => format!(" Limits {key} "),
+        None => " Limits ".to_string(),
+    };
+    let width = label.width() as u16;
+    if area.width < width + 4 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + area.width - width - 2,
+        y: area.y,
+        width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(label).style(
+            Style::default()
+                .fg(theme.primary)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        rect,
+    );
+    hit_registry.register(rect, MouseAction::OpenAccountLimits);
+}
+
 /// Main rendering function - transforms ViewModel to Ratatui widgets
 #[allow(clippy::needless_borrow)]
 pub fn render(
@@ -170,6 +217,13 @@ pub fn render(
     // deep-link). Render it and return before the dashboard layout runs.
     if let Some(analytics) = view_model.analytics_screen.as_mut() {
         crate::view::analytics_view::render_analytics_screen(frame, analytics, size, theme);
+        return;
+    }
+
+    // AL43: the account limits page, when open, takes over the viewport the
+    // same way; it draws its last projection (the tick pumps it).
+    if let Some(page) = view_model.account_limits_page.as_ref() {
+        crate::account_limits::view::render_page(page.view(), size, frame.buffer_mut(), theme);
         return;
     }
 
@@ -244,6 +298,7 @@ pub fn render(
     // Render tasks (draft + filter bar + grid of existing tasks).
     let tasks_area = main_layout[1];
     render_tasks_grid(frame, tasks_area, view_model, cache, hit_registry, theme);
+    render_limits_button(frame, size, view_model, hit_registry, theme);
 
     // Render footer (only when no modal is open)
     if footer_y < size.height && view_model.modal_state == crate::view_model::ModalState::None {

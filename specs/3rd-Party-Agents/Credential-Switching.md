@@ -1,0 +1,372 @@
+# Agent Credential Switching
+
+> **Status:** ✓ Measured — every pinned version of Claude Code, Codex, grok,
+> agy, OpenCode, Amp, Cursor Agent, Gemini CLI and Goose, with the protocol of
+> [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)
+> (2026-10-26). ✓ The requirement ACS-AREQ1 (stated by the operator on
+> 2026-10-26) is approved, 2026-10-27, and amended by the operator on
+> 2026-11-03 (§ ACS-AREQ1). ✓ M1′ approved by the operator,
+> 2026-10-28 ([§ Decisions](#decisions), Q1). ◐ Partially implemented — the
+> shim of [Credential-Switching-Shim.md](Credential-Switching-Shim.md):
+> phase 1 (the strategy table below as data in
+> `agent-credential-switching/strategy.toml`, the shim's writer and
+> protocol, the remote proxy's switch coordinator with M1 for OpenCode and
+> Goose), phase 2 for remote mode (the shim in the device relay
+> `ah agent start` runs, its key and link) and M1′ for remote mode
+> (2026-10-28: Claude Code and grok on a held login, on Linux) are
+> implemented: a remote-mode Goose session on a held ChatGPT login is
+> switched by M1, and remote-mode Claude Code and grok sessions on held
+> logins by M1′ (checked with the real Claude Code 2.1.300 and grok 1.0.52);
+> OpenCode stays substituted in remote mode because the launch hands it its
+> login in `OPENCODE_AUTH_CONTENT` (Credential-Switching-Shim.md Q4); local
+> mode, a switch without a pending request (Credential-Switching-Shim.md
+> Q5), and the shim on macOS and Windows are deferred.
+>
+> Namespace `ACS` (agent credential switching): requirements `ACS-AREQn`,
+> milestones `ACS-Mn`.
+
+## The problem
+
+A running agent session sometimes has to continue on another account: the
+current one hit a usage limit, was revoked, or the fleet's account selection
+([Remote-LLM-Proxy-Account-Selection.md](../Remote-LLM-Proxy-Account-Selection.md))
+moved the session. The switch happens while a turn is pending, because the
+limit is reported on the request that hit it, and Agent Harbor's anti-halting
+keeps that turn open
+([Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md)).
+
+A switch must not break either of two things:
+
+- **The session**: the pending turn, the conversation context, and where
+  possible the provider's prompt cache. An agent that aborts the turn, asks
+  the user to log in again, or exits has been broken.
+- **The provider's token family**: subscription logins (Claude Code's
+  claude.ai login, Codex's ChatGPT login, `grok login`, Amp's WorkOS login)
+  rotate their refresh token on every refresh and treat a reused one as theft,
+  revoking the whole family. A login performed in a second process can also
+  revoke the first one (`codex login` revokes the previous login,
+  [Credential-Switching-Measurement.md § Results](Credential-Switching-Measurement.md#results)).
+
+Two families of solution exist. Either the **agent itself** presents the new
+account's credential (it re-reads its login, performs a login, or is handed a
+login through an interface it documents), or the **proxy substitutes** the
+credential in the agent's requests. Substitution keeps every request the agent
+sends, but the agent still describes the old account in them (the ChatGPT
+account id header, Claude Code's `metadata.user_id`, grok's
+`x-grok-user-id`), so the proxy has to rewrite the agent's identity to match
+the new account. For a closed-source agent that is impersonating its wire
+signature, which changes with each release (compare CLIProxyAPI, which does
+exactly this: [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)).
+
+## Authoritative Requirements
+
+Stated by the operator on 2026-10-26. They change only by the operator's
+decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+
+### ACS-AREQ1: The proxy touches an agent's auth headers only where that agent's version allows it
+
+_Stated 2026-10-26; wording approved by the operator 2026-10-27. Amended by
+the operator on 2026-11-03 (open-source agents, blessed versions, the
+stop-and-resume fallback and the start-up credential), in the session that
+answered UCP-Q1 and UCP-Q4 of
+[Unified-Capture-Path.md](../Unified-Capture-Path.md#decisions); the wording
+of rules 1 to 4 approved the same day. The paragraph after them records
+the operator's decisions Q3 and Q5 of that day._
+
+For every agent and version, Agent Harbor switches a session's account, and
+gives a session its start-up credential, in the first of these ways that
+applies:
+
+1. **Through the agent.** Where measurements show that the agent itself can
+   present the new account's credential mid-session with its auth headers
+   intact (M1 to M4), the switch goes that way, and the proxy rewrites no
+   field of the agent's own.
+2. **Open-source agents, by source study.** For an open-source agent, the
+   source of each version decides which is easier to build for that
+   version: the agent-side way, or the proxy's intervention on its auth
+   headers (M6). The agent's spec records the choice and the study behind it
+   per version range.
+3. **Closed-source agents, blessed versions only.** Where no agent-side way
+   is demonstrated, the proxy intervenes on the agent's auth headers only
+   for a version that is explicitly blessed for it after its wire signature
+   has been captured and reviewed. Blessing is a decision recorded in the
+   agent's spec per version, not a default.
+4. **Every other version: stop and resume.** The session is stopped, and
+   resumed by restarting the agent with the new account's start-up
+   credentials.
+
+An intervention under rules 2 and 3 replaces the credential, and the
+account identity fields that must match it, in the requests of the version
+it was chosen or blessed for. It never makes a request look like a
+different client or a different version of the agent ("cloaking", as
+CLIProxyAPI does it:
+[CLIProxyAPI-Comparison.md § Which versions it trusts](CLIProxyAPI-Comparison.md#which-versions-it-trusts)),
+unless the configuration opts into cloaking with a stated disclaimer (Q3).
+A closed-source version is blessed by an agent, once its requests are
+captured and an independent reviewer has confirmed their wire shape (Q5).
+
+- _Rationale:_ an agent's wire signature (beta headers, body signatures,
+  account identifiers, system prompt) changes with its releases and is not
+  documented for closed-source agents, so a proxy that rewrites it for an
+  unreviewed release breaks silently; the agent's own client presenting its
+  own login does not. Open-source agents can be read instead of measured, so
+  the cheaper path can be chosen with the same confidence. A restart costs
+  the session's pending turn and possibly its prompt cache, but cannot
+  misrepresent the agent. The operator, on cloaking: "different versions
+  may have other detectable behavior signatures and Anthropic in particular
+  has had hostile attitudes towards proxies in the past."
+- _Observed:_ every row of [§ Selected strategy](#selected-strategy) names,
+  for each version range, one of the four ways and its evidence:
+  measurement records in `agent-credential-switching/` for rule 1, the
+  source study for rule 2, the blessing with its captured requests for
+  rule 3, or rule 4. `just check-agent-credential-switch-coverage` passes,
+  so no pinned version lacks its row. A version with no row is switched by
+  rule 4.
+
+## Methods
+
+Each method is a column of the capability matrix
+([Credential-Switching-Measurement.md](Credential-Switching-Measurement.md));
+the measured cells are in each agent's spec. The measurement uses fake
+accounts against fake auth endpoints, so a method that needs a provider's real
+login page is marked there with what an operator-run measurement needs.
+
+| Method                                     | What happens                                                                                                                                                                                                                                                               | Prerequisites                                                                                                                 | Risks                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M1 Native file + retryable error           | The shim rewrites the agent's native login file with the new account; the proxy answers the pending request with one retryable error unrelated to credentials (`529`/`503`); the agent's retry carries the new login                                                       | The agent re-reads its login file before a retry                                                                              | None beyond the rewrite; if the agent does not re-read, the retry carries the old account and the proxy has to substitute for that request                                                                                                                                                                                    |
+| M1′ Native file + credential error         | As M1, but the error is `401`; the agent's credential recovery re-reads the file                                                                                                                                                                                           | The agent re-reads before it refreshes; the file already holds the new login when the `401` arrives                           | A `401` that arrives before the new file is in place makes Claude Code and grok refresh the old login, spending the old account's rotating refresh token (risk to its token family, unquantified without real accounts, Q1); another agent treats the `401` as fatal (Codex: "signed in to another account"; Gemini CLI, agy) |
+| M2 Native file, next turn                  | The shim rewrites the file; the pending turn completes on the old account (substitution for that one request), and the session's next turn uses the new login                                                                                                              | The agent re-reads its login between turns                                                                                    | The pending turn is served by substitution                                                                                                                                                                                                                                                                                    |
+| M3 Second-session login                    | The agent's own login (`claude auth login`, `codex login`, `grok login`, `cursor-agent login`, `amp login`, `opencode auth login`) runs in another process with the same home; then as M1 / M1′ / M2                                                                       | A login flow the fleet can complete without a person                                                                          | Needs the provider's browser or device approval for a real account; side effects: `codex login` revokes the previous login; Amp keeps both accounts and switches the active one                                                                                                                                               |
+| M4 Programmatic login                      | An interface of the running session performs or receives the login: Codex `app-server` `account/login/start`, Claude Code's SDK control requests `claude_authenticate` / `claude_oauth_callback`, grok's external auth provider command, OpenCode's server `PUT /auth/:id` | The session runs behind that interface (Codex embedded through `app-server`, Claude Code through the SDK stream)              | Codex 0.162.1 aborts the pending turn when the login completes during it; grok's provider re-runs only on a `401`                                                                                                                                                                                                             |
+| M5 The client's own UI                     | Typing the login command into the session's TUI while the turn is pending                                                                                                                                                                                                  | A login command in the TUI                                                                                                    | The UI is busy: Claude Code queues `/login` behind the turn; agy's `/logout` deletes the login and fails the turn; OpenCode's `/connect` completes but the turn is not retried. Never automated                                                                                                                               |
+| M6 Proxy-side substitution (impersonation) | The proxy presents the new account's credential and rewrites the agent's account identity in the request                                                                                                                                                                   | The proxy knows the agent's identity fields for the version (`ah_credentials::provider_headers`, the held-login placeholders) | Breaks silently when a release changes the wire signature; allowed only where M1-M4 are ruled out (ACS-AREQ1)                                                                                                                                                                                                                 |
+
+## Decision rules
+
+Applied per agent and version range, to that range's records. The first rule
+that matches selects the strategy; [§ Selected strategy](#selected-strategy)
+is their result and is updated with the records.
+
+1. **M1** if `native-file` with the agent's retryable status shows the new
+   account on a retry, and the run shows no refresh grant for the old
+   account and no revocation.
+2. **M1′** if not, but `native-file` with `401` shows the new account on the
+   first or second retry without a refresh grant or a revocation. It is the
+   allowed alternative of ACS-AREQ1 for that agent: the error is a credential
+   error, chosen because the agent's retry of a non-credential error keeps the
+   old login.
+3. **M2 + M6 for the pending request** if neither, but the next turn after a
+   `native-file` rewrite (or an `M4` login in the interface the launch already
+   uses) carries the new account.
+4. **M6** otherwise, with the records that rule out rules 1-3 named in the
+   agent's spec, and only where ACS-AREQ1 allows it: the version's source
+   study chose it (open-source agents), or the version is blessed for it
+   (closed-source agents). For any other version the switch stops the agent
+   and resumes the session with the new account's start-up credentials.
+
+Every substitution the coordinator performs today predates the amendment of
+2026-11-03: none has its source study or blessing recorded yet (Q4).
+
+M3 and M5 are never selected for automatic rotation: a real second-session
+login needs the provider's browser or device approval, and both disturb the
+session (M3 revokes Codex's previous login; M5 fails or queues the turn).
+They are measured because they are what an operator does by hand, and because
+a version that changes them changes what such an operator sees.
+
+## Selected strategy
+
+From the records of 2026-10-26
+([Credential-Switching-Measurement.md § Results](Credential-Switching-Measurement.md#results);
+version ranges are within the pinned window plus the versions installed on
+the measuring host).
+
+| Agent        | Versions measured (pinned window, plus the host's)              | In the pending turn | From the next turn                                       | Spec section                                          |
+| ------------ | --------------------------------------------------------------- | ------------------- | -------------------------------------------------------- | ----------------------------------------------------- |
+| OpenCode     | 1.18.12 – 1.18.34; 1.14.31, 1.19.0                              | M1 (`503`)          | M1                                                       | [OpenCode.md](OpenCode.md#credential-switching)       |
+| Goose        | 1.46.0 – 1.52.0 (its ChatGPT login)                             | M1 (`503`)          | M1                                                       | [Goose.md](Goose.md#credential-switching)             |
+| Claude Code  | 2.1.140 – 2.1.316                                               | M1′ (`401`)         | M2 (TUI and SDK sessions)                                | [Claude-Code.md](Claude-Code.md#credential-switching) |
+| grok         | 1.0.44 – 1.0.46; 0.2.82, 1.0.52                                 | M1′ (`401`)         | M1′ (the next turn alone keeps the old login)            | [Grok-Build.md](Grok-Build.md#credential-switching)   |
+| Codex CLI    | 0.137.0 – 0.159.3; 0.162.1                                      | M6                  | M4 where Codex is embedded through `app-server`, else M6 | [Codex.md](Codex.md#credential-switching)             |
+| Gemini CLI   | 0.54.0 – 0.62.0; 0.40.1, 0.64.0                                 | M6                  | M6                                                       | [Gemini-CLI.md](Gemini-CLI.md#credential-switching)   |
+| agy          | 1.1.10, 1.2.3; 1.3.5, 1.4.5, 1.4.7                              | M6                  | M6                                                       | [AntiGravity.md](AntiGravity.md#credential-switching) |
+| Cursor Agent | 2026.09.10, 2026.09.28; 2026.10.14                              | M6                  | M6                                                       | [Cursor-CLI.md](Cursor-CLI.md#credential-switching)   |
+| Amp          | 0.0.1785701947 – 0.0.1790820109; 0.0.1782120930, 0.0.1792022479 | M6                  | M6                                                       | [Amp.md](Amp.md#credential-switching)                 |
+
+The table is also data: `agent-credential-switching/strategy.toml` holds
+these rows as inclusive version ranges with the measured method of each
+column, and the switch coordinator reads it
+(`ah_credentials::switch_strategy`). A change of the selection changes that
+file and this table together; `just check-agent-credential-switch-coverage`
+fails when a pinned or recorded version lies in no row, or a row disagrees
+with what the decision rules derive from the version's records. The rows
+record the measured selection, M1′ included, and the coordinator applies it
+(decision Q1, 2026-10-28). An M1′ row also names its `credential_status`,
+the `401` the version was measured re-reading its login on; the table refuses
+a credential status on any other row and a `401` as any row's retryable
+status, and the gate fails when the row's credential status is not the one
+the version's `401` records were faulted with. A Claude Code or grok version
+outside the measured ranges is substituted and never answered with a `401`:
+whether it re-reads its login on one is not known until it is measured.
+
+## Relation to the existing switching paths
+
+- The proxy-side switching that is implemented today
+  ([Remote-LLM-Proxy-Account-Selection.md](../Remote-LLM-Proxy-Account-Selection.md),
+  [Credentials-Management.md § Runtime Credential Switching](../Credentials-Management.md#runtime-credential-switching))
+  is M6. It stays the fallback for the agents and versions that rule 4 selects
+  and for the pending request of rule 3.
+- **When a `401` switches a session** (decision Q95,
+  [Remote-LLM-Proxy-Account-Selection.md § Account health](../Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  "Revoked" in [§ The problem](#the-problem) means **unhealthy**: a
+  provider `401` that persists for the window (default 3 minutes, at least
+  two `401`s with no success between) or that Credential-Automation's
+  account-page check confirms. Only then is the session moved, by whichever
+  method its strategy selects, with the reason `account_unhealthy`. A single
+  `401` moves nothing: the session keeps its account (and its prompt
+  cache), and the proxy serves that one request by substitution on a
+  permitted alternate (a _detour_, M6 for one request), so the agent never
+  sees the transient fault. The `401` M1′ sends to an agent is the proxy's
+  own and is never evidence about an account's health. The device's local
+  LLM API proxy applies the same rule to its own switching
+  ([§ Local mode](../Remote-LLM-Proxy-Account-Selection.md#local-mode)).
+- **A limit met at start in local mode** (decision Q98) is not a switch of a
+  running agent and needs none of the methods above: a one-shot launch whose
+  agent exits after its first request was refused for a usage limit is made
+  again on the next account
+  ([Credentials-Management.md § A limit met at start](../Credentials-Management.md#a-limit-met-at-start)).
+  It stays the local answer until local mode has the shim.
+- The `apiKeyHelper` path for Claude Code was withdrawn on 2026-09-25
+  ([Claude-Code.md § Credential switching](Claude-Code.md#credential-switching)); its
+  2026-05-20 measurements are superseded because the helper made them measure
+  the helper, not Claude Code.
+- In remote mode the device's agent runs with a placeholder login
+  ([Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md)).
+  The shim then writes the new account's placeholder, never a real
+  credential, and the proxy injects the account's real token for it
+  ([Credential-Switching-Shim.md § Remote mode](Credential-Switching-Shim.md#remote-mode)).
+
+## Documents
+
+| Document                                                                   | Contents                                                                                                    |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results  |
+| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1, 2 and M1′ implemented; local mode deferred)     |
+| [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                              |
+| [Credential-Substitution-Review.md](Credential-Substitution-Review.md)     | ACS-M1: every place the proxies change an agent's credential or identity, against ACS-AREQ1 and CLIProxyAPI |
+| Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range              |
+
+## Milestones
+
+From the operator's decision Q4 (2026-11-03).
+
+- **ACS-M1: Review.** Every substitution the proxy performs today (Q4's
+  list), and the start-up credential of every agent
+  ([Unified-Capture-Path.md](../Unified-Capture-Path.md#decisions) UCP-Q4),
+  checked against the amended ACS-AREQ1 and compared with how CLIProxyAPI
+  handles the same agent
+  ([CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)). The result is,
+  per agent and version range, the rule of ACS-AREQ1 that applies and what
+  is missing for it: a source study, a blessing, or stop and resume.
+  ✓ Done 2026-11-03:
+  [Credential-Substitution-Review.md](Credential-Substitution-Review.md).
+- **ACS-M2: Flags.** What the proxy does today, put behind configuration flags:
+  agent-side switching, substitution under a source study or a blessing,
+  cloaking (off by default, with its disclaimer, Q3), and stop and resume.
+- **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
+  combination the flags allow works: the source studies, the blessings
+  (Q5), stop and resume, and the cloaking opt-in.
+- **ACS-M4: The matrix under test.** Each agent's rows in
+  `agent-credential-switching/strategy.toml` carry their rule and evidence,
+  and `just check-agent-credential-switch-coverage` fails for a version
+  with neither.
+
+## Decisions
+
+- **Q1: the `401` of M1′ — approved.** _Decided by the operator on
+  2026-10-28: "Approve M1′"._ The proxy may answer the pending request with
+  a `401` (M1′) for Claude Code and grok, only after the shim's `switched`
+  acknowledgement.
+
+  The question, as it was put: ACS-AREQ1's design answers the pending
+  request with a retryable error unrelated to credentials. Claude Code and
+  grok keep their old login through every such retry (65 Claude Code
+  versions, every grok version) but re-read it on a `401`. Rule 2 selects
+  the `401` for them as their allowed alternative; the alternative was M6
+  for the pending turn and, for Claude Code, M2 from the next turn.
+
+  The risk the approval accepts is to the old account's token family. With
+  the file unchanged, a `401` makes both agents refresh the old login: the
+  UI-login runs, which leave the file as it was, show a refresh grant for
+  account A (two of them per Claude Code run). Where the proxy holds the
+  login and intercepts the agent's auth host
+  ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)),
+  the proxy answers that refresh and the provider never sees it. Where the
+  agent holds the real login (a local launch without a held login), every
+  subscription login named in [§ The problem](#the-problem) rotates its
+  refresh token on use, so the refresh spends the old account's refresh
+  token from inside the agent; if another holder still has that token and
+  uses it later, the provider sees a reuse and may revoke the family. The
+  `401` is therefore sent only after the shim's `switched` acknowledgement,
+  which comes after the new file is in place
+  ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+  With fake auth endpoints, no run whose file already held the new login
+  showed a refresh grant. What is **not known** without real test accounts
+  ([Credential-Switching-Measurement.md § What needs a real test account](Credential-Switching-Measurement.md#what-needs-a-real-test-account)):
+  whether a real provider ever answers that path with a refresh or a
+  revocation, whether its reuse detection then revokes the family, and how
+  often a write and a `401` race in production. The probability of losing a
+  token family through M1′ is unquantified; the approval accepts that risk,
+  bounded by the acknowledgement rule.
+
+  How it is applied (2026-10-28,
+  [Credential-Switching-Shim.md § Implementation](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)):
+  remote mode only, where the device holds a placeholder login and the proxy
+  answers the agent's own refresh, so a refresh the `401` might cause never
+  reaches the provider; on Linux only (the shim's placement on macOS and
+  Windows is its open Q2, and on macOS Claude Code reads its Keychain item
+  before the file); for the measured version ranges only. Without the
+  acknowledgement (a refusal, a failed channel, the deadline) the request is
+  substituted and no `401` is sent. The `401` is the proxy's own answer and
+  never counts toward an account's health (decision Q95 of
+  [Remote-LLM-Proxy-Account-Selection.md](../Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  The body is the credential error each agent was measured re-reading its
+  login on (Claude Code: Anthropic's `authentication_error` "OAuth token has
+  expired."; grok: `token_expired`), as the probe faulted with it.
+
+- **Q3: cloaking — an opt-in with a disclaimer.** _Decided by the operator
+  on 2026-11-03._ Cloaking (making an agent's requests look like another
+  client or another version) is off by default. The configuration can turn
+  it on, and doing so states a disclaimer: a provider can tell an
+  impersonated client by behaviour other than its headers, and the
+  operator noted that "Anthropic in particular has had hostile attitudes
+  towards proxies in the past". The opt-in's scope (the proxy, or one
+  account) is left to its design (ACS-M3).
+
+- **Q4: the substitution that predates the amendment.** _Decided by the
+  operator on 2026-11-03:_ "The current implementation has to be reviewed
+  against the new requirements and compared to CLIProxyAPI which is widely
+  used and thus known to work to some extent, then slotted behind the right
+  configuration flags and then the remaining gaps must be filled to support
+  the full matrix of configuration possibilities." The places it applies
+  to: the M6 rows of Codex and Gemini CLI (open source) and of agy, Cursor
+  Agent and Amp (closed source); OpenCode in remote mode
+  ([Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4; open
+  source); a Claude Code or grok version outside the measured ranges, and an
+  M1′ switch whose acknowledgement does not arrive (closed source). The
+  work is ACS-M1 to ACS-M4. Until ACS-M2 puts it behind its flags, the
+  substitution runs as it does today.
+
+- **Q5: who blesses a closed-source version — an agent, after review.**
+  _Decided by the operator on 2026-11-03._ An agent may bless a version
+  once that version's requests are captured and an independent reviewer has
+  confirmed their wire shape. The blessing, with the captured requests and
+  the review, is recorded in the agent's spec per version range.
+
+## Open questions
+
+- **Q2: grok's documented file watcher.** grok's bundled user guide says it
+  picks up a changed `~/.grok/auth.json` "on the next API call without a
+  restart"; no measured grok version did, in a headless or a TUI session, with
+  the file renamed over or rewritten in place. A run with a real `grok login`
+  may differ.

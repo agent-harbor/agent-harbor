@@ -469,9 +469,10 @@ impl RoutingVmSessionLauncher {
 impl RoutingVmSessionLauncher {
     /// Resolve which inner launcher a spec routes to, mirroring the
     /// dispatch in [`VmSessionLauncher::launch`]. Shared so the lifecycle
-    /// hooks (`on_enrolled` / `teardown`) reach the SAME launcher the
-    /// `launch()` call did — the cloud launcher for cloud ids, the
-    /// container launcher for containers, the local VM launcher otherwise.
+    /// hooks (`reserve_instance_lease` / `on_enrolled` / `teardown`) reach
+    /// the SAME launcher the `launch()` call did — the cloud launcher for
+    /// cloud ids, the container launcher for containers, the local VM
+    /// launcher otherwise.
     fn route(&self, spec: &VmLaunchSpec) -> Result<&Arc<dyn VmSessionLauncher>, String> {
         let is_container = matches!(
             spec.vm_orchestrator.as_str(),
@@ -503,6 +504,17 @@ impl RoutingVmSessionLauncher {
 impl VmSessionLauncher for RoutingVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         self.route(spec)?.launch(spec).await
+    }
+
+    /// A spec no launcher is configured for reserves nothing: the launch that
+    /// follows reports the routing error exactly as it did before leases were
+    /// reserved, with the session recorded as failed, rather than the
+    /// reservation answering it as a lease-store outage.
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        match self.route(spec) {
+            Ok(launcher) => launcher.reserve_instance_lease(spec).await,
+            Err(_) => Ok(None),
+        }
     }
 
     async fn on_enrolled(
@@ -581,8 +593,6 @@ mod tests {
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    #[cfg(unix)]
     use std::path::PathBuf;
 
     fn sample_spec() -> VmLaunchSpec {
@@ -632,6 +642,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn validated_starting_point_image_ignores_devcontainer_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = std::env::temp_dir().join(format!(
             "ah-devcontainer-launcher-validated-image-{}.log",
             uuid::Uuid::new_v4()
@@ -670,6 +681,7 @@ mod tests {
     /// `vm_orchestrator = "tart"` would silently dispatch into the
     /// Docker code path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejects_non_devcontainer_orchestrator() {
         let mut spec = sample_spec();
         spec.vm_orchestrator = "tart".to_string();
@@ -683,6 +695,7 @@ mod tests {
     /// in-container enrollment-daemon's redemption path matches the
     /// in-VM one verbatim.
     #[test]
+    #[serial_test::parallel(env)]
     fn builds_bi1_payload_with_jwt_and_fleet_url() {
         let spec = sample_spec();
         let payload = DevcontainerSessionLauncher::build_bootstrap_payload(&spec);
@@ -705,6 +718,7 @@ mod tests {
     /// bootstrap-from-carrier decoder shape (standard base64 alphabet,
     /// padding allowed).
     #[test]
+    #[serial_test::parallel(env)]
     fn encode_payload_env_value_is_standard_base64() {
         let spec = sample_spec();
         let payload = DevcontainerSessionLauncher::build_bootstrap_payload(&spec);
@@ -721,6 +735,7 @@ mod tests {
     /// name, and a `--detach` flag so the container starts in the
     /// background.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_run_argv_carries_env_and_image() {
         let mut spec = sample_spec();
         spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "ci".to_string());
@@ -822,6 +837,7 @@ mod tests {
     /// typically `repo/image:tag` (slashes + colons are illegal in
     /// container names).
     #[test]
+    #[serial_test::parallel(env)]
     fn sanitize_name_replaces_slashes_and_colons() {
         assert_eq!(
             sanitize_name("mcr.microsoft.com/devcontainers/base:ubuntu-24.04"),
@@ -832,6 +848,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn container_name_includes_bootstrap_jti_to_isolate_concurrent_sessions() {
         let first = container_name_for_launch("debian:12-slim", "jti-session-a");
         let second = container_name_for_launch("debian:12-slim", "jti-session-b");
@@ -845,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_run_argv_uses_distinct_container_names_for_same_image_sessions() {
         let launcher = DevcontainerSessionLauncher::with_runtime("docker");
         let mut first = sample_spec();
@@ -878,18 +896,17 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn teardown_removes_only_per_launch_container_name() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let log = temp.path().join("argv.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -910,17 +927,16 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn teardown_treats_missing_container_as_idempotent_success() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             "#!/bin/sh\necho 'Error: No such container: test' >&2\nexit 1\n",
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -930,6 +946,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn launch_replaces_running_container_before_staging_new_bootstrap_capability() {
         let log_path = {
@@ -953,7 +970,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let calls = temp.path().join("calls.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!(
                 "#!/bin/sh\n\
@@ -968,8 +985,6 @@ mod tests {
             ),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher.launch(&sample_spec()).await.unwrap_or_else(|err| {

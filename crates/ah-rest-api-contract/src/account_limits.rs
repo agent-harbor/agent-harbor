@@ -40,6 +40,54 @@ pub const ACCOUNT_LIMITS_SNAPSHOT_EVENT: &str = "snapshot";
 pub const ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT: &str = "window_updated";
 /// SSE event name of an account's changed credential facts.
 pub const ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT: &str = "credentials_updated";
+/// SSE event name of a manual refresh that is about to call a collector
+/// ([`AccountLimitsRefreshStarted`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_STARTED_EVENT: &str = "refresh_started";
+/// SSE event name of a manual refresh that has ended
+/// ([`AccountLimitsRefreshFinished`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT: &str = "refresh_finished";
+/// SSE event name of an account's changed refresh record
+/// ([`AccountLimitsRefreshRecorded`], milestone AL26).
+pub const ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT: &str = "refresh_recorded";
+/// SSE event name of the device's synchronization state
+/// ([`AccountLimitsSyncStatus`], milestone AL16): sent after the snapshot
+/// when the daemon synchronizes, and on every change.
+pub const ACCOUNT_LIMITS_SYNC_STATUS_EVENT: &str = "sync_status";
+/// SSE event name of a device's changed collector state, in-flight refreshes
+/// or refresh records on the hub ([`AccountLimitsDeviceStatusUpdated`],
+/// milestone AL39).
+pub const ACCOUNT_LIMITS_DEVICE_STATUS_UPDATED_EVENT: &str = "device_status_updated";
+/// SSE event name of a changed [`AccountLimitsView`] (milestone AL40): sent
+/// whenever the stream's origin changes (the hub became unreachable, or
+/// answers again), and always followed by a fresh `snapshot` of the new
+/// origin.
+pub const ACCOUNT_LIMITS_VIEW_EVENT: &str = "view";
+/// SSE event name of a manual refresh's rows reaching the hub, or failing to
+/// ([`AccountLimitsRefreshPushed`], milestone AL40).
+pub const ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT: &str = "refresh_pushed";
+
+/// The `detail` of the `404` problem document of
+/// `GET /account-limits/{account_id}` and its history for an account the
+/// server does not list. A hub-view reader passes a `404` with this detail
+/// on as the answer (the account does not exist in the fleet view); any other
+/// `404` means the server does not serve the routes (milestone AL40).
+pub const ACCOUNT_LIMITS_NO_SUCH_ACCOUNT: &str = "no such account";
+
+/// The largest answer a hub-view reader accepts from the hub, and the largest
+/// event of its stream (milestone AL40; spec § "Pull: every display surface
+/// from the hub"): beyond it the answer is refused and the local copy is
+/// served, marked `unavailable`.
+pub const ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Request header in which a workstation daemon names its device id with its
+/// observations batch (milestone AL16). The server binds the device id to
+/// the named API key the credential is or was exchanged for on the first
+/// batch, and refuses it under any other client; a credential that names no
+/// client is refused `device_identity_required`.
+pub const ACCOUNT_LIMITS_DEVICE_ID_HEADER: &str = "x-ah-device-id";
+
+/// Path of the pull route, under `/api/v1` (milestone AL16).
+pub const ACCOUNT_LIMITS_SYNC_WINDOWS_PATH: &str = "/account-limits/sync/windows";
 
 /// How the list is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +99,10 @@ pub enum AccountLimitsSort {
     /// at a known time, earliest first; unknown last.
     #[default]
     Availability,
-    /// By limit provider, then account id.
+    /// By limit provider; within one, weekly-depleted accounts by the weekly
+    /// reset soonest (none stated last), then 5-hour-depleted accounts by the
+    /// 5-hour reset soonest, then the rest by the weekly remaining share,
+    /// most first (no weekly reading last); then account id (milestone AL45).
     Provider,
 }
 
@@ -100,7 +151,8 @@ pub struct AccountLimitWindow {
     /// `overage` or `other`.
     pub window_kind: String,
     /// `""` for the account-wide window, else a model family, feature,
-    /// provider limit id or bucket.
+    /// provider limit id or bucket; `reset_credits` for the banked-reset row
+    /// of a `credits` window (milestone AL27, [`AccountResetCredits`]).
     pub scope: String,
     /// The provider's name for the window.
     pub label: Option<String>,
@@ -202,6 +254,80 @@ pub struct AccountLimitCollector {
     pub next_due_at_ms: Option<i64>,
     /// No run before this time.
     pub backoff_until_ms: Option<i64>,
+    /// What the collector's last run refused locally instead of sending to
+    /// the provider, by host and path template (the agent-screen collector's
+    /// collection mode, milestone AL19); empty for every other collector.
+    /// Never a body, a header or a query string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_requests: Vec<AccountLimitRefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched (a breakage-registry variant id such as `v1` or
+    /// `claude_dom_meters_v1`), or `unknown` when none did; `null` until a
+    /// run parsed an answer (spec § Collector health, "Variant
+    /// recognition", rule 6; milestone AL24). Never text of an answer.
+    #[serde(default)]
+    pub last_variant: Option<String>,
+    /// The outcome of the last fallback exercise of this collector, `agree`
+    /// or `disagree`; absent until an exercise read an answer (spec
+    /// § Collector health, "Fallback exercise"; milestone AL23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_outcome: Option<String>,
+    /// When this collector was last exercised (Unix milliseconds); absent
+    /// until it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_at_ms: Option<i64>,
+    /// The primary collector this fallback disagreed with in its last three
+    /// or more exercises in a row; absent otherwise. The dashboard shows
+    /// "disagrees with <primary collector>" on the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disagrees_with: Option<String>,
+    /// The device whose collector this row is (milestone AL39;
+    /// `specs/Account-Limits-Dashboard.md` § "Push: every collection point
+    /// to the hub", "Device-local fields gain a device"). A daemon fills its
+    /// own; the hub serves every device's rows, each with its device.
+    /// Omitted by a server that predates it, and in a pushed
+    /// `device_status`, whose device the hub takes from the credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// One request a collection refused locally (spec § Collectors, "Rank 3,
+/// active: the agents' own usage screens").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitRefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template: the path without its query, identifiers replaced
+    /// by `{id}`.
+    pub path: String,
+    /// How many requests to it the run refused.
+    pub count: u64,
+}
+
+/// An account's plan as the subscription model reads it
+/// (`specs/Account-Limits-Dashboard.md` § "Plans and subscriptions", AL31):
+/// the subscription family, the tier by its canonical id when the model
+/// knows it, and always the provider's own tier string, verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountSubscriptionView {
+    /// The subscription family (`grok`, `cursor`, `google`, `moonshot` — the
+    /// Kimi API Platform — `zai`, `minimax`).
+    pub family: String,
+    /// The tier's canonical id in the subscription model's vocabulary
+    /// (`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`
+    /// for a tier it does not know or no stated tier. A stable spelling:
+    /// clients map it to a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// The tier exactly as the provider stated it; kept even when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tier: Option<String>,
+    /// The surfaces this one subscription entitles (`grok`, `cursor`), when
+    /// observed; empty until the subscriptions adapter reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<String>,
 }
 
 /// One account's limits, as of the response.
@@ -218,6 +344,11 @@ pub struct AccountLimits {
     pub limit_provider: String,
     /// The provider plan, from the newest credential facts that state one.
     pub plan_tier: Option<String>,
+    /// `plan_tier` read by the subscription model (AL31); absent for a
+    /// provider without a modelled subscription family, and from a server
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<AccountSubscriptionView>,
     /// `signed_in`, `signed_out`, `invalid` or `unknown`, from the newest
     /// credential facts of any device.
     pub signed_in: String,
@@ -237,6 +368,362 @@ pub struct AccountLimits {
     /// that predates it omits the field, and a client then reads `credentials`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_summary: Option<AccountCredentialSummary>,
+    /// A refresh of the account in flight now (milestone AL25;
+    /// `specs/Account-Limits-Dashboard.md` § "In-flight refreshes"): omitted
+    /// when none runs, and always by a server with no refresh scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshing: Option<AccountRefreshing>,
+    /// The account's last refresh that called a path (milestone AL26;
+    /// `specs/Account-Limits-Dashboard.md` § "The fallback chain of an
+    /// active refresh"): which path served it, and what the paths before it
+    /// answered. Omitted until a refresh ran in this daemon, and always by
+    /// a server with no refresh scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<AccountLastRefresh>,
+    /// The account's most recent refresh that fell back (milestone AL26), in
+    /// the same shape; omitted when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fallback: Option<AccountLastRefresh>,
+    /// The account's bankable rate-limit resets, one form for every provider
+    /// (milestone AL27; `specs/Account-Limits-Dashboard.md` § "Banked
+    /// resets"; Codex's banked count, Claude's usable-now and next-available
+    /// time): [`AccountResetCredits::of`] over `windows`. Omitted when the
+    /// account has no banked-reset row: a provider or an account without the
+    /// feature, an account not observed since AL27, or a server that
+    /// predates it. A count of 0 is served as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<AccountResetCredits>,
+    /// The account's pacing (milestone AL28, AL-WEBUI-SORT;
+    /// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
+    /// score"): the 5-hour underutilization score the dashboard sorts by
+    /// default, its inputs and the nearest reset, computed by
+    /// `ah_account_limits::pacing` over `windows` at the response's `now_ms`.
+    /// Omitted only by a server that predates it; a client then evaluates the
+    /// same rule over `windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing: Option<AccountPacing>,
+    /// When the account-wide `rolling_5h` and `weekly` windows run out at the
+    /// current burn rate (milestone AL44; `specs/Account-Limits-Dashboard.md`
+    /// § "Pacing and the underutilization score", "The ETA to a limit"),
+    /// computed by `ah_account_limits::limit_etas` over `windows` at the
+    /// response's `now_ms`, beside `pacing` and from the same inputs. Omitted
+    /// only by a server that predates it; a client then evaluates the same
+    /// rule over `windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_eta: Option<AccountLimitEtas>,
+    /// When the account was added to the credential registry (Unix
+    /// milliseconds; milestone AL28, the dashboard's "account age" order).
+    /// Omitted for an account the server knows only from stored observations,
+    /// and by a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    /// The credentials minted in the account, as the vault records them and
+    /// as `ah credentials list --json` shows them under `credentials`
+    /// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
+    /// decision Q90). Named `vault_credentials` here because `credentials`
+    /// already carries the per-device credential facts. Omitted when the
+    /// server reads no registry, or the account has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_credentials: Vec<AccountVaultCredential>,
+    /// Where the answer comes from (milestone AL40): set on the one-account
+    /// answer (`GET /account-limits/{account_id}`) only; an account inside a
+    /// list leaves it to the list's `view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
+}
+
+/// The scope of an account's banked-reset row among its `windows` (a
+/// `credits` window whose `limit_value` is the count, unit
+/// [`RESET_CREDITS_UNIT`]); `ah_account_limits::RESET_CREDITS_SCOPE`.
+pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
+
+/// The unit of the banked-reset row; `ah_account_limits::RESET_CREDITS_UNIT`.
+pub const RESET_CREDITS_UNIT: &str = "resets";
+
+/// An account's bankable rate-limit resets, as of the response (milestone
+/// AL27; `specs/Account-Limits-Dashboard.md` § "Banked resets"): one form for
+/// every provider that has them, read passively from the usage answer the
+/// account's agent or collector already receives. Codex states a count of
+/// banked resets (`rate_limit_reset_credits.available_count`); Claude states
+/// whether a reset is usable now and when the next one becomes available
+/// (its usage body's `cedar_ember` / `juniper_tide` members, unconfirmed on
+/// the wire). A fact to show; nothing here claims a reset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountResetCredits {
+    /// How many resets are usable now: Codex's banked count (`3 banked`),
+    /// Claude's usable grant count (usually 0 or 1, `1 available`). 0 is a
+    /// reading: the account has the feature and nothing usable now.
+    pub available_count: u32,
+    /// When the next reset becomes available (Unix milliseconds), when the
+    /// provider states it and none is usable now (Claude's
+    /// `next_available_at`); `null` otherwise (Codex states none).
+    #[serde(default)]
+    pub next_available_at_ms: Option<i64>,
+    /// The windows a reset clears, as the provider names them
+    /// (`five_hour`, `five_hour,seven_day`); `null` when it does not say.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// When it was last observed (Unix milliseconds, skew-corrected): the
+    /// reading's `as_of`.
+    pub observed_at_ms: i64,
+    /// `fresh`, `stale`, or `rolled_over` when the stated
+    /// `next_available_at` has passed since it was read (a reset is
+    /// presumably available, not observed since); spec § Staleness and
+    /// presumed resets.
+    pub freshness: String,
+    /// `proxy_body`, `provider_api` or `browser_page`.
+    pub source: String,
+    /// The device that observed it.
+    pub device_id: String,
+    /// Whether the provider's field mapping is confirmed: `true` for Codex,
+    /// whose client source reads the count exactly as stored; `false` for
+    /// Claude, whose mapping is read from its client bundle and marked U
+    /// (unconfirmed) until a live observation confirms it.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// The limit providers whose banked-reset mapping is confirmed
+/// ([`AccountResetCredits::confirmed`]).
+const CONFIRMED_RESET_PROVIDERS: &[&str] = &["openai-chatgpt"];
+
+impl AccountResetCredits {
+    /// The bankable resets `windows` of an account of `limit_provider`
+    /// state: their banked-reset row ([`RESET_CREDITS_SCOPE`]), when it has a
+    /// whole, non-negative count. The one rule the server, the CLI and the
+    /// WebUI view model apply, so that a client also reads it from a server
+    /// that predates the field and after a `window_updated` event.
+    pub fn of(limit_provider: &str, windows: &[AccountLimitWindow]) -> Option<Self> {
+        let row = windows.iter().find(|window| {
+            window.window_kind == "credits" && window.scope == RESET_CREDITS_SCOPE
+        })?;
+        let count = row
+            .limit_value
+            .filter(|count| count.is_finite() && *count >= 0.0 && count.fract() == 0.0)
+            .filter(|count| *count <= f64::from(u32::MAX))?;
+        Some(AccountResetCredits {
+            available_count: count as u32,
+            next_available_at_ms: row.reset_at_ms,
+            window: row.label.clone(),
+            observed_at_ms: row.observed_at_ms,
+            freshness: row.freshness.clone(),
+            source: row.source.clone(),
+            device_id: row.device_id.clone(),
+            confirmed: CONFIRMED_RESET_PROVIDERS.contains(&limit_provider),
+        })
+    }
+}
+
+/// The `state` of [`AccountPacing`] (milestone AL28).
+pub mod pacing_state {
+    /// A finite score.
+    pub const PACED: &str = "paced";
+    /// No usable 5-hour reading: ordered after every finite score.
+    pub const UNKNOWN: &str = "unknown";
+    /// The 5-hour or weekly account-wide window is depleted: the +infinity
+    /// of the order, last.
+    pub const DEPLETED: &str = "depleted";
+}
+
+/// An account's pacing as of the response (milestone AL28, AL-WEBUI-SORT;
+/// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
+/// score"): how its use of the rolling 5-hour limit compares with linear
+/// pacing, the order the dashboard lists accounts in by default (most
+/// underutilized first). Computed by `ah_account_limits::pacing` from the
+/// account's `windows` as served. Account selection is pointed at the same
+/// rule for its 5-hour pacing input; nothing here changes selection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountPacing {
+    /// `paced`, `unknown` or `depleted` ([`pacing_state`]). Order: `paced`
+    /// by `score` ascending, then `unknown`, then `depleted`; ties by
+    /// `account_id`.
+    pub state: String,
+    /// The underutilization score `used_fraction / expected_fraction`, 0 when
+    /// nothing is used; `null` unless `state` is `paced`. Below 1 the
+    /// account is used more slowly than linear pacing, above 1 faster. A
+    /// depleted account's score is +infinity, which JSON cannot carry, so it
+    /// is `state: depleted` with no score.
+    #[serde(default)]
+    pub score: Option<f64>,
+    /// The account-wide `rolling_5h` window's used share, 0-1 (above 1 only
+    /// when depleted); `null` without one.
+    #[serde(default)]
+    pub used_fraction: Option<f64>,
+    /// The share of the 5-hour window elapsed, as the score divides by it:
+    /// floored at one minute and clamped to 1; `null` without a reset time.
+    #[serde(default)]
+    pub expected_fraction: Option<f64>,
+    /// For a depleted account, the window that is (`rolling_5h`, else
+    /// `weekly`); `null` otherwise.
+    #[serde(default)]
+    pub depleted_window: Option<String>,
+    /// The earliest reset still ahead among the account's windows (the
+    /// banked-reset row excluded), Unix milliseconds: the "time to nearest
+    /// reset" order. `null` when none is ahead.
+    #[serde(default)]
+    pub nearest_reset_at_ms: Option<i64>,
+}
+
+/// The `state` of [`AccountLimitEta`] (milestone AL44).
+pub mod limit_eta_state {
+    /// The projection reaches the limit before the reset, at `at_ms`.
+    pub const EXHAUSTS_AT: &str = "exhausts_at";
+    /// The projection reaches the limit at or after the reset.
+    pub const NOT_BEFORE_RESET: &str = "not_before_reset";
+    /// The window is depleted; limited until `at_ms`, its reset, when known.
+    pub const LIMITED: &str = "limited";
+    /// Nothing is used: no burn to project.
+    pub const IDLE: &str = "idle";
+    /// No share, or no reset time or length to place the window's start.
+    pub const UNKNOWN: &str = "unknown";
+}
+
+/// One window's ETA to its limit (milestone AL44): with `u` its used share
+/// and the window opened at `reset_at - length`, the burn since then reaches
+/// the limit at `start + max(now - start, 1 min) / u`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitEta {
+    /// `exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`
+    /// ([`limit_eta_state`]); a client reads a state it does not know as
+    /// `unknown`.
+    pub state: String,
+    /// For `exhausts_at`, the projected exhaustion; for `limited`, the reset
+    /// the limit holds until; `null` otherwise (and for a `limited` window
+    /// with no reset time). Unix milliseconds.
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+}
+
+/// The ETAs of an account's account-wide `rolling_5h` and `weekly` windows
+/// (milestone AL44), what the dashboard shows beside each bar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitEtas {
+    /// The account-wide `rolling_5h` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_5h: Option<AccountLimitEta>,
+    /// The account-wide `weekly` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<AccountLimitEta>,
+}
+
+/// One credential minted in an account (decision Q90): never a secret, only
+/// its label, kind, holder, state and whether its secret is on the device
+/// that answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredential {
+    /// The credential id (`c-` and 12 hex digits); empty for one an older
+    /// release's entry implies.
+    pub id: String,
+    /// Its label, unique within the account.
+    pub label: String,
+    /// `non-reusable` (a rotating token family, one holder) or `reusable`.
+    pub kind: String,
+    /// The recorded credential kind (`rotating-token`, ...), when known.
+    #[serde(default)]
+    pub credential_kind: Option<String>,
+    /// `active`, `retired` or `removed`.
+    pub state: String,
+    /// When it was minted (RFC 3339).
+    #[serde(default)]
+    pub minted_at: Option<String>,
+    /// How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...).
+    #[serde(default)]
+    pub minted_by: Option<String>,
+    /// Its holder; `None` for a reusable credential.
+    #[serde(default)]
+    pub holder: Option<AccountVaultCredentialHolder>,
+    /// The holder's last report; `None` for a reusable credential or before
+    /// the first one.
+    #[serde(default)]
+    pub holder_state: Option<AccountVaultCredentialState>,
+    /// Whether its secret is on the device that answers.
+    pub secret_here: bool,
+    /// Whether it is the credential that device would use.
+    pub active_here: bool,
+    /// `retired` when that device keeps a retired copy of it.
+    #[serde(default)]
+    pub local_copy: Option<String>,
+    /// Whether the vault has its entry.
+    pub in_vault: bool,
+    /// Why the credential needs the operator: `account_identity_mismatch`
+    /// (its own identity is another provider account than the account's) or
+    /// `concurrent_creation` (recorded under a creation of the name made on
+    /// another device before it saw the vault's entry); `None` normally.
+    #[serde(default)]
+    pub conflict: Option<String>,
+}
+
+/// The holder of a non-reusable credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialHolder {
+    /// The holder's vault device id.
+    pub device: String,
+    /// The holder's own name for itself.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Whether the holder is the device that answers.
+    pub this_device: bool,
+    /// `llm-proxy` (the remote LLM proxy serves it) or `device`.
+    pub serves: String,
+    /// `held` or `handover-pending`.
+    pub custody: String,
+    /// When custody started (RFC 3339).
+    pub since: String,
+    /// The device a pending handover comes from.
+    #[serde(default)]
+    pub handover_from: Option<String>,
+}
+
+/// A holder's last report of a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialState {
+    /// `ok`, `refreshing`, `refresh_unavailable`, `needs_login`,
+    /// `reuse_detected`, `secret_missing`, or a device-used login's registry
+    /// status (`active`, `expired`, `error`).
+    pub state: String,
+    /// Since when (RFC 3339).
+    pub since: String,
+    /// When the holder reported it (RFC 3339).
+    pub reported_at: String,
+}
+
+/// A refresh of an account in flight (milestone AL25): the stored reading
+/// is served at once, and this says that a newer one is being read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRefreshing {
+    /// When it started (Unix milliseconds).
+    pub started_at_ms: i64,
+    /// The collector it runs, once it runs one (a manual refresh waiting
+    /// for its turn names none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// What started it ([`refresh_trigger`]).
+    pub trigger: String,
+    /// The device that runs it (milestone AL39): a daemon fills its own, and
+    /// the hub serves the newest refresh any device restated, with its
+    /// device. Omitted by a server that predates it, and in a pushed
+    /// `device_status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// The `trigger` of [`AccountRefreshing`] and of the refresh events
+/// (milestone AL25).
+pub mod refresh_trigger {
+    /// A due collection of the adaptive schedule (`refresh-enabled`).
+    pub const SCHEDULED: &str = "scheduled";
+    /// A stale reading (`auto-refresh`).
+    pub const STALE: &str = "stale";
+    /// An operator's refresh.
+    pub const MANUAL: &str = "manual";
 }
 
 /// One account's credentials at a glance (milestone AL4b;
@@ -449,6 +936,349 @@ pub struct AccountLimitsList {
     pub now_ms: i64,
     /// The accounts, in the requested order.
     pub accounts: Vec<AccountLimits>,
+    /// The device daemon's synchronization with its server (milestone AL16);
+    /// omitted by a server, by the CLI's offline reading, and by a daemon
+    /// that predates AL16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<AccountLimitsSyncStatus>,
+    /// Where the answer comes from (milestone AL40): the hub, or a marked
+    /// local copy. Omitted only by a server that predates it; a client then
+    /// reads the answer as `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
+}
+
+/// The values of [`AccountLimitsView::origin`] (milestone AL40).
+pub mod view_origin {
+    /// The hub's answer.
+    pub const HUB: &str = "hub";
+    /// The hub is configured and could not be read: the device's local copy.
+    pub const LOCAL_FALLBACK: &str = "local_fallback";
+    /// The caller asked for the local copy (`?view=local`, `--local`).
+    pub const LOCAL: &str = "local";
+    /// No hub is configured: the device's local store.
+    pub const LOCAL_ONLY: &str = "local_only";
+}
+
+/// The values of [`AccountLimitsView::reason`] (milestone AL40), a fixed
+/// vocabulary: never response text.
+pub mod view_reason {
+    /// The hub could not be reached (connection refused, no route, DNS).
+    pub const UNREACHABLE: &str = "unreachable";
+    /// The hub did not answer within `hub-timeout`, or its stream was silent
+    /// for 45 s.
+    pub const TIMEOUT: &str = "timeout";
+    /// The hub refused the credential (`401`, `403`), or the catalog entry
+    /// the configuration names does not exist or has no usable credential.
+    pub const REFUSED: &str = "refused";
+    /// The hub failed (`5xx`), or its answer was larger than
+    /// [`super::ACCOUNT_LIMITS_HUB_ANSWER_MAX_BYTES`].
+    pub const UNAVAILABLE: &str = "unavailable";
+    /// The catalog entry does not serve the account-limit routes (`404` on
+    /// the list, `503`, or a `2xx` answer that is not the contract).
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// The caller asked for the local copy.
+    pub const FORCED_LOCAL: &str = "forced_local";
+    /// No hub is configured.
+    pub const NOT_CONFIGURED: &str = "not_configured";
+}
+
+/// The values of [`AccountLimitsView::scope`] (milestone AL40).
+pub mod view_scope {
+    /// The merged copy: this device's rows and every row the last pull
+    /// brought from the hub.
+    pub const FLEET: &str = "fleet";
+    /// Only this device's own rows: the copy's last merge with the hub is
+    /// older than `fallback-max-age`, or it never merged.
+    pub const OWN_DEVICE: &str = "own_device";
+}
+
+/// Where an account limits answer comes from (milestone AL40;
+/// `specs/Account-Limits-Dashboard.md` § "The `view` object"). Every list,
+/// one-account answer, history answer and SSE `snapshot` carries one, and the
+/// stream sends it as a `view` event whenever it changes. It names the hub by
+/// its catalog name, never by its URL or credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsView {
+    /// [`view_origin`]: `hub`, `local_fallback`, `local` or `local_only`.
+    pub origin: String,
+    /// The hub's `[servers.<name>]` catalog name, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+    /// `hub`: the hub's `now_ms`. Otherwise the last time the local copy
+    /// merged the hub's rows, or `null` when it never has (Unix
+    /// milliseconds).
+    #[serde(default)]
+    pub as_of_ms: Option<i64>,
+    /// `local_fallback`: the first failure of the current outage (Unix
+    /// milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_unreachable_since_ms: Option<i64>,
+    /// [`view_reason`], for every origin but `hub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// [`view_scope`], for `local_fallback` and `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl AccountLimitsView {
+    /// The view a hub serves of its own store at `now_ms`; a hub-view reader
+    /// adds the hub's catalog name.
+    pub fn hub(now_ms: i64) -> Self {
+        Self {
+            origin: view_origin::HUB.to_string(),
+            hub: None,
+            as_of_ms: Some(now_ms),
+            hub_unreachable_since_ms: None,
+            reason: None,
+            scope: None,
+        }
+    }
+
+    /// Whether the answer is the hub's (every other origin is a local copy).
+    pub fn is_hub(&self) -> bool {
+        self.origin == view_origin::HUB
+    }
+}
+
+/// `?view=` of the account limits read routes (milestone AL40). `local` asks
+/// a device daemon for its local copy instead of the hub's view; it is
+/// handled by the daemon and never forwarded to the hub. Any other value is
+/// refused (`400`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitsViewQuery {
+    /// `local`: this device's local copy, marked `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+}
+
+/// The one value of [`AccountLimitsViewQuery::view`].
+pub const ACCOUNT_LIMITS_VIEW_LOCAL: &str = "local";
+
+/// SSE `refresh_pushed` (milestone AL40): after a manual refresh, the device
+/// daemon woke its sync worker, and the push that carried the refresh's rows
+/// was acknowledged by the hub (`acked: true`) or failed (`false`). Sent only
+/// by a daemon with a hub configured; the refreshed reading then arrives as
+/// the hub's `window_updated`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshPushed {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// Whether the hub acknowledged the push.
+    pub acked: bool,
+    /// The daemon's time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+/// Where a device daemon's merged view comes from (spec § Multi-device
+/// synchronization, "Offline"; milestone AL16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsSyncStatus {
+    /// `local` (no `sync-server`: this device's data only), `connecting`
+    /// (configured, no exchange yet), `connected` (the last exchange
+    /// succeeded) or `unreachable` (the server could not be reached or
+    /// refused the device since `unreachable_since_ms`).
+    pub state: String,
+    /// The `[servers.<name>]` catalog name of the server; omitted for
+    /// `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The last successful exchange (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+    /// Since when the server has failed (Unix milliseconds); set for
+    /// `unreachable` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_ms: Option<i64>,
+    /// Why, from a fixed vocabulary: `unreachable` (no connection),
+    /// `refused` (an HTTP error status), `device_identity_required`,
+    /// `not_configured` (the name is not in the catalog); with `connected`,
+    /// `hub_partial` (milestone AL39: the server stores this device's windows
+    /// but none of its credential facts, roster or device status, because it
+    /// predates them). Never response text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Query of `GET /account-limits/sync/windows` (milestone AL16).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitsSyncWindowsQuery {
+    /// Only rows written after this time (the server's Unix milliseconds;
+    /// a pulling device sends the previous answer's `now_ms` less an
+    /// overlap). All rows when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_since: Option<i64>,
+}
+
+/// One latest-window row as stored, for a pulling device (milestone AL16).
+/// Unlike [`AccountLimitWindow`], which renders a window as shown at the
+/// response time (a rolled-over window reads 0 % and `unknown`), it carries
+/// the stored values, so a device merges exactly what the server merged. It
+/// holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitSyncWindow {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling.
+    pub agent: String,
+    /// Who enforces the limit.
+    pub limit_provider: String,
+    /// The window's period.
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    pub scope: String,
+    /// The provider's name for the window.
+    pub label: Option<String>,
+    /// Used share, 0-100, as observed.
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    pub limit_value: Option<f64>,
+    /// The unit.
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`, as observed.
+    pub status: String,
+    /// Absolute reset time on the server's clock (Unix milliseconds).
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    pub window_seconds: Option<i64>,
+    /// When it was observed, on the server's clock (Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// The source.
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    pub source_detail: Option<String>,
+    /// The device that observed it.
+    pub device_id: String,
+    /// The observation's ULID.
+    pub observation_id: String,
+    /// The observing device's `local_seq` of the observation, when the
+    /// server's history holds it.
+    pub local_seq: Option<i64>,
+    /// When the server last wrote the row (its Unix milliseconds).
+    pub updated_at_ms: i64,
+}
+
+/// `GET /account-limits/sync/windows` (milestone AL16).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsSyncWindows {
+    /// The server's clock when it read the rows (Unix milliseconds).
+    pub now_ms: i64,
+    /// The rows written after `changed_since`.
+    pub windows: Vec<AccountLimitSyncWindow>,
+}
+
+/// The most rows one `GET /account-limits/{account_id}/history` answers
+/// (milestone AL18): a larger `limit` is refused with `400`, not clamped, so a
+/// client never mistakes a silently shortened answer for the whole range.
+pub const ACCOUNT_LIMIT_HISTORY_MAX_LIMIT: i64 = 5_000;
+
+/// The `limit` of a history request that names none.
+pub const ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT: i64 = 1_000;
+
+/// Query of `GET /account-limits/{account_id}/history` (milestone AL18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitHistoryQuery {
+    /// The window's period (`rolling_5h`, `weekly`, `daily`, `monthly`,
+    /// `per_minute`, `credits`, `overage`, `other`). Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_kind: Option<String>,
+    /// The window's scope; the account-wide window (`""`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Only rows observed at or after this time (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Only rows observed before this time (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// With `until_ms`: also the rows observed at `until_ms` whose
+    /// `observation_id` sorts before this one. An older page is read with
+    /// `until_ms` and `before_observation_id` set to the first row's
+    /// `observed_at_ms` and `observation_id`, so rows that share that
+    /// millisecond are neither skipped nor served twice. Refused (`400`)
+    /// without `until_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_observation_id: Option<String>,
+    /// At most this many rows, 1-5000 (default 1000): the newest of the
+    /// range. A larger value is refused (`400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+/// One history row of a window, as stored (milestone AL18): a reading at its
+/// observation time, not rendered at the response time (no presumed reset).
+/// It holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitHistoryRow {
+    /// When it was observed (skew-corrected Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// The provider's name for the window.
+    pub label: Option<String>,
+    /// Used share, 0-100, as observed.
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    pub limit_value: Option<f64>,
+    /// The unit.
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`, as observed.
+    pub status: String,
+    /// Absolute reset time (Unix milliseconds).
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    pub window_seconds: Option<i64>,
+    /// The source (`proxy_header`, `provider_api`, …).
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    pub source_detail: Option<String>,
+    /// The device that observed it.
+    pub device_id: String,
+    /// The observation's ULID.
+    pub observation_id: String,
+    /// Whether it lay more than a minute in the future of the database that
+    /// stored it (it never became the latest row).
+    pub future_skew: bool,
+}
+
+/// `GET /account-limits/{account_id}/history` (milestone AL18).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitHistory {
+    /// The server's clock when it read the rows (Unix milliseconds).
+    pub now_ms: i64,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The window's period.
+    pub window_kind: String,
+    /// The window's scope (`""` for account-wide).
+    pub scope: String,
+    /// The limit the rows were read with.
+    pub limit: i64,
+    /// Whether older rows of the range were left out by `limit`; read them
+    /// with `until_ms` and `before_observation_id` set to the first row's
+    /// `observed_at_ms` and `observation_id`.
+    pub truncated: bool,
+    /// Oldest first.
+    pub rows: Vec<AccountLimitHistoryRow>,
+    /// Where the answer comes from (milestone AL40); omitted only by a server
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AccountLimitsView>,
 }
 
 /// SSE `window_updated`: a window changed or appeared.
@@ -475,6 +1305,10 @@ pub struct AccountCredentialsUpdated {
     pub signed_in: String,
     /// The account's plan tier after the change.
     pub plan_tier: Option<String>,
+    /// The account's subscription view after the change (AL31); omitted by a
+    /// server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<AccountSubscriptionView>,
     /// The account's availability after the change.
     pub availability: AccountAvailability,
     /// Every device's facts, as now stored.
@@ -483,6 +1317,243 @@ pub struct AccountCredentialsUpdated {
     /// a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_summary: Option<AccountCredentialSummary>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The reasons and outcomes of a manual refresh, as `409 {reason}`, a
+/// skipped account's `reason` and a `refresh_finished` `outcome` spell them.
+/// Clients accept values not listed here (a later collector may add some).
+pub mod refresh_reason {
+    /// A collector was called and its reading recorded.
+    pub const OK: &str = "ok";
+    /// The collector is backing off (a provider `Retry-After`, a 429, a
+    /// transport failure, a changed response shape) until `until_ms`.
+    pub const BACKOFF: &str = "backoff";
+    /// This device already made its calls to the provider host this minute;
+    /// retry at `until_ms`.
+    pub const HOST_CAP: &str = "host_cap";
+    /// No collector supports the account: a Claude setup token, an API key,
+    /// a ChatGPT login without its account id, a Gemini login with no Code
+    /// Assist setup. With the `detail` `collectors_disabled`, a collector
+    /// would support it but this device's configuration
+    /// (`credentials.account-limits.collectors`) does not allow its class.
+    pub const NO_COLLECTOR: &str = "no_collector";
+    /// The account's access token has expired; the agent refreshes it the
+    /// next time it runs (collectors never refresh a credential).
+    pub const AWAITING_AGENT_REFRESH: &str = "awaiting_agent_refresh";
+    /// The account's credential cannot be handed to a collector; `detail`
+    /// says why (`credential_encrypted`, `credential_missing`, …).
+    pub const CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
+    /// The provider refused the credential as signed out; refresh stops
+    /// until the credential changes.
+    pub const SIGNED_OUT: &str = "signed_out";
+    /// The provider refused the credential (401/403); refresh stops until
+    /// the credential changes.
+    pub const INVALID: &str = "invalid";
+    /// The provider asked the collector to wait (429, `Retry-After`).
+    pub const THROTTLED: &str = "throttled";
+    /// The provider's answer changed shape; the collector needs an update.
+    pub const DRIFT: &str = "drift";
+    /// The call failed (a transport failure or an unexpected status).
+    pub const ERROR: &str = "error";
+    /// The configuration could not be read.
+    pub const SETTINGS_INVALID: &str = "settings_invalid";
+    /// A refresh of the account is already running (a refresh of all
+    /// accounts skips it).
+    pub const IN_PROGRESS: &str = "in_progress";
+}
+
+/// Body of `POST /account-limits/{account_id}/refresh` and
+/// `POST /account-limits/refresh`. Every field is optional, and an empty body
+/// is the same as `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRequest {
+    /// Only these collector ids (`anthropic.oauth_usage`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collectors: Option<Vec<String>>,
+    /// Allow the browser collectors. Reserved: no browser collector exists
+    /// before milestone AL13, so it changes nothing yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_browser: Option<bool>,
+}
+
+/// An account a refresh of all accounts did not start, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshSkipped {
+    /// The account.
+    pub account_id: String,
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `202` reply to a refresh POST: the refresh runs in the background, and
+/// each account's `refresh_started` and `refresh_finished` events carry
+/// `refresh_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshAccepted {
+    /// The refresh's id. A POST for an account whose refresh is still running
+    /// answers that refresh's id rather than starting another.
+    pub refresh_id: String,
+    /// The accounts being refreshed.
+    pub accounts: Vec<String>,
+    /// The accounts not refreshed, and why (a refresh of all accounts only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<AccountLimitsRefreshSkipped>,
+}
+
+/// `409` reply to `POST /account-limits/{account_id}/refresh`: nothing was
+/// called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRefused {
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// SSE `refresh_started`: a manual refresh of `account_id` is starting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshStarted {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]); for an
+    /// unattended refresh an id no POST answered.
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+    /// What started an unattended refresh ([`refresh_trigger`]; milestone
+    /// AL25); omitted on a manual refresh's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// The collector an unattended run calls (milestone AL26), so that a
+    /// surface can say which path is refreshing; omitted on a manual
+    /// refresh's events, whose path is chosen as it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+}
+
+/// SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its
+/// windows reach subscribers as `window_updated` events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshFinished {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// How it ended ([`refresh_reason`]: `ok`, or why it made no reading).
+    pub outcome: String,
+    /// The collector called, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// Windows recorded.
+    pub windows: u32,
+    /// When a refusal ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the outcome has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+    /// What started an unattended refresh ([`refresh_trigger`]; milestone
+    /// AL25); omitted on a manual refresh's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+}
+
+/// One path an account's refresh tried (milestone AL26;
+/// `specs/Account-Limits-Dashboard.md` § "The fallback chain of an active
+/// refresh", "The record of a refresh"). Identifiers and outcomes only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRefreshAttempt {
+    /// The collector (`anthropic.oauth_usage`, `browser_page`, …).
+    pub collector: String,
+    /// The source its readings carry: `provider_api`, `browser_page`,
+    /// `agent_output`, or `proxy_header` (the setup-token probe).
+    pub source: String,
+    /// The call's outcome (`ok`, `error`, `drift`, `throttled`,
+    /// `unsupported`, `signed_out`, `invalid`); for a path passed over, the
+    /// outcome of its last run.
+    pub outcome: String,
+    /// The failure's fixed code (`status_5xx`, `timeout`, `no_usage_scope`,
+    /// …), when it failed. Never a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// `false` for a path passed over because its last run failed and it is
+    /// still backing off or stopped.
+    pub called: bool,
+}
+
+/// The record of an account's refresh (milestone AL26): which paths it
+/// tried, in order, and which one served. Kept in the device daemon's
+/// memory: a restart forgets it. A hub has the records its devices pushed
+/// (milestone AL39, [`AccountLimitsDeviceStatus`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLastRefresh {
+    /// When it ended (Unix milliseconds).
+    pub finished_at_ms: i64,
+    /// What started it ([`refresh_trigger`]).
+    pub trigger: String,
+    /// The path that served the account; absent when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    /// The source the serving path's readings carry; absent when none
+    /// served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// `ok` when a path served, otherwise the outcome of the last path
+    /// called.
+    pub outcome: String,
+    /// Windows recorded.
+    pub windows: u32,
+    /// A path ran after another path of the chain failed, could not serve
+    /// the account, or was passed over.
+    pub fell_back: bool,
+    /// The paths passed over, then the paths called, in order.
+    pub attempts: Vec<AccountRefreshAttempt>,
+    /// The device whose refresh this was (milestone AL39): a daemon fills its
+    /// own, and the hub serves the newest record of any device, with its
+    /// device. Omitted by a server that predates it, and in a pushed
+    /// `device_status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// SSE `refresh_recorded` (milestone AL26): an account's refresh record
+/// changed, after a refresh (scheduled, stale or manual) that called a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRecorded {
+    /// The account.
+    pub account_id: String,
+    /// Its last refresh.
+    pub last_refresh: AccountLastRefresh,
+    /// Its most recent refresh that fell back (this one, when it did), if
+    /// any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fallback: Option<AccountLastRefresh>,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
 }
@@ -516,6 +1587,210 @@ mod tests {
             label: label.into(),
             enrolled_at: 1,
         }
+    }
+
+    fn served_window(kind: &str, scope: &str, limit_value: Option<f64>) -> AccountLimitWindow {
+        AccountLimitWindow {
+            window_kind: kind.into(),
+            scope: scope.into(),
+            label: None,
+            used_percent: None,
+            used: None,
+            limit_value,
+            unit: Some(RESET_CREDITS_UNIT.into()),
+            status: "ok".into(),
+            reset_at_ms: None,
+            window_seconds: None,
+            observed_at_ms: 1_800_000_000_000,
+            freshness: "stale".into(),
+            source: "proxy_body".into(),
+            source_detail: Some("/backend-api/wham/usage".into()),
+            device_id: "dev-invented".into(),
+        }
+    }
+
+    /// AL27: the banked resets are the `credits`/`reset_credits` row's
+    /// count, 0 included, with its age, freshness, source and device; no
+    /// such row (or a credits balance of another scope, or a count that is
+    /// no whole number) is no banked resets at all.
+    #[test]
+    fn test_al27_reset_credits_are_read_from_the_banked_reset_row_only() {
+        let codex =
+            |windows: &[AccountLimitWindow]| AccountResetCredits::of("openai-chatgpt", windows);
+        let banked = codex(&[
+            served_window("credits", "", Some(12.5)),
+            served_window("credits", RESET_CREDITS_SCOPE, Some(3.0)),
+        ])
+        .expect("the row is read");
+        assert_eq!(
+            banked,
+            AccountResetCredits {
+                available_count: 3,
+                next_available_at_ms: None,
+                window: None,
+                observed_at_ms: 1_800_000_000_000,
+                freshness: "stale".into(),
+                source: "proxy_body".into(),
+                device_id: "dev-invented".into(),
+                confirmed: true,
+            }
+        );
+        assert_eq!(
+            codex(&[served_window("credits", RESET_CREDITS_SCOPE, Some(0.0))])
+                .map(|banked| banked.available_count),
+            Some(0)
+        );
+        // Claude: the same form, with the next availability and the cleared
+        // window, and its mapping unconfirmed (U).
+        let mut claude_row = served_window("credits", RESET_CREDITS_SCOPE, Some(0.0));
+        claude_row.reset_at_ms = Some(1_800_100_000_000);
+        claude_row.label = Some("five_hour".into());
+        let claude = AccountResetCredits::of("anthropic", &[claude_row]).expect("read");
+        assert_eq!(claude.available_count, 0);
+        assert_eq!(claude.next_available_at_ms, Some(1_800_100_000_000));
+        assert_eq!(claude.window.as_deref(), Some("five_hour"));
+        assert!(!claude.confirmed);
+        for windows in [
+            vec![],
+            vec![served_window("credits", "", Some(3.0))],
+            vec![served_window("other", RESET_CREDITS_SCOPE, Some(3.0))],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, None)],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, Some(-1.0))],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, Some(2.5))],
+        ] {
+            assert_eq!(codex(&windows), None, "{windows:?}");
+        }
+        // The field is omitted when absent and read back when present.
+        let encoded = serde_json::to_value(&banked).expect("encode");
+        assert_eq!(encoded["available_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<AccountResetCredits>(encoded).expect("decode"),
+            banked
+        );
+    }
+
+    /// The account as a server that predates AL28 sends it: no `pacing`, no
+    /// `created_at_ms`.
+    fn pre_al28_account() -> serde_json::Value {
+        serde_json::json!({
+            "account_id": "claude:invented-a",
+            "agent": "claude",
+            "name": "invented-a",
+            "limit_provider": "anthropic",
+            "plan_tier": null,
+            "signed_in": "signed_in",
+            "availability": { "state": "now", "available_at_ms": null, "reason": null, "stale": false },
+            "windows": [],
+            "credentials": [],
+            "collectors": [],
+            "no_limit_source": false
+        })
+    }
+
+    #[test]
+    fn test_al28_the_account_carries_its_pacing_and_age_and_reads_without_them() {
+        // From an older server: both absent, and the account still decodes.
+        let older: AccountLimits =
+            serde_json::from_value(pre_al28_account()).expect("an older server's account");
+        assert_eq!(older.pacing, None);
+        assert_eq!(older.created_at_ms, None);
+        // Absent fields stay off the wire rather than reading `null`.
+        let encoded = serde_json::to_value(&older).expect("encode");
+        assert!(encoded.get("pacing").is_none() && encoded.get("created_at_ms").is_none());
+
+        // A paced account: every input of the score is carried.
+        let mut account = older.clone();
+        account.created_at_ms = Some(1_790_000_000_000);
+        account.pacing = Some(AccountPacing {
+            state: pacing_state::PACED.into(),
+            score: Some(0.4),
+            used_fraction: Some(0.2),
+            expected_fraction: Some(0.5),
+            depleted_window: None,
+            nearest_reset_at_ms: Some(1_792_593_000_000),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["pacing"]["state"], "paced");
+        assert_eq!(encoded["pacing"]["score"], 0.4);
+        assert_eq!(encoded["pacing"]["used_fraction"], 0.2);
+        assert_eq!(encoded["pacing"]["expected_fraction"], 0.5);
+        assert_eq!(
+            encoded["pacing"]["nearest_reset_at_ms"],
+            1_792_593_000_000_i64
+        );
+        assert_eq!(encoded["created_at_ms"], 1_790_000_000_000_i64);
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+
+        // A depleted account is the +infinity of the order: no score (JSON has
+        // no infinity), the state and the window that is depleted.
+        account.pacing = Some(AccountPacing {
+            state: pacing_state::DEPLETED.into(),
+            score: None,
+            used_fraction: Some(0.1),
+            expected_fraction: Some(0.8),
+            depleted_window: Some("weekly".into()),
+            nearest_reset_at_ms: None,
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["pacing"]["state"], "depleted");
+        assert!(encoded["pacing"]["score"].is_null());
+        assert_eq!(encoded["pacing"]["depleted_window"], "weekly");
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+    }
+
+    #[test]
+    fn test_al44_the_account_carries_its_limit_eta_and_reads_without_it() {
+        // From a server that predates AL44: absent, and kept off the wire.
+        let older: AccountLimits =
+            serde_json::from_value(pre_al28_account()).expect("an older server's account");
+        assert_eq!(older.limit_eta, None);
+        let encoded = serde_json::to_value(&older).expect("encode");
+        assert!(encoded.get("limit_eta").is_none());
+
+        // A 5-hour window that runs out before its reset and a weekly window
+        // that resets first; an absent window is left out, not `null`.
+        let mut account = older.clone();
+        account.limit_eta = Some(AccountLimitEtas {
+            rolling_5h: Some(AccountLimitEta {
+                state: limit_eta_state::EXHAUSTS_AT.into(),
+                at_ms: Some(1_792_587_600_000),
+            }),
+            weekly: Some(AccountLimitEta {
+                state: limit_eta_state::NOT_BEFORE_RESET.into(),
+                at_ms: None,
+            }),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["limit_eta"]["rolling_5h"]["state"], "exhausts_at");
+        assert_eq!(
+            encoded["limit_eta"]["rolling_5h"]["at_ms"],
+            1_792_587_600_000_i64
+        );
+        assert_eq!(encoded["limit_eta"]["weekly"]["state"], "not_before_reset");
+        assert!(encoded["limit_eta"]["weekly"]["at_ms"].is_null());
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+        account.limit_eta = Some(AccountLimitEtas {
+            rolling_5h: None,
+            weekly: Some(AccountLimitEta {
+                state: limit_eta_state::LIMITED.into(),
+                at_ms: Some(1_792_600_000_000),
+            }),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert!(encoded["limit_eta"].get("rolling_5h").is_none());
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
     }
 
     /// Each registry kind maps to one plain kind and label; a Claude
@@ -678,7 +1953,9 @@ pub const ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH: usize = 500;
 pub const ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH: &str = "/account-limits/observations:batch";
 
 /// `POST /account-limits/observations:batch`: window observations from a
-/// device or a proxy, in its `local_seq` order (milestone AL15).
+/// device or a proxy, in its `local_seq` order (milestone AL15), and from a
+/// device daemon or an executor its credential facts, and from a device
+/// daemon its roster and device status (milestone AL39).
 ///
 /// The device that observed them is taken from the request's credential,
 /// never from the payload, so an element has no `device_id`.
@@ -690,6 +1967,231 @@ pub struct AccountLimitObservationsBatch {
     pub sent_at_ms: i64,
     /// At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations.
     pub observations: Vec<AccountLimitObservationUpload>,
+    /// The sender's own latest rows that a repeated reading refreshed without
+    /// a history row (deduplication keeps an unchanged reading out of history
+    /// for ten minutes), so they have no `local_seq` of their own and are not
+    /// among `observations` (milestone AL16 review). Their times are already
+    /// on the server's clock: the sender corrected them by the skew the
+    /// server acknowledged, so the server stores them as they are, by the
+    /// merge key and in the latest row only. Each element's `local_seq` is
+    /// that of the sender's newest history row of the window (at least 1),
+    /// informational only; `reset_basis` is `absolute`. At most
+    /// [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`]; empty, and left out, for
+    /// every sender but a synchronizing device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refreshed: Vec<AccountLimitObservationUpload>,
+    /// The sender's own credential facts the hub has not acknowledged, at
+    /// most [`ACCOUNT_LIMIT_FACTS_MAX_BATCH`] (milestone AL39;
+    /// `specs/Account-Limits-Dashboard.md` § "Push: every collection point to
+    /// the hub"). Each is stored as the latest facts of its account on the
+    /// sender's device (taken from the credential) unless the stored facts
+    /// win the facts' merge key, so a replay is a no-op. A device daemon and
+    /// an enrolled executor send them; a proxy's batch carrying any is
+    /// refused. Empty, and left out, otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<AccountCredentialFactsUpload>,
+    /// The device daemon's registry accounts (milestone AL39): sent whole
+    /// when they changed since the hub last acknowledged them and at least
+    /// every ten minutes. The hub keeps the latest roster of each device and
+    /// lists the union. Only a device daemon's credential sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster: Option<AccountLimitsRoster>,
+    /// The device daemon's collector state, in-flight refreshes and refresh
+    /// records (milestone AL39), sent when they change. The hub keeps the
+    /// latest of each device, no history. Only a device daemon's credential
+    /// sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_status: Option<AccountLimitsDeviceStatus>,
+}
+
+impl AccountLimitObservationsBatch {
+    /// The optional members (milestone AL39) this batch carries, in the
+    /// spelling of [`AccountLimitObservationsAck::accepted`]. An empty
+    /// `facts` list is not carried; an empty roster or status is (it states
+    /// that the device has no accounts, or nothing running).
+    pub fn carried_members(&self) -> Vec<&'static str> {
+        let mut members = Vec::new();
+        if !self.facts.is_empty() {
+            members.push(batch_member::FACTS);
+        }
+        if self.roster.is_some() {
+            members.push(batch_member::ROSTER);
+        }
+        if self.device_status.is_some() {
+            members.push(batch_member::DEVICE_STATUS);
+        }
+        members
+    }
+}
+
+/// The most credential-facts rows one batch may carry (milestone AL39).
+pub const ACCOUNT_LIMIT_FACTS_MAX_BATCH: usize = 500;
+
+/// The most accounts one roster may name (milestone AL39).
+pub const ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS: usize = 2_000;
+
+/// The most entries each list of a pushed [`AccountLimitsDeviceStatus`] may
+/// hold (milestone AL39): a device lists at most a roster's accounts, with a
+/// few collectors each.
+pub const ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES: usize = 10_000;
+
+/// The names of the optional batch members, as
+/// [`AccountLimitObservationsAck::accepted`] spells them (milestone AL39).
+pub mod batch_member {
+    /// [`super::AccountLimitObservationsBatch::facts`].
+    pub const FACTS: &str = "facts";
+    /// [`super::AccountLimitObservationsBatch::roster`].
+    pub const ROSTER: &str = "roster";
+    /// [`super::AccountLimitObservationsBatch::device_status`].
+    pub const DEVICE_STATUS: &str = "device_status";
+}
+
+/// One credential-facts row of a batch (milestone AL39): the fields of
+/// [`AccountCredentialFacts`] without `device_id`, which the hub takes from
+/// the sender's credential, with the account and the observation id the
+/// facts' merge key compares. Kinds, times, a plan name and factor labels
+/// only: never a token, cookie or seed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialFactsUpload {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The facts' ULID (26 Crockford base-32 characters): with
+    /// `observed_at_ms` and `source`, what decides which of two facts rows of
+    /// one device is the latest, so a replay is stored once.
+    pub observation_id: String,
+    /// `signed_in`, `signed_out`, `invalid` or `unknown`.
+    pub signed_in: String,
+    /// `static-key`, `long-lived-issued-token`, `rotating-token` or
+    /// `browser-session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<String>,
+    /// OAuth access-token expiry (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_expires_at_ms: Option<i64>,
+    /// Refresh-token expiry, when the provider states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_expires_at_ms: Option<i64>,
+    /// Long-lived issued token expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_token_expires_at_ms: Option<i64>,
+    /// Earliest relevant cookie expiry of the browser session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_expires_at_ms: Option<i64>,
+    /// The provider plan (`max`, `pro`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    /// Last verification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at_ms: Option<i64>,
+    /// `success`, `expired`, `invalid`, `error` or `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_result: Option<String>,
+    /// `none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_urgency: Option<String>,
+    /// Enrolled factors: kinds and labels, never a seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factors: Vec<AccountCredentialFactor>,
+    /// When the facts were observed, as the sender stored them (Unix
+    /// milliseconds). Stored as sent: facts are compared only with facts of
+    /// the same device, on that device's clock (§ Merge rule).
+    pub observed_at_ms: i64,
+    /// Where they came from (`credential_metadata`, a collector's source, …).
+    pub source: String,
+}
+
+/// A device daemon's registry accounts (milestone AL39): names and agents
+/// only, never a credential.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRoster {
+    /// At most [`ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS`] accounts.
+    pub accounts: Vec<AccountLimitsRosterAccount>,
+}
+
+/// One registry account of a [`AccountLimitsRoster`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRosterAccount {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling (`claude`, `codex`, …).
+    pub agent: String,
+    /// The registry name.
+    pub name: String,
+    /// When the account was added to the device's registry (Unix
+    /// milliseconds), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+}
+
+/// A device daemon's collector state, in-flight refreshes and refresh
+/// records (milestone AL39), each entry naming its account. The hub stores
+/// the latest per device and serves each entry with the device's id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsDeviceStatus {
+    /// The device's `collectors[]` rows.
+    #[serde(default)]
+    pub collectors: Vec<AccountLimitsDeviceCollector>,
+    /// The device's refreshes in flight. The hub serves them only while the
+    /// device restates them: an entry not restated for two minutes is not
+    /// served.
+    #[serde(default)]
+    pub refreshing: Vec<AccountLimitsDeviceRefreshing>,
+    /// The device's last refresh (and last fallback) of each account.
+    #[serde(default)]
+    pub last_refresh: Vec<AccountLimitsDeviceRefreshRecord>,
+}
+
+/// One collector row of a [`AccountLimitsDeviceStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsDeviceCollector {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The row, as a daemon's list serves it.
+    #[serde(flatten)]
+    pub collector: AccountLimitCollector,
+}
+
+/// One in-flight refresh of a [`AccountLimitsDeviceStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsDeviceRefreshing {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The refresh, as a daemon's list serves it.
+    #[serde(flatten)]
+    pub refreshing: AccountRefreshing,
+}
+
+/// One account's refresh records in a [`AccountLimitsDeviceStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsDeviceRefreshRecord {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The account's last refresh on the device.
+    pub last_refresh: AccountLastRefresh,
+    /// Its most recent refresh that fell back, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fallback: Option<AccountLastRefresh>,
+}
+
+/// SSE `device_status_updated` (milestone AL39): a device's collector
+/// state, in-flight refreshes or refresh records changed on the hub. A
+/// client re-reads those accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsDeviceStatusUpdated {
+    /// The device whose status changed.
+    pub device_id: String,
+    /// The accounts whose entries changed.
+    pub accounts: Vec<String>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
 }
 
 /// One window observation of a batch: the window fields of
@@ -753,7 +2255,7 @@ pub struct AccountLimitObservationUpload {
 
 /// Reply to `POST /account-limits/observations:batch`, sent only after the
 /// whole batch is committed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AccountLimitObservationsAck {
     /// The highest `local_seq` of the batch; every observation at or below
@@ -762,6 +2264,38 @@ pub struct AccountLimitObservationsAck {
     /// The sender's current clock skew as the server estimates it (server
     /// clock minus sender clock, smoothed, in milliseconds).
     pub clock_skew_ms: i64,
+    /// The optional members of the batch the hub stored ([`batch_member`]:
+    /// `facts`, `roster`, `device_status`; milestone AL39). A hub older than
+    /// AL39 ignores the members and names none, which a device reports as
+    /// `sync_status.reason` `hub_partial`. Empty, and left out, for a batch
+    /// that carried none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<String>,
+}
+
+/// [`AccountLimitObservationsConflict::reason`] of a batch refused because
+/// the server already holds another observation of this device under one of
+/// its `local_seq` numbers.
+pub const ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT: &str = "local_seq_conflict";
+
+/// Body of the `409` answer to `POST /account-limits/observations:batch`
+/// when the server already stores a *different* observation of the sending
+/// device under a `local_seq` the batch uses (milestone AL16 review). That
+/// happens when the device lost its database (or restored an older copy)
+/// and numbers its observations from 1 again. A replay of the same
+/// observation is not a conflict: it is acknowledged and stored once.
+///
+/// Nothing of the batch is stored. The device renumbers its unacknowledged
+/// observations above `resume_after_seq` and posts them again; without the
+/// answer every later batch would fail on the same numbers, for good.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsConflict {
+    /// [`ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT`].
+    pub reason: String,
+    /// The highest `local_seq` of this device the server holds or has
+    /// acknowledged; the device numbers its observations above it.
+    pub resume_after_seq: i64,
 }
 
 /// Environment variable carrying the session listener's `…/api/v1` base URL

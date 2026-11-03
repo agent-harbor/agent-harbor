@@ -23,7 +23,11 @@ alias) for a `CODEX_HOME` under the system temporary directory
 (`codex-rs/arg0/src/lib.rs`), where the relay directory usually is; it
 links every other entry of the agent's own configuration directory, so
 settings, skills and session history stay the usual ones, and directories
-of sessions older than a week are removed by later launches. (A launch in
+of sessions older than a week are removed by later launches. Codex keys
+the trust of a hook by the path of the file declaring it, so the linked
+`hooks.json` and `config.toml` would make every hook the user trusted "new"
+and an interactive Codex would open "Hooks need review" at start; the
+user's trust is carried into the directory instead (decision Q101). (A launch in
 the caller's own home uses the relay directory instead.) The agent's
 credential variables are removed rather than set to the placeholder,
 because Codex prefers `CODEX_API_KEY` over `auth.json` and an API-key
@@ -61,6 +65,68 @@ backend:
   default `grok login` of grok 1.0.52, observed in its device-code request
   to a simulated issuer); a held login carries it, since that login was made
   by grok.
+- **Claude Code** (decision Q40, `.credentials.json` of the secure-storage
+  directory `CLAUDE_SECURESTORAGE_CONFIG_DIR` names, one per placeholder
+  shape rather than per session, decision Q43): a
+  `claudeAiOauth` with an unsigned JWT-shaped `accessToken`,
+  `refreshToken` `ah-proxy-managed`, `expiresAt` one year ahead in
+  milliseconds, and the held login's `scopes`, `subscriptionType` and
+  `rateLimitTier` from the descriptor (`{"shape": "claude-ai-oauth",
+"scopes": […], "subscription_type": "max", "rate_limit_tier": "…"}`;
+  scopes are short `[A-Za-z0-9:._-]` names, the plan fields plain
+  identifiers). The variable moves only Claude Code's login store, so
+  nothing else is linked into the directory: its configuration, settings
+  and transcripts stay in the managed home. On macOS Claude Code first tries
+  the Keychain item `Claude Code-credentials-<first 8 hex of the
+  directory's SHA-256>`, which no other login uses, and then reads the file;
+  a refresh it makes there stores the (secret-free) placeholder answer in
+  that item. The directory is therefore stable: `claude-login-<first 16 hex
+  of the SHA-256 of the descriptor's JSON>` under
+  `.agent-harbor/held-login/` of the session `HOME`, reused by every
+  session with the same descriptor, with the placeholder file replaced
+  atomically (a new file renamed over it) at each launch and nothing else in
+  it, so the Keychain gains one item per placeholder shape, not one per
+  session (Q43). A launch in the caller's own home (no session `HOME`) still
+  uses its relay directory. Besides the credential variables the launch
+  removes `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CLAUDE_CODE_OAUTH_CLIENT_ID`,
+  `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` and
+  `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, and, like every remote-mode Claude
+  Code launch, its provider, endpoint and transport variables (Q44:
+  `CLAUDE_CODE_USE_*`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_API_BASE_URL`,
+  `ANTHROPIC_UNIX_SOCKET`, the third-party providers' base URLs and keys,
+  Claude Code's own proxy variables, the gateway, session and host-supplied
+  credentials, workload identity federation). An `apiKeyHelper` in the
+  user's, the project's or the local settings would outrank the stored
+  login (Claude Code 2.1.300 drops the stored login whenever a helper is
+  configured), so the launch passes `{"apiKeyHelper": ""}` in its
+  process-only `--settings`, which Claude Code reads as no helper (Q44).
+- **Claude Code on a static subscription token** (decision Q99): a minted
+  setup token (or a stored key with the `sk-ant-oat` prefix) is presented
+  without custody, like an API key, but the `201` answer carries
+  `{"shape": "claude-oauth-token"}` (no other field). The device's Claude
+  Code then runs with the placeholder `ah-proxy-managed` in
+  `CLAUDE_CODE_OAUTH_TOKEN` instead of `ANTHROPIC_AUTH_TOKEN`: every other
+  credential variable is removed (the held-login removals above included),
+  the launch passes `{"apiKeyHelper": ""}` as for a held login, and nothing
+  is written to any home, so a launch with the caller's own HOME leaves the
+  user's `~/.claude` untouched. Claude Code 2.1.300 takes that variable as a
+  claude.ai bearer without a refresh token: it runs in subscription mode
+  as the setup token itself would, sends the OAuth beta, never refreshes
+  and contacts no token host. With the placeholder in `ANTHROPIC_AUTH_TOKEN`
+  it labelled the session "API Usage Billing" and, finding the user's own
+  claude.ai login beside it, showed "claude.ai connectors are disabled
+  because ANTHROPIC_API_KEY or another auth source is set and takes
+  precedence over your claude.ai login". With the placeholder token the
+  banner names the plan Claude Code knows for the token: none for a setup
+  token, so "Claude API", exactly as with the setup token exported
+  directly. The token's scopes are Claude Code's default for the variable
+  (`user:inference`), so it loads no claude.ai connectors (a setup token
+  is not granted `user:mcp_servers`) and shows no notice about them; a
+  subscription login whose connectors should load is held instead
+  (`claude-ai-oauth` above). An Anthropic API-key account gets no
+  descriptor: its session bills as API usage, and the API-key mode label is
+  correct for it.
 - **The placeholder is never imported.** The managed-home re-import and the
   host-credential import treat a login whose refresh token is
   `ah-proxy-managed` as placeholder material, as they already treat a
@@ -70,7 +136,10 @@ backend:
 refresh after a `401`, and a future version could refresh earlier. The
 remote proxy therefore intercepts the agents' token endpoint hosts,
 `auth.openai.com` and `auth.x.ai` (and `oauth2.googleapis.com` for agy's
-Google login, [Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md)): they join the intercepted host set (so
+Google login, [Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md),
+`authapi.ampcode.com` for Amp, and `platform.claude.com` for Claude Code,
+Q40; the last three are session-scoped: the relay forwards them only for a
+session whose placeholder needs them): they join the intercepted host set (so
 the device relay forwards them to the proxy instead of tunnelling them
 directly, and they join the CA's name constraints, Q26). On those hosts the
 proxy:
@@ -80,7 +149,9 @@ proxy:
   never forwarding it: it waits for a refresh of the session's held account
   that is in flight, then returns `200` `{"access_token": <new placeholder>,
 "refresh_token": "ah-proxy-managed", "token_type": "Bearer",
-"expires_in": <one year>}` (no `id_token`, which Codex keeps when absent).
+"expires_in": <one year>}` (no `id_token`, which Codex keeps when absent;
+  for a Claude login also `"scope"`, the held login's scopes, which Claude
+  Code stores as its login's scopes, Q40).
   When the held account needs a login it answers `502` with the code of
   [§ Failure behaviour of held logins](Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins) instead, never `400 invalid_grant`, because Codex
   caches an `invalid_grant` as a permanent failure and grok clears its
@@ -173,6 +244,31 @@ real-binary checks in § Verification confirm what the design relies on:
   clears the stored login (`manager.rs`, "cleared credentials after permanent
   refresh failure").
 
+Claude Code (decision Q40) is a Bun-compiled binary with its JavaScript
+bundle embedded as text; what follows was read from Claude Code 2.1.300's
+bundle and checked with the real binary (Verification 7):
+
+- **Endpoint.** `TOKEN_URL` `https://platform.claude.com/v1/oauth/token`
+  (since at least 2.1.77), overridable only by `CLAUDE_CODE_CUSTOM_OAUTH_URL`
+  from a compiled-in list of Anthropic hosts, which the launch removes. The
+  grant is JSON `{grant_type, refresh_token, client_id, scope}` with client
+  id `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (or
+  `CLAUDE_CODE_OAUTH_CLIENT_ID`, also removed) and the login's scopes.
+- **Answer.** `access_token`, `expires_in` (stored as `expiresAt = now +
+expires_in` in milliseconds), `scope` (stored as `scopes`), and
+  `refresh_token`, kept from the old login only when absent.
+- **Trigger.** `expiresAt` at most five minutes away (`now + 300000 >=
+expiresAt`), and after a `401` (it first re-reads its store in case
+  another process refreshed, then refreshes).
+- **Precedence.** `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` (in `--print`)
+  and `CLAUDE_CODE_OAUTH_TOKEN` (a setup token: inference scope only, no
+  plan, no refresh) win over the stored login.
+- **Store.** `.credentials.json` (`claudeAiOauth`, beside `mcpOAuth`) of
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`; on macOS the Keychain item `Claude Code-credentials` (suffixed
+  `-<8 hex of the SHA-256 of that directory>` when either variable is set)
+  with the file as its fallback (`keychain-with-plaintext-fallback`).
+
 ## Verification
 
 Numbered as in [Remote-LLM-Proxy-Held-Logins.md § Verification](Remote-LLM-Proxy-Held-Logins.md#verification), whose
@@ -215,10 +311,41 @@ simulated providers these tests share.
   the device's Codex configuration so that it reaches no real host, and
   fails if the relay tunnels any connection of either agent directly.
 
+  Claude Code (Q40), observed on 2026-10-24 with Claude Code 2.1.300
+  (`AH_CLAUDE_BINARY`, else `claude` on `PATH`; older than 2.1 counts as
+  absent), the simulated Anthropic API forwarding `POST /v1/messages` to
+  `llm-api-proxy test-server --agent-type claude`, and the relay's
+  local-tunnel seam: on the held login Claude Code ran in subscription mode
+  (its `GET /api/oauth/profile` and `GET /v1/mcp_servers` carried the
+  proxy's access token); the forced `401` on `/v1/messages` was followed by
+  one `POST platform.claude.com/v1/oauth/token` with the placeholder,
+  answered by the proxy, and a served retry; with a placeholder inside its
+  five-minute window it refreshed once before its first request and stored
+  the one-year answer with the login's scopes. The provider's token
+  endpoint saw only the proxy's own grants, and no host was tunnelled
+  around the proxy. On an API key the device's Claude Code ran in API-key
+  mode with the placeholder key and never refreshed; on a setup token it
+  ran in API-key mode too until Q99 (2026-10-28), and since then in
+  subscription mode on the placeholder `CLAUDE_CODE_OAUTH_TOKEN`, its model
+  requests reaching the simulated API with the setup token as the bearer.
+  The real TUI on the caller's HOME (a scratch one with a claude.ai login
+  carrying `user:mcp_servers`) shows "Claude API" and no connectors notice
+  on the setup token, and "API Usage Billing" on an API key
+  (`real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session`).
+  Since Q43 and Q44 the held-login run also launches with an
+  `apiKeyHelper` in the working directory's local settings and with
+  `ANTHROPIC_UNIX_SOCKET`, `CLAUDE_CODE_USE_BEDROCK` and an unreachable
+  `ANTHROPIC_BASE_URL` exported, and still refreshes its placeholder login
+  and completes its turns; every launch on the same descriptor uses the one
+  `claude-login-*` directory. The macOS run makes two sessions and checks
+  that the `security` stand-in saw one `Claude Code-credentials-*` item
+  name for both, never the operator's item without a suffix (written, not yet run
+  on a Mac).
+
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q101) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **What the device's agent sees.**
 
@@ -245,3 +372,141 @@ Resolved open questions of this part. The index of every decision
   `principal_id`, `team_id`). It sends `user_id` nowhere, so the placeholder
   carries `user_id` `ah-proxy-managed` rather than the held login's
   principal, and still no `email` or name.
+
+- **Keychain items of Claude Code's placeholder login on macOS.** Claude
+  Code names the Keychain item it stores a refreshed login in after its
+  secure-storage directory (`Claude Code-credentials-<first 8 hex of the
+SHA-256 of CLAUDE_SECURESTORAGE_CONFIG_DIR>`; Claude Code 2.1.300, darwin
+  build). With a directory per session (Q40), every session whose Claude
+  Code refreshed its placeholder on a Mac left one more item behind.
+
+  _Resolved (Q43, 2026-10-24):_ the directory is stable per placeholder
+  shape (`claude-login-<first 16 hex of the SHA-256 of the descriptor's
+JSON>` under the session `HOME`'s `.agent-harbor/held-login/`), so the
+  item name is too: one item per shape, however many sessions. Sessions
+  on the same shape share the directory. That is safe because the
+  placeholder carries no secret and no account name, its content apart from
+  its timestamps is the descriptor itself, and the launch replaces the file
+  atomically (sessions read the old or the new placeholder, both valid). A
+  directory that is a symbolic link or belongs to another user is refused,
+  and a wider mode is narrowed to `0700`. The stale-session sweep leaves
+  these directories alone. Rejected: deleting the session's item at session
+  end through `security delete-generic-password`. That depends on cleanup
+  running (a crashed session leaks its item anyway), and it relies on
+  recomputing Claude Code's hash, which can change between releases. A
+  wrongly computed name could also delete an item Agent Harbor does not own;
+  Agent Harbor never modifies the Keychain (Q40).
+
+- **Claude Code's routing variables and settings-level credential helpers
+  in remote mode.** Claude Code 2.1.300 reads several variables that take
+  its requests away from `api.anthropic.com` through the relay or replace
+  its login. `ANTHROPIC_UNIX_SOCKET` sends every API request over a Unix
+  socket and makes Claude Code ignore its stored login. The
+  `CLAUDE_CODE_USE_*` providers (Bedrock, Vertex, Foundry, the gateway
+  login, Mantle, Anthropic on AWS or Google Cloud) bring their own hosts and
+  credentials. `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_API_BASE_URL` set
+  other endpoints, and `CLAUDE_CODE_HTTP(S)_PROXY` overrides the relay's
+  `HTTPS_PROXY`. Some variables supply credentials:
+  `CLAUDE_CODE_SESSION_ACCESS_TOKEN` (a cloud session's ingress token),
+  `CLAUDE_CODE_HOST_AUTH_ENV_VAR` (names a variable holding a host-supplied
+  credential), and workload identity federation, which Claude Code prefers
+  to the claude.ai login. In settings, an `apiKeyHelper` outranks the stored
+  claude.ai login.
+
+  _Resolved (Q44, 2026-10-24):_ every remote-mode Claude Code launch removes
+  those variables, together with the third-party providers' base URLs and
+  keys, the gateway, WebSocket and session-ingress tokens, the host
+  credentials file, the trusted-device and bridge tokens and the background
+  auth snapshot (`CLAUDE_REMOTE_ROUTING_REMOVALS` in
+  `ah_cli::agent::remote_llm_proxy`). None of them is needed in remote mode,
+  and removing one never hands the device a credential. A launch on a held
+  login also passes `{"apiKeyHelper": ""}` in Claude Code's process-only
+  `--settings`. Flag settings outrank the user, project and local settings,
+  and Claude Code treats an empty helper as none (checked with Claude Code
+  2.1.300: a user-settings helper otherwise replaced the placeholder
+  login's bearer). Nothing is written to a settings file. A managed (policy)
+  helper still wins. Its credential never reaches the provider, because the
+  proxy replaces every account-bound header, so the only effect is that
+  Claude Code runs in API-key mode instead of on the subscription login.
+  The remaining settings-level helpers (`awsAuthRefresh`,
+  `awsCredentialExport`, `gcpAuthRefresh`) serve the third-party providers,
+  which the removed variables switch off. Open: a settings file's `env`
+  table (user, project or local settings) sets variables in Claude Code's
+  own process after the launch removed them, so it can still bring one of
+  them back. That takes the session off the proxy or off the placeholder
+  login (a failed or a non-subscription session); it presents no proxy
+  credential to the device. Rejected: `--bare`. It also skips
+  hooks, plugins and `CLAUDE.md`, and it ignores the stored login.
+
+- **How a static Claude subscription token is presented on the device.**
+
+  _Question:_ a setup-token account is static, so the proxy presents it
+  without custody, and the device's Claude Code got the remote-mode
+  placeholder in `ANTHROPIC_AUTH_TOKEN` (HL15 moved it there from
+  `ANTHROPIC_API_KEY`, whose unapproved value makes an interactive Claude
+  Code ask "Do you want to use this API key?"). Claude Code 2.1.300 treats
+  `ANTHROPIC_AUTH_TOKEN` as a third-party API credential: not a claude.ai
+  subscriber, so the banner reads "API Usage Billing", and when it also
+  finds a claude.ai login with `user:mcp_servers` (the user's own, with the
+  caller's HOME) it warns that the claude.ai connectors are disabled because
+  another auth source takes precedence. The session is a subscription
+  session all the same.
+
+  _Resolved (Q99, 2026-10-28):_ the proxy describes such an account as
+  `claude-oauth-token`, and the device presents the placeholder as the
+  subscription token it stands for, in `CLAUDE_CODE_OAUTH_TOKEN` (read from
+  the bundle of Claude Code 2.1.300: the variable yields a login with no
+  refresh token, `scopes` from `CLAUDE_CODE_OAUTH_SCOPES` else
+  `user:inference`, and the subscriber checks pass; `ANTHROPIC_AUTH_TOKEN`
+  and an `apiKeyHelper` outrank it, so both are removed). Environment only:
+  no file, so the caller's own HOME is never written. Rejected: a
+  placeholder `.credentials.json` (the held-login design) for a setup token.
+  Its refresh token would make Claude Code refresh at
+  `platform.claude.com` after a `401`, a host the proxy intercepts only for
+  held logins, and nothing would answer it. Also rejected: claiming
+  `user:mcp_servers` or a plan in `CLAUDE_CODE_OAUTH_SCOPES` /
+  `CLAUDE_CODE_SUBSCRIPTION_TYPE`, which the setup token does not have.
+  Claude Code would then fetch connectors the account cannot list, and the
+  banner would name a plan nobody recorded. An API-key account keeps
+  `ANTHROPIC_AUTH_TOKEN`, because it is billed as API usage. Compatibility:
+  a device older than this decision cannot read the new shape and fails the
+  capture session, so the fleet updates devices before (or with) the proxy
+  host.
+
+- **The user's Codex hooks in the session-scoped directory.** Codex 0.154
+  and later run a hook the user (not an administrator) configured only when
+  `hooks.state."<source>:<event>:<group>:<handler>".trusted_hash` in the
+  user's or the session-flags layer equals the hook's identity hash, and
+  `<source>` is the absolute path of the file declaring the hook,
+  `$CODEX_HOME/hooks.json` or `$CODEX_HOME/config.toml`
+  (`codex-rs/hooks/src/engine/discovery.rs`, `hook_key` in
+  `codex-rs/hooks/src/lib.rs`). In `held-login-<id>/` the linked files are
+  new paths, so every hook the user had trusted came up as new: Codex 0.165
+  opened "Hooks need review / N hooks are new or changed" at the start of
+  every interactive held-login session, and a non-interactive one skipped
+  the hooks. Answering the review would have written trust for the
+  throwaway path through the link into the user's real `config.toml`.
+
+  _Resolved (Q101, 2026-10-29):_ the launch reads the `hooks.state` table of
+  the linked `config.toml` and re-keys each entry whose source is
+  `config.toml` or `hooks.json` directly in the prepared configuration
+  directory or in the user's own `~/.codex` onto the same file in
+  `held-login-<id>/`, with its value (the recorded hash) unchanged. The
+  entries travel to Codex in its session-flags layer, merged into the one
+  `-c hooks={…}` override the launch already carries (a second one would
+  replace Agent Harbor's own hooks and their trust, because Codex replaces
+  the value at an override's path), or as `-c hooks={state={…}}` when there
+  is none. Nothing is written. The protection stays Codex's: a hook runs
+  only when its identity is exactly the one the user trusted, a hook the
+  user never trusted or changed since still needs review, and a
+  repository's hooks (the project layer, keyed by their own path) are never
+  re-keyed. The same carry applies when an isolated session home copies the
+  user's `config.toml` (`specs/3rd-Party-Agents/Codex.md` § "Hook trust
+  follows a relocated `CODEX_HOME`"). Rejected:
+  `--dangerously-bypass-hook-trust`, which would also run hooks nobody
+  reviewed; copying the user's trust into `config.toml`, which is the
+  user's file (and, in this directory, a link to it); and linking the
+  directory's configuration under its original path, which Codex cannot do
+  because it reads both the login and the configuration from one
+  `CODEX_HOME`. An ACP client's bridged Codex (decision Q96) is launched by
+  the client with arguments of its own and is not covered.

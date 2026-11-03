@@ -31,7 +31,8 @@ use serde_json::json;
 /// positions as `*`). Read from `crates/ah-account-limits/src/bodies.rs`:
 /// `parse_anthropic_oauth_usage`, `parse_chatgpt_wham_usage` (with
 /// `chatgpt_rate_limit` for each `RateLimitStatusDetails`) and
-/// `parse_gemini_retrieve_user_quota`.
+/// `parse_gemini_retrieve_user_quota`; `parse_copilot_internal_user` and
+/// `parse_openrouter_key` (milestone AL14).
 const BODY_PATHS: &[(&str, &[&str])] = &[
     (
         "anthropic.oauth_usage",
@@ -116,6 +117,106 @@ const BODY_PATHS: &[(&str, &[&str])] = &[
             "buckets[].tokenType",
         ],
     ),
+    // Milestone AL14.
+    (
+        "github_copilot.copilot_internal_user",
+        &[
+            "quota_reset_date",
+            "quota_snapshots",
+            "quota_snapshots.chat",
+            "quota_snapshots.chat.entitlement",
+            "quota_snapshots.chat.percent_remaining",
+            "quota_snapshots.chat.remaining",
+            "quota_snapshots.chat.unlimited",
+            "quota_snapshots.completions",
+            "quota_snapshots.completions.entitlement",
+            "quota_snapshots.completions.percent_remaining",
+            "quota_snapshots.completions.remaining",
+            "quota_snapshots.completions.unlimited",
+            "quota_snapshots.premium_interactions",
+            "quota_snapshots.premium_interactions.entitlement",
+            "quota_snapshots.premium_interactions.percent_remaining",
+            "quota_snapshots.premium_interactions.remaining",
+            "quota_snapshots.premium_interactions.unlimited",
+        ],
+    ),
+    (
+        "openrouter.key",
+        &[
+            "data",
+            "data.limit",
+            "data.limit_remaining",
+            "data.limit_reset",
+            "data.usage",
+            "data.usage_daily",
+            "data.usage_weekly",
+            "data.usage_monthly",
+            "data.free_model_daily_requests",
+            "data.free_model_daily_requests.limit",
+            "data.free_model_daily_requests.remaining",
+            "data.free_model_daily_requests.used",
+        ],
+    ),
+    // Milestone AL20: `parse_deepseek_balance`, `parse_moonshot_balance` and
+    // `parse_zai_quota_limit`.
+    (
+        "deepseek.balance",
+        &[
+            "is_available",
+            "balance_infos",
+            "balance_infos[]",
+            "balance_infos[].currency",
+            "balance_infos[].total_balance",
+            "balance_infos[].granted_balance",
+            "balance_infos[].topped_up_balance",
+        ],
+    ),
+    (
+        "moonshot.balance",
+        &[
+            "code",
+            "status",
+            "data",
+            "data.available_balance",
+            "data.voucher_balance",
+            "data.cash_balance",
+        ],
+    ),
+    (
+        "zai.quota_limit",
+        &[
+            "success",
+            "code",
+            "data",
+            "data.limits",
+            "data.limits[]",
+            "data.limits[].type",
+            "data.limits[].unit",
+            "data.limits[].number",
+            "data.limits[].percentage",
+            "data.limits[].usage",
+            "data.limits[].currentValue",
+            "data.limits[].remaining",
+            "data.limits[].nextResetTime",
+            "data.limits[].usageDetails",
+        ],
+    ),
+    // Milestone AL29: `parse_minimax_remains`.
+    (
+        "minimax.remains",
+        &[
+            "base_resp",
+            "base_resp.status_code",
+            "model_remains",
+            "model_remains[]",
+            "model_remains[].current_interval_total_count",
+            "model_remains[].current_interval_usage_count",
+            "model_remains[].model_name",
+            "model_remains[].start_time",
+            "model_remains[].end_time",
+            "model_remains[].remains_time",
+        ],
+    ),
 ];
 
 /// Every header name of the header table in
@@ -172,6 +273,12 @@ fn test_bi1_detectors_accept_every_known_parser_path() {
         let provider = match *surface {
             "anthropic.oauth_usage" => "anthropic",
             "openai_chatgpt.wham_usage" => "openai-chatgpt",
+            "github_copilot.copilot_internal_user" => "github-copilot",
+            "openrouter.key" => "openrouter",
+            "deepseek.balance" => "deepseek",
+            "moonshot.balance" => "moonshot",
+            "zai.quota_limit" => "zai",
+            "minimax.remains" => "minimax",
             _ => "google-code-assist",
         };
         for collection_path in ["proxy_body", "provider_api"] {

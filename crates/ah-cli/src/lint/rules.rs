@@ -348,6 +348,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
         // (e.g. "Verification (E.3)", "Out of scope (later milestones)",
         // "Deferred work (closed by S.4 follow-on)").
         let allowed_subsection_prefixes = [
+            "Spec Changes",
             "Deliverables",
             "Verification",
             "Implementation Details",
@@ -455,6 +456,9 @@ const RUNNER_COMMANDS: &[&str] = &[
 /// File extensions whose test pointers are vitest/jest block titles rather
 /// than function names (spec form 3).
 const JS_TEST_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+
+/// File extensions whose test pointers are shell function names (spec form 5).
+const SHELL_TEST_EXTENSIONS: &[&str] = &["sh", "bash"];
 
 /// Determine whether a `test_name` is a **command pointer** (spec form 1):
 /// its first whitespace-delimited token is one of [`RUNNER_COMMANDS`] and is
@@ -705,7 +709,7 @@ fn check_verification_entry(
         }
     }
 
-    // For test pointers (spec forms 2-4) a `file` is required so the test can
+    // For test pointers (spec forms 2-6) a `file` is required so the test can
     // be located. This is only enforced when test existence is being checked
     // (`ah lint --check-tests`); the fast pre-commit hook runs plain `ah lint`
     // and validates structure/vocabulary only. Only a command pointer (form 1)
@@ -768,7 +772,7 @@ fn check_verification_entry(
 /// `full_path`.
 ///
 /// Test pointers (`specs/Milestones-Files.md` §"Verification Pointer
-/// Forms", forms 2-4) always do: the pointer's whole purpose is to locate one
+/// Forms", forms 2-6) always do: the pointer's whole purpose is to locate one
 /// test in one file. A COMMAND pointer (form 1) does NOT — it names a command
 /// to run, and its `file` is a human-useful association, not the command's
 /// home. Searching a file for the literal string `just test-rust-single
@@ -843,7 +847,8 @@ fn justfile_defines_target(content: &str, target: &str) -> bool {
 ///
 /// Dispatches on the pointer form defined in
 /// `specs/Milestones-Files.md` §"Verification Pointer Forms": Justfile
-/// target, TypeScript/JavaScript block title, or Rust function name.
+/// target, TypeScript/JavaScript block title, C# test method, shell function,
+/// or Rust function name.
 ///
 /// Call this only when [`resolves_inside_file`] agrees: a command pointer's
 /// `file` is validated for existence, not searched for the command string.
@@ -882,7 +887,34 @@ fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
         ));
     }
 
-    // Form 4: Rust function name. A `::`-qualified path (`spec::tests::foo`)
+    // Form 4: C# — the pointer is a test method's name.
+    if extension == "cs" {
+        if csharp_declares_method(&content, test_name) {
+            return Ok(());
+        }
+        return Err(format!(
+            "No C# test method '{}' declared in '{}' - a C# verification pointer must \
+             name a method returning void, Task or ValueTask",
+            test_name,
+            file_path.display()
+        ));
+    }
+
+    // Form 5: shell — the pointer is a function the script defines.
+    if SHELL_TEST_EXTENSIONS.contains(&extension.as_str()) {
+        if shell_defines_function(&content, test_name) {
+            return Ok(());
+        }
+        return Err(format!(
+            "No shell function '{}' defined in '{}' - a shell verification pointer must \
+             name a function (`name()` or `function name`); point at a script that is \
+             itself one test with a command pointer such as `bash <script>`",
+            test_name,
+            file_path.display()
+        ));
+    }
+
+    // Form 6: Rust function name. A `::`-qualified path (`spec::tests::foo`)
     // names the same function; only the final segment is a `fn` definition.
     let fn_name = test_name.rsplit("::").next().unwrap_or(test_name).trim();
     let patterns = [
@@ -903,6 +935,57 @@ fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
         test_name,
         file_path.display()
     ))
+}
+
+/// Whether `content` (a C# source file) declares a method named by `test_name`
+/// (spec form 4).
+///
+/// NUnit (`[Test]`, `[TestCase]`), xUnit (`[Fact]`, `[Theory]`) and MSTest
+/// (`[TestMethod]`) tests are all ordinary methods returning `void`, `Task` or
+/// `ValueTask` (optionally generic, e.g. `Task<int>`), so the declaration
+/// `<return type> <name>(` is what identifies one; a call site `<name>(` is
+/// not preceded by a return type and does not match. The attribute itself is
+/// not required, for the same reason the Rust arm does not require `#[test]`:
+/// the pointer locates the test, and `status:` records whether it runs.
+///
+/// A `.`-qualified pointer (`Namespace.Class.Method`, as
+/// `dotnet test --filter FullyQualifiedName=…` spells it) names the same
+/// method; only its last segment is matched.
+///
+/// Like the TypeScript scan this is lexical: a declaration inside a comment
+/// still matches. See the test frameworks' attribute references:
+/// <https://docs.nunit.org/articles/nunit/writing-tests/attributes/test.html>,
+/// <https://xunit.net/docs/getting-started/v3/getting-started>,
+/// <https://learn.microsoft.com/dotnet/core/testing/unit-testing-mstest-writing-tests-attributes>.
+fn csharp_declares_method(content: &str, test_name: &str) -> bool {
+    let method = test_name.rsplit('.').next().unwrap_or(test_name).trim();
+    if method.is_empty() {
+        return false;
+    }
+    let pattern = format!(
+        r"\b(?:void|Task|ValueTask)(?:\s*<[^;{{}}()]*>)?\s+{}\s*(?:<[^;{{}}()]*>)?\s*\(",
+        regex::escape(method)
+    );
+    regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(content))
+}
+
+/// Whether `content` (a shell script) defines a function named `test_name`
+/// (spec form 5), in either syntax bash accepts:
+/// `name()` / `name ()`, or `function name` with or without `()`. The
+/// definition must start its line (after indentation), so a name that only
+/// appears in a comment or as a command is not a definition.
+///
+/// See the bash manual, "Shell Functions":
+/// <https://www.gnu.org/software/bash/manual/html_node/Shell-Functions.html>.
+fn shell_defines_function(content: &str, test_name: &str) -> bool {
+    let name = test_name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let name = regex::escape(name);
+    let pattern =
+        format!(r"(?m)^[ \t]*(?:function[ \t]+{name}(?:[ \t]*\(\)|[ \t{{]|$)|{name}[ \t]*\(\))");
+    regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(content))
 }
 
 /// Extract every `it(…)` / `test(…)` / `describe(…)` title literal from a
@@ -2000,6 +2083,7 @@ mod tests {
 
     /// Verifies that linter reports missing #+TITLE error.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_title() {
         let result = lint_content("* Document\n");
         assert!(result.errors.iter().any(|e| e.message.contains("TITLE")));
@@ -2007,6 +2091,7 @@ mod tests {
 
     /// Verifies that linter reports error for inline #+PROPERTY usage.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_property_error() {
         let content = r#"#+TITLE: Test Status
 #+PROPERTY: next_steps Do something
@@ -2019,6 +2104,7 @@ mod tests {
 
     /// Verifies that linter reports missing "* Document" section.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_document_section() {
         let content = r#"#+TITLE: Test Status
 
@@ -2036,6 +2122,7 @@ mod tests {
 
     /// Verifies that linter accepts a valid minimal status file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_minimal_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2076,6 +2163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_wiki_root_with_milestone_index() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -2109,6 +2197,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_wiki_root_with_milestone_groups() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -2140,6 +2229,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_valid_split_milestone_detail_page() {
         let content = r#"#+TITLE: M8B: Persistent Storage
 
@@ -2182,6 +2272,7 @@ mod tests {
 
     /// Verifies that linter rejects non-ISO date formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_date_format() {
         let content = r#"#+TITLE: Test Status
 
@@ -2206,6 +2297,7 @@ mod tests {
 
     /// Verifies that linter rejects invalid milestone status values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_milestone_status() {
         let content = r#"#+TITLE: Test Status
 
@@ -2244,6 +2336,7 @@ mod tests {
     /// milestone back into `ah implement`'s default selection set. See
     /// `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_superseded_is_a_valid_milestone_status() {
         let content = r#"#+TITLE: Test Status
 
@@ -2281,6 +2374,7 @@ mod tests {
 
     /// Verifies that passing unit tests require file property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_passing_unit_test_requires_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2321,6 +2415,7 @@ mod tests {
 
     /// Verifies that passing command-style tests do not require file property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_passing_command_does_not_require_file() {
         let content = r#"#+TITLE: Test Status
 
@@ -2361,6 +2456,7 @@ mod tests {
     /// A command pointer is decided by the spec's closed runner vocabulary
     /// (form 1), never by "the name contains a space".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_detection() {
         // Runner command plus at least one argument.
         assert!(is_command_pointer("cargo build -p foo"));
@@ -2415,6 +2511,7 @@ mod tests {
     /// `git diff --check` appearing under two milestones must NOT be a
     /// duplicate; the same string appearing twice under ONE milestone must be.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_one_command_may_verify_two_milestones() {
         fn doc(second_milestone_entry: &str) -> String {
             format!(
@@ -2485,6 +2582,7 @@ mod tests {
 
     /// The TypeScript arm must find a title that exists...
     #[test]
+    #[serial_test::parallel(env)]
     fn test_js_title_extraction_covers_the_real_shapes() {
         let source = r#"
 import { describe, it, test } from 'vitest';
@@ -2522,6 +2620,7 @@ describe('the reviewer roster', () => {
     /// worse than no matcher, so both directions are asserted against the same
     /// file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_typescript_pointer_discriminates_present_from_absent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ts = dir.path().join("refinement.test.ts");
@@ -2555,6 +2654,7 @@ describe('the reviewer roster', () => {
 
     /// A `.tsx` pointer takes the TypeScript arm, not the Rust `fn name(` arm.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tsx_pointer_uses_the_typescript_arm() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tsx = dir.path().join("Card.test.tsx");
@@ -2567,6 +2667,7 @@ describe('the reviewer roster', () => {
     /// exact string "Justfile" routed it into the Rust arm, where every target
     /// failed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lowercase_justfile_takes_the_justfile_arm() {
         let dir = tempfile::tempdir().expect("tempdir");
         let jf = dir.path().join("justfile");
@@ -2579,6 +2680,7 @@ describe('the reviewer roster', () => {
     /// name. Searching the Justfile for `test-rust-single some_test:` can never
     /// match, so without truncation no parameterised recipe was pointable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_justfile_pointer_ignores_target_arguments() {
         let dir = tempfile::tempdir().expect("tempdir");
         let jf = dir.path().join("Justfile");
@@ -2599,6 +2701,7 @@ describe('the reviewer roster', () => {
     /// longer name that merely starts with the target, and must not accept a
     /// variable assignment (which `just <name>` cannot run).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_justfile_target_matcher_boundaries() {
         let content = concat!(
             "CARGO_FLAGS := \"-p ah-cli\"\n",
@@ -2622,6 +2725,7 @@ describe('the reviewer roster', () => {
     /// one exception is the spec's own: a `just <target>` pointer aimed at a
     /// Justfile still has its target verified.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_does_not_resolve_its_command_inside_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rs = dir.path().join("egress_allowlist_e2e.rs");
@@ -2647,7 +2751,7 @@ describe('the reviewer roster', () => {
         ));
         // A non-`just` command pointer names no target, so nothing to resolve.
         assert!(!resolves_inside_file("cargo test -p ah-cli", true, &jf));
-        // Test pointers (forms 2-4) are always resolved.
+        // Test pointers (forms 2-6) are always resolved.
         assert!(resolves_inside_file(
             "verify_agent_domain_request_grants_egress",
             false,
@@ -2661,6 +2765,7 @@ describe('the reviewer roster', () => {
     /// with "Test '...' not found", which made `file:` unusable on the one
     /// pointer form the spec says may repeat across milestones.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_pointer_with_file_passes_but_a_bad_path_still_fails() {
         let repo = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
@@ -2729,6 +2834,7 @@ describe('the reviewer roster', () => {
     /// Unit-level contract of [`strip_surrounding_quotes`]: exactly one matched
     /// pair comes off, and nothing else about the value is disturbed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_surrounding_quotes_removes_one_matched_pair_only() {
         // The case this exists for: a title containing a colon that the author
         // quoted out of YAML reflex.
@@ -2794,6 +2900,7 @@ describe('the reviewer roster', () => {
     /// and produced the doubled-quote diagnostic
     /// `No it()/test()/describe() title ''EG1: ...''`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_quoted_test_name_resolves_against_the_unquoted_title() {
         let repo = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
@@ -2871,8 +2978,127 @@ describe('the reviewer roster', () => {
         );
     }
 
+    /// A C# (`.cs`) pointer names a test METHOD: NUnit `[Test]`, xUnit
+    /// `[Fact]`/`[Theory]` and MSTest `[TestMethod]` methods are all ordinary
+    /// `void`/`Task` methods, so the declaration is what is searched for.
+    /// Before the C# arm existed, `.cs` fell into the Rust arm and looked for
+    /// `fn <name>(`, which a C# file never contains: every C# pointer was a
+    /// permanent `--check-tests` error.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_csharp_pointer_resolves_test_methods() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cs = dir.path().join("BoundaryIngestTests.cs");
+        std::fs::write(
+            &cs,
+            "namespace Monolith.BoundaryIngest.Test.Unit;\n\
+             public class BoundaryIngestTests\n{\n\
+             \x20   [Test]\n    public async Task test_batch_from_second_origin_refused()\n    {\n\
+             \x20       await Helper(test_called_not_declared());\n    }\n\n\
+             \x20   [Fact]\n    public void Rejects_cookie_header() { }\n\n\
+             \x20   [TestMethod]\n    public async ValueTask<int> Lock_is_per_session ( ) => 0;\n\n\
+             \x20   [Test] public static async void FireAndForget() {}\n\n\
+             \x20   [Theory]\n    [InlineData(1)]\n    [Trait(\"Category\", \"Slow\")]\n\
+             \x20   protected internal static void Attributes_on_separate_lines(int n) { }\n\n\
+             \x20   [Test]\n    public void Expression_bodied() => Assert.Pass();\n\n\
+             \x20   [Test]\n    public async Task<List<Dictionary<string, int>>> Nested_generic_result() => new();\n\n\
+             \x20   [Test]\n    public void Generic_method<T>(T value) { }\n\
+             }\n",
+        )
+        .expect("write");
+
+        for present in [
+            "test_batch_from_second_origin_refused",
+            "Rejects_cookie_header",
+            "Lock_is_per_session",
+            "FireAndForget",
+            "Attributes_on_separate_lines",
+            "Expression_bodied",
+            "Nested_generic_result",
+            "Generic_method",
+            // A fully qualified name, as `dotnet test --filter` spells it,
+            // names the same method.
+            "Monolith.BoundaryIngest.Test.Unit.BoundaryIngestTests.Rejects_cookie_header",
+        ] {
+            assert!(
+                verify_test_exists(&cs, present).is_ok(),
+                "C# test method '{present}' IS declared and must verify"
+            );
+        }
+
+        // A method that is only CALLED, never declared, is not a test there.
+        let err = verify_test_exists(&cs, "test_called_not_declared")
+            .expect_err("a call site is not a declaration");
+        assert!(err.contains("test_called_not_declared"), "{err}");
+        // A prefix of a declared name must not match.
+        assert!(verify_test_exists(&cs, "Rejects_cookie").is_err());
+        assert!(verify_test_exists(&cs, "Absent_method").is_err());
+    }
+
+    /// A shell (`.sh`/`.bash`) pointer names a shell FUNCTION, in either
+    /// definition syntax bash accepts. Before the shell arm existed the Rust
+    /// arm looked for `fn <name>(`, so no shell test was pointable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_shell_pointer_resolves_function_definitions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sh = dir.path().join("verify.sh");
+        std::fs::write(
+            &sh,
+            "#!/usr/bin/env bash\n\
+             # verify_mentioned_in_a_comment is not a function\n\
+             # verify_commented_out() { :; }  (a definition, but commented out)\n\
+             verify_posix_style() {\n  :\n}\n\
+             verify_spaced_posix () { :; }\n\
+             \x20 function verify_keyword_style {\n  :\n}\n\
+             function verify_keyword_parens() { :; }\n\
+             function verify_brace_on_next_line\n{\n  :\n}\n\
+             verify-with-hyphens() { :; }\n\
+             function verify-keyword-hyphens { :; }\n\
+             verify_posix_style\n\
+             echo verify_only_called\n",
+        )
+        .expect("write");
+
+        for present in [
+            "verify_posix_style",
+            "verify_spaced_posix",
+            "verify_keyword_style",
+            "verify_keyword_parens",
+            "verify_brace_on_next_line",
+            // bash accepts `-` in a function name; it is not a regex metachar
+            // here, but the name must still match whole.
+            "verify-with-hyphens",
+            "verify-keyword-hyphens",
+        ] {
+            assert!(
+                verify_test_exists(&sh, present).is_ok(),
+                "shell function '{present}' IS defined and must verify"
+            );
+        }
+        for absent in [
+            "verify_mentioned_in_a_comment",
+            "verify_commented_out",
+            "verify_only_called",
+            "verify_posix",
+            "verify-with",
+            "verify-keyword",
+            "verify_absent",
+        ] {
+            let err = verify_test_exists(&sh, absent)
+                .expect_err("a name that is not a defined function must ERROR");
+            assert!(err.contains(absent), "{err}");
+        }
+
+        let bash = dir.path().join("suite.bash");
+        std::fs::write(&bash, "test_suite_runs() { :; }\n").expect("write");
+        assert!(verify_test_exists(&bash, "test_suite_runs").is_ok());
+        assert!(verify_test_exists(&bash, "test_suite_walks").is_err());
+    }
+
     /// A `::`-qualified Rust pointer names the same function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rust_pointer_accepts_a_module_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rs = dir.path().join("spec.rs");
@@ -2884,6 +3110,7 @@ describe('the reviewer roster', () => {
     /// End-to-end through the linter: a spaced TypeScript title no longer buys
     /// an exemption from the spec-mandatory `file` property.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_spaced_title_without_file_is_now_an_error() {
         let content = r#"#+TITLE: Test Status
 
@@ -2927,6 +3154,7 @@ describe('the reviewer roster', () => {
     /// A `file:` naming several comma-separated paths is rejected explicitly,
     /// rather than being joined into one nonsense path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_comma_joined_file_list_is_rejected() {
         let content = r#"#+TITLE: Test Status
 
@@ -2967,6 +3195,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that linter reports error for prohibited sections like Timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_prohibited_section() {
         let content = r#"#+TITLE: Test Status
 
@@ -2994,6 +3223,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that high-assurance verification fields are accepted without errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extended_verification_properties_valid() {
         let content = r#"#+TITLE: Test Status
 
@@ -3037,6 +3267,7 @@ describe('the reviewer roster', () => {
 
     /// Verifies that empty high-assurance verification fields produce descriptive errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extended_verification_properties_empty_rejected() {
         let content = r#"#+TITLE: Test Status
 
@@ -3169,6 +3400,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_status_token_outside_the_closed_vocabulary_is_refused() {
         for admitted in ["filed", "open", "in_progress"] {
             let content = ISSUE_SKELETON.replace(":status: open", &format!(":status: {admitted}"));
@@ -3218,6 +3450,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_qualifier_is_bounded_at_thirty_words_and_cannot_span_a_line() {
         let qualifier =
             |words: usize| (0..words).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ");
@@ -3274,6 +3507,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_suggested_direction_heading_carrying_the_template_parenthetical_is_a_violation() {
         let with_section = ISSUE_SKELETON.replace(
             "* Related",
@@ -3330,6 +3564,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recorded_must_parse_as_a_date_and_equal_the_filename_date() {
         // Premise: the skeleton's two copies agree.
         assert!(lint_issue_content(ISSUE_SKELETON).errors.is_empty());
@@ -3388,6 +3623,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_in_must_name_the_repository_whose_issues_directory_holds_the_file() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let outer = root.path().join("outer");
@@ -3482,6 +3718,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_one_rule_with_a_live_backlog_warns_and_every_rule_at_zero_violations_fails() {
         // The premise every other cell rests on: the skeleton is clean.
         let clean = lint_issue_content(ISSUE_SKELETON);
@@ -3707,6 +3944,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_naming_and_structure_validation_reject_what_their_families_name() {
         // Premise: the skeleton under its conformant name is clean, so each
         // arm below is attributable to the one thing it changed.
@@ -3848,6 +4086,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_required_property_must_carry_a_value_and_extras_come_after_the_four() {
         for required in ["status", "recorded", "observed_in", "area"] {
             let emptied = match required {
@@ -3912,6 +4151,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_check_paths_is_opt_in_and_judges_only_the_path_shaped_area_entries() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let repo = root.path().join("repo");
@@ -3986,6 +4226,7 @@ describe('the reviewer roster', () => {
     /// @tag issues
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not()
      {
         const MARKDOWN: &str = r#"# A command reports success while erroring

@@ -217,7 +217,7 @@ impl CopilotSessionWatcher {
     /// produce no projected events. Copilot excludes streaming deltas from the
     /// persisted log, but ignoring them keeps this reader forward-compatible
     /// with captured/debug streams that may contain those schema variants.
-    pub(crate) fn parse_line(
+    pub fn parse_line(
         json_line: &str,
         line_offset: u64,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
@@ -785,6 +785,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_installed_1_0_40_semantic_records() -> Result<()> {
         let log = PersistentTestLog::new("parse-installed-format")?;
         let records = [
@@ -908,6 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn buffers_partial_multibyte_record_until_newline() -> Result<()> {
         let log = PersistentTestLog::new("partial-multibyte-record")?;
         let temp = TempDir::new()?;
@@ -958,6 +960,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn start_from_end_skips_complete_history_but_finishes_existing_partial_record()
     -> Result<()> {
         let log = PersistentTestLog::new("start-from-end-partial-boundary")?;
@@ -1021,6 +1024,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_invalid_schema_ids_and_avoids_binary_tool_result_stringification() -> Result<()> {
         let log = PersistentTestLog::new("schema-identities-and-tool-results")?;
         let mut subagent_record = serde_json::from_str::<Value>(&event_line(
@@ -1088,6 +1092,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn follows_atomic_replacement_and_rewrite_without_cross_session_leakage() -> Result<()> {
         let log = PersistentTestLog::new("replacement-rewrite-isolation")?;
         let temp = TempDir::new()?;
@@ -1187,6 +1192,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn infers_posix_windows_legacy_and_rejects_metadata_paths() -> Result<()> {
         let log = PersistentTestLog::new("path-inference")?;
         let valid_paths = [
@@ -1237,6 +1243,7 @@ mod tests {
     /// `no-event`; a record that converts, and a type the reader does not
     /// know, name none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_records_without_an_event_name_their_reason() -> Result<()> {
         let id = "40000000-0000-4000-8000-0000000000e1";
         let cases = [

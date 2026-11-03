@@ -600,6 +600,7 @@ mod tests {
     // ---- ElementFilter::parse ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_condition_role_and_name() {
         let f = ElementFilter::parse("role:push button,name:Submit");
         assert_eq!(f.role.as_deref(), Some("push button"));
@@ -609,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_condition_path() {
         let f = ElementFilter::parse("path:/app/frame[0]/button[0]");
         assert_eq!(f.path.as_deref(), Some("/app/frame[0]/button[0]"));
@@ -616,6 +618,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_condition_state() {
         let f = ElementFilter::parse("role:push button,state:disabled");
         assert_eq!(f.role.as_deref(), Some("push button"));
@@ -625,6 +628,7 @@ mod tests {
     // ---- find_matching_nodes ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_by_role() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(Some("push button"), None, None);
@@ -635,6 +639,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_by_role_and_state() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(Some("push button"), None, Some("disabled"));
@@ -644,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_by_name_substring() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(None, Some("entry"), None);
@@ -653,6 +659,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_by_state_enabled() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(None, None, Some("editable"));
@@ -662,6 +669,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_no_matches() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(Some("slider"), None, None);
@@ -672,6 +680,7 @@ mod tests {
     // ---- get_node_by_path ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_by_path_root() {
         let tree = sample_tree();
         let node = get_node_by_path(&tree, "/app");
@@ -680,6 +689,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_by_path_deep() {
         let tree = sample_tree();
         let node = get_node_by_path(&tree, "/app/frame[0]/push button[0]");
@@ -688,6 +698,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_by_path_not_found() {
         let tree = sample_tree();
         let node = get_node_by_path(&tree, "/app/frame[0]/nonexistent[0]");
@@ -697,6 +708,7 @@ mod tests {
     // ---- get_node_text ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_text_prefers_text_field() {
         let tree = sample_tree();
         let label = get_node_by_path(&tree, "/app/frame[0]/label[0]").unwrap();
@@ -704,6 +716,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_text_falls_back_to_value() {
         let node = AccessibilityNode {
             path: "/test".into(),
@@ -720,6 +733,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_node_text_falls_back_to_name() {
         let node = AccessibilityNode {
             path: "/test".into(),
@@ -738,6 +752,7 @@ mod tests {
     // ---- Role matching is case-insensitive ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filter_role_case_insensitive() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(Some("Push Button"), None, None);
@@ -748,6 +763,7 @@ mod tests {
     // ---- State matching is case-insensitive ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filter_state_case_insensitive() {
         let tree = sample_tree();
         let filter = ElementFilter::from_args(None, None, Some("Enabled"));

@@ -285,6 +285,7 @@ mod tests {
 
     /// Test kill_cgroup_atomic on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_atomic_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = kill_cgroup_atomic(path);
@@ -298,6 +299,7 @@ mod tests {
 
     /// Test kill_cgroup_iterative on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_iterative_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = kill_cgroup_iterative(path);
@@ -311,6 +313,7 @@ mod tests {
 
     /// Test signal_cgroup_processes on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_signal_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         let result = signal_cgroup_processes(path, libc::SIGTERM);
@@ -324,6 +327,7 @@ mod tests {
 
     /// Test is_kill_available on non-existent path.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_is_kill_available_nonexistent() {
         let path = Path::new("/nonexistent/cgroup/path");
         assert!(!is_kill_available(path));
@@ -332,6 +336,7 @@ mod tests {
     /// Integration test for atomic kill.
     /// Requires actual cgroup v2 with kill support and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_atomic_kill_integration() {
         use std::process::Command;
@@ -405,6 +410,7 @@ mod tests {
     /// Integration test for iterative kill.
     /// Requires actual cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_iterative_kill_integration() {
         use std::process::Command;

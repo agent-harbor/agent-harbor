@@ -150,6 +150,16 @@ pub enum ServiceTokenCommand {
         /// No expiry when omitted.
         #[arg(long = "ttl", value_name = "DURATION")]
         ttl: Option<String>,
+        /// What the proxy may do beyond introspection and registration.
+        /// Repeatable. `account-limits:write`: report the limit windows of the
+        /// responses it serves (`POST /api/v1/account-limits/observations:batch`).
+        #[arg(
+            long = "scope",
+            value_name = "SCOPE",
+            value_parser = [ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE],
+            action = clap::ArgAction::Append
+        )]
+        scopes: Vec<String>,
     },
 }
 
@@ -192,6 +202,35 @@ pub fn custody_lines(registration: &LlmProxyRegistration) -> Vec<String> {
             held.since.to_rfc3339(),
             held.state.as_str(),
             held.state_changed_at.to_rfc3339(),
+        ));
+    }
+    // Decisions Q75 and Q86: whether the custodian's unattended sync runs,
+    // and the limit view the proxy reads (`limit_view_stale`,
+    // `limit_view_missing`: its load reports are not counted).
+    if let Some(custodian) = &registration.custodian {
+        let since = |time: Option<&chrono::DateTime<chrono::Utc>>| {
+            time.map(|time| format!(" (last {})", time.to_rfc3339())).unwrap_or_default()
+        };
+        lines.push(format!(
+            "sync:         custodian sync {}{}",
+            custodian.custodian_sync,
+            since(custodian.custodian_sync_succeeded_at.as_ref())
+        ));
+        let code = match custodian.limit_view.as_str() {
+            "stale" => " limit_view_stale",
+            "missing" => " limit_view_missing",
+            _ => "",
+        };
+        let note = custodian
+            .limit_view_note
+            .as_deref()
+            .filter(|note| *note != "written")
+            .map(|note| format!(" [{note}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "limits:       limit view {}{code}{}{note}",
+            custodian.limit_view,
+            since(custodian.limit_view_written_at.as_ref())
         ));
     }
     lines
@@ -537,7 +576,13 @@ impl ServersProxyArgs {
                 Ok(())
             }
             ProxyCommand::ServiceToken {
-                command: ServiceTokenCommand::Mint { name, output, ttl },
+                command:
+                    ServiceTokenCommand::Mint {
+                        name,
+                        output,
+                        ttl,
+                        scopes,
+                    },
             } => {
                 let expires_in_seconds = ttl
                     .as_deref()
@@ -553,9 +598,9 @@ impl ServersProxyArgs {
                         &IssueServiceTokenRequest {
                             name,
                             expires_in_seconds,
-                            // `account-limits:write` is minted by the remote
-                            // proxy's limit reporting (Account Limits AL17).
-                            scopes: Vec::new(),
+                            // `account-limits:write` lets the remote proxy
+                            // report limit windows (Account Limits AL17).
+                            scopes,
                         },
                     )
                     .await
@@ -573,6 +618,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn token_file_is_owner_only_and_never_replaced() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");

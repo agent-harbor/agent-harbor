@@ -1,0 +1,120 @@
+#+TITLE: Setup Nix is degrading run over run and is now cancelling jobs that have nothing wrong with them
+
+* Issue
+  :PROPERTIES:
+  :status: open -- infrastructure; not addressable from this repository
+  :recorded: 2026-11-02
+  :observed_in: CI runs 41006370744, 41032450004, 41362274436
+  :area: the shared Nix binary cache (Attic) and `metacraft-labs/devops-modules/.github/setup-nix`
+  :END:
+
+* Observed
+
+  `Setup Nix` is taking longer on every successive run, and on 41362274436 it
+  consumed whole job budgets. The same three jobs, same step, three runs:
+
+  | job                              | 41006370744 | 41032450004 | 41362274436        |
+  |----------------------------------+-------------+-------------+--------------------|
+  | `commitlint`                     | 12m         | 21m         | *39m*, cancelled   |
+  | `TypeScript tests \vert milestones-file` | 16m   | 19m         | *29m*, cancelled   |
+  | `TypeScript tests \vert embed`     | 1m          | 13m         | *29m*, cancelled   |
+
+  Each of those cancellations is a job whose own work never ran. `commitlint`
+  lints commit messages in about three minutes once it has a shell; it was
+  killed at its 40-minute cap with 39 of those minutes spent in `Setup Nix`.
+  The two TypeScript jobs were killed at 30 minutes the same way.
+
+  A warm `Setup Nix` on this fleet is about one to two minutes --
+  `TypeScript tests | embed` did it in 1m on 41006370744, and `Editor support
+  benchmarks` in 121s on 41006370744. So this is a twenty- to thirty-fold
+  slowdown, and it is getting worse rather than varying.
+
+* Why it matters more than the jobs it cancelled
+
+  This is the same cause as three separate gate failures already recorded
+  elsewhere, which is why it is worth its own file rather than another entry:
+
+  - `Sandbox isolation | x86_64-linux` was cancelled at 185 minutes on
+    41006370744, entirely inside `Setup Nix`, on an `ephemeral` runner that by
+    design starts with an empty store
+    (`issues/2026-10-29-...-126-commits-have-seen.org`).
+  - `lint`'s clippy hook failed building `whisper-rs-sys` because the cargo
+    target directory was cold on one runner and warm on another; the build was
+    broken on every Linux host and only a warm cache hid it.
+  - The Windows shards spend hours in `Set up the Reprobuild dev environment`
+    because their runner trusts no reprobuild cache and builds the toolchain
+    from source (`issues/2026-10-10-...-test-step.org`).
+
+  Three caches, one shape: when a cache does not serve, the work is unbounded
+  and the job's budget is what fails.
+
+* What this is NOT
+
+  It is not a budget problem, and raising caps does not fix it. `commitlint`'s
+  cap was raised from 15 to 40 minutes on 2026-10-30 from a measurement (a
+  12.6-minute `Setup Nix` under a 15-minute cap), which was right at the time
+  and is already insufficient at 39 minutes. Raising it again would buy one
+  run. The rule recorded with that raise applies to itself: a cancellation
+  says the cap was reached, not that the cap was wrong, and when the work is
+  unbounded because a cache missed, the cache is the subject.
+
+* What would answer it
+
+  The questions are about the fleet, not the repository, so they are listed
+  rather than attempted here:
+
+  1. Is `cache.metacraft-labs.com` (the Attic substituter in
+     `vars.ATTIC_SUBSTITUTER`) serving, and at what rate, from
+     `gpu-server-001`, `gpu-server-002` and the `garm-*` guests?
+  2. Is the degradation a cache miss rate (the devshell closure changed and is
+     being rebuilt per job) or bandwidth (the same closure, served slower)?
+     The two want opposite fixes: warm the cache after a devshell change, or
+     repair the link.
+  3. `ATTIC_PULL_TOKEN` is passed to `setup-nix` -- is it still valid? An
+     expired pull token degrades to building from source without an obvious
+     error, which looks exactly like this.
+
+  A first measurement that would separate (2): one `nix path-info --store
+  https://cache.metacraft-labs.com/...` from a runner, timed, against the same
+  from a workstation.
+
+* Related
+
+  - `issues/2026-10-29-the-promotion-pr-is-the-first-ci-these-126-commits-have-seen.org`
+    -- "one cause under three gates", and the budget rule this file reuses.
+  - `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`
+    -- the reprobuild cache instance of the same shape, with its own operator
+    action (`caches.conf` on the Windows runner image).
+
+* 2026-11-03: an earlier instance of the same shape, on =dev=, five days before this was filed
+
+  Added because it predates every run above and is on the mainline rather than
+  a pull request, so it dates the pattern earlier than 2026-11-02.
+
+  Run 40530772341 (=Nix CI=, branch =dev=, head =d99fdcbdc64=), started
+  2026-10-27T15:25:09Z — the first run after PR #658 merged. One job failed:
+  =Build package | x86_64-linux (NixOS, self-hosted)=. Read off the jobs API:
+
+  | step | name                                        | started              | ended                |
+  |------+---------------------------------------------+----------------------+----------------------|
+  |   11 | Verify ah-migrate reproducibility           | 2026-10-27T15:27:17Z | 2026-10-27T16:16:32Z |
+  |   12 | Upload ah-migrate reproducibility log       | 2026-10-27T16:16:32Z | 2026-10-27T16:16:37Z |
+  |   13 | Build, push to Attic, and collect metadata  | 2026-10-27T16:16:37Z | never                |
+
+  The job was killed at 2026-10-27T17:52:41Z, 96 minutes into step 13, with
+  the step's =conclusion= still null and steps 14 onward never started. Step
+  13 emitted no log line at all, so *this evidence does not distinguish a slow
+  build from a slow push* — the step does both, and a step that never returns
+  prints nothing. What it does establish is the shape this file describes: an
+  unbounded step against the Attic endpoint, ended by the job's budget rather
+  than by a verdict, and a =Verify ah-migrate reproducibility= step that
+  itself took 49 minutes in the same job.
+
+  It bears on question 1 above — whether =cache.metacraft-labs.com= is serving,
+  and at what rate, from =agent-harbor-002= — and it suggests the same
+  measurement be taken for a *write*, since step 13 pushes. If the endpoint is
+  degraded in both directions, a push stalling for 96 minutes and a
+  =Setup Nix= stalling for 39 are one fault, not two.
+
+  Not recorded anywhere before this entry: =git log -i -S'40530772341' -- issues/=
+  and =-S'push to Attic'= both return nothing.

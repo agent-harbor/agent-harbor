@@ -1017,6 +1017,10 @@ impl Database {
     /// database rather than [`Self::default_path`]. Otherwise a CLI process can
     /// durably record an allocation in `state.db` while the daemon scans
     /// `daemon.sqlite`, making the write-ahead record invisible to recovery.
+    ///
+    /// `ah_domain_types::agent_harbor_state::daemon_database_dir` mirrors this
+    /// resolution for the sandbox, which protects the step-up factor file kept
+    /// beside the database; change the two together.
     pub fn default_daemon_path() -> crate::Result<PathBuf> {
         if let Ok(path) = std::env::var("AH_DAEMON_DB_PATH") {
             return Ok(PathBuf::from(path));

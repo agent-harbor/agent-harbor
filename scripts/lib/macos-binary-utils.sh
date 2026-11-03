@@ -165,6 +165,41 @@ list_nix_store_rpaths() {
   list_macho_rpaths "$binary" | awk -v store="$(nix_store_dir)/" 'index($0, store) == 1' || true
 }
 
+# Delete the /nix/store LC_RPATH entries of a binary that loads nothing through
+# @rpath, then re-sign it ad hoc (install_name_tool invalidates the signature).
+# The dev shell's RUSTFLAGS bake an onnxruntime rpath into every binary cargo
+# builds there (nix/devshell.nix). A binary that does not link onnxruntime, such
+# as ah-background built on its own, never uses it, and a shipped binary must not
+# point into /nix/store (specs/Packaging.md, "Binary Portability Requirements").
+# A binary that does load @rpath dylibs keeps its rpaths: bundle_onnxruntime_closure
+# and electron-app/build-resources/afterPack.cjs replace them with the bundled
+# closure. Prints nothing and changes nothing when there is no such rpath.
+drop_unused_nix_store_rpaths() {
+  local binary="$1"
+  local install_name_tool_bin="${AH_MACOS_INSTALL_NAME_TOOL_BIN:-/usr/bin/install_name_tool}"
+  local codesign_bin="${AH_MACOS_CODESIGN_BIN:-/usr/bin/codesign}"
+
+  # Captured first: `grep -q` exiting early would SIGPIPE the lister, and under
+  # pipefail that would read as "no @rpath dependency".
+  local deps
+  deps="$(list_macho_dylibs "$binary")" || return 1
+  if grep -q '^@rpath/' <<<"$deps"; then
+    return 0
+  fi
+
+  local -a store_rpaths=()
+  local rp
+  while IFS= read -r rp; do
+    [[ -n "$rp" ]] && store_rpaths+=("$rp")
+  done < <(list_nix_store_rpaths "$binary")
+  [[ ${#store_rpaths[@]} -gt 0 ]] || return 0
+
+  for rp in "${store_rpaths[@]}"; do
+    "$install_name_tool_bin" -delete_rpath "$rp" "$binary"
+  done
+  "$codesign_bin" --force --sign - "$binary"
+}
+
 # Make a binary's @rpath/libonnxruntime.<ver>.dylib load resolvable on machines
 # without /nix/store, by bundling the relocatable ONNX Runtime dylib closure next
 # to it. `closure_src` is the flat, @loader_path-relative closure produced by the

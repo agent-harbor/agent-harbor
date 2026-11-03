@@ -1286,6 +1286,7 @@ mod tests {
     // === M4: transparent mode ===
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_transparent_prompt_contains_harness_context() {
         let ah_lib = AhLib::embedded();
         let prompt = build_transparent_prompt(&ah_lib, "build a chat app").unwrap();
@@ -1321,6 +1322,7 @@ mod tests {
     /// would leave this Manager choosing a strategy without the guidance while
     /// the authoring one had it.
     #[test]
+    #[serial_test::parallel(env)]
     fn transparent_mode_gets_the_same_loop_design_guidance_the_authoring_prompt_does() {
         let ah_lib = AhLib::embedded();
         let prompt = build_transparent_prompt(&ah_lib, "build a chat app").unwrap();
@@ -1345,6 +1347,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_transparent_prompt_contains_task_description() {
         let ah_lib = AhLib::embedded();
         let task = "implement a REST API for user management";
@@ -1363,6 +1366,7 @@ mod tests {
     // === M5: opaque mode ===
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opaque_prompt_contains_command_descriptions() {
         let ah_lib = AhLib::embedded();
         let prompt = build_opaque_prompt(&ah_lib, "some task").unwrap();
@@ -1382,6 +1386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opaque_prompt_contains_task_description() {
         let ah_lib = AhLib::embedded();
         let task = "add OAuth2 support to the auth service";
@@ -1398,6 +1403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opaque_prompt_workflow_selection() {
         let ah_lib = AhLib::embedded();
         let prompt = build_opaque_prompt(&ah_lib, "x").unwrap();
@@ -1427,6 +1433,7 @@ mod tests {
     // === M6: --online ===
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_online_mode_flag_parsing() {
         let args = parse_manager_run(&["--online", "build something"]);
         assert!(
@@ -1436,6 +1443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_online_mode_with_service() {
         let args = parse_manager_run(&["--online", "--service", "chatgpt", "build something"]);
         assert!(args.online);
@@ -1447,6 +1455,7 @@ mod tests {
     // === --online dry-run and --service ===
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_online_dry_run_output() {
         // Build the dry-run output for --online mode and verify it lists the 4 steps.
         let args = parse_manager_run(&["--online", "--dry-run", "build a chat app"]);
@@ -1481,6 +1490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_online_service_flag_passed() {
         // Verify that when --service is set, it appears in the command construction.
         let args = parse_manager_run(&["--online", "--service", "chatgpt", "deploy infra"]);
@@ -1512,6 +1522,7 @@ mod tests {
     // === Mode dispatch ===
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mode_defaults_to_opaque() {
         let args = parse_manager_run(&["build something"]);
         assert_eq!(args.mode, "opaque", "default mode should be opaque");

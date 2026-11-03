@@ -18,6 +18,18 @@
 //! - **test_lima_orchestrator_file_transfer**: File copy to/from a Lima VM.
 //!   Only runs when Lima is available. **Slow**.
 //!
+//! # Concurrency
+//!
+//! The three VM-creating tests are deliberately not serialized: each uses its
+//! own uniquely named instance, and they run at the same time under both
+//! `cargo test` (threads) and nextest (processes), just as two agent sessions
+//! creating and deleting their own VMs would. Lima <= 2.1 makes a `limactl`
+//! command fail when *another* instance is being created or deleted at that
+//! moment; `LimaOrchestrator` retries through that transient condition (see
+//! `is_concurrent_instance_churn` in `src/backends/lima.rs`), and these tests
+//! keep exercising it. Serializing them would hide that race rather than
+//! cover it.
+//!
 //! # Running
 //!
 //! These tests are included in the normal `just test-rust` suite but will

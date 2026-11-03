@@ -44,6 +44,12 @@ use tracing::warn;
 /// (spawn / liveness / reap) — Login-Surface-Lifecycle.
 mod surface_process;
 
+/// The `onboardingMethods` catalog (specs/Account-Onboarding.md).
+mod onboarding;
+pub use onboarding::{
+    RedactedToken, SubmissionError, SubmissionPlan, key_submission, submission_plan,
+};
+
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
 // =============================================================================
@@ -967,6 +973,19 @@ fn canonical_provider(provider: &str) -> &'static str {
         "gemini" | "google" => "gemini",
         "cursor" => "cursor",
         "grok" | "xai" => "grok",
+        // Coding-plan providers (specs/Account-Onboarding.md §"Provider
+        // catalog"); `moonshotai` and `zai-coding-plan` are models.dev ids.
+        //
+        // Moonshot's two products are two providers: `kimi` is the Kimi Code
+        // membership (keys from the Kimi Code console, used against
+        // `api.kimi.ai/coding`) and `kimi-platform` is the pay-as-you-go
+        // Kimi API Platform (keys from `platform.moonshot.ai`). `moonshot`
+        // and the models.dev id `moonshotai` name the platform, which is
+        // what they have always meant here.
+        "kimi" | "kimi-code" | "kimicode" => "kimi",
+        "kimi-platform" | "moonshot" | "moonshotai" | "kimi-api" => "kimi-platform",
+        "zai" | "z.ai" | "glm" | "zai-coding-plan" => "zai",
+        "minimax" => "minimax",
         _ => "unknown",
     }
 }
@@ -980,7 +999,7 @@ fn canonical_provider(provider: &str) -> &'static str {
 pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
     let key = canonical_provider(provider);
     let bullets = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    match key {
+    let mut caps = match key {
         "chatgpt" => LoginCapabilitiesResponse {
             provider: "chatgpt".into(),
             display_name: "ChatGPT".into(),
@@ -1007,6 +1026,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "claude" => LoginCapabilitiesResponse {
             provider: "claude".into(),
@@ -1029,6 +1049,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::PlusEmail,
+            onboarding_methods: Vec::new(),
         },
         "cursor" => LoginCapabilitiesResponse {
             provider: "cursor".into(),
@@ -1047,6 +1068,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "grok" => LoginCapabilitiesResponse {
             provider: "grok".into(),
@@ -1065,6 +1087,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "gemini" => LoginCapabilitiesResponse {
             provider: "gemini".into(),
@@ -1087,6 +1110,44 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
+        },
+        // Coding plans are key-first (specs/Subscription-Model.md §"Coding-plan
+        // providers"): the account was created through a Google sign-in this
+        // product never automates, so there is no sign-in grant to offer.
+        "kimi" | "kimi-platform" | "zai" | "minimax" => LoginCapabilitiesResponse {
+            provider: key.into(),
+            display_name: match key {
+                "kimi" => "Kimi Code",
+                "kimi-platform" => "Kimi API Platform",
+                "zai" => "Z.ai GLM",
+                _ => "MiniMax",
+            }
+            .into(),
+            benefits: bullets(&[match key {
+                "kimi" => "Kimi Code membership",
+                "kimi-platform" => "Kimi API pay-as-you-go",
+                "zai" => "GLM Coding Plan",
+                _ => "MiniMax Token Plan",
+            }]),
+            keep_signed_in: KeepSignedInCapability {
+                available: false,
+                methods: vec![],
+                default: None,
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: Some(
+                "Add this plan with an API key from its dashboard. Agent Harbor never automates \
+                 the sign-in you used to create the account."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
         _ => LoginCapabilitiesResponse {
             provider: provider.to_string(),
@@ -1108,8 +1169,53 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
+    };
+    caps.onboarding_methods = onboarding::onboarding_methods_for(key);
+    caps
+}
+
+/// The providers the Add-account picker lists, in display order: every
+/// canonical key `login_capabilities_for` serves a method for
+/// (specs/Account-Onboarding.md §"Provider catalog").
+pub const CATALOG_PROVIDERS: &[&str] = &[
+    "claude",
+    "chatgpt",
+    "gemini",
+    "cursor",
+    "grok",
+    "kimi",
+    "kimi-platform",
+    "zai",
+    "minimax",
+];
+
+/// The provider listing (`GET /api/v1/login-capabilities`), from the same
+/// descriptors the per-provider route serves.
+pub fn login_providers() -> ah_rest_api_contract::LoginProvidersResponse {
+    ah_rest_api_contract::LoginProvidersResponse {
+        providers: CATALOG_PROVIDERS
+            .iter()
+            .map(|provider| {
+                let caps = login_capabilities_for(provider);
+                ah_rest_api_contract::LoginProviderSummary {
+                    preferred_method: caps.onboarding_method(None).map(|method| method.kind),
+                    provider: caps.provider,
+                    display_name: caps.display_name,
+                }
+            })
+            .collect(),
     }
+}
+
+/// GET /api/v1/login-capabilities
+///
+/// Every provider an account can be added for, so the WebUI picker is data,
+/// not a hard-coded list (OB6). Pure/read-only; no tenant state.
+pub async fn get_login_providers()
+-> ServerResult<Json<ah_rest_api_contract::LoginProvidersResponse>> {
+    Ok(Json(login_providers()))
 }
 
 /// GET /api/v1/login-capabilities/{provider}
@@ -1127,6 +1233,7 @@ mod login_capabilities_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_recommends_setup_token_and_email_channel() {
         let caps = login_capabilities_for("claude");
         assert!(caps.issued_token.available);
@@ -1139,6 +1246,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn chatgpt_offers_totp_not_passkey() {
         // Passkey is withheld until per-provider soft-passkey acceptance is
         // confirmed (M15); TOTP is the confirmed unattended factor (Discovery D2).
@@ -1150,6 +1258,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_provider_offers_passkey_until_confirmed() {
         for p in ["chatgpt", "claude", "cursor", "grok", "gemini"] {
             let caps = login_capabilities_for(p);
@@ -1161,6 +1270,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_is_escalation_first_with_a_notice() {
         let caps = login_capabilities_for("gemini");
         assert!(!caps.keep_signed_in.available);
@@ -1169,17 +1279,82 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_aliases_normalize() {
         assert_eq!(login_capabilities_for("openai").provider, "chatgpt");
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
         assert_eq!(login_capabilities_for("google").provider, "gemini");
         assert_eq!(login_capabilities_for("xai").provider, "grok");
+        // `moonshot` and the models.dev `moonshotai` name the pay-as-you-go
+        // platform; `kimi` is the Kimi Code membership.
+        assert_eq!(
+            login_capabilities_for("moonshotai").provider,
+            "kimi-platform"
+        );
+        assert_eq!(login_capabilities_for("Moonshot").provider, "kimi-platform");
+        assert_eq!(login_capabilities_for("kimi").provider, "kimi");
+        assert_eq!(login_capabilities_for("kimi-code").provider, "kimi");
+        assert_eq!(login_capabilities_for("glm").provider, "zai");
+        assert_eq!(login_capabilities_for("zai-coding-plan").provider, "zai");
+        assert_eq!(login_capabilities_for("MiniMax").provider, "minimax");
+    }
+
+    /// specs/Account-Onboarding.md OB1: every catalogued provider's descriptor
+    /// carries its onboarding methods; the coding plans offer no sign-in grant
+    /// and say why.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn descriptors_carry_onboarding_methods() {
+        for p in [
+            "chatgpt",
+            "claude",
+            "cursor",
+            "grok",
+            "gemini",
+            "kimi",
+            "kimi-platform",
+            "zai",
+            "minimax",
+        ] {
+            assert!(
+                !login_capabilities_for(p).onboarding_methods.is_empty(),
+                "{p} descriptor has no onboarding methods"
+            );
+        }
+        for p in ["kimi", "kimi-platform", "zai", "minimax"] {
+            let caps = login_capabilities_for(p);
+            assert!(!caps.keep_signed_in.available);
+            assert!(caps.notice.is_some());
+            assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
+        }
+    }
+
+    /// OB6: the listing names every catalogued provider once, canonically,
+    /// each with the preferred method its descriptor serves.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_provider_listing_is_the_catalog() {
+        let listing = login_providers();
+        let keys: Vec<&str> = listing.providers.iter().map(|p| p.provider.as_str()).collect();
+        assert_eq!(keys, CATALOG_PROVIDERS);
+        for provider in &listing.providers {
+            assert_eq!(canonical_provider(&provider.provider), provider.provider);
+            assert!(provider.preferred_method.is_some(), "{}", provider.provider);
+        }
+        let minimax = listing.providers.iter().find(|p| p.provider == "minimax").expect("listed");
+        assert_eq!(minimax.display_name, "MiniMax");
+        assert_eq!(
+            minimax.preferred_method,
+            Some(ah_rest_api_contract::OnboardingMethodKind::ApiKey)
+        );
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_provider_is_human_always() {
         let caps = login_capabilities_for("some-new-service");
         assert!(!caps.keep_signed_in.available);
+        assert!(caps.onboarding_methods.is_empty());
         assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
     }
 }
@@ -1292,6 +1467,7 @@ mod auto_provision_tests {
     /// request id and scoped to the request's authenticated `--owner` (the tenant
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
         let args = build_login_session_args(
             "42",
@@ -1437,7 +1613,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn idle_reap_terminates_the_whole_login_session_tree() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         // A 1 ms grace makes the spawn-time heartbeat stale almost at once.
@@ -1494,7 +1672,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn exited_login_session_reads_as_not_alive_so_heartbeat_respawns_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         let id = "9100002";

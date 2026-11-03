@@ -176,8 +176,15 @@ pub enum KeyboardOperation {
     ActivateCurrentItem,
     DeleteCurrentTask,
     FocusDashboard,
+    /// Close the live recorder: stop the agent and return to the dashboard
+    /// (`specs/ah-agent-record.md` § "Keys in the live recorder"). Esc is
+    /// the agent's, so this action has a key of its own.
+    CloseSessionToDashboard,
     /// Open the Share popup for the current session (Session-Sharing M12).
     ShareSession,
+    /// Open the account limits page of the dashboard (milestone AL43;
+    /// `specs/Account-Limits-Dashboard.md` § "TUI limits page").
+    OpenAccountLimits,
 
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
@@ -208,6 +215,35 @@ pub enum KeyboardOperation {
     /// sandbox terminal as an `ah-mux-ah` pane on the shared compositor. Default
     /// binding Ctrl+Shift+T.
     ShowExecutionFollower,
+
+    /// The leader key of the live recorder's native view
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2). There every key is the
+    /// agent's; Agent Harbor's commands are reached as this key followed by the
+    /// command's own key. Default `Ctrl+^` (the control character 0x1E, typed
+    /// as `Ctrl+6`, which crossterm reports as `Char('6')` + `CONTROL`).
+    AhLeader,
+
+    /// Show the next inbox item's session, in the server's inbox order
+    /// (`specs/Agent-Activity-TUI-PRD.md` → "Inbox and Progress in the Status
+    /// Line"). Default `Alt+]`. In the live recorder it needs no leader while
+    /// an inbox source is attached (§6.0.5 LRK-AREQ7).
+    InboxNext,
+
+    /// Show the previous inbox item's session (visit history). Default `Alt+[`.
+    InboxPrev,
+
+    /// Open the session viewer's recorded-changes management modal
+    /// (`specs/Agent-Activity-TUI-PRD.md`). Default `Ctrl+Shift+S`.
+    ShowRecordedChanges,
+
+    /// Scroll the session view up / down three lines. Default `Ctrl+Up` /
+    /// `Ctrl+Down`, which tmux's `WheelUpPane`/`WheelDownPane` bindings send
+    /// to alternate-screen panes. `Ctrl+Shift+Up/Down` stay snapshot
+    /// navigation (`MoveToPreviousSnapshot` / `MoveToNextSnapshot`), which
+    /// take precedence where both match (a cursor-key matcher also accepts
+    /// Shift).
+    ScrollUpThreeLines,
+    ScrollDownThreeLines,
 
     // AH Multiplexer - Pane Operations
     MuxSplitHorizontal,
@@ -327,13 +363,21 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::ShareSession => "shortcut-share-session",
+            KeyboardOperation::OpenAccountLimits => "shortcut-open-account-limits",
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
             KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
+            KeyboardOperation::AhLeader => "shortcut-ah-leader",
+            KeyboardOperation::InboxNext => "shortcut-inbox-next",
+            KeyboardOperation::InboxPrev => "shortcut-inbox-prev",
+            KeyboardOperation::ShowRecordedChanges => "shortcut-show-recorded-changes",
+            KeyboardOperation::ScrollUpThreeLines => "shortcut-scroll-up-three-lines",
+            KeyboardOperation::ScrollDownThreeLines => "shortcut-scroll-down-three-lines",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
             KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
@@ -445,7 +489,9 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "Launch task",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::ShareSession => "Share session",
+            KeyboardOperation::OpenAccountLimits => "Account limits",
             KeyboardOperation::FocusDashboard => "Dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
             KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
@@ -454,6 +500,12 @@ impl KeyboardOperation {
             }
             KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
             KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
+            KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
+            KeyboardOperation::InboxNext => "Show the next inbox item's session",
+            KeyboardOperation::InboxPrev => "Show the previous inbox item's session",
+            KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
+            KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
+            KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
             KeyboardOperation::MuxSplitVertical => "Split pane vertically",
@@ -480,6 +532,14 @@ impl KeyboardOperation {
         }
     }
 }
+
+/// The key code crossterm reports, with `CONTROL`, for the control character
+/// 0x1E (`Ctrl+^`, typed as `Ctrl+6` on most keyboards). crossterm decodes the
+/// C0 bytes 0x1C..=0x1F as `Ctrl+4`..`Ctrl+7`
+/// (<https://github.com/crossterm-rs/crossterm/blob/0.28.1/src/event/sys/unix/parse.rs>).
+/// A matcher for either spelling is stored with this code and displays as
+/// `Ctrl+^` (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+pub const CTRL_CARET_CODE: char = '6';
 
 /// Enhanced key matcher with support for required/optional modifiers
 #[derive(Debug, Clone, PartialEq)]
@@ -553,8 +613,21 @@ impl KeyMatcher {
         true
     }
 
+    /// Whether this matcher is `Ctrl+^` (0x1E), see [`CTRL_CARET_CODE`].
+    fn is_ctrl_caret(&self) -> bool {
+        self.code == ratatui::crossterm::event::KeyCode::Char(CTRL_CARET_CODE)
+            && self.required.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+    }
+
     fn matches_code(&self, code: &ratatui::crossterm::event::KeyCode) -> bool {
         use crossterm::event::KeyCode;
+
+        // Legacy terminals send 0x1E for Ctrl+^, which crossterm reports as
+        // `Char('6')`; a terminal speaking the kitty keyboard protocol reports
+        // the key as `Char('^')` instead. Both are the same key.
+        if self.is_ctrl_caret() {
+            return matches!(code, KeyCode::Char(CTRL_CARET_CODE) | KeyCode::Char('^'));
+        }
 
         match (&self.code, code) {
             (KeyCode::Char(expected), KeyCode::Char(actual)) => {
@@ -727,6 +800,15 @@ impl KeyBinding {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
         let (code, char_lower) = self.parse_key_token()?;
+        // `Ctrl+^` and `Ctrl+6` name the same key: the control character 0x1E,
+        // which crossterm reports as `Char('6')` + `CONTROL` (see
+        // `CTRL_CARET_CODE`). Normalize to that form so either spelling matches
+        // what the terminal sends.
+        let code = if self.ctrl && code == KeyCode::Char('^') {
+            KeyCode::Char(CTRL_CARET_CODE)
+        } else {
+            code
+        };
         let mut required = KeyModifiers::empty();
         let mut optional = KeyModifiers::empty();
 
@@ -920,7 +1002,9 @@ pub struct KeymapConfig {
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
     pub share_session: Option<Vec<KeyMatcher>>,
+    pub open_account_limits: Option<Vec<KeyMatcher>>,
     pub focus_dashboard: Option<Vec<KeyMatcher>>,
+    pub close_session_to_dashboard: Option<Vec<KeyMatcher>>,
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
@@ -933,6 +1017,15 @@ pub struct KeymapConfig {
     // Status-bar view switcher sub-menu + tool-execution follower (M3)
     pub open_view_switcher: Option<Vec<KeyMatcher>>,
     pub show_execution_follower: Option<Vec<KeyMatcher>>,
+    /// The live recorder's leader key (`keys:ah-leader`, §6.0.5 LRK-AREQ2).
+    pub ah_leader: Option<Vec<KeyMatcher>>,
+    // Inbox navigation (`keys:inbox-next` / `keys:inbox-prev`)
+    pub inbox_next: Option<Vec<KeyMatcher>>,
+    pub inbox_prev: Option<Vec<KeyMatcher>>,
+    // Session viewer: recorded changes and three-line scrolling
+    pub show_recorded_changes: Option<Vec<KeyMatcher>>,
+    pub scroll_up_three_lines: Option<Vec<KeyMatcher>>,
+    pub scroll_down_three_lines: Option<Vec<KeyMatcher>>,
     // AH Multiplexer - Pane Operations
     pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
     pub mux_split_vertical: Option<Vec<KeyMatcher>>,
@@ -1345,9 +1438,23 @@ impl KeymapConfig {
                 KeyboardOperation::ShareSession,
                 vec!["Ctrl+Alt+S".to_string()],
             ),
+            // F7: no draft text area consumes it (it types nothing), and no
+            // dashboard or session-viewer action is bound to it (F1, F2, F4,
+            // F5, F6 and F10 are), so it opens the page from any focus.
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenAccountLimits,
+                vec!["F7".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
+            ),
+            // F10: no agent Agent Harbor launches (Claude Code, Codex, agy,
+            // OpenCode, Grok, Amp) binds it, and it is the conventional
+            // "quit" key of terminal programs (htop, mc).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::CloseSessionToDashboard,
+                vec!["F10".to_string()],
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ToggleContextSidebar,
@@ -1364,6 +1471,33 @@ impl KeymapConfig {
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ShowExecutionFollower,
                 vec!["Ctrl+Shift+T".to_string()],
+            ),
+            // Ctrl+^ (0x1E): bound by none of the agents or multiplexers Agent
+            // Harbor runs under, while every Ctrl+<letter> is taken somewhere
+            // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2 has the survey).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::AhLeader,
+                vec!["Ctrl+^".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::InboxNext,
+                vec!["Alt+]".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::InboxPrev,
+                vec!["Alt+[".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ShowRecordedChanges,
+                vec!["Ctrl+Shift+S".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ScrollUpThreeLines,
+                vec!["Ctrl+Up".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ScrollDownThreeLines,
+                vec!["Ctrl+Down".to_string()],
             ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
@@ -1498,7 +1632,9 @@ impl KeymapConfig {
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
             KeyboardOperation::ShareSession => &self.share_session,
+            KeyboardOperation::OpenAccountLimits => &self.open_account_limits,
             KeyboardOperation::FocusDashboard => &self.focus_dashboard,
+            KeyboardOperation::CloseSessionToDashboard => &self.close_session_to_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
             KeyboardOperation::MoveBackwardOneWord => &self.move_backward_one_word,
@@ -1566,6 +1702,12 @@ impl KeymapConfig {
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
             KeyboardOperation::ShowExecutionFollower => &self.show_execution_follower,
+            KeyboardOperation::AhLeader => &self.ah_leader,
+            KeyboardOperation::InboxNext => &self.inbox_next,
+            KeyboardOperation::InboxPrev => &self.inbox_prev,
+            KeyboardOperation::ShowRecordedChanges => &self.show_recorded_changes,
+            KeyboardOperation::ScrollUpThreeLines => &self.scroll_up_three_lines,
+            KeyboardOperation::ScrollDownThreeLines => &self.scroll_down_three_lines,
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
             KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
@@ -1654,7 +1796,13 @@ impl KeymapConfig {
                 self.delete_current_task.clone().unwrap_or_default()
             }
             KeyboardOperation::ShareSession => self.share_session.clone().unwrap_or_default(),
+            KeyboardOperation::OpenAccountLimits => {
+                self.open_account_limits.clone().unwrap_or_default()
+            }
             KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
+            KeyboardOperation::CloseSessionToDashboard => {
+                self.close_session_to_dashboard.clone().unwrap_or_default()
+            }
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
             }
@@ -1793,6 +1941,18 @@ impl KeymapConfig {
             }
             KeyboardOperation::ShowExecutionFollower => {
                 self.show_execution_follower.clone().unwrap_or_default()
+            }
+            KeyboardOperation::AhLeader => self.ah_leader.clone().unwrap_or_default(),
+            KeyboardOperation::InboxNext => self.inbox_next.clone().unwrap_or_default(),
+            KeyboardOperation::InboxPrev => self.inbox_prev.clone().unwrap_or_default(),
+            KeyboardOperation::ShowRecordedChanges => {
+                self.show_recorded_changes.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ScrollUpThreeLines => {
+                self.scroll_up_three_lines.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ScrollDownThreeLines => {
+                self.scroll_down_three_lines.clone().unwrap_or_default()
             }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => {
@@ -1947,13 +2107,21 @@ impl Default for KeymapConfig {
             activate_current_item: None,
             delete_current_task: None,
             share_session: None,
+            open_account_limits: None,
             focus_dashboard: None,
+            close_session_to_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
             toggle_agent_activity_ui: None,
             open_view_switcher: None,
             show_execution_follower: None,
+            ah_leader: None,
+            inbox_next: None,
+            inbox_prev: None,
+            show_recorded_changes: None,
+            scroll_up_three_lines: None,
+            scroll_down_three_lines: None,
             // AH Multiplexer - Pane Operations
             mux_split_horizontal: None,
             mux_split_vertical: None,
@@ -2041,7 +2209,13 @@ impl Default for KeymapConfig {
                         config.delete_current_task = Some(matchers)
                     }
                     KeyboardOperation::ShareSession => config.share_session = Some(matchers),
+                    KeyboardOperation::OpenAccountLimits => {
+                        config.open_account_limits = Some(matchers)
+                    }
                     KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
+                    KeyboardOperation::CloseSessionToDashboard => {
+                        config.close_session_to_dashboard = Some(matchers)
+                    }
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
                     }
@@ -2180,6 +2354,18 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ShowExecutionFollower => {
                         config.show_execution_follower = Some(matchers)
+                    }
+                    KeyboardOperation::AhLeader => config.ah_leader = Some(matchers),
+                    KeyboardOperation::InboxNext => config.inbox_next = Some(matchers),
+                    KeyboardOperation::InboxPrev => config.inbox_prev = Some(matchers),
+                    KeyboardOperation::ShowRecordedChanges => {
+                        config.show_recorded_changes = Some(matchers)
+                    }
+                    KeyboardOperation::ScrollUpThreeLines => {
+                        config.scroll_up_three_lines = Some(matchers)
+                    }
+                    KeyboardOperation::ScrollDownThreeLines => {
+                        config.scroll_down_three_lines = Some(matchers)
                     }
                     // AH Multiplexer - Pane Operations
                     KeyboardOperation::MuxSplitHorizontal => {
@@ -2825,6 +3011,8 @@ impl std::fmt::Display for KeyMatcher {
         }
 
         let key_str = match &self.code {
+            // 0x1E is written `Ctrl+^` whichever spelling bound it.
+            KeyCode::Char(_) if self.is_ctrl_caret() => "^".to_string(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Enter => "Enter".to_string(),
             KeyCode::Tab => "Tab".to_string(),

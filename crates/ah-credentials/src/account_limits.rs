@@ -46,6 +46,7 @@ use crate::types::{Account, AccountRegistry, RateLimitInfo, UsageRecord};
 pub mod account_ref;
 pub mod facts;
 pub mod snapshot;
+pub mod view;
 
 /// The window kinds [`LimitSnapshotSource`] is keyed by, and the sources an
 /// observation names, for callers that do not depend on `ah-account-limits`
@@ -89,6 +90,7 @@ pub fn credential_shape_from_stored(
             ProviderKind::GitHub => CredentialFamily::GitHub,
             ProviderKind::Cursor => CredentialFamily::Cursor,
             ProviderKind::OpenRouter => CredentialFamily::OpenRouter,
+            ProviderKind::Amp => CredentialFamily::Amp,
         },
         auth: match info.auth_mode {
             AuthMode::ApiKey => CredentialAuth::ApiKey,
@@ -153,6 +155,39 @@ pub fn registry_shape(account: &Account) -> Option<CredentialShape> {
         CredentialKind::LongLivedIssuedToken
         | CredentialKind::RotatingToken
         | CredentialKind::BrowserSession => None,
+    }
+}
+
+/// The limit provider of `account` read from its **stored** credential, for
+/// an account whose registry metadata cannot imply one.
+///
+/// [`registry_shape`] knows only the three agents that front one provider
+/// each. An agent that fronts several (OpenCode, Goose) resolves to
+/// [`LimitProvider::Unknown`] from metadata alone, so a freshly added
+/// coding-plan account — a sealed Z.ai, MiniMax or Kimi API Platform key —
+/// would be listed as "no limit source" until its first collection recorded
+/// a window, with no Refresh button to ask for one. That is a rendering
+/// gap, not a fact about the account: the stored payload names the provider
+/// from the moment the key is sealed.
+///
+/// So the REST listing (milestone AL3) falls back to this, which is
+/// [`account_ref::account_ref_for`]'s own answer — the same function the
+/// collectors are driven by, so a row can never name a provider no collector
+/// would serve. Only the enum is returned: the payload is parsed in memory,
+/// its bytes are wiped when dropped, and no header, token or error text
+/// leaves this call. `None` for an encrypted or unreadable account, for one
+/// whose payload names no provider (the Kimi Code membership, whose member no
+/// collector reads), and for [`LimitProvider::Unknown`] itself, so the caller
+/// keeps whatever it already had.
+pub async fn stored_limit_provider(
+    config: &crate::config::CredentialsConfig,
+    account: &Account,
+) -> Option<LimitProvider> {
+    match account_ref::account_ref_for(config, account).await {
+        Ok(reference) if reference.limit_provider != LimitProvider::Unknown => {
+            Some(reference.limit_provider)
+        }
+        _ => None,
     }
 }
 

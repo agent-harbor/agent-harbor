@@ -74,6 +74,7 @@ impl TaskController for RecordingController {
 
 fn task_request(workspace: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        priority: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -130,6 +131,7 @@ fn task_request(workspace: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        allowed_tools: None,
     }
 }
 

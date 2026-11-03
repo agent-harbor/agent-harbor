@@ -53,6 +53,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -80,6 +81,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         ahr_event_writers: None,
         tray_metrics: None,
         multi_server_tray: None,
+        servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
@@ -91,6 +93,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),
+        cache_warmth: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(
@@ -242,6 +245,8 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

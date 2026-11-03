@@ -11,6 +11,7 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
+use crate::session_workspace_cleanup::SessionWorkspaceLifecycle;
 use crate::structured_prompt::{PromptSubscriberRegistry, exchange_prompt_request};
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand,
@@ -1405,11 +1406,11 @@ pub struct GenericLocalTaskManager {
     accept_loop_running: Arc<Mutex<bool>>,
     /// Handle to the accept loop task
     accept_loop_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Optional snapshot provider for COW workspace isolation (arena mode).
-    /// When present, each arena agent gets its own copy-on-write filesystem branch
-    /// so they can't interfere with each other's file changes.
-    /// Active COW workspaces keyed by session ID, for cleanup on keep/cancel.
-    arena_workspaces: Arc<Mutex<HashMap<String, WorkspacePrepareOutput>>>,
+    /// The workspaces `prepare_session` materialized, keyed by session id, and
+    /// the durable obligation to remove the Git worktrees among them when their
+    /// session ends (`crate::session_workspace_cleanup`). Shared with the
+    /// recorder-connection handlers, which observe the session's end.
+    workspace_lifecycle: SessionWorkspaceLifecycle,
     /// Sessions registered via [`register_external_session`] (M13c headless mode).
     /// The TUI calls this after spawning the agent in its own multiplexer pane;
     /// the daemon's task manager records the metadata here so the session
@@ -1466,54 +1467,6 @@ fn zfs_owned_agent_argv(
     ];
     owned_argv.extend(agent_argv);
     Ok(owned_argv)
-}
-
-async fn cleanup_workspace_with_ah(
-    ah_path: &std::path::Path,
-    workspace: &WorkspacePrepareOutput,
-) -> Result<(), String> {
-    let Some(cleanup_token) = workspace.cleanup_token.as_deref() else {
-        return Ok(());
-    };
-    if cleanup_token.is_empty() {
-        return Ok(());
-    }
-    let output = tokio::process::Command::new(ah_path)
-        .args([
-            "agent",
-            "workspace",
-            "cleanup",
-            "--cleanup-token",
-            cleanup_token,
-            "--exec-path",
-            &workspace.exec_path.to_string_lossy(),
-        ])
-        .output()
-        .await
-        .map_err(|error| format!("Failed to execute workspace cleanup: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Workspace cleanup failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-async fn rollback_prepared_workspace(
-    ah_path: &std::path::Path,
-    workspace: Option<&WorkspacePrepareOutput>,
-    error: String,
-) -> String {
-    let Some(workspace) = workspace else {
-        return error;
-    };
-    match cleanup_workspace_with_ah(ah_path, workspace).await {
-        Ok(()) => format!("{error}; prepared workspace was cleaned up"),
-        Err(cleanup_error) => format!(
-            "{error}; workspace cleanup remains retryable after rollback failure: {cleanup_error}"
-        ),
-    }
 }
 
 impl GenericLocalTaskManager {
@@ -1769,7 +1722,7 @@ impl GenericLocalTaskManager {
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
-        let arena_workspaces = Arc::new(Mutex::new(HashMap::new()));
+        let workspace_lifecycle = SessionWorkspaceLifecycle::new(db_manager.clone());
         let external_sessions = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             agent_executor,
@@ -1785,7 +1738,7 @@ impl GenericLocalTaskManager {
             stop_requested_sessions,
             accept_loop_running,
             accept_loop_handle,
-            arena_workspaces,
+            workspace_lifecycle,
             external_sessions,
         })
     }
@@ -1793,6 +1746,20 @@ impl GenericLocalTaskManager {
     /// Get a clone of the database manager
     pub fn db_manager(&self) -> DatabaseManager {
         self.db_manager.clone()
+    }
+
+    /// Keep this task manager's workspace-removal obligations in memory only:
+    /// for a task manager that exits before the sessions it prepares end, such
+    /// as `ah task`'s in-process one. A durable record is finished by the next
+    /// daemon start, whose live-session view is its own recorder's; a record
+    /// left by a launcher on a private recorder socket would have the daemon
+    /// remove a worktree whose session it cannot see, possibly while the agent
+    /// still runs in it (Git-Based-Snapshots.md § Cleanup, "Task session
+    /// worktrees"). Call before the manager is shared: the recorder accept loop
+    /// takes its own handle to the lifecycle when it starts.
+    pub fn without_durable_workspace_obligations(mut self) -> Self {
+        self.workspace_lifecycle.disable_durable_records();
+        self
     }
 
     /// Resolve the starting directory for a task launch.
@@ -2134,6 +2101,7 @@ impl GenericLocalTaskManager {
         let recorder_owners = Arc::clone(&self.recorder_owners);
         let prompt_subscribers = self.prompt_subscribers.clone();
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
+        let workspace_lifecycle = self.workspace_lifecycle.clone();
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
 
         // Start the accept loop
@@ -2146,6 +2114,7 @@ impl GenericLocalTaskManager {
                 recorder_owners,
                 prompt_subscribers,
                 stop_requested_sessions,
+                workspace_lifecycle,
                 accept_loop_running,
             )
             .await;
@@ -2160,6 +2129,25 @@ impl GenericLocalTaskManager {
         Ok(())
     }
 
+    /// The session reached the terminal `status`: discharge the workspace it
+    /// owns, then publish the state to its status watcher. The order is the
+    /// contract of Git-Based-Snapshots.md § Cleanup, "Task session worktrees":
+    /// an observer of the terminal state can rely on the worktree being gone.
+    /// The caller publishes the matching `SessionEvent::Status` afterwards.
+    async fn settle_terminal_state(
+        workspace_lifecycle: &SessionWorkspaceLifecycle,
+        status_watchers: &Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
+        session_id: &str,
+        status: TaskState,
+    ) {
+        workspace_lifecycle.release_at_session_end(session_id).await;
+        if let Ok(watchers) = status_watchers.lock() {
+            if let Some(watch_tx) = watchers.get(session_id) {
+                let _ = watch_tx.send(status);
+            }
+        }
+    }
+
     /// Run the accept loop that handles all incoming recorder connections
     #[allow(clippy::too_many_arguments)]
     async fn run_accept_loop(
@@ -2170,6 +2158,7 @@ impl GenericLocalTaskManager {
         recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
+        workspace_lifecycle: SessionWorkspaceLifecycle,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
         // Accept connections and spawn handlers concurrently so multiple sessions can stream
@@ -2195,6 +2184,7 @@ impl GenericLocalTaskManager {
                     let recorder_owners = Arc::clone(&recorder_owners);
                     let prompt_subscribers = prompt_subscribers.clone();
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
+                    let workspace_lifecycle = workspace_lifecycle.clone();
 
                     // Handle this connection concurrently by spawning a new task
                     tokio::spawn(Self::handle_recorder_connection(
@@ -2206,6 +2196,7 @@ impl GenericLocalTaskManager {
                         recorder_owners,
                         prompt_subscribers,
                         stop_requested_sessions,
+                        workspace_lifecycle,
                     ));
                 }
                 Some(Err(e)) => {
@@ -2296,6 +2287,7 @@ impl GenericLocalTaskManager {
         recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
+        workspace_lifecycle: SessionWorkspaceLifecycle,
     ) {
         // First, read the session ID (length-prefixed)
         let registration = match tokio::time::timeout(
@@ -2662,6 +2654,21 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAccountSwitched(_) => {
                             "SessionAccountSwitched".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::PriorityChanged(_) => {
+                            "PriorityChanged".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmTraffic(_) => {
+                            "LlmTraffic".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmTrafficCapReached(_) => {
+                            "LlmTrafficCapReached".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::ProxySilence(_) => {
+                            "ProxySilence".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::InvestigationVerdict(_) => {
+                            "InvestigationVerdict".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -2883,11 +2890,13 @@ impl GenericLocalTaskManager {
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        Self::settle_terminal_state(
+                            &workspace_lifecycle,
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -2962,11 +2971,13 @@ impl GenericLocalTaskManager {
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        Self::settle_terminal_state(
+                            &workspace_lifecycle,
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -3156,11 +3167,13 @@ impl GenericLocalTaskManager {
             if let Ok(mut guard) = stop_requested_sessions.lock() {
                 guard.remove(&session_id);
             }
-            if let Ok(watchers) = status_watchers.lock() {
-                if let Some(watch_tx) = watchers.get(&session_id) {
-                    let _ = watch_tx.send(status);
-                }
-            }
+            Self::settle_terminal_state(
+                &workspace_lifecycle,
+                &status_watchers,
+                &session_id,
+                status,
+            )
+            .await;
             if advertise_terminal_publication {
                 let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(1));
             }
@@ -3208,11 +3221,13 @@ impl GenericLocalTaskManager {
                 tool_execution_id: None,
                 ts: Utc::now(),
             });
-            if let Ok(watchers) = status_watchers.lock() {
-                if let Some(watch_tx) = watchers.get(&session_id) {
-                    let _ = watch_tx.send(status);
-                }
-            }
+            Self::settle_terminal_state(
+                &workspace_lifecycle,
+                &status_watchers,
+                &session_id,
+                status,
+            )
+            .await;
             let _ = sender.send(SessionEvent::Status {
                 status,
                 ts: Utc::now(),
@@ -3380,6 +3395,20 @@ impl TaskManager for GenericLocalTaskManager {
         let (working_dir, workspace_prepare_output) =
             Self::prepare_workspace_inner(&params, &starting_dir)?;
 
+        // Write-ahead: the obligation to remove the workspace when the session
+        // ends is durable before anything can start an agent in it, so a daemon
+        // that restarts in between still finds the worktree it owes a removal
+        // for (Git-Based-Snapshots.md § Cleanup, "Task session worktrees"). A
+        // workspace whose obligation cannot be recorded is not launched.
+        if let Some(workspace) = workspace_prepare_output.as_ref() {
+            if let Err(error) = self.workspace_lifecycle.record(&session_id, workspace).await {
+                return Err(self
+                    .workspace_lifecycle
+                    .rollback(&ah_path, &session_id, Some(workspace), error)
+                    .await);
+            }
+        }
+
         let snapshot_id = match params.starting_point() {
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
                 Some(snapshot_id.clone())
@@ -3406,12 +3435,15 @@ impl TaskManager for GenericLocalTaskManager {
         ) {
             Ok(command) => command,
             Err(error) => {
-                return Err(rollback_prepared_workspace(
-                    &ah_path,
-                    workspace_prepare_output.as_ref(),
-                    format!("Failed to generate agent command: {error}"),
-                )
-                .await);
+                return Err(self
+                    .workspace_lifecycle
+                    .rollback(
+                        &ah_path,
+                        &session_id,
+                        workspace_prepare_output.as_ref(),
+                        format!("Failed to generate agent command: {error}"),
+                    )
+                    .await);
             }
         };
 
@@ -3425,12 +3457,15 @@ impl TaskManager for GenericLocalTaskManager {
             agent_argv = match zfs_owned_agent_argv(&ah_path, workspace, agent_argv) {
                 Ok(argv) => argv,
                 Err(error) => {
-                    return Err(rollback_prepared_workspace(
-                        &ah_path,
-                        workspace_prepare_output.as_ref(),
-                        error,
-                    )
-                    .await);
+                    return Err(self
+                        .workspace_lifecycle
+                        .rollback(
+                            &ah_path,
+                            &session_id,
+                            workspace_prepare_output.as_ref(),
+                            error,
+                        )
+                        .await);
                 }
             };
         }
@@ -3438,24 +3473,6 @@ impl TaskManager for GenericLocalTaskManager {
         let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
-
-        if let Some(workspace) = workspace_prepare_output {
-            let inserted = match self.arena_workspaces.lock() {
-                Ok(mut workspaces) => {
-                    workspaces.insert(session_id.clone(), workspace.clone());
-                    true
-                }
-                Err(_) => false,
-            };
-            if !inserted {
-                return Err(rollback_prepared_workspace(
-                    &ah_path,
-                    Some(&workspace),
-                    "workspace lifecycle map poisoned".to_string(),
-                )
-                .await);
-            }
-        }
 
         Ok(PreparedSession {
             session_id,
@@ -3834,26 +3851,20 @@ impl TaskManager for GenericLocalTaskManager {
     }
 
     async fn cleanup_arena_workspace(&self, session_id: &str) -> Result<(), String> {
-        let workspace = {
-            let workspaces = self.arena_workspaces.lock().unwrap();
-            workspaces.get(session_id).cloned()
-        };
-        if let Some(workspace) = workspace {
-            let ah_path = crate::agent_executor::ah_full_path()
-                .map_err(|error| format!("Failed to get ah path: {error}"))?;
-            cleanup_workspace_with_ah(std::path::Path::new(&ah_path), &workspace)
-                .await
-                .map_err(|error| {
-                    format!("Failed to cleanup arena workspace for {session_id}: {error}")
-                })?;
-            self.arena_workspaces.lock().unwrap().remove(session_id);
-            tracing::info!(
-                session_id = %session_id,
-                cleanup_token = workspace.cleanup_token.as_deref().unwrap_or(""),
-                "Cleaned up arena workspace through durable lifecycle"
-            );
-        }
-        Ok(())
+        // Idempotent: a session without a prepared workspace, or one whose
+        // workspace was already removed, has nothing to do.
+        self.workspace_lifecycle
+            .release(session_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("Failed to cleanup arena workspace for {session_id}: {error}"))
+    }
+
+    async fn reconcile_session_workspaces(
+        &self,
+        live_sessions: &HashSet<String>,
+    ) -> Result<usize, String> {
+        self.workspace_lifecycle.reconcile(live_sessions).await
     }
 
     fn description(&self) -> &str {
@@ -4177,7 +4188,25 @@ fn convert_api_session_event(
         | ApiSessionEvent::LinkSpans(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => None,
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
+        | ApiSessionEvent::LlmTraffic(_)
+        | ApiSessionEvent::LlmTrafficCapReached(_)
+        // A session-silence incident (HD-AREQ2) is an anti-halting fact the
+        // AHR reader and the notification channel carry, not a timeline item.
+        | ApiSessionEvent::ProxySilence(_)
+        // Its verdict (HD-AREQ3) travels the same way.
+        | ApiSessionEvent::InvestigationVerdict(_) => None,
+        // Bridged 1:1 so in-process consumers (the TUI) see priority changes
+        // the same way the REST SSE stream does.
+        // The contract stamps this event in milliseconds; decode it with the
+        // shared helper that tells milliseconds from legacy seconds.
+        ApiSessionEvent::PriorityChanged(event) => Some(SessionEvent::PriorityChanged {
+            from: event.from,
+            to: event.to,
+            by: String::from_utf8_lossy(&event.by).to_string(),
+            ts: crate::rest_task_manager::session_event_timestamp_to_datetime(event.timestamp),
+        }),
     }
 }
 
@@ -4211,8 +4240,6 @@ pub type LocalTaskManager = GenericLocalTaskManager;
 mod tests {
     // `cleanup_workspace_with_ah` is exercised only by a `#[cfg(unix)]` test
     // below, so importing it unconditionally trips `-D unused-imports` elsewhere.
-    #[cfg(unix)]
-    use super::cleanup_workspace_with_ah;
     use super::{
         PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
         log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
@@ -4221,12 +4248,14 @@ mod tests {
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
+    #[cfg(unix)]
+    use crate::session_workspace_cleanup::cleanup_workspace_with_ah;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
 
@@ -4272,6 +4301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_session_command_exec_wrapper_owns_full_agent_lifetime() {
         let mut log = TestLog::new("zfs_session_command_exec_wrapper_owns_full_agent_lifetime");
         let workspace = WorkspacePrepareOutput {
@@ -4313,6 +4343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch() {
         let mut log =
             TestLog::new("prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch");
@@ -4341,6 +4372,7 @@ mod tests {
     /// producer, never a recorder.
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn only_an_unsandboxed_recorder_registers_and_a_live_one_is_kept() {
         use super::{
             GenericLocalTaskManager, PromptSubscriberRegistry, RecorderOwners, TaskManagerListener,
@@ -4363,6 +4395,7 @@ mod tests {
         let owners = RecorderOwners::default();
         // Each accepted connection's handler, in accept order.
         let (handlers_tx, mut handlers) = mpsc::unbounded_channel();
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         {
             let event_senders = Arc::clone(&event_senders);
             let recorder_senders = Arc::clone(&recorder_senders);
@@ -4379,6 +4412,7 @@ mod tests {
                             Arc::clone(&owners),
                             PromptSubscriberRegistry::new(),
                             Arc::new(Mutex::new(HashSet::new())),
+                            workspace_lifecycle.clone(),
                         ));
                     if handlers_tx.send(handler).is_err() {
                         break;
@@ -4523,6 +4557,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -4572,6 +4607,532 @@ mod tests {
         );
     }
 
+    /// A stand-in for the two `ah` subcommands the task manager shells out to
+    /// while a Git-worktree task session lives: `ah branch create --json`
+    /// (materializes the worktree the way `GitProvider` does — a detached
+    /// `git worktree add` under `<AH_CACHE_HOME>/ah/git-worktrees`, reported
+    /// with a `git:worktree:` token) and `ah agent workspace cleanup` (removes
+    /// it with `git worktree remove --force` and prunes the repository, and
+    /// appends its argv to `$AH_FAKE_AH_CAPTURE`). `ah-fs-snapshots` depends
+    /// on this crate, so the real provider cannot run in-process here; what
+    /// this layer pins is that the task manager invokes the cleanup for the
+    /// workspace it prepared, with that workspace's token, at session end.
+    #[cfg(unix)]
+    const FAKE_AH_CLI: &str = r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+  "branch create")
+    cwd=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --cwd) cwd="$2"; shift ;; esac
+      shift
+    done
+    sid="ah_fake_$$"
+    worktree="$AH_CACHE_HOME/ah/git-worktrees/${sid}_main"
+    mkdir -p "$(dirname "$worktree")"
+    git -C "$cwd" worktree add --detach "$worktree" HEAD >/dev/null 2>&1
+    printf '{"exec_path":"%s","working_copy":"worktree","provider":"git","cleanup_token":"git:worktree:%s:main","branch_id":"fake-branch"}\n' "$worktree" "$sid"
+    ;;
+  "agent workspace")
+    [ "$3" = cleanup ] || { echo "fake ah: unsupported: $*" >&2; exit 2; }
+    printf '%s\n' "$@" >> "$AH_FAKE_AH_CAPTURE"
+    exec_path=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --exec-path) exec_path="$2"; shift ;; esac
+      shift
+    done
+    common_dir=$(git -C "$exec_path" rev-parse --path-format=absolute --git-common-dir)
+    repo=$(dirname "$common_dir")
+    git -C "$repo" worktree remove --force "$exec_path"
+    git -C "$repo" worktree prune
+    ;;
+  *)
+    echo "fake ah: unsupported: $*" >&2
+    exit 2
+    ;;
+esac
+"#;
+
+    /// A scratch repository, a scratch cache root and the stand-in `ah`
+    /// ([`FAKE_AH_CLI`]) wired up through `AH_BIN`, `AH_CACHE_HOME` and
+    /// `AH_FAKE_AH_CAPTURE`, so a `Worktree` + `git` launch through the real
+    /// `prepare_session` lands in the scratch cache and never in the host's.
+    #[cfg(unix)]
+    struct GitWorktreeSessionFixture {
+        dir: tempfile::TempDir,
+        repo: PathBuf,
+        cache: PathBuf,
+        capture: PathBuf,
+        _ah_bin: EnvVarGuard,
+        _cache_home: EnvVarGuard,
+        _capture: EnvVarGuard,
+    }
+
+    #[cfg(unix)]
+    impl GitWorktreeSessionFixture {
+        fn new(test_name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("ah-core-{test_name}-"))
+                .tempdir()
+                .expect("create Git worktree session fixture");
+            let repo = dir.path().join("repo");
+            let cache = dir.path().join("cache");
+            let capture = dir.path().join("cleanup-argv.log");
+            std::fs::create_dir_all(&repo).expect("create scratch repository directory");
+            std::fs::create_dir_all(&cache).expect("create scratch cache root");
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.email", "test@example.invalid"],
+                &["config", "user.name", "Test User"],
+                &["config", "commit.gpgsign", "false"],
+            ] {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {args:?} failed");
+            }
+            std::fs::write(repo.join("README.md"), "scratch\n").expect("write README");
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "initial"]] {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {args:?} failed");
+            }
+
+            let fake_ah = dir.path().join("ah");
+            std::fs::write(&fake_ah, FAKE_AH_CLI).expect("write fake ah");
+            std::fs::set_permissions(&fake_ah, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake ah executable");
+
+            let ah_bin = EnvVarGuard::new("AH_BIN", Some(fake_ah.to_str().expect("UTF-8 path")));
+            let cache_home =
+                EnvVarGuard::new("AH_CACHE_HOME", Some(cache.to_str().expect("UTF-8 path")));
+            let capture_guard = EnvVarGuard::new(
+                "AH_FAKE_AH_CAPTURE",
+                Some(capture.to_str().expect("UTF-8 path")),
+            );
+            Self {
+                dir,
+                repo,
+                cache,
+                capture,
+                _ah_bin: ah_bin,
+                _cache_home: cache_home,
+                _capture: capture_guard,
+            }
+        }
+
+        /// The scratch directory the fixture owns: a place for a test's own
+        /// files, such as a task-manager database that must outlive one
+        /// task-manager instance.
+        fn dir_path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// Where the Git provider (and the stand-in) puts session worktrees.
+        fn worktrees_dir(&self) -> PathBuf {
+            self.cache.join("ah").join("git-worktrees")
+        }
+
+        /// The entries of the scratch cache's worktree directory.
+        fn cache_entries(&self) -> Vec<String> {
+            match std::fs::read_dir(self.worktrees_dir()) {
+                Ok(entries) => entries
+                    .map(|entry| {
+                        entry.expect("read cache entry").file_name().to_string_lossy().into_owned()
+                    })
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("read {}: {error}", self.worktrees_dir().display()),
+            }
+        }
+
+        /// The worktrees the scratch repository registers (`git worktree list
+        /// --porcelain`, the `worktree ` lines): the main one, plus one per
+        /// session worktree still attached.
+        fn registered_worktrees(&self) -> Vec<String> {
+            let output = std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&self.repo)
+                .output()
+                .expect("run git worktree list");
+            assert!(output.status.success(), "git worktree list failed");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix("worktree "))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The argv of every `ah agent workspace cleanup` the stand-in ran.
+        fn cleanup_invocations(&self) -> String {
+            std::fs::read_to_string(&self.capture).unwrap_or_default()
+        }
+
+        /// A single-session launch of the scratch repository in a Git worktree:
+        /// the shape `ah task --working-copy worktree --fs-snapshots git` hands
+        /// to `prepare_session`.
+        fn launch_params(&self, task_id: &str) -> crate::task_manager::TaskLaunchParams {
+            use ah_domain_types::AgentSoftwareBuild;
+            crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                    repository: self.repo.to_string_lossy().to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::Worktree)
+                .fs_snapshots("git".to_string())
+                .description("Git worktree task session".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-test".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .split_mode(ah_domain_types::SplitMode::None)
+                .focus(false)
+                .record(true)
+                .task_id(task_id.to_string())
+                .build()
+                .expect("build Git worktree launch params")
+        }
+    }
+
+    /// Connect to the manager's recorder socket as `session_id`'s producer and
+    /// report the agent's exit, the way the recorder does when the agent ends.
+    #[cfg(unix)]
+    async fn report_exit_status(socket_path: &Path, session_id: &str, code: u32) {
+        let mut client =
+            ah_ipc::connect(socket_path).await.expect("connect to the recorder socket");
+        client
+            .write_all(&(session_id.len() as u32).to_le_bytes())
+            .await
+            .expect("write session id length");
+        client.write_all(session_id.as_bytes()).await.expect("write session id");
+        client
+            .write_all(&TaskManagerMessage::ExitStatus(code).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        client.shutdown().await.expect("close the recorder connection");
+    }
+
+    /// The first terminal state `watcher` reports, within a bounded wait.
+    async fn wait_for_terminal_state(
+        watcher: &mut tokio::sync::watch::Receiver<TaskState>,
+    ) -> TaskState {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let current = *watcher.borrow_and_update();
+                if matches!(
+                    current,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Stopped
+                        | TaskState::Merged
+                ) {
+                    return current;
+                }
+                watcher.changed().await.expect("status watcher stays open");
+            }
+        })
+        .await
+        .expect("the session reaches a terminal state")
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup: a worktree the task manager prepared
+    /// for a task session is removed when the session ends. The session is
+    /// prepared through the real `prepare_session` (a `Worktree` + `git`
+    /// launch), ends the way every recorded session does — its recorder
+    /// reports the agent's exit on the task-manager socket — and once the
+    /// manager has published the terminal state, the scratch cache holds no
+    /// worktree and the scratch repository registers only its main one.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn git_task_session_worktree_is_removed_when_the_session_ends() {
+        let mut log = TestLog::new("git_task_session_worktree_is_removed_when_the_session_ends");
+        let (_ah_home, manager) = isolated_local_task_manager(
+            "git_task_session_worktree_is_removed_when_the_session_ends",
+        )
+        .await;
+        let fixture = GitWorktreeSessionFixture::new(
+            "git_task_session_worktree_is_removed_when_the_session_ends",
+        );
+        let session_id = "git-worktree-session-end";
+
+        let prepared = manager
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree = prepared
+            .workspace_path
+            .clone()
+            .expect("a Worktree launch prepares an isolated workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert!(
+            worktree.starts_with(fixture.worktrees_dir()),
+            "the session worktree must live in the scratch cache: {}",
+            worktree.display()
+        );
+        assert_eq!(
+            fixture.registered_worktrees().len(),
+            2,
+            "the scratch repository registers its main worktree and the session's"
+        );
+
+        let mut status = manager
+            .task_status_watcher(session_id)
+            .expect("a recorded session has a status watcher");
+        report_exit_status(&manager.task_manager_socket_path, session_id, 0).await;
+        let terminal = wait_for_terminal_state(&mut status).await;
+        let _ = writeln!(log.file, "terminal state: {terminal:?}");
+        assert_eq!(terminal, TaskState::Completed);
+
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let cleanups = fixture.cleanup_invocations();
+        let _ = writeln!(
+            log.file,
+            "cache entries after session end: {cache_entries:?}\nregistered worktrees after session end: {registered:?}\ncleanup invocations:\n{cleanups}"
+        );
+        assert!(
+            cache_entries.is_empty(),
+            "the session's worktree must be removed from the cache when the session ends; \
+             still present: {cache_entries:?}; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            registered.len(),
+            1,
+            "only the main worktree may stay registered after the session ends; \
+             registered: {registered:?}; log={}",
+            log.path.display()
+        );
+        assert!(
+            !worktree.exists(),
+            "the session worktree directory must be gone: {}",
+            worktree.display()
+        );
+        assert!(
+            cleanups.contains("--cleanup-token\ngit:worktree:")
+                && cleanups.contains(&format!("--exec-path\n{}", worktree.display())),
+            "the cleanup must be invoked with the prepared workspace's token and path; \
+             invocations:\n{cleanups}"
+        );
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": the removal
+    /// is a durable obligation. A task manager prepares a Git worktree session
+    /// and dies before the session ends (dropped without ever seeing the
+    /// recorder's exit report — a daemon crash or restart). A new task manager
+    /// on the same database finds the record, keeps the worktree while the
+    /// session is reported live (its recorder reconnected within the grace
+    /// period), and removes it — and discharges the record — once the session
+    /// is not.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn recorded_git_worktree_obligation_survives_a_task_manager_restart() {
+        use std::collections::HashSet;
+
+        let mut log =
+            TestLog::new("recorded_git_worktree_obligation_survives_a_task_manager_restart");
+        let _ah_home =
+            IsolatedAhHome::new("recorded_git_worktree_obligation_survives_a_task_manager_restart");
+        let fixture = GitWorktreeSessionFixture::new(
+            "recorded_git_worktree_obligation_survives_a_task_manager_restart",
+        );
+        let db_url = format!(
+            "sqlite:{}",
+            fixture.dir_path().join("task-manager.sqlite").display()
+        );
+        let config = || crate::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        };
+        let session_id = "git-worktree-session-restart";
+
+        // The task manager that prepared the session.
+        let before_restart =
+            super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+                .await
+                .expect("create the first task manager");
+        let prepared = before_restart
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree =
+            prepared.workspace_path.clone().expect("a Worktree launch prepares a workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+        // It never sees the session end.
+        drop(before_restart);
+
+        // The task manager that starts in its place, on the same database.
+        let after_restart =
+            super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+                .await
+                .expect("create the second task manager");
+
+        // While the daemon reports the session's recorder as live, the worktree
+        // is a running session's and is kept.
+        let live: HashSet<String> = HashSet::from([session_id.to_string()]);
+        let removed_while_live = after_restart
+            .reconcile_session_workspaces(&live)
+            .await
+            .expect("reconcile with a live session");
+        let _ = writeln!(log.file, "removed while live: {removed_while_live}");
+        assert_eq!(
+            removed_while_live, 0,
+            "a live session's worktree is never removed"
+        );
+        assert!(
+            worktree.exists(),
+            "the live session's worktree must be kept"
+        );
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+
+        // Once it is not, the recorded obligation is discharged.
+        let removed = after_restart
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile after the session ended");
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let _ = writeln!(
+            log.file,
+            "removed after end: {removed}\ncache entries: {cache_entries:?}\nregistered: {registered:?}\ncleanup invocations:\n{}",
+            fixture.cleanup_invocations()
+        );
+        assert_eq!(
+            removed,
+            1,
+            "the ended session's worktree is removed; log={}",
+            log.path.display()
+        );
+        assert!(
+            cache_entries.is_empty(),
+            "cache still holds {cache_entries:?}"
+        );
+        assert_eq!(
+            registered.len(),
+            1,
+            "only the main worktree stays registered: {registered:?}"
+        );
+        assert!(!worktree.exists());
+
+        // The record went with the worktree: a further pass has nothing to do.
+        let removed_again = after_restart
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile with nothing recorded");
+        assert_eq!(removed_again, 0, "a discharged obligation is not retried");
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": only a task
+    /// manager that outlives its sessions records the removal obligation
+    /// durably. One that does not (`ah task`'s in-process manager, gone with
+    /// the CLI right after the launch) prepares a Git worktree session and is
+    /// dropped; a durable task manager on the same database — the daemon's,
+    /// at its next start — reconciles with no live session at all and must
+    /// not touch that worktree: it has no record of it, and the session may
+    /// still be running there.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap()
+     {
+        use std::collections::HashSet;
+
+        let mut log = TestLog::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let _ah_home = IsolatedAhHome::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let fixture = GitWorktreeSessionFixture::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let db_url = format!(
+            "sqlite:{}",
+            fixture.dir_path().join("task-manager.sqlite").display()
+        );
+        let config = || crate::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        };
+        let session_id = "git-worktree-session-launcher-exits";
+
+        // The launcher's task manager: it will not live to see the session end.
+        let launcher = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the launcher's task manager")
+            .without_durable_workspace_obligations();
+        let prepared = launcher
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree =
+            prepared.workspace_path.clone().expect("a Worktree launch prepares a workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+        drop(launcher);
+
+        // The daemon's task manager starts on the same database and sees no
+        // live session: the launcher's recorder socket was never its own.
+        let daemon = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the daemon's task manager");
+        let removed = daemon
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile with no live session");
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let _ = writeln!(
+            log.file,
+            "removed: {removed}\ncache entries: {cache_entries:?}\nregistered: {registered:?}\ncleanup invocations:\n{}",
+            fixture.cleanup_invocations()
+        );
+        assert_eq!(
+            removed,
+            0,
+            "a worktree the daemon has no record of is never removed; log={}",
+            log.path.display()
+        );
+        assert!(
+            worktree.exists(),
+            "the launcher's worktree must survive the daemon's reconciliation: {}",
+            worktree.display()
+        );
+        assert_eq!(
+            registered.len(),
+            2,
+            "the scratch repository still registers the session's worktree: {registered:?}"
+        );
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<String>,
@@ -4617,6 +5178,27 @@ mod tests {
         }
     }
 
+    /// A workspace lifecycle over a scratch database, for the tests that drive
+    /// `handle_recorder_connection` without a task manager. The directory is
+    /// returned so the caller keeps the database alive for the handler.
+    async fn scratch_workspace_lifecycle() -> (
+        tempfile::TempDir,
+        crate::session_workspace_cleanup::SessionWorkspaceLifecycle,
+    ) {
+        let dir = tempfile::tempdir().expect("create scratch database directory");
+        let db_url = format!(
+            "sqlite:{}",
+            dir.path().join("task-manager.sqlite").display()
+        );
+        let db = crate::db::DatabaseManager::with_path(&db_url)
+            .await
+            .expect("open scratch database");
+        (
+            dir,
+            crate::session_workspace_cleanup::SessionWorkspaceLifecycle::new(db),
+        )
+    }
+
     async fn isolated_local_task_manager(
         test_name: &str,
     ) -> (IsolatedAhHome, super::GenericLocalTaskManager) {
@@ -4635,6 +5217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_splits_lines_and_strips_ansi() {
         let mut log = TestLog::new("pty_line_extractor_splits_lines_and_strips_ansi");
         let mut extractor = PtyLineExtractor::default();
@@ -4646,6 +5229,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_handles_partial_lines_across_chunks() {
         let mut log = TestLog::new("pty_line_extractor_handles_partial_lines_across_chunks");
         let mut extractor = PtyLineExtractor::default();
@@ -4662,6 +5246,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_emits_partial_status_lines_without_newline() {
         let mut log = TestLog::new("pty_line_extractor_emits_partial_status_lines_without_newline");
         let mut extractor = PtyLineExtractor::default();
@@ -4691,6 +5276,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_resets_partial_status_dedup_after_newline_flush() {
         let mut log =
             TestLog::new("pty_line_extractor_resets_partial_status_dedup_after_newline_flush");
@@ -4723,6 +5309,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit() {
         let mut log =
             TestLog::new("pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit");
@@ -4758,6 +5345,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expand_user_shell_template_replaces_workspace() {
         let mut log = TestLog::new("expand_user_shell_template_replaces_workspace");
         let workspace = PathBuf::from("workspace with space");
@@ -4770,6 +5358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_prefers_template() {
         let mut log = TestLog::new("resolve_user_shell_prefers_template");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/should-not-use"));
@@ -4783,6 +5372,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_falls_back_to_env() {
         let mut log = TestLog::new("resolve_user_shell_falls_back_to_env");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/fish"));
@@ -4793,6 +5383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_escape_handles_special_characters() {
         let mut log = TestLog::new("shell_escape_handles_special_characters");
 
@@ -4823,6 +5414,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
@@ -4870,6 +5462,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_exit_status_marks_session_completed() {
         let mut log = TestLog::new("recorder_exit_status_marks_session_completed");
 
@@ -4891,6 +5484,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -4900,6 +5494,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         client
@@ -4933,6 +5528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_register_runner_marks_session_completed() {
         let mut log = TestLog::new("recorder_register_runner_marks_session_completed");
 
@@ -4954,6 +5550,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -4963,6 +5560,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         crate::task_manager_wire::TaskManagerMessage::RegisterRunner(
@@ -5001,6 +5599,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_terminal_publication_waits_for_clean_eof() {
         let mut log = TestLog::new("event_runner_terminal_publication_waits_for_clean_eof");
         let (server, mut client) = tokio::io::duplex(4096);
@@ -5017,6 +5616,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5026,6 +5626,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5117,6 +5718,7 @@ mod tests {
     /// The connection deliberately stays open for the whole assertion, so this
     /// cannot accidentally pass via the legacy EOF path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_terminal_publication_honors_explicit_producer_drain() {
         let mut log =
             TestLog::new("event_runner_terminal_publication_honors_explicit_producer_drain");
@@ -5134,6 +5736,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5143,6 +5746,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5234,6 +5838,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_disconnect_preserves_recorder_control_and_live_status() {
         let mut log =
             TestLog::new("event_runner_disconnect_preserves_recorder_control_and_live_status");
@@ -5256,6 +5861,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5265,6 +5871,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5300,6 +5907,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn superseded_recorder_cleanup_preserves_new_control_sender() {
         let mut log = TestLog::new("superseded_recorder_cleanup_preserves_new_control_sender");
         let session_id = "recorder-reconnect".to_string();
@@ -5364,6 +5972,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_session_started_empty_accepts_a_prompt_on_the_ordinary_path() {
         let mut log = TestLog::new("a_session_started_empty_accepts_a_prompt_on_the_ordinary_path");
         let (_ah_home, manager) = isolated_local_task_manager(
@@ -5387,6 +5996,7 @@ mod tests {
         // ACP session starts and before it has dispatched any turn, so at this
         // point the session has run nothing.
         let (server, mut client) = tokio::io::duplex(8192);
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5396,6 +6006,7 @@ mod tests {
             Default::default(),
             manager.prompt_subscribers.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
             .write_to(&mut client)
@@ -5480,12 +6091,14 @@ mod tests {
     /// select a dead capability and turn an otherwise pre-send rejection into
     /// an ambiguous transport attempt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat() {
         let mut log =
             TestLog::new("prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat");
         let (server, mut client) = tokio::io::duplex(4096);
         let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
         let session_id = "prompt-subscriber-eof";
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5495,6 +6108,7 @@ mod tests {
             Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
 
         TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
@@ -5530,6 +6144,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_requested_exit_maps_to_cancelled() {
         let mut log = TestLog::new("stop_requested_exit_maps_to_cancelled");
 
@@ -5547,6 +6162,7 @@ mod tests {
                 session_id.clone(),
             ])));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5556,6 +6172,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         client
@@ -5596,6 +6213,7 @@ mod tests {
     /// death event appears in the structured log file (not just the TUI channel).
     /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn nonzero_exit_status_marks_session_failed() {
         let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
 
@@ -5612,6 +6230,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5621,6 +6240,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         // Send session ID followed by a non-zero ExitStatus (simulating a crash).
@@ -5676,6 +6296,7 @@ mod tests {
     /// death event was written to the structured log.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_disconnect_without_exit_marks_failed() {
         let mut log = TestLog::new("recorder_disconnect_without_exit_marks_failed");
 
@@ -5692,6 +6313,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             peer,
@@ -5701,6 +6323,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         // Send session ID only, then immediately close the socket.
@@ -5747,6 +6370,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn send_prompt_never_falls_back_to_primary_recorder() {
         let mut log = TestLog::new("send_prompt_never_falls_back_to_primary_recorder");
         let (_ah_home, manager) =
@@ -5780,6 +6404,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn empty_typed_prompt_subscriber_registration_is_rejected() {
         let mut log = TestLog::new("empty_typed_prompt_subscriber_registration_is_rejected");
         let (mut client, server) = tokio::io::duplex(256);
@@ -5806,10 +6431,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn stalled_connection_registration_is_bounded() {
         let mut log = TestLog::new("stalled_connection_registration_is_bounded");
         let (server, _client) = tokio::io::duplex(64);
         let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
+        // The scratch database opens through sqlx's connection timeouts, which
+        // fire at once under the paused clock; open it on the real one.
+        tokio::time::resume();
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
+        tokio::time::pause();
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5819,6 +6450,7 @@ mod tests {
             Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
 
         tokio::task::yield_now().await;
@@ -5838,6 +6470,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_sends_interrupt_only() {
         let mut log = TestLog::new("stop_task_sends_interrupt_only");
 
@@ -5878,6 +6511,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn clear_task_sends_terminate_then_kill() {
         let mut log = TestLog::new("clear_task_sends_terminate_then_kill");
 
@@ -5923,6 +6557,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_disconnect_marks_session_failed() {
         let mut log = TestLog::new("recorder_disconnect_marks_session_failed");
 
@@ -5944,6 +6579,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             peer,
@@ -5953,6 +6589,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         write_recorder_control_opener(&mut client, &session_id).await;
@@ -5989,6 +6626,7 @@ mod tests {
     // classification logic lives in the local task manager.
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_login_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_login_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6004,6 +6642,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_codex_login_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_codex_login_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6019,6 +6658,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_waiting_for_reprompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_waiting_for_reprompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6033,6 +6673,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_answer_then_shortcuts_marks_paused() {
         let mut log = TestLog::new("pty_classifier_answer_then_shortcuts_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6055,6 +6696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused() {
         let mut log =
             TestLog::new("pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused");
@@ -6077,6 +6719,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_shortcuts_without_answer_context_stays_running() {
         let mut log = TestLog::new("pty_classifier_shortcuts_without_answer_context_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6093,6 +6736,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_shortcuts_after_user_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_shortcuts_after_user_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6112,6 +6756,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused() {
         let mut log = TestLog::new(
             "pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused",
@@ -6135,6 +6780,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bare_running_marker_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_bare_running_marker_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6157,6 +6803,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_activity_prefixed_spinner_after_idle_resumes() {
         let mut log = TestLog::new("pty_classifier_activity_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6178,6 +6825,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_warning_prefixed_spinner_after_idle_resumes() {
         let mut log = TestLog::new("pty_classifier_warning_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6200,6 +6848,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_fresh_reprompt_then_running_marker_resumes() {
         let mut log = TestLog::new("pty_classifier_fresh_reprompt_then_running_marker_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6225,6 +6874,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_with_new_prompt_signature_resumes() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_with_new_prompt_signature_resumes");
@@ -6247,6 +6897,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_same_signature_after_idle_prompt_resumes() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_same_signature_after_idle_prompt_resumes");
@@ -6273,6 +6924,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_same_signature_after_answer_stays_idle() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_same_signature_after_answer_stays_idle");
@@ -6292,6 +6944,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_combined_answer_and_shortcuts_marks_paused() {
         let mut log = TestLog::new("pty_classifier_combined_answer_and_shortcuts_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6309,6 +6962,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_duplicate_active_lines_with_matching_signatures_stay_running() {
         let mut log = TestLog::new(
             "pty_classifier_duplicate_active_lines_with_matching_signatures_stay_running",
@@ -6344,6 +6998,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_paused_to_paused_is_idempotent() {
         let mut log = TestLog::new("pty_classifier_paused_to_paused_is_idempotent");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6361,6 +7016,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_claude_status_bar_does_not_trigger_paused() {
         let mut log = TestLog::new("pty_classifier_claude_status_bar_does_not_trigger_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6385,6 +7041,7 @@ mod tests {
     // - Horizontal separator `───...` between turns (Codex doesn't have this)
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_answer_then_prompt_marks_idle() {
         let mut log = TestLog::new("claude_code_answer_then_prompt_marks_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6405,6 +7062,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_answer_separator_prompt_marks_idle() {
         let mut log = TestLog::new("claude_code_answer_separator_prompt_marks_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6430,6 +7088,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_prompt_character_detected_as_user_prompt() {
         let mut log = TestLog::new("claude_code_prompt_character_detected_as_user_prompt");
 
@@ -6446,6 +7105,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_running_to_idle_on_answer() {
         let mut log = TestLog::new("claude_code_running_to_idle_on_answer");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6470,6 +7130,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_idle_to_running_on_reprompt_activity() {
         let mut log = TestLog::new("claude_code_idle_to_running_on_reprompt_activity");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6491,6 +7152,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bullet_activity_without_spinner_resumes_after_idle() {
         let mut log =
             TestLog::new("pty_classifier_bullet_activity_without_spinner_resumes_after_idle");
@@ -6517,6 +7179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_answer_bullet_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_answer_bullet_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6542,6 +7205,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bare_bullet_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_bare_bullet_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6564,6 +7228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_full_codex_cycle_one_running_one_paused() {
         let mut log = TestLog::new("pty_classifier_full_codex_cycle_one_running_one_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6617,6 +7282,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_claude_code_bullet_activity_resumes_after_idle() {
         let mut log = TestLog::new("pty_classifier_claude_code_bullet_activity_resumes_after_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6649,6 +7315,7 @@ mod tests {
     //          previous line wasn't ●-prefixed or a separator
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_brewed_for_does_not_trigger_running() {
         let mut log = TestLog::new("claude_code_brewed_for_does_not_trigger_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6671,6 +7338,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_brewed_for_is_completion_summary() {
         let mut log = TestLog::new("claude_code_brewed_for_is_completion_summary");
 
@@ -6694,6 +7362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_status_bar_does_not_trigger_running() {
         let mut log = TestLog::new("claude_code_status_bar_does_not_trigger_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6716,6 +7385,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_status_bar_is_detected() {
         let mut log = TestLog::new("claude_code_status_bar_is_detected");
 
@@ -6741,6 +7411,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_standalone_prompt_triggers_paused_regardless_of_prev() {
         let mut log =
             TestLog::new("claude_code_standalone_prompt_triggers_paused_regardless_of_prev");
@@ -6772,6 +7443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_live_bug_full_sequence_no_stuck_running() {
         // Reproduces the exact PTY line sequence from the live "terminal benchmark"
         // session that left the card stuck on Running.
@@ -6840,6 +7512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_no_oscillation_during_screen_redraw() {
         // Reproduces the rapid Paused→Running→Paused oscillation from the
         // live session at 14:13:59 where the status bar caused a false Running.
@@ -6872,6 +7545,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_genuine_activity_still_triggers_running() {
         // Verify that real Claude Code activity markers still trigger Running
         // after the status bar fix.
@@ -6910,6 +7584,7 @@ mod tests {
     // method suppresses Paused from such merged partial lines.
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_merged_activity_and_prompt_stays_running() {
         let mut log = TestLog::new("partial_line_merged_activity_and_prompt_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6957,6 +7632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_mixed_answer_continuation_with_prompt_stays_running() {
         let mut log =
             TestLog::new("partial_line_mixed_answer_continuation_with_prompt_stays_running");
@@ -6982,6 +7658,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_merged_spinner_and_prompt_stays_running() {
         let mut log = TestLog::new("partial_line_merged_spinner_and_prompt_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7003,6 +7680,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_pure_prompt_triggers_paused() {
         let mut log = TestLog::new("partial_line_pure_prompt_triggers_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7022,6 +7700,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prompt_line_without_shortcuts_after_answer_triggers_paused() {
         let mut log =
             TestLog::new("codex_prompt_line_without_shortcuts_after_answer_triggers_paused");
@@ -7049,6 +7728,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prompt_line_after_wrapped_answer_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_prompt_line_after_wrapped_answer_continuation_triggers_paused");
@@ -7072,6 +7752,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused");
@@ -7092,6 +7773,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_truncated_context_hint_on_wrapped_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_truncated_context_hint_on_wrapped_continuation_triggers_paused");
@@ -7111,6 +7793,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_claude_code_pure_prompt_triggers_paused() {
         let mut log = TestLog::new("partial_line_claude_code_pure_prompt_triggers_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7127,6 +7810,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_running_transition_always_allowed() {
         let mut log = TestLog::new("partial_line_running_transition_always_allowed");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7146,6 +7830,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_no_flapping_in_codex_active_work() {
         let mut log = TestLog::new("partial_line_no_flapping_in_codex_active_work");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7204,6 +7889,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_stale_artifact_suppresses_running() {
         let mut log = TestLog::new("partial_line_stale_artifact_suppresses_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7269,6 +7955,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_running_is_stale_artifact_unit() {
         let mut log = TestLog::new("partial_running_is_stale_artifact_unit");
 
@@ -7336,6 +8023,7 @@ mod tests {
     /// the merged partial buffer contains `• Hi!...›New suggestion? for shortcuts`.
     /// The original prompt was "hi", so the suggestion is different → fresh idle.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_with_different_prompt_emits_paused() {
         let mut log = TestLog::new("mixed_partial_with_different_prompt_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7384,6 +8072,7 @@ mod tests {
     /// Verifies that a mixed-content partial with the SAME prompt signature as
     /// the last idle is suppressed (stale prompt from previous idle screen).
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_with_same_prompt_suppressed() {
         let mut log = TestLog::new("mixed_partial_with_same_prompt_suppressed");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7434,6 +8123,7 @@ mod tests {
     /// not fire in that case, so stale-prompt stability must still transition to
     /// Paused after the threshold when activity markers are absent.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused() {
         let mut log =
             TestLog::new("mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused");
@@ -7475,6 +8165,7 @@ mod tests {
     /// Verifies that when no previous idle exists (first task launch), mixed
     /// content partials are treated as fresh idle signals.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_no_prior_idle_emits_paused() {
         let mut log = TestLog::new("mixed_partial_no_prior_idle_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7510,6 +8201,7 @@ mod tests {
     /// With repeat partial detection, the second consecutive identical partial
     /// signals a stable screen (idle) and bypasses Rule 3.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane() {
         let mut log = TestLog::new("repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7581,6 +8273,7 @@ mod tests {
     /// Even if the screen shows the same content twice, if it contains "esc to
     /// interrupt" or "Working(", the agent is still working — not idle.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_does_not_bypass_activity_marker_suppression() {
         let mut log = TestLog::new("repeat_partial_does_not_bypass_activity_marker_suppression");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7614,6 +8307,7 @@ mod tests {
     /// (`Working(... esc to interrupt)`) even after turn completion. Treat repeated
     /// stale-marker partials as idle once stability threshold is met.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_with_stale_running_marker_emits_paused() {
         let mut log = TestLog::new("repeat_partial_with_stale_running_marker_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7638,6 +8332,7 @@ mod tests {
     /// End-to-end test combining `PtyLineExtractor` repeat detection with
     /// `PtyStatusClassifier` to verify the full pipeline works.
     #[test]
+    #[serial_test::parallel(env)]
     fn extractor_repeat_feeds_classifier_bypass() {
         let mut log = TestLog::new("extractor_repeat_feeds_classifier_bypass");
         let mut extractor = PtyLineExtractor::default();
@@ -7704,6 +8399,7 @@ mod tests {
     ///
     /// Observed in live testing with `• hello world›Find and fix a100% context le`.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_no_oscillation_after_fast_path_paused() {
         let mut log = TestLog::new("repeat_partial_no_oscillation_after_fast_path_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7761,6 +8457,7 @@ mod tests {
     /// This test verifies the capacity by sending 1000 events without any
     /// receiver reading — a `Lagged` error would prove the buffer is too small.
     #[test]
+    #[serial_test::parallel(env)]
     fn broadcast_buffer_capacity_prevents_lagged() {
         // Reproduce the exact channel creation from run_agent_session (line ~2368).
         let (tx, mut rx) = tokio::sync::broadcast::channel::<SessionEvent>(1000);
@@ -7801,6 +8498,7 @@ mod tests {
     /// sending multiple rapid status updates through a watch channel always
     /// delivers the latest value to a slow receiver.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watch_channel_provides_latest_status_after_lag() {
         use tokio::sync::watch;
 
@@ -7835,6 +8533,7 @@ mod tests {
     /// directory populated. Uses InPlace mode so we don't shell out to
     /// `ah agent workspace prepare`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_returns_populated_prepared_session() {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
@@ -7905,6 +8604,7 @@ mod tests {
 
     /// M13c N3a: `prepare_session` rejects multi-session params in Pass A.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_rejects_multi_session() {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
@@ -7957,6 +8657,7 @@ mod tests {
     /// task manager's internal state so it shows up in `get_initial_tasks`
     /// and event subscribers see a Status::Running event.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_external_session_records_session_visible_in_initial_tasks() {
         use ah_domain_types::AgentSoftwareBuild;
 

@@ -1,0 +1,18 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The release refs: the branches whose commits may be released
+# (specs/Local-State-Channels.md § Release refs). The release workflows build
+# a commit with AH_BUILD_CHANNEL=release only when it is an ancestor of one
+# of these branches on `origin` and the checkout is clean
+# (scripts/check-release-ref-ancestry.sh); the migration hooks and the
+# promotion gate read this file too.
+#
+# The interim list (campaign constraint, operator 2026-10-25, recorded in
+# milestones/2026-10-24-Local-State-Isolation.milestones.org): until `dev` is
+# stabilised, releases are cut from `agents`. The commit that ends the interim
+# removes "agents", leaving the steady state: refs = ["dev", "stable"].
+#
+# Format: one `refs` array of branch names, nothing else. The shell reader in
+# scripts/check-release-ref-ancestry.sh refuses any other content.
+refs = ["agents", "dev", "stable"]

@@ -274,11 +274,17 @@ fn weekly_pressure_score(
     let remaining_time_secs = (reset_at - now).num_seconds().max(0) as f64;
     let remaining_time_fraction = (remaining_time_secs / total_window_secs).max(EPS);
     let pressure = remaining_quota_fraction / remaining_time_fraction;
-    if pressure <= 0.0 {
-        return 0.0;
-    }
-    let log_pressure = pressure.log2().clamp(-2.0, 5.0);
-    log_pressure * weights.w_pressure
+    // A spent quota (pressure 0) is the least pressure there is: `log2(0)` is
+    // negative infinity, clamped to the floor like any nearly spent window.
+    // It used to return the neutral 0.0 of "no telemetry", so an exhausted
+    // account outranked a 90 %-used one and tied with an account nobody had
+    // observed (fleet bug FC10).
+    let log_pressure = if pressure > 0.0 {
+        pressure.log2()
+    } else {
+        f64::NEG_INFINITY
+    };
+    log_pressure.clamp(-2.0, 5.0) * weights.w_pressure
 }
 
 /// `new_window_bonus` of the account-wide weekly window `weekly`.
@@ -476,6 +482,23 @@ fn select_assignments_biased(
     if scored.is_empty() {
         return Vec::new();
     }
+    // Accounts known to be at a limit (FC10): while any eligible candidate is
+    // not, they are no candidates at all, whatever their score, tier or
+    // rotation hint. When every eligible candidate is held, the one whose
+    // limit lifts first ranks highest, so a caller that must launch anyway
+    // waits the least.
+    let limited_until =
+        |idx: usize| -> Option<DateTime<Utc>> { candidates[idx].limits.limited_until(now) };
+    if scored.iter().any(|(idx, _)| limited_until(*idx).is_none()) {
+        scored.retain(|(idx, _)| limited_until(*idx).is_none());
+    } else {
+        for (idx, score) in &mut scored {
+            let wait_secs = limited_until(*idx)
+                .map(|until| (until - now).num_seconds().max(0) as f64)
+                .unwrap_or_default();
+            *score = -wait_secs;
+        }
+    }
     // Sort descending by score; on tie keep insertion order so the
     // rotation-jitter bonus is the only tie-break that matters.
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -664,6 +687,39 @@ pub fn select_assignments_with_repo_policy(
             preference_tiers: Some(&filtered.tiers),
         },
     ))
+}
+
+/// [`select_assignments`] with caller-given preference tiers, index-aligned
+/// with `candidates` (lower is preferred): within the round-robin spread a
+/// lower tier beats any score, exactly as `preferred-accounts` tiers do in
+/// [`select_assignments_with_repo_policy`]. A missing entry is tier 0.
+///
+/// The remote LLM proxy host ranks a session's policy-preferred accounts
+/// first and its own configured default account next
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+/// gets, step 4); the caller has already filtered the candidates by the
+/// session's policy.
+pub fn select_assignments_with_tiers(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+) -> Vec<AccountAssignment> {
+    select_assignments_biased(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        SelectionBias {
+            concentrate_target: None,
+            preference_tiers: Some(tiers),
+        },
+    )
 }
 
 // ============================================================================
@@ -1959,5 +2015,129 @@ mod tests {
             usage_percent: Some(used as u8),
             ..Default::default()
         }
+    }
+
+    // ----- FC10: an account known to be at a limit -----
+
+    /// The weekly reading of an account at its limit, as the Claude unified
+    /// headers of a refused request leave it: 100 % used, a reset days ahead,
+    /// observed `observed_ago` before [`now`].
+    fn weekly_at_limit(reset_in: Duration, observed_ago: Duration) -> RateLimitInfo {
+        RateLimitInfo {
+            observed_at: now() - observed_ago,
+            ..percent_only(100, 604_800, now() + reset_in)
+        }
+    }
+
+    /// The pick of `select_assignments` for one slot, with the rotation hint
+    /// on `preferred` (the candidate the rotation-jitter bonus goes to).
+    fn pick_one(candidates: &[AccountCandidate], preferred: usize) -> Option<String> {
+        let mut rotation = RotationState::new();
+        rotation.set_index(&AgentSoftware::Claude, preferred);
+        select_assignments(
+            candidates,
+            1,
+            &PolicyWeights::default(),
+            &rotation,
+            &AgentSoftware::Claude,
+            now(),
+        )
+        .into_iter()
+        .next()
+        .map(|assignment| assignment.account_name)
+    }
+
+    /// FC10 (`specs/Credentials-Management.md` § Multi-Account Selection
+    /// Policy, "Accounts known to be at a limit"): an account whose weekly
+    /// window is at its limit with the reset still ahead is never chosen
+    /// while an account with no data is a candidate, wherever it sits in the
+    /// candidate order and whoever holds the rotation hint. The fleet report:
+    /// a reading 12 minutes old, the reset 2 days 22 hours ahead, and every
+    /// other account "no data yet". Before the fix the exhausted account
+    /// scored exactly like an account with no data (a spent quota gave
+    /// `weekly_pressure` 0) and won the tie on the rotation hint, which
+    /// `Auto` never advances.
+    #[test]
+    fn test_an_account_at_its_weekly_limit_yields_to_accounts_with_no_data() {
+        let exhausted = candidate_with_window(
+            "exhausted",
+            WindowKind::Weekly,
+            weekly_at_limit(
+                Duration::days(2) + Duration::hours(22),
+                Duration::minutes(12),
+            ),
+        );
+        let unknown: Vec<AccountCandidate> =
+            (1..=3).map(|n| cand(&format!("no-data-{n}"), 0)).collect();
+        for position in 0..=unknown.len() {
+            let mut candidates = unknown.clone();
+            candidates.insert(position, exhausted.clone());
+            for preferred in 0..candidates.len() {
+                let picked = pick_one(&candidates, preferred);
+                assert!(
+                    picked.as_deref().is_some_and(|name| name.starts_with("no-data-")),
+                    "exhausted at {position}, rotation hint on {preferred}: picked {picked:?}"
+                );
+            }
+        }
+
+        // A spent weekly quota is the least weekly pressure there is, never
+        // the neutral "no telemetry" value: it scores below a 90 % used week.
+        let weights = PolicyWeights::default();
+        let spent = weekly_pressure_score(exhausted.limits.weekly.as_ref(), &weights, now());
+        let ninety = weekly_pressure_score(
+            Some(&percent_only(
+                90,
+                604_800,
+                now() + Duration::days(2) + Duration::hours(22),
+            )),
+            &weights,
+            now(),
+        );
+        assert!(
+            spent < 0.0 && spent <= ninety,
+            "spent {spent}, 90 % {ninety}"
+        );
+    }
+
+    /// FC10: when every candidate is at a limit, selection still answers (a
+    /// launch is not refused for it), and it answers with the account whose
+    /// limit lifts first. A limit whose reset has passed holds nothing.
+    #[test]
+    fn test_when_every_account_is_at_a_limit_the_one_that_resets_first_is_chosen() {
+        let late = candidate_with_window(
+            "resets-late",
+            WindowKind::Weekly,
+            weekly_at_limit(Duration::days(5), Duration::minutes(1)),
+        );
+        let soon = candidate_with_window(
+            "resets-soon",
+            WindowKind::Weekly,
+            weekly_at_limit(Duration::hours(3), Duration::minutes(1)),
+        );
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[late.clone(), soon.clone()], preferred).as_deref(),
+                Some("resets-soon")
+            );
+            assert_eq!(
+                pick_one(&[soon.clone(), late.clone()], preferred).as_deref(),
+                Some("resets-soon")
+            );
+        }
+
+        // Reset an hour ago, observed before it: rolled over, a candidate.
+        let rolled_over = candidate_with_window(
+            "rolled-over",
+            WindowKind::Weekly,
+            RateLimitInfo {
+                observed_at: now() - Duration::days(2),
+                ..percent_only(100, 604_800, now() - Duration::hours(1))
+            },
+        );
+        assert_eq!(
+            pick_one(&[late, rolled_over], 0).as_deref(),
+            Some("rolled-over")
+        );
     }
 }

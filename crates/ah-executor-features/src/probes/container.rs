@@ -19,11 +19,9 @@ pub struct DockerProbe;
 
 async fn read_docker_version() -> Option<String> {
     use tokio::process::Command;
-    let out = Command::new("docker")
-        .args(["version", "--format", "{{.Client.Version}}"])
-        .output()
-        .await
-        .ok()?;
+    let mut command = Command::new("docker");
+    command.args(["version", "--format", "{{.Client.Version}}"]);
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }
@@ -69,11 +67,9 @@ pub struct PodmanProbe;
 
 async fn read_podman_version() -> Option<String> {
     use tokio::process::Command;
-    let out = Command::new("podman")
-        .args(["version", "--format", "{{.Client.Version}}"])
-        .output()
-        .await
-        .ok()?;
+    let mut command = Command::new("podman");
+    command.args(["version", "--format", "{{.Client.Version}}"]);
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }

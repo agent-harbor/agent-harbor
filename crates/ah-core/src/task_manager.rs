@@ -993,6 +993,15 @@ pub trait TaskManager: Send + Sync {
     /// where the task should start from (repository branch, commit, or snapshot).
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult;
 
+    /// The Fleet choices a launch may name ([`crate::fleet_target`],
+    /// Self-Hosted-Fleet M14): the workstation, then each connected server of
+    /// the daemon and each of its executors. Only the daemon's task manager
+    /// (over the control socket) knows any servers; every other one offers
+    /// the workstation alone.
+    async fn fleet_target_choices(&self) -> Vec<String> {
+        vec![crate::fleet_target::LOCAL_FLEET_CHOICE.to_string()]
+    }
+
     /// Prepare a session without spawning the agent process.
     ///
     /// This is the M13c "prepare/register" split: the daemon's headless
@@ -1119,6 +1128,20 @@ pub trait TaskManager: Send + Sync {
         Ok(())
     }
 
+    /// Finish the workspace removals a previous task-manager process recorded
+    /// and did not complete: remove the recorded workspace of every session
+    /// that is not in `live_sessions` (Git-Based-Snapshots.md § Cleanup, "Task
+    /// session worktrees"). The daemon calls this on startup, once its
+    /// stale-recording reconciliation has decided which sessions still have a
+    /// live recorder. Returns how many workspaces were removed. The default,
+    /// for implementations that prepare no workspaces, removes nothing.
+    async fn reconcile_session_workspaces(
+        &self,
+        _live_sessions: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+
     /// M13d (N4a): prepare a writable workspace ahead of session launch.
     ///
     /// The default implementation invokes the local `ah agent workspace
@@ -1175,6 +1198,7 @@ mod persisted_draft_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_draft_decoder_accepts_legacy_and_maps_versioned_agents() {
         assert!(
             agent_choices_from_persisted_draft("[]")
@@ -1193,6 +1217,7 @@ mod persisted_draft_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_draft_decoder_fails_closed_for_unknown_agents_and_malformed_values() {
         assert!(
             agent_choices_from_persisted_draft(

@@ -658,7 +658,7 @@ fn access_token_jwt(payload: &Value) -> Option<&str> {
 /// ([RFC 7515 §7.1](https://www.rfc-editor.org/rfc/rfc7515#section-7.1)),
 /// decoded without verifying the signature: only times and a plan name are
 /// read from them, and nothing is trusted for access.
-fn jwt_claims(token: &str) -> Option<Value> {
+pub fn jwt_claims(token: &str) -> Option<Value> {
     if token.len() > MAX_JWT_BYTES {
         return None;
     }

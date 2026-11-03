@@ -15,7 +15,12 @@ default = []
 test-support = ["dep:sysinfo"]
 
 [dependencies]
+# Federated-Remote-Daemon M1: the upstream connection pool reads the
+# `[servers.<name>]` catalog entries.
+ah-config-types = { workspace = true }
+ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
@@ -28,12 +33,23 @@ ah-rest-server = { workspace = true }
 ah-vault-sync-client = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+# Self-Hosted-Fleet M20: the daemon serves its sessions to every connected
+# server (`direct_upstream`): the REST handlers it answers the reverse stream
+# from, the reverse stream's base64 input, and the device-id header.
+axum = { version = "0.7", features = ["tokio", "json"] }
+base64 = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 futures-util = "0.3"
+# GA7 / DMI-AREQ1: desktop capability tokens are drawn from the OS and
+# stored only by digest.
+hex = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sysinfo = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "rt",
@@ -45,6 +61,7 @@ tokio = { workspace = true, features = [
   "io-util",
 ] }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 # WS16 cross-machine tunnel test: stand up an in-process QUIC loopback (the
@@ -59,9 +76,22 @@ ah-passthrough-protocol = { workspace = true }
 ah-server = { path = ".", features = ["test-support"] }
 # Used to stand up an in-process mock `POST /recording/append` server for the
 # synchronous flush-and-block-until-acked tests (mock only the network boundary).
-axum = { version = "0.7", features = ["tokio"] }
+axum = { version = "0.7", features = ["tokio", "json"] }
+# Federated-Remote-Daemon M1 pool tests: serve the upstream stand-in one
+# accepted connection at a time (HTTP/1.1 + h2c, or HTTP/1.1 only) so the test
+# counts the TCP connections the pool opens.
+hyper-util = { version = "0.1", features = [
+  "server-auto",
+  "tokio",
+  "service",
+  "http1",
+  "http2",
+] }
 quinn = { workspace = true }
 rcgen = { workspace = true }
+# Federated-Remote-Daemon M3 routing tests: the recording proxy in
+# tests/common/recording_proxy.rs forwards each request to the real server.
+reqwest = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12", "aws-lc-rs"] }
 serde_json = { workspace = true }
 serial_test = "3"

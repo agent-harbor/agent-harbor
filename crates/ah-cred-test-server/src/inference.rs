@@ -90,6 +90,37 @@ pub struct InferenceScript {
 pub(crate) struct InferenceState {
     pub(crate) script: InferenceScript,
     pub(crate) calls: BTreeMap<String, u64>,
+    /// The shape of every `POST /v1/messages` request, in arrival order
+    /// (milestone AL25: the probe must stay minimal).
+    pub(crate) messages_requests: Vec<MessagesRequestShape>,
+}
+
+/// The shape of one `POST /v1/messages` request, as the setup-token probe
+/// tests check it (Account Limits Dashboard AL25): the answering reply's
+/// account, `max_tokens`, the model and how many messages it carried, and
+/// the request headers that are not credentials. Never a message's content
+/// and never the presented credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagesRequestShape {
+    /// The account its call was counted under (`unscripted` when unset).
+    pub account: String,
+    /// The body's `max_tokens`, when it is a number.
+    pub max_tokens: Option<u64>,
+    /// The body's `model`.
+    pub model: Option<String>,
+    /// How many entries `messages` held.
+    pub messages: Option<usize>,
+    /// The `anthropic-beta` header.
+    pub anthropic_beta: Option<String>,
+    /// The `anthropic-version` header.
+    pub anthropic_version: Option<String>,
+    /// The `user-agent` header.
+    pub user_agent: Option<String>,
+    /// The `x-app` header.
+    pub x_app: Option<String>,
+    /// Whether the body's `system` prompt opens with Claude Code's identity
+    /// (a fixed, non-secret string; the prompt itself is not kept).
+    pub claude_code_system: bool,
 }
 
 /// One Anthropic unified window of [`unified_headers`].
@@ -213,8 +244,31 @@ fn respond(reply: &InferenceReply, body: serde_json::Value) -> Response {
 pub(crate) async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let mut reply = reply_for(&state, &headers);
+    // The request's shape only (AL25): never a message's content, never the
+    // presented credential.
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+    let header =
+        |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_string);
+    let shape = MessagesRequestShape {
+        account: reply.account.clone().unwrap_or_else(|| "unscripted".to_string()),
+        max_tokens: parsed.as_ref().and_then(|body| body.get("max_tokens")?.as_u64()),
+        model: parsed.as_ref().and_then(|body| body.get("model")?.as_str().map(str::to_string)),
+        messages: parsed.as_ref().and_then(|body| body.get("messages")?.as_array().map(Vec::len)),
+        anthropic_beta: header("anthropic-beta"),
+        anthropic_version: header("anthropic-version"),
+        user_agent: header("user-agent"),
+        x_app: header("x-app"),
+        claude_code_system: parsed
+            .as_ref()
+            .and_then(|body| body.get("system")?.as_str().map(str::to_string))
+            .is_some_and(|system| {
+                system.starts_with("You are Claude Code, Anthropic's official CLI")
+            }),
+    };
+    state.with_inference(|inference| inference.messages_requests.push(shape));
     // A token issued by the consent page (`crate::consent`) is answered with the
     // organization of the account it was issued to, as the real API names the
     // organization of the subscription behind an OAuth token. An explicit
@@ -283,4 +337,38 @@ pub(crate) async fn set_script(
 
 pub(crate) async fn calls(State(state): State<AppState>) -> Json<BTreeMap<String, u64>> {
     Json(state.inference_calls())
+}
+
+/// `POST /v1/responses` and `POST /backend-api/codex/responses`: the OpenAI
+/// Responses API and Codex's ChatGPT backend route to it (milestone AL19,
+/// which counts that no collection reaches an inference endpoint). Counted
+/// like every inference call and answered with a minimal completed response.
+pub(crate) async fn openai_responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let reply = reply_for(&state, &headers);
+    let body = serde_json::json!({
+        "id": "resp_fixture_0001",
+        "object": "response",
+        "status": "completed",
+        "model": "fixture-model",
+        "output": [],
+        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    });
+    respond(&reply, body)
+}
+
+/// A Code Assist inference RPC (`/v1internal:generateContent`,
+/// `:streamGenerateContent`, `:countTokens`; milestone AL19): counted like
+/// every inference call and answered with a minimal candidate.
+pub(crate) fn code_assist_inference(state: &AppState, headers: &HeaderMap) -> Response {
+    let reply = reply_for(state, headers);
+    let body = serde_json::json!({
+        "response": {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "fixture reply"}]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+        }
+    });
+    respond(&reply, body)
 }

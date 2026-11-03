@@ -667,10 +667,17 @@ async fn execute_login(
     if provider != LoginProvider::Copilot {
         let registry = load_registry(config).await.context("load the credential registry")?;
         if registry.find_account_by_name_and_agent(&args.account, &agent).is_some() {
+            // `login` stores its capture as vault objects, not as a registry
+            // account, so it cannot mint a credential in an existing account
+            // yet (Q85 of `specs/Vault-Account-Credentials-Operations.md`).
             return Err(Failure::failed(format!(
-                "'{}' is already a registry account for {}; log in under another account name",
-                args.account,
-                agent.cli_arg()
+                "'{name}' is already a registry account for {agent}; `ah credentials login` \
+                 cannot add a credential to an existing account yet. Sign in with `ah credentials \
+                 add {agent} {name}`, or on a device without a browser with `ah credentials mint \
+                 --provider {agent} --account {name} --device-code`, or log in under another \
+                 account name",
+                name = args.account,
+                agent = agent.cli_arg()
             )));
         }
     }
@@ -912,6 +919,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vendor_base_must_be_https_or_loopback_http() {
         assert!(parse_vendor_base("https://login.vendor.example").is_ok());
         assert!(parse_vendor_base("http://127.0.0.1:8080").is_ok());
@@ -930,6 +938,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn redirect_plans_follow_the_provider_defaults_and_refuse_non_loopback() {
         assert_eq!(
             redirect_plan(LoginProvider::Codex, None).unwrap(),
@@ -960,6 +969,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn password_is_the_first_line_and_never_empty() {
         assert_eq!(
             &**read_first_line("hunter2\nsecond", "p").unwrap(),
@@ -996,6 +1006,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_refuses_any_password_source() {
         let mut gemini = args(LoginProvider::Gemini);
         assert!(resolve_password(&gemini).unwrap().is_none());
@@ -1005,6 +1016,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn exit_codes_are_distinct_and_documented() {
         assert_eq!(
             [EXIT_FAILED, EXIT_OPERATOR_REQUIRED, EXIT_SECOND_FACTOR],
@@ -1019,6 +1031,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_failure_document_carries_no_free_form_secrets() {
         let doc = failure_json(
             3,
@@ -1033,6 +1046,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loopback_checks_cannot_be_tricked_by_lookalike_hosts() {
         // Plain http is for loopback only; none of these hosts is loopback.
         for bad in [

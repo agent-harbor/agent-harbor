@@ -29,12 +29,15 @@ import {
   setWebuiConfigValue,
   resetWebuiConfig,
   getShortcutsConfig,
+  getGuiConfig,
+  onGuiConfigChange,
   type WebuiConfig,
 } from './config';
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
+  ACCOUNT_LIMITS_ROUTE,
   PROTOCOL_SCHEME,
   type TaskUrlAction,
 } from './protocol-handler';
@@ -53,7 +56,14 @@ import {
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
-import { installDaemonAuthorization, obtainGuiCredential } from './daemon-ui-token';
+import {
+  guiTokenWithWebuiUrlEnabled,
+  installDaemonAuthorization,
+  obtainGuiCredential,
+  type GuiCredential,
+} from './daemon-ui-token';
+import { AccountLimitsEventFeed, AccountLimitsNotifier } from './account-limits-notifications';
+import { DeepLinkNavigator, findDeepLinkInArgv } from './deep-link-navigation';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -110,41 +120,43 @@ if (!isAutomationMode && !isTestMode) {
 // the 'second-instance' event and can handle the deep link in the existing instance.
 // This is required for proper protocol handling on Windows and Linux.
 
+// The listener is registered in test mode too, where no lock is taken (two
+// test apps must not collide) and the event therefore never fires on its own:
+// the Electron tests emit it to deliver a link the way a second instance does
+// (`tests/account-limits.spec.ts`, AL46).
+
 if (!isAutomationMode && !isTestMode) {
   const gotLock = app.requestSingleInstanceLock();
 
   if (!gotLock) {
-    // Another instance is already running; it will handle the deep link.
-    // Exit this instance gracefully.
+    // Another instance is running; it handles the deep link.
     console.log('[main] Another instance is running, quitting...');
     app.quit();
-  } else {
-    // We got the lock, so set up the second-instance handler for Windows/Linux deep links.
-    // On these platforms, when a second instance is launched with a protocol URL,
-    // the existing instance receives this event with the command line arguments.
-    app.on('second-instance', (_event, argv) => {
-      console.log('[main] Second instance detected, argv:', argv);
-
-      // Find the agent-harbor:// URL in the command line arguments
-      const urlArg = argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
-
-      if (urlArg) {
-        // Note: handleDeepLink is defined later in the file but will be available
-        // at runtime since this callback is only invoked after the app is ready
-        handleDeepLink(urlArg);
-      }
-
-      // Restore and focus the main window if it exists
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) {
-          mainWindow.restore();
-        }
-        mainWindow.focus();
-      }
-    });
   }
 } else if (isTestMode) {
   console.log('[main] Skipping single-instance lock in test mode');
+}
+
+if (!isAutomationMode) {
+  // On Windows and Linux, a link opened while the app runs starts a second
+  // instance, which quits above; this instance receives its command line.
+  app.on('second-instance', (_event, argv) => {
+    console.log('[main] Second instance detected, argv:', argv);
+
+    const urlArg = findDeepLinkInArgv(argv);
+    if (urlArg) {
+      handleDeepLink(urlArg);
+    }
+
+    // The app comes forward whatever the link said (a refused link leaves
+    // the window on its view).
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.focus();
+    }
+  });
 }
 
 // ============================================================================
@@ -152,18 +164,13 @@ if (!isAutomationMode && !isTestMode) {
 // ============================================================================
 // On macOS, protocol URLs are delivered via the 'open-url' event.
 // This must be registered before app.whenReady() to catch URLs that launch the app.
-// Note: handleDeepLink is defined later but will be available at runtime.
 
 if (!isAutomationMode) {
   app.on('open-url', (event, url) => {
-    // Prevent default handling
     event.preventDefault();
-
     console.log(`[main] Received open-url event: ${url}`);
-
-    // Handle the deep link
-    // Note: If the app was just launched, the window may not exist yet.
-    // handleDeepLink will queue the navigation in that case.
+    // Before `ready` (a launch by the link) the route waits for the window
+    // (`deep-link-navigation.ts`).
     handleDeepLink(url);
   });
 }
@@ -342,6 +349,60 @@ function restoreWindowState(): WindowState | null {
   return store.get('windowState') as WindowState | null;
 }
 
+/**
+ * The daemon credential the window was last authorized with; the account
+ * limits notifications read the daemon's stream with it. Never logged.
+ */
+let daemonCredential: GuiCredential | null = null;
+
+/**
+ * Optional notifications for pinned accounts (AL21,
+ * `account-limits-notifications.ts`): the decision follows the account limits
+ * stream, which is read only while they are turned on and something is pinned.
+ */
+const accountLimitsNotifier = new AccountLimitsNotifier();
+const accountLimitsFeed = !isAutomationMode
+  ? new AccountLimitsEventFeed(
+      event => {
+        const gui = getGuiConfig();
+        const settings = {
+          enabled: gui.accountLimitsNotifications,
+          pinnedAccounts: gui.pinnedAccounts,
+        };
+        for (const notification of accountLimitsNotifier.handle(event, settings)) {
+          showNotification({
+            title: notification.title,
+            body: notification.body,
+            onClick: () => openAccountLimits(notification.accountId),
+          });
+        }
+      },
+      // A reconnected stream's first snapshot is a baseline (AL21, AL41).
+      { onOpen: () => accountLimitsNotifier.rebaseline() },
+    )
+  : null;
+
+/** Start or stop the account limits stream to match the settings and the credential. */
+function syncAccountLimitsNotifications(): void {
+  if (!accountLimitsFeed) return;
+  const gui = getGuiConfig();
+  if (daemonCredential && gui.accountLimitsNotifications && gui.pinnedAccounts.length > 0) {
+    accountLimitsFeed.start(daemonCredential);
+  } else if (accountLimitsFeed.isRunning()) {
+    accountLimitsFeed.stop();
+    accountLimitsNotifier.reset();
+  }
+}
+
+/**
+ * Test seam for the Electron integration tests: with `WEBUI_URL` (a mock
+ * server) the window normally gets no daemon credential. With
+ * `AH_GUI_TOKEN_WITH_WEBUI_URL=1`, in an unpackaged build only, it is obtained
+ * as in production (`ah webui --gui-token`, through `AH_BINARY`) before the
+ * first page load, so a test can see which requests carry it.
+ */
+const GUI_TOKEN_WITH_WEBUI_URL = guiTokenWithWebuiUrlEnabled(process.env, app.isPackaged);
+
 /** The in-flight GUI-token request, shared by concurrent callers. */
 let daemonAuthorizationInFlight: Promise<void> | null = null;
 
@@ -366,6 +427,8 @@ function authorizeMainWindowForDaemon(): Promise<void> {
           window.webContents.id,
         );
       }
+      daemonCredential = credential;
+      syncAccountLimitsNotifications();
     } catch (error) {
       console.warn(
         '[main] Could not obtain the daemon GUI token; history stays unavailable:',
@@ -398,6 +461,17 @@ function createMainWindow(): void {
     show: false, // Don't show until ready-to-show
   });
 
+  // SDS27 (Display is disclosure): the main window shows history transcripts,
+  // which can contain revealed secrets once a step-up lifts masking, so mark it
+  // as protected from screen capture. In Electron this maps to
+  // SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on Windows and
+  // NSWindowSharingNone on macOS, so one call-site covers both platforms named
+  // in the milestone. It is cheap friction against casual screen scrapers, not
+  // protection against a camera or a process reading the window's memory
+  // (`specs/Sensitive-Data-Sources.md` § "Display is disclosure"). It is a
+  // no-op on Linux/X11, where no such gate exists.
+  mainWindow.setContentProtection(true);
+
   // Links the WebUI opens in a new window (transcript citations, "Open in
   // provider") go to the system browser. This replaces the deny-all handler
   // the `web-contents-created` hook installed, for this window only.
@@ -417,6 +491,9 @@ function createMainWindow(): void {
       // Development override: use provided URL (e.g., mock server)
       webuiUrl = process.env.WEBUI_URL;
       console.log(`[main] Using WEBUI_URL override: ${webuiUrl}`);
+      if (GUI_TOKEN_WITH_WEBUI_URL) {
+        await authorizeMainWindowForDaemon();
+      }
     } else {
       // Check if autoStart is enabled in config
       const autoStart = getWebuiConfigValue('autoStart');
@@ -482,8 +559,9 @@ function createMainWindow(): void {
       mainWindow
         ?.loadURL(webuiUrl)
         .then(() => {
-          // WebUI loaded successfully, process any pending deep links
-          processPendingDeepLink();
+          // The WebUI's first page loaded: a deep link that waited for it
+          // loads now, on this origin.
+          if (webuiUrl) deepLinks.webuiLoaded(webuiUrl);
         })
         .catch(err => {
           console.error('Failed to load WebUI:', err);
@@ -541,6 +619,7 @@ function createMainWindow(): void {
   // Handle window closed
   mainWindow.on('closed', () => {
     mainWindow = null;
+    deepLinks.windowClosed();
   });
 
   // Forward renderer console messages to both stdout and a log file so that
@@ -571,56 +650,48 @@ function createMainWindow(): void {
 // ============================================================================
 
 /**
- * Pending deep link URL that was received before the window was ready.
- * This can happen when the app is launched via a protocol URL.
+ * Delivers deep links and the app's own "open this page" requests to the main
+ * window (`deep-link-navigation.ts`): a route that arrives before the app is
+ * ready, before the window exists or before its first WebUI page has loaded
+ * waits for that page instead of being overwritten by it (AL46).
  */
-let pendingDeepLinkUrl: string | null = null;
+const deepLinks = new DeepLinkNavigator({
+  isAppReady: () => app.isReady(),
+  hasWindow: () => mainWindow !== null,
+  createWindow: () => createMainWindow(),
+  revealWindow: () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  },
+  loadUrl: url => {
+    console.log(`[main] Navigating to: ${url}`);
+    mainWindow?.loadURL(url).catch(err => {
+      console.error('[main] Failed to navigate to route:', err);
+    });
+  },
+});
+
+/** Show the main window on a WebUI route (e.g. '/tasks/abc123'), see {@link deepLinks}. */
+function navigateToRoute(route: string): void {
+  const outcome = deepLinks.openRoute(route);
+  if (outcome.kind === 'queued') {
+    console.log(`[main] WebUI not loaded yet, route waits for it: ${outcome.route}`);
+  } else if (outcome.kind === 'refused') {
+    console.error(`[main] Not navigating: ${outcome.error}`);
+  }
+}
 
 /**
- * Navigate the main window to a specific WebUI route.
- *
- * This function constructs the full URL by combining the current WebUI base URL
- * with the route path. If the window is not ready yet, the navigation is deferred.
- *
- * @param route - The route path to navigate to (e.g., '/tasks/abc123')
+ * Show the main window on the account limits dashboard (the application
+ * menu's "Account limits", `agent-harbor://account-limits` from the Tier-1
+ * tray, and a click on an account limits notification, which marks that
+ * account: `#<account_id>`, percent-encoded, as the Credentials page links it).
  */
-function navigateToRoute(route: string): void {
-  if (!mainWindow) {
-    console.log(`[main] Window not ready, cannot navigate to route: ${route}`);
-    return;
-  }
-
-  // Get the current URL of the window to determine the WebUI base URL
-  const currentUrl = mainWindow.webContents.getURL();
-
-  let baseUrl: string;
-
-  if (process.env.WEBUI_URL) {
-    // Development override
-    baseUrl = process.env.WEBUI_URL.replace(/\/$/, '');
-  } else if (currentUrl && currentUrl.startsWith('http')) {
-    // Extract base URL from current page (e.g., http://127.0.0.1:8080/some/page -> http://127.0.0.1:8080)
-    try {
-      const url = new URL(currentUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-    } catch {
-      console.error('[main] Failed to parse current URL:', currentUrl);
-      return;
-    }
-  } else {
-    // Fallback: WebUI might not be loaded yet, use default
-    console.log('[main] WebUI not loaded yet, deferring navigation');
-    // Store as pending and navigate when window is ready
-    pendingDeepLinkUrl = route;
-    return;
-  }
-
-  const fullUrl = `${baseUrl}${route}`;
-  console.log(`[main] Navigating to: ${fullUrl}`);
-
-  mainWindow.loadURL(fullUrl).catch(err => {
-    console.error('[main] Failed to navigate to route:', err);
-  });
+function openAccountLimits(accountId?: string): void {
+  const fragment = accountId ? `#${encodeURIComponent(accountId)}` : '';
+  navigateToRoute(`${ACCOUNT_LIMITS_ROUTE}${fragment}`);
 }
 
 /**
@@ -640,12 +711,6 @@ function openFeedbackInApp(link: string): void {
     console.error('[main] Ignoring malformed feedback link:', link);
     return;
   }
-  if (!mainWindow) createMainWindow();
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
   navigateToRoute(route);
 }
 
@@ -661,53 +726,21 @@ function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
   const result = parseAgentHarborUrl(url);
-
   if (!result.success) {
+    // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
+    // "Reject unknown hosts/components"); the window keeps its view.
     console.error(`[main] Invalid deep link URL: ${result.error}`);
-    // TODO: Consider showing a notification to the user about the invalid URL
     return;
   }
-
-  const route = getWebuiRoute(result.action);
-  console.log(`[main] Parsed deep link -> route: ${route}`);
 
   // Log TUI flag for future implementation
   if (result.action.type === 'task' && (result.action as TaskUrlAction).launchTui) {
     console.log('[main] TUI launch requested (not yet implemented)');
   }
 
-  // Ensure window exists and is visible
-  if (!mainWindow) {
-    // Store the route and let it be handled when the window is created
-    pendingDeepLinkUrl = route;
-    console.log('[main] Window not created yet, storing pending deep link');
-    return;
-  }
-
-  // Restore and focus the window
-  if (mainWindow.isMinimized()) {
-    mainWindow.restore();
-  }
-  mainWindow.show();
-  mainWindow.focus();
-
-  // Navigate to the route
+  const route = getWebuiRoute(result.action);
+  console.log(`[main] Parsed deep link -> route: ${route}`);
   navigateToRoute(route);
-}
-
-/**
- * Process any pending deep link that was received before the window was ready.
- * This should be called after the window has loaded its initial content.
- */
-function processPendingDeepLink(): void {
-  if (pendingDeepLinkUrl) {
-    console.log(`[main] Processing pending deep link: ${pendingDeepLinkUrl}`);
-    const route = pendingDeepLinkUrl;
-    pendingDeepLinkUrl = null;
-
-    // Navigate to the pending route
-    navigateToRoute(route);
-  }
 }
 
 // Test native addon functionality on startup (skip verbose logging in automation mode)
@@ -974,7 +1007,10 @@ app.whenReady().then(async () => {
     createMainWindow();
 
     // Create application menu
-    createApplicationMenu();
+    createApplicationMenu({ openAccountLimits: () => openAccountLimits() });
+    // Turning account limits notifications on or off, or pinning an account,
+    // through the app takes effect at once.
+    onGuiConfigChange(syncAccountLimitsNotifications);
     console.log('[main] Application menu initialized');
 
     // The tray icon and launcher hotkeys live in the resident Tier-1
@@ -1068,7 +1104,7 @@ app.whenReady().then(async () => {
     // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
     // On macOS, protocol URLs are handled via the 'open-url' event instead.
     if (process.platform !== 'darwin') {
-      const urlArg = process.argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+      const urlArg = findDeepLinkInArgv(process.argv);
       if (urlArg) {
         console.log(`[main] Found deep link URL in command line: ${urlArg}`);
         handleDeepLink(urlArg);
@@ -1097,6 +1133,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
   launcherFeedbackFeed?.stop();
+  accountLimitsFeed?.stop();
   // Stop ah webui subprocess
   stopAhWebui();
 });

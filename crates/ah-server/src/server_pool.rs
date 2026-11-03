@@ -1,0 +1,1337 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The local daemon's persistent upstream connection pool
+//! (Federated-Remote-Daemon M1, `specs/Remote-Mode.md` §3.1,
+//! `specs/Auto-Daemonization.md` § "Daemon as local proxy and fleet connection
+//! broker").
+//!
+//! For every **enabled** `[servers.<name>]` catalog entry the pool holds one
+//! authenticated [`RestClient`] whose HTTP transport is built for a single
+//! long-lived connection ([`PersistentTransport`]):
+//!
+//! - over `https://` the connection negotiates HTTP/2 through ALPN; over
+//!   `http://` it speaks HTTP/2 with prior knowledge (h2c, which every
+//!   `ah server` accepts), falling back to HTTP/1.1 keep-alive for that
+//!   connection attempt when the server answers in HTTP/1.1 only;
+//! - one long-lived Server-Sent Events stream ([`ServerPoolConfig::stream_path`],
+//!   by default the server's tray-metrics stream) rides that connection. Its
+//!   frames feed the desktop tray's multi-server aggregator
+//!   ([`UpstreamObserver`]) and their arrival is the pool's first liveness
+//!   signal; a stream silent for [`ServerPoolConfig::stream_idle_timeout`] is
+//!   treated as dead;
+//! - a health probe (`GET /api/v1/healthz`) every
+//!   [`ServerPoolConfig::probe_interval`] is the second liveness signal, and
+//!   HTTP/2 PING keep-alives the third;
+//! - every other request a local caller sends to that server (through
+//!   [`ServerConnectionPool::client`]) shares the same connection: with HTTP/2
+//!   they are multiplexed onto it, so no request opens a new TCP/TLS
+//!   connection.
+//!
+//! When the connection drops the pool marks the server offline, publishes a
+//! presence change ([`PoolEvent::Presence`], [`UpstreamObserver::presence_changed`])
+//! and reconnects after an exponential, jittered, capped backoff
+//! ([`BackoffPolicy`]). The backoff resets only once a connection has proved
+//! stable ([`ServerPoolConfig::stability_window`]), so a server that accepts
+//! connections and drops them at once is retried ever more slowly, up to the
+//! cap, instead of once per initial delay. Its state is readable at any time as
+//! [`ServerConnectionStatus`] rows ([`ServerConnectionPool::status`]), which the
+//! daemon serves over its control socket (`GetServerConnections`).
+//!
+//! The catalog is reconciled at startup, on every `servers` config reload
+//! ([`ah_rest_server::connected_servers::ServersCatalogObserver`]) and by a
+//! periodic re-read of the catalog file ([`ServerConnectionPool::watch_catalog_file`]),
+//! so adding, removing, enabling or disabling a server takes effect without a
+//! restart.
+//!
+//! Credentials come from an injected [`UpstreamResolver`] (the CLI's
+//! `server_access::resolve_server_access`: the stored `ah login` session with
+//! its renewal, then the catalog's API key). The pool never logs or reports a
+//! credential: errors are rendered without URLs or headers, and reported URLs
+//! drop any userinfo.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use ah_config_types::server::ServerEntry;
+use ah_rest_client::event_stream::{EventStream, SseEvent, SseItem};
+use ah_rest_client::{
+    AuthConfig, CredentialRenewal, HttpVersionPreference, PersistentTransport, RestClient,
+    RestClientError,
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+/// The long-lived stream the pool holds per server: the tray-metrics feed,
+/// which every `ah server` serves and which emits a frame every two seconds.
+pub const DEFAULT_STREAM_PATH: &str = "/api/v1/metrics/tokens?scope=fleet";
+/// The health probe: the unauthenticated liveness endpoint of every server.
+pub const DEFAULT_PROBE_PATH: &str = "/api/v1/healthz";
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Backoff
+// ---------------------------------------------------------------------------
+
+/// Exponential reconnect backoff with jitter and a cap.
+///
+/// The delay before retry `n` (1-based) is `initial · 2^(n-1)`, multiplied by
+/// a uniformly random factor in `[1 - jitter, 1 + jitter)` and then capped at
+/// `max`. Jitter spreads the reconnects of many workstations after a hub
+/// restart, so they do not arrive in lock-step
+/// (<https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/>).
+///
+/// `n` counts the drops and failed attempts since the last *stable*
+/// connection, not since the last successful connect: see
+/// [`ServerPoolConfig::stability_window`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackoffPolicy {
+    pub initial: Duration,
+    pub max: Duration,
+    /// Fraction of the delay randomized either way; clamped to `[0, 1]`.
+    pub jitter: f64,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+            jitter: 0.2,
+        }
+    }
+}
+
+impl BackoffPolicy {
+    /// The un-jittered delay before retry `attempt` (1-based), capped at `max`.
+    pub fn base_delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(31);
+        let factor = 1u32 << shift;
+        self.initial.checked_mul(factor).unwrap_or(self.max).min(self.max)
+    }
+
+    /// The delay before retry `attempt`, jittered by `unit` (a sample of
+    /// `[0, 1)`), never above `max`.
+    pub fn delay(&self, attempt: u32, unit: f64) -> Duration {
+        let jitter = self.jitter.clamp(0.0, 1.0);
+        let unit = unit.clamp(0.0, 1.0);
+        let factor = 1.0 + jitter * (2.0 * unit - 1.0);
+        self.base_delay(attempt).mul_f64(factor.max(0.0)).min(self.max)
+    }
+
+    /// The range [`Self::delay`] can return for `attempt`.
+    pub fn bounds(&self, attempt: u32) -> (Duration, Duration) {
+        let jitter = self.jitter.clamp(0.0, 1.0);
+        let base = self.base_delay(attempt);
+        (
+            base.mul_f64(1.0 - jitter).min(self.max),
+            base.mul_f64(1.0 + jitter).min(self.max),
+        )
+    }
+}
+
+/// SplitMix64 (<https://prng.di.unimi.it/splitmix64.c>): a tiny, well-mixed
+/// generator for backoff jitter. Not cryptographic, and it need not be.
+struct Jitter(u64);
+
+impl Jitter {
+    fn seeded(name: &str, generation: u64) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        generation.hash(&mut hasher);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Self(hasher.finish() ^ now)
+    }
+
+    /// A sample of `[0, 1)`.
+    fn next_unit(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, resolution, observers
+// ---------------------------------------------------------------------------
+
+/// Tuning of the pool. [`Default`] is the production setting; tests shorten it.
+#[derive(Debug, Clone)]
+pub struct ServerPoolConfig {
+    pub backoff: BackoffPolicy,
+    /// How often the health probe runs while a server is online.
+    pub probe_interval: Duration,
+    /// How long one probe may take before the connection counts as dead.
+    pub probe_timeout: Duration,
+    /// The longest the stream may stay silent (no event, no keep-alive
+    /// comment) before the connection counts as dead. Servers send a frame
+    /// every 2 s and a keep-alive every 15 s.
+    pub stream_idle_timeout: Duration,
+    /// How long a connection must stay up before it counts as stable and
+    /// resets the reconnect backoff. It counts as stable at the first stream
+    /// event or successful health probe that arrives at least this long after
+    /// it came online. A connection that drops sooner — a server that accepts
+    /// and closes at once, or crashes on every connect — does not reset the
+    /// backoff, so its retries keep doubling up to [`BackoffPolicy::max`]
+    /// instead of running once per [`BackoffPolicy::initial`] forever.
+    ///
+    /// The default, 10 s, is five stream frames (servers send one every 2 s)
+    /// and is shorter than the 15 s probe interval, so a healthy server is
+    /// recognized at its first frame after 10 s, and one without a stream at
+    /// its first probe.
+    pub stability_window: Duration,
+    /// Transport settings; [`PersistentTransport::version`] is chosen per URL
+    /// by the pool and ignored here.
+    pub transport: PersistentTransport,
+    /// Path of the long-lived event stream.
+    pub stream_path: String,
+    /// Path of the health probe.
+    pub probe_path: String,
+    /// How often [`ServerConnectionPool::watch_catalog_file`] re-reads the
+    /// catalog file.
+    pub catalog_poll_interval: Duration,
+}
+
+impl Default for ServerPoolConfig {
+    fn default() -> Self {
+        Self {
+            backoff: BackoffPolicy::default(),
+            probe_interval: Duration::from_secs(15),
+            probe_timeout: Duration::from_secs(10),
+            stream_idle_timeout: Duration::from_secs(45),
+            stability_window: Duration::from_secs(10),
+            transport: PersistentTransport::default(),
+            stream_path: DEFAULT_STREAM_PATH.to_string(),
+            probe_path: DEFAULT_PROBE_PATH.to_string(),
+            catalog_poll_interval: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The server and credential one catalog entry resolves to.
+#[derive(Clone)]
+pub struct UpstreamTarget {
+    /// The server's base URL.
+    pub url: String,
+    /// The credential and attribution headers to present.
+    pub auth: AuthConfig,
+    /// Renews `auth`'s credential after a `401` (a stored `ah login` session).
+    pub renewal: Option<Arc<dyn CredentialRenewal>>,
+    /// The credential is already known to be expired: renew before first use.
+    pub renew_first: bool,
+}
+
+// Hand-written: `AuthConfig`'s `Debug` redacts, and the renewal stays opaque.
+impl std::fmt::Debug for UpstreamTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamTarget")
+            .field("url", &redact_url(&self.url))
+            .field("auth", &self.auth)
+            .field("renewal", &self.renewal.is_some())
+            .field("renew_first", &self.renew_first)
+            .finish()
+    }
+}
+
+/// Resolves a catalog entry to the URL and credential to connect with.
+///
+/// Called once per connection generation and again after the server refused
+/// the credential. The error is a sentence for the status report and the log;
+/// it must never contain a credential.
+pub trait UpstreamResolver: Send + Sync {
+    fn resolve(&self, name: &str, entry: &ServerEntry) -> Result<UpstreamTarget, String>;
+}
+
+/// Resolves an entry from the catalog alone: its URL, its API key
+/// (`api_key_file` before `api_key`) and its `user_id`. For embedders and tests
+/// without the CLI's session store.
+pub struct CatalogOnlyResolver;
+
+impl UpstreamResolver for CatalogOnlyResolver {
+    fn resolve(&self, _name: &str, entry: &ServerEntry) -> Result<UpstreamTarget, String> {
+        let method = match entry.resolve_api_key()? {
+            Some(key) => ah_rest_client::AuthMethod::api_key(key),
+            None => ah_rest_client::AuthMethod::None,
+        };
+        Ok(UpstreamTarget {
+            url: entry.url.clone(),
+            auth: AuthConfig {
+                method,
+                user_id: entry.user_id.clone(),
+                ..AuthConfig::default()
+            },
+            renewal: None,
+            renew_first: false,
+        })
+    }
+}
+
+/// Told what the pool sees, synchronously. Implementations must be quick and
+/// must not block: they run on the pool's tasks, under its lock, so they never
+/// observe a server's events out of order with its removal.
+pub trait UpstreamObserver: Send + Sync {
+    /// The set of enabled servers changed (startup, reload, file change).
+    fn catalog_changed(&self, _enabled: &BTreeMap<String, ServerEntry>) {}
+    /// A server went online or offline.
+    fn presence_changed(&self, _server: &str, _online: bool) {}
+    /// The server's long-lived stream delivered an event.
+    fn stream_event(&self, _server: &str, _event: &SseEvent) {}
+}
+
+/// The desktop tray's multi-server aggregator, fed by the pool's one stream
+/// per server (Remote-Mode M4's roll-up, `specs/Remote-Mode.md` §3.4): each
+/// tray frame a server streams is recorded, and a server that drops is shown
+/// offline instead of silently keeping its last numbers.
+impl UpstreamObserver for ah_rest_server::tray_metrics::MultiServerAggregator {
+    fn catalog_changed(&self, enabled: &BTreeMap<String, ServerEntry>) {
+        self.configure(enabled);
+    }
+
+    fn presence_changed(&self, server: &str, online: bool) {
+        if !online {
+            self.mark_offline(server);
+        }
+    }
+
+    fn stream_event(&self, server: &str, event: &SseEvent) {
+        if let Ok(frame) =
+            serde_json::from_str::<ah_rest_server::tray_metrics::TrayActivity>(&event.data)
+        {
+            self.record_remote_frame(server, &frame);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status and events
+// ---------------------------------------------------------------------------
+
+/// Whether the pool currently holds a working connection to a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    /// Not connected yet since the server was added.
+    Connecting,
+    /// The stream (or, for a server without one, the probe) is healthy.
+    Online,
+    /// The last attempt failed or the connection dropped; a retry is pending.
+    Offline,
+}
+
+/// Why the last connection attempt failed or the last connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The resolver could not produce a URL and credential.
+    Unresolved,
+    /// The server could not be reached (refused, unroutable, timed out).
+    Unreachable,
+    /// The server refused the credential (`401`/`403` after renewal).
+    Rejected,
+    /// The server answered with another error status.
+    ServerError,
+    /// The connection failed at the HTTP protocol level.
+    Protocol,
+    /// The server ended the stream or the transport broke under it.
+    StreamEnded,
+    /// The stream went silent for longer than the idle timeout.
+    Stalled,
+    /// The health probe failed or timed out.
+    ProbeFailed,
+}
+
+/// One server's connection as the pool reports it (the daemon's
+/// `GetServerConnections` control RPC answers a list of these as JSON).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerConnectionStatus {
+    /// The `[servers.<name>]` key.
+    pub name: String,
+    /// The server's base URL, without any userinfo.
+    pub url: String,
+    pub state: ConnectionState,
+    /// HTTP version of the current (or last) connection: `HTTP/2` or
+    /// `HTTP/1.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Whether the current connection carries the long-lived stream (a server
+    /// that does not serve it is kept online by probes alone).
+    #[serde(default)]
+    pub stream: bool,
+    /// RFC 3339 time the current connection came online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_since: Option<String>,
+    /// RFC 3339 time of the last stream item or successful probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    /// Round-trip time of the last successful probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_rtt_ms: Option<u64>,
+    /// Failed attempts and dropped connections since the last stable
+    /// connection ([`ServerPoolConfig::stability_window`]): the retry number
+    /// the backoff is at. Connecting alone does not reset it; staying up for
+    /// the stability window does.
+    pub consecutive_failures: u32,
+    /// Delay of the pending retry, while offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_ms: Option<u64>,
+    /// How many times the server has come online since it was added.
+    pub connects: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<FailureKind>,
+    /// A description of the last failure. Never contains a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl ServerConnectionStatus {
+    fn new(name: &str, entry: &ServerEntry) -> Self {
+        Self {
+            name: name.to_string(),
+            url: redact_url(&entry.url),
+            state: ConnectionState::Connecting,
+            protocol: None,
+            stream: false,
+            online_since: None,
+            last_seen: None,
+            probe_rtt_ms: None,
+            consecutive_failures: 0,
+            next_retry_ms: None,
+            connects: 0,
+            last_failure: None,
+            last_error: None,
+        }
+    }
+}
+
+/// What the pool publishes to [`ServerConnectionPool::subscribe`]rs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PoolEvent {
+    /// A server went online or offline.
+    Presence { server: String, online: bool },
+    /// A connection attempt to a server is starting.
+    Attempt { server: String, attempt: u32 },
+    /// The attempt failed (or the connection dropped); the next one runs after
+    /// `delay`.
+    RetryScheduled {
+        server: String,
+        attempt: u32,
+        delay: Duration,
+    },
+    /// The server left the pool (removed or disabled in the catalog).
+    Removed { server: String },
+}
+
+// ---------------------------------------------------------------------------
+// The pool
+// ---------------------------------------------------------------------------
+
+/// The daemon's persistent upstream connection pool (see the module docs).
+///
+/// Cheap to clone: every clone is the same pool. Dropping the last clone stops
+/// every connection.
+#[derive(Clone)]
+pub struct ServerConnectionPool {
+    inner: Arc<PoolInner>,
+}
+
+struct PoolInner {
+    config: ServerPoolConfig,
+    resolver: Arc<dyn UpstreamResolver>,
+    observers: RwLock<Vec<Arc<dyn UpstreamObserver>>>,
+    servers: Mutex<BTreeMap<String, Slot>>,
+    events: broadcast::Sender<PoolEvent>,
+    next_generation: AtomicU64,
+    background: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct Slot {
+    entry: ServerEntry,
+    /// Distinguishes this slot's task from a replaced one's: a task whose
+    /// generation no longer matches stops instead of publishing.
+    generation: u64,
+    status: ServerConnectionStatus,
+    /// The pooled client, present once resolved; handed out only while online.
+    client: Option<RestClient>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        let servers = self.servers.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in servers.values_mut() {
+            if let Some(task) = slot.task.take() {
+                task.abort();
+            }
+        }
+        let background =
+            self.background.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for task in background.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl ServerConnectionPool {
+    /// An empty pool. Nothing connects until [`Self::reconcile`].
+    pub fn new(config: ServerPoolConfig, resolver: Arc<dyn UpstreamResolver>) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            inner: Arc::new(PoolInner {
+                config,
+                resolver,
+                observers: RwLock::new(Vec::new()),
+                servers: Mutex::new(BTreeMap::new()),
+                events,
+                next_generation: AtomicU64::new(1),
+                background: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Also tell `observer` what the pool sees. It is told the current set of
+    /// enabled servers immediately.
+    pub fn add_observer(&self, observer: Arc<dyn UpstreamObserver>) {
+        let servers = self.inner.servers.lock().expect("server pool lock");
+        let enabled: BTreeMap<String, ServerEntry> =
+            servers.iter().map(|(name, slot)| (name.clone(), slot.entry.clone())).collect();
+        observer.catalog_changed(&enabled);
+        self.inner.observers.write().expect("observers lock").push(observer);
+    }
+
+    /// The pool's events: presence changes, attempts, scheduled retries and
+    /// removals.
+    pub fn subscribe(&self) -> broadcast::Receiver<PoolEvent> {
+        self.inner.events.subscribe()
+    }
+
+    /// Connect to every enabled entry of `catalog` not yet connected,
+    /// disconnect from every server no longer in it (or disabled), and
+    /// reconnect to every server whose entry changed. Unchanged servers keep
+    /// their connection.
+    ///
+    /// Must be called within a Tokio runtime (it spawns the connection tasks).
+    pub fn reconcile(&self, catalog: &BTreeMap<String, ServerEntry>) {
+        let enabled: BTreeMap<String, ServerEntry> = catalog
+            .iter()
+            .filter(|(_, entry)| entry.enabled)
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        let mut servers = self.inner.servers.lock().expect("server pool lock");
+
+        let stale: Vec<String> = servers
+            .iter()
+            .filter(|(name, slot)| enabled.get(*name) != Some(&slot.entry))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            if let Some(mut slot) = servers.remove(&name) {
+                if let Some(task) = slot.task.take() {
+                    task.abort();
+                }
+                info!(server = %name, "upstream server left the connection pool");
+                let _ = self.inner.events.send(PoolEvent::Removed {
+                    server: name.clone(),
+                });
+            }
+        }
+
+        for (name, entry) in &enabled {
+            if servers.contains_key(name) {
+                continue;
+            }
+            let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+            let task = tokio::spawn(run_connection(
+                Arc::downgrade(&self.inner),
+                name.clone(),
+                entry.clone(),
+                generation,
+                self.inner.config.clone(),
+                Arc::clone(&self.inner.resolver),
+            ));
+            info!(server = %name, url = %redact_url(&entry.url), "upstream server joined the connection pool");
+            servers.insert(
+                name.clone(),
+                Slot {
+                    entry: entry.clone(),
+                    generation,
+                    status: ServerConnectionStatus::new(name, entry),
+                    client: None,
+                    task: Some(task),
+                },
+            );
+        }
+
+        for observer in self.inner.observers.read().expect("observers lock").iter() {
+            observer.catalog_changed(&enabled);
+        }
+    }
+
+    /// Re-read the catalog at `path` now and every
+    /// [`ServerPoolConfig::catalog_poll_interval`], reconciling whenever its
+    /// contents change. A missing file is an empty catalog. An unparseable
+    /// file leaves the pool as it is; an invalid entry is skipped. Both are
+    /// logged once per change.
+    ///
+    /// Must be called within a Tokio runtime.
+    pub fn watch_catalog_file(&self, path: PathBuf) {
+        let weak = Arc::downgrade(&self.inner);
+        let interval = self.inner.config.catalog_poll_interval;
+        let task = tokio::spawn(async move {
+            let mut last: Option<String> = None;
+            loop {
+                let body = match tokio::fs::read_to_string(&path).await {
+                    Ok(body) => body,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "cannot read the servers catalog");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                };
+                if last.as_deref() != Some(body.as_str()) {
+                    let Some(inner) = weak.upgrade() else { return };
+                    match parse_valid_catalog(&body) {
+                        Ok(valid) => ServerConnectionPool { inner }.reconcile(&valid),
+                        Err(err) => {
+                            warn!(path = %path.display(), error = %err, "keeping the current server connections: the servers catalog does not parse");
+                        }
+                    }
+                    last = Some(body);
+                }
+                tokio::time::sleep(interval).await;
+            }
+        });
+        self.inner.background.lock().expect("background lock").push(task);
+    }
+
+    /// The pooled client of server `name` while it is online. Every request
+    /// sent through it (and its clones) shares the pool's connection to that
+    /// server. Take a fresh one per operation: after a reconnect the pool may
+    /// have rebuilt it.
+    pub fn client(&self, name: &str) -> Option<RestClient> {
+        let servers = self.inner.servers.lock().expect("server pool lock");
+        servers
+            .get(name)
+            .filter(|slot| slot.status.state == ConnectionState::Online)
+            .and_then(|slot| slot.client.clone())
+    }
+
+    /// Every server's connection status, by name.
+    pub fn status(&self) -> Vec<ServerConnectionStatus> {
+        let servers = self.inner.servers.lock().expect("server pool lock");
+        servers.values().map(|slot| slot.status.clone()).collect()
+    }
+
+    /// One server's connection status.
+    pub fn status_of(&self, name: &str) -> Option<ServerConnectionStatus> {
+        let servers = self.inner.servers.lock().expect("server pool lock");
+        servers.get(name).map(|slot| slot.status.clone())
+    }
+
+    /// A handle that does not keep the pool alive: the background work layered
+    /// on the pool (Federated-Remote-Daemon M2's lifecycle sync and elevated
+    /// streams) holds one, so dropping the last [`ServerConnectionPool`] still
+    /// closes every connection.
+    pub fn downgrade(&self) -> WeakServerConnectionPool {
+        WeakServerConnectionPool {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    /// Stop every connection and the catalog watch. The pool stays usable: a
+    /// later [`Self::reconcile`] connects again.
+    pub fn shutdown(&self) {
+        let mut servers = self.inner.servers.lock().expect("server pool lock");
+        for (name, mut slot) in std::mem::take(&mut *servers) {
+            if let Some(task) = slot.task.take() {
+                task.abort();
+            }
+            let _ = self.inner.events.send(PoolEvent::Removed { server: name });
+        }
+        for task in self.inner.background.lock().expect("background lock").drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// A [`ServerConnectionPool`] handle that does not keep it alive
+/// ([`ServerConnectionPool::downgrade`]).
+#[derive(Clone)]
+pub struct WeakServerConnectionPool {
+    inner: Weak<PoolInner>,
+}
+
+impl WeakServerConnectionPool {
+    /// The pool, while any strong handle to it is left.
+    pub fn upgrade(&self) -> Option<ServerConnectionPool> {
+        self.inner.upgrade().map(|inner| ServerConnectionPool { inner })
+    }
+}
+
+/// The entries of a `[servers.<name>]` catalog body that pass
+/// [`ServerEntry::validate`]; each invalid one is logged and skipped, so one
+/// bad entry does not disconnect every other server. Fails only when the body
+/// does not parse.
+pub fn parse_valid_catalog(body: &str) -> Result<BTreeMap<String, ServerEntry>, String> {
+    let catalog = ah_config_types::server::parse_servers_catalog(body)?;
+    Ok(catalog
+        .into_iter()
+        .filter(|(name, entry)| match entry.validate() {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(server = %name, error = %err, "skipping an invalid servers catalog entry");
+                false
+            }
+        })
+        .collect())
+}
+
+impl ah_rest_server::connected_servers::ServersCatalogObserver for ServerConnectionPool {
+    fn servers_catalog_changed(&self, catalog: &BTreeMap<String, ServerEntry>) {
+        self.reconcile(catalog);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One server's connection task
+// ---------------------------------------------------------------------------
+
+/// What a task may change in its slot. Returns `false` (and changes nothing)
+/// when the pool is gone or the slot was replaced, so the task stops.
+fn with_slot(
+    weak: &Weak<PoolInner>,
+    name: &str,
+    generation: u64,
+    update: impl FnOnce(&mut Slot, &PoolInner),
+) -> bool {
+    let Some(inner) = weak.upgrade() else {
+        return false;
+    };
+    let mut servers = inner.servers.lock().expect("server pool lock");
+    match servers.get_mut(name) {
+        Some(slot) if slot.generation == generation => {
+            update(slot, &inner);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn notify(inner: &PoolInner, each: impl Fn(&dyn UpstreamObserver)) {
+    for observer in inner.observers.read().expect("observers lock").iter() {
+        each(observer.as_ref());
+    }
+}
+
+/// How one connection attempt or one connected period ended.
+struct Ending {
+    kind: FailureKind,
+    message: String,
+}
+
+impl Ending {
+    fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// The transport an attempt uses for `url`: HTTP/2 negotiated over TLS, HTTP/2
+/// with prior knowledge over plaintext.
+fn preferred_version(url: &str) -> HttpVersionPreference {
+    if url.starts_with("https://") {
+        HttpVersionPreference::Negotiate
+    } else {
+        HttpVersionPreference::Http2PriorKnowledge
+    }
+}
+
+/// The resolved target and the pooled clients built for it, kept across
+/// reconnects of one generation.
+///
+/// Keeping them matters twice over: a reconnect reuses the client's
+/// connection pool instead of discarding it, and — because every client here
+/// is derived from the first one, sharing its [`CredentialRenewal`] hook and
+/// the credential that hook last produced — a stored session renewed once is
+/// not presented in its expired form again (which would spend a rotated refresh
+/// token a second time).
+#[derive(Default)]
+struct ClientCache {
+    target: Option<UpstreamTarget>,
+    clients: Vec<(HttpVersionPreference, RestClient)>,
+}
+
+impl ClientCache {
+    /// Forget the target (after the server refused it, or it did not
+    /// resolve), so the next attempt resolves it again.
+    fn reset(&mut self) {
+        self.target = None;
+        self.clients.clear();
+    }
+
+    /// The resolved target, resolving it when needed.
+    fn target(
+        &mut self,
+        name: &str,
+        entry: &ServerEntry,
+        resolver: &Arc<dyn UpstreamResolver>,
+    ) -> Result<UpstreamTarget, Ending> {
+        if let Some(target) = &self.target {
+            return Ok(target.clone());
+        }
+        let target = resolver
+            .resolve(name, entry)
+            .map_err(|message| Ending::new(FailureKind::Unresolved, message))?;
+        self.target = Some(target.clone());
+        Ok(target)
+    }
+
+    /// The pooled client speaking `version` to `target`.
+    fn client(
+        &mut self,
+        target: &UpstreamTarget,
+        config: &ServerPoolConfig,
+        version: HttpVersionPreference,
+    ) -> Result<RestClient, Ending> {
+        if let Some((_, client)) = self.clients.iter().find(|(v, _)| *v == version) {
+            return Ok(client.clone());
+        }
+        let transport = PersistentTransport {
+            version,
+            ..config.transport.clone()
+        };
+        // Derive from an existing client when there is one: the clone shares
+        // its renewal hook and renewed credential.
+        let base = match self.clients.first() {
+            Some((_, client)) => client.clone(),
+            None => {
+                let client = RestClient::from_url(&target.url, target.auth.clone())
+                    .map_err(|err| Ending::new(FailureKind::Unresolved, describe_error(&err)))?;
+                match target.renewal.clone() {
+                    Some(renewal) => {
+                        client.with_credential_renewal_due(renewal, target.renew_first)
+                    }
+                    None => client,
+                }
+            }
+        };
+        let client = base
+            .with_persistent_transport(&transport)
+            .map_err(|err| Ending::new(FailureKind::Unresolved, describe_error(&err)))?;
+        self.clients.push((version, client.clone()));
+        Ok(client)
+    }
+}
+
+async fn run_connection(
+    weak: Weak<PoolInner>,
+    name: String,
+    entry: ServerEntry,
+    generation: u64,
+    config: ServerPoolConfig,
+    resolver: Arc<dyn UpstreamResolver>,
+) {
+    let mut jitter = Jitter::seeded(&name, generation);
+    let mut failures: u32 = 0;
+    // Resolved once per generation, and again after the server refused it.
+    let mut clients = ClientCache::default();
+    loop {
+        let attempt = failures.saturating_add(1);
+        let alive = with_slot(&weak, &name, generation, |_, inner| {
+            let _ = inner.events.send(PoolEvent::Attempt {
+                server: name.clone(),
+                attempt,
+            });
+        });
+        if !alive {
+            return;
+        }
+
+        let (ending, stable) = match connect_and_serve(
+            &weak,
+            &name,
+            &entry,
+            generation,
+            &config,
+            &resolver,
+            &mut clients,
+        )
+        .await
+        {
+            Some(outcome) => outcome,
+            // The slot is gone.
+            None => return,
+        };
+        if stable {
+            // A connection that stayed up for the stability window resets the
+            // count: the first retry after its drop waits the initial delay.
+            // A connection that dropped sooner does not, so a server that
+            // accepts and closes at once keeps backing off up to the cap.
+            failures = 0;
+        }
+        if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
+            clients.reset();
+        }
+
+        failures = failures.saturating_add(1);
+        let delay = config.backoff.delay(failures, jitter.next_unit());
+        let alive = with_slot(&weak, &name, generation, |slot, inner| {
+            let was = slot.status.state;
+            slot.status.state = ConnectionState::Offline;
+            slot.status.consecutive_failures = failures;
+            slot.status.next_retry_ms = Some(delay.as_millis() as u64);
+            slot.status.last_failure = Some(ending.kind);
+            slot.status.last_error = Some(ending.message.clone());
+            slot.status.online_since = None;
+            if was != ConnectionState::Offline {
+                warn!(
+                    server = %name,
+                    failure = ?ending.kind,
+                    error = %ending.message,
+                    "upstream server offline"
+                );
+                let _ = inner.events.send(PoolEvent::Presence {
+                    server: name.clone(),
+                    online: false,
+                });
+                notify(inner, |observer| observer.presence_changed(&name, false));
+            } else {
+                debug!(server = %name, failure = ?ending.kind, error = %ending.message, attempt = failures, "upstream reconnect failed");
+            }
+            let _ = inner.events.send(PoolEvent::RetryScheduled {
+                server: name.clone(),
+                attempt: failures,
+                delay,
+            });
+        });
+        if !alive {
+            return;
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// One attempt: resolve (when needed), open the stream (falling back from
+/// HTTP/2 prior knowledge to HTTP/1.1 once), and while it is healthy keep the
+/// server online. Returns how it ended and whether the connection proved
+/// stable ([`ServerPoolConfig::stability_window`]) before it did, or `None`
+/// when the slot is gone.
+async fn connect_and_serve(
+    weak: &Weak<PoolInner>,
+    name: &str,
+    entry: &ServerEntry,
+    generation: u64,
+    config: &ServerPoolConfig,
+    resolver: &Arc<dyn UpstreamResolver>,
+    clients: &mut ClientCache,
+) -> Option<(Ending, bool)> {
+    let resolved = match clients.target(name, entry, resolver) {
+        Ok(resolved) => resolved,
+        Err(ending) => return Some((ending, false)),
+    };
+
+    let mut version = preferred_version(&resolved.url);
+    let (client, stream) = loop {
+        let client = match clients.client(&resolved, config, version) {
+            Ok(client) => client,
+            Err(ending) => return Some((ending, false)),
+        };
+        // Publish the client before the attempt, so the slot's client and the
+        // connection being opened are the same pool.
+        if !with_slot(weak, name, generation, |slot, _| {
+            slot.client = Some(client.clone())
+        }) {
+            return None;
+        }
+        match client.open_event_stream(&config.stream_path).await {
+            Ok(stream) => break (client, Some(stream)),
+            // A server that does not serve the stream is kept by probes alone.
+            Err(RestClientError::ServerError { status, .. })
+                if matches!(status.as_u16(), 404 | 405 | 501) =>
+            {
+                match probe(&client, config).await {
+                    Ok(_) => break (client, None),
+                    Err(ending) => return Some((ending, false)),
+                }
+            }
+            Err(err) => {
+                if version == HttpVersionPreference::Http2PriorKnowledge
+                    && is_protocol_mismatch(&err)
+                {
+                    debug!(server = %name, "server does not speak HTTP/2 with prior knowledge; retrying over HTTP/1.1");
+                    version = HttpVersionPreference::Http1Only;
+                    continue;
+                }
+                return Some((classify(&err), false));
+            }
+        }
+    };
+
+    let protocol = match &stream {
+        Some(stream) => stream.protocol_label().to_string(),
+        None => match version {
+            HttpVersionPreference::Http1Only => "HTTP/1.1".to_string(),
+            HttpVersionPreference::Http2PriorKnowledge => "HTTP/2".to_string(),
+            HttpVersionPreference::Negotiate => "negotiated".to_string(),
+        },
+    };
+    let has_stream = stream.is_some();
+    let now = chrono::Utc::now().to_rfc3339();
+    let alive = with_slot(weak, name, generation, |slot, inner| {
+        slot.status.state = ConnectionState::Online;
+        slot.status.protocol = Some(protocol.clone());
+        slot.status.stream = has_stream;
+        slot.status.online_since = Some(now.clone());
+        slot.status.last_seen = Some(now.clone());
+        // `consecutive_failures` is left as it is: only a stable connection
+        // resets it (see `supervise`).
+        slot.status.next_retry_ms = None;
+        slot.status.connects += 1;
+        info!(server = %name, protocol = %protocol, stream = has_stream, "upstream server online");
+        let _ = inner.events.send(PoolEvent::Presence {
+            server: name.to_string(),
+            online: true,
+        });
+        notify(inner, |observer| observer.presence_changed(name, true));
+    });
+    if !alive {
+        return None;
+    }
+
+    Some(supervise(weak, name, generation, config, &client, stream).await)
+}
+
+/// Keep a connected server online until its stream fails, goes silent, or a
+/// probe fails. Returns how it ended and whether the connection became stable
+/// first: a stream event or a successful probe at least
+/// [`ServerPoolConfig::stability_window`] after it came online. Becoming
+/// stable resets the slot's reported failure count at once.
+async fn supervise(
+    weak: &Weak<PoolInner>,
+    name: &str,
+    generation: u64,
+    config: &ServerPoolConfig,
+    client: &RestClient,
+    mut stream: Option<EventStream>,
+) -> (Ending, bool) {
+    let connected_at = tokio::time::Instant::now();
+    let mut stable = false;
+    // Record a sign of health; the first one past the window makes the
+    // connection stable.
+    let healthy = |stable: &mut bool| {
+        if !*stable && connected_at.elapsed() >= config.stability_window {
+            *stable = true;
+            debug!(server = %name, "upstream connection stable; backoff reset");
+            with_slot(weak, name, generation, |slot, _| {
+                slot.status.consecutive_failures = 0;
+            });
+        }
+    };
+    let mut probes = tokio::time::interval_at(
+        tokio::time::Instant::now() + config.probe_interval,
+        config.probe_interval,
+    );
+    probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let idle = tokio::time::sleep(config.stream_idle_timeout);
+    tokio::pin!(idle);
+
+    loop {
+        tokio::select! {
+            item = next_item(&mut stream) => {
+                idle.as_mut().reset(tokio::time::Instant::now() + config.stream_idle_timeout);
+                let now = chrono::Utc::now().to_rfc3339();
+                let ending = match item {
+                    Some(Ok(SseItem::Event(event))) => {
+                        let alive = with_slot(weak, name, generation, |slot, inner| {
+                            slot.status.last_seen = Some(now);
+                            notify(inner, |observer| observer.stream_event(name, &event));
+                        });
+                        if !alive {
+                            return (Ending::new(FailureKind::StreamEnded, "removed"), stable);
+                        }
+                        healthy(&mut stable);
+                        None
+                    }
+                    Some(Ok(SseItem::Comment(_))) => {
+                        with_slot(weak, name, generation, |slot, _| slot.status.last_seen = Some(now));
+                        None
+                    }
+                    Some(Err(err)) => Some(Ending::new(FailureKind::StreamEnded, describe_error(&err))),
+                    None => Some(Ending::new(FailureKind::StreamEnded, "the server ended the stream")),
+                };
+                if let Some(ending) = ending {
+                    return (ending, stable);
+                }
+            }
+            _ = &mut idle, if stream.is_some() => {
+                return (
+                    Ending::new(
+                        FailureKind::Stalled,
+                        format!("no stream data for {} ms", config.stream_idle_timeout.as_millis()),
+                    ),
+                    stable,
+                );
+            }
+            _ = probes.tick() => {
+                match probe(client, config).await {
+                    Ok(rtt) => {
+                        let now = chrono::Utc::now().to_rfc3339();
+                        with_slot(weak, name, generation, |slot, _| {
+                            slot.status.last_seen = Some(now);
+                            slot.status.probe_rtt_ms = Some(rtt.as_millis() as u64);
+                        });
+                        healthy(&mut stable);
+                    }
+                    Err(ending) => return (ending, stable),
+                }
+            }
+        }
+    }
+}
+
+/// The next stream item, or never when there is no stream (so `select!` waits
+/// on the probes alone).
+async fn next_item(
+    stream: &mut Option<EventStream>,
+) -> Option<ah_rest_client::RestClientResult<SseItem>> {
+    match stream {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One health probe; returns its round-trip time.
+async fn probe(client: &RestClient, config: &ServerPoolConfig) -> Result<Duration, Ending> {
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(
+        config.probe_timeout,
+        client.get_json::<serde_json::Value>(&config.probe_path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(started.elapsed()),
+        Ok(Err(err)) => {
+            let classified = classify(&err);
+            Err(Ending::new(FailureKind::ProbeFailed, classified.message))
+        }
+        Err(_) => Err(Ending::new(
+            FailureKind::ProbeFailed,
+            format!(
+                "health probe timed out after {} ms",
+                config.probe_timeout.as_millis()
+            ),
+        )),
+    }
+}
+
+/// Whether `err` is what an HTTP/2-with-prior-knowledge attempt gets from a
+/// server that speaks only HTTP/1.1: the TCP connection was made but the
+/// exchange failed below the HTTP status level.
+fn is_protocol_mismatch(err: &RestClientError) -> bool {
+    match err {
+        RestClientError::Http(err) => {
+            !err.is_connect() && !err.is_timeout() && err.status().is_none()
+        }
+        _ => false,
+    }
+}
+
+fn classify(err: &RestClientError) -> Ending {
+    let kind = match err {
+        RestClientError::Http(http) if http.is_connect() || http.is_timeout() => {
+            FailureKind::Unreachable
+        }
+        RestClientError::Http(_) => FailureKind::Protocol,
+        RestClientError::Auth(_) => FailureKind::Rejected,
+        RestClientError::ServerError { status, .. } if matches!(status.as_u16(), 401 | 403) => {
+            FailureKind::Rejected
+        }
+        RestClientError::ServerError { .. } | RestClientError::RateLimited(_) => {
+            FailureKind::ServerError
+        }
+        RestClientError::Timeout => FailureKind::Unreachable,
+        _ => FailureKind::Protocol,
+    };
+    Ending::new(kind, describe_error(err))
+}
+
+/// A description of `err` that never carries a URL (which could hold
+/// userinfo) or a header: transport errors are rendered from their source
+/// chain, server errors from their status and title. A renewal's own message
+/// is a user-facing sentence that never contains a credential
+/// ([`CredentialRenewal`]).
+pub(crate) fn describe_error(err: &RestClientError) -> String {
+    match err {
+        RestClientError::Http(http) => {
+            let what = if http.is_connect() {
+                "connection failed"
+            } else if http.is_timeout() {
+                "timed out"
+            } else if http.is_body() || http.is_decode() {
+                "response body failed"
+            } else {
+                "request failed"
+            };
+            let mut causes = Vec::new();
+            let mut source = std::error::Error::source(http);
+            while let Some(cause) = source {
+                causes.push(cause.to_string());
+                source = cause.source();
+            }
+            if causes.is_empty() {
+                what.to_string()
+            } else {
+                format!("{what}: {}", causes.join(": "))
+            }
+        }
+        RestClientError::ServerError { status, details } => {
+            format!("server answered {status}: {}", details.title)
+        }
+        RestClientError::Url(_) => "invalid server URL".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `url` without userinfo; an unparseable URL is reported as-is up to its
+/// first `@`, so a credential embedded in it is never echoed.
+fn redact_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => url.split('@').next().unwrap_or_default().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_initial_up_to_the_cap() {
+        let policy = BackoffPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(1000),
+            jitter: 0.0,
+        };
+        let delays: Vec<u128> = (1..=6).map(|n| policy.delay(n, 0.5).as_millis()).collect();
+        assert_eq!(delays, vec![100, 200, 400, 800, 1000, 1000]);
+        assert_eq!(policy.base_delay(u32::MAX), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn jitter_stays_within_its_bounds_and_under_the_cap() {
+        let policy = BackoffPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(1000),
+            jitter: 0.25,
+        };
+        let mut jitter = Jitter::seeded("hub", 1);
+        for attempt in 1..=8 {
+            let (low, high) = policy.bounds(attempt);
+            for _ in 0..200 {
+                let delay = policy.delay(attempt, jitter.next_unit());
+                assert!(
+                    delay >= low && delay <= high,
+                    "{attempt}: {delay:?} not in {low:?}..={high:?}"
+                );
+                assert!(delay <= policy.max);
+            }
+        }
+        assert_eq!(policy.delay(1, 0.0), Duration::from_millis(75));
+        assert_eq!(policy.delay(1, 1.0), Duration::from_millis(125));
+    }
+
+    #[test]
+    fn jitter_samples_cover_the_unit_interval() {
+        let mut jitter = Jitter::seeded("hub", 7);
+        let samples: Vec<f64> = (0..1000).map(|_| jitter.next_unit()).collect();
+        assert!(samples.iter().all(|s| (0.0..1.0).contains(s)));
+        assert!(samples.iter().any(|s| *s < 0.1));
+        assert!(samples.iter().any(|s| *s > 0.9));
+    }
+
+    #[test]
+    fn urls_are_reported_without_userinfo() {
+        assert_eq!(
+            redact_url("https://user:secret@hub.invalid:8443/base/"),
+            "https://hub.invalid:8443/base"
+        );
+        assert_eq!(redact_url("http://127.0.0.1:3001"), "http://127.0.0.1:3001");
+        assert_eq!(
+            redact_url("not a url user:secret@x"),
+            "not a url user:secret"
+        );
+    }
+
+    #[test]
+    fn plaintext_urls_prefer_http2_prior_knowledge() {
+        assert_eq!(
+            preferred_version("http://127.0.0.1:1"),
+            HttpVersionPreference::Http2PriorKnowledge
+        );
+        assert_eq!(
+            preferred_version("https://hub.invalid"),
+            HttpVersionPreference::Negotiate
+        );
+    }
+
+    #[test]
+    fn the_catalog_only_resolver_carries_key_and_attribution_without_rendering_them() {
+        let entry = ServerEntry {
+            fallback_urls: Vec::new(),
+            url: "http://127.0.0.1:1".to_string(),
+            auth_mode: ah_config_types::server::ServerAuthMode::ApiKey,
+            api_key: Some("catalog-secret".to_string()),
+            api_key_file: None,
+            user_id: Some("operator".to_string()),
+            enabled: true,
+        };
+        let target = CatalogOnlyResolver.resolve("hub", &entry).expect("resolves");
+        assert_eq!(
+            target.auth.method,
+            ah_rest_client::AuthMethod::api_key("catalog-secret")
+        );
+        assert_eq!(target.auth.user_id.as_deref(), Some("operator"));
+        assert!(!format!("{target:?}").contains("catalog-secret"));
+    }
+
+    #[test]
+    fn status_serializes_with_snake_case_states() {
+        let entry = ServerEntry {
+            fallback_urls: Vec::new(),
+            url: "http://127.0.0.1:1".to_string(),
+            auth_mode: ah_config_types::server::ServerAuthMode::Header,
+            api_key: None,
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        };
+        let mut status = ServerConnectionStatus::new("hub", &entry);
+        status.state = ConnectionState::Offline;
+        status.last_failure = Some(FailureKind::ProbeFailed);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["state"], "offline");
+        assert_eq!(json["last_failure"], "probe_failed");
+        let back: ServerConnectionStatus = serde_json::from_value(json).unwrap();
+        assert_eq!(back, status);
+    }
+}

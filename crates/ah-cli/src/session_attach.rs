@@ -55,6 +55,131 @@ const BASE_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 /// should be back within seconds, not minutes.
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
+/// How long `ah session attach` keeps retrying a first connection that failed
+/// transiently (see [`connect_within`]) when `--connect-timeout` is not given.
+///
+/// Long enough to ride out a server that is still starting, or a machine so
+/// loaded that a loopback handshake misses its moment; short enough that an
+/// attach to a server that is really down still ends with its error while the
+/// user is looking.
+pub const DEFAULT_FIRST_CONNECT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// First delay between first-connection attempts, doubling to
+/// [`FIRST_CONNECT_MAX_DELAY`].
+const FIRST_CONNECT_BASE_DELAY: Duration = Duration::from_millis(200);
+
+/// Ceiling on the delay between first-connection attempts. Lower than the
+/// reconnect ceiling: nothing is on the screen yet, so a server that has come
+/// up should be found within a couple of seconds.
+const FIRST_CONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// The longest one connection attempt (TCP connect, TLS, WebSocket upgrade)
+/// may take. `connect_async` itself has no bound, so a server that accepts the
+/// connection and never answers the upgrade would otherwise hang the attach
+/// with neither a terminal nor an error.
+pub(crate) const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Parse `--connect-timeout`: `90s`, `2m`, `500ms`, or plain seconds; `0`
+/// tries once.
+pub fn parse_connect_timeout(value: &str) -> std::result::Result<Duration, String> {
+    let value = value.trim();
+    let invalid =
+        || format!("invalid connect timeout {value:?}: expected e.g. 30s, 2m, 500ms, or seconds");
+    let (number, unit_ms) = if let Some(number) = value.strip_suffix("ms") {
+        (number, 1)
+    } else if let Some(number) = value.strip_suffix('s') {
+        (number, 1_000)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60_000)
+    } else {
+        (value, 1_000)
+    };
+    let millis = number
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(unit_ms))
+        .ok_or_else(invalid)?;
+    Ok(Duration::from_millis(millis))
+}
+
+/// The retry budget of a first connection: capped exponential backoff that
+/// never sleeps past a deadline.
+///
+/// Shared by the two first-contact steps of an attach — asking the server
+/// whether it has the session, and opening the terminal WebSocket — so the
+/// whole first connection, not each step, is bounded by `--connect-timeout`.
+#[derive(Debug)]
+pub struct FirstConnectBackoff {
+    deadline: tokio::time::Instant,
+    delay: Duration,
+    budget: Duration,
+}
+
+impl FirstConnectBackoff {
+    /// A budget of `budget` from now. `Duration::ZERO` allows no retry.
+    pub fn new(budget: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+            delay: FIRST_CONNECT_BASE_DELAY,
+            budget,
+        }
+    }
+
+    /// The whole budget this backoff was given.
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    /// Wait before the next attempt. `false` (without waiting) when the next
+    /// attempt would start past the deadline: the caller gives up then.
+    pub async fn pause(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        if now + self.delay > self.deadline {
+            return false;
+        }
+        tokio::time::sleep(self.delay).await;
+        self.delay = (self.delay * 2).min(FIRST_CONNECT_MAX_DELAY);
+        true
+    }
+}
+
+/// Whether an I/O failure to reach the server may pass by itself: nothing is
+/// listening yet, or the connection was dropped or timed out under load. A
+/// name that does not resolve, a TLS failure and the like are not.
+pub fn io_error_is_transient(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Whether a failed WebSocket upgrade is worth retrying: a transient I/O
+/// failure ([`io_error_is_transient`]), a connection closed before the
+/// handshake completed, or a `5xx` (a server or proxy that is starting, or
+/// briefly unable to serve). A `4xx` — `401`, `403`, `404` — is the server's
+/// answer and is not.
+fn ws_error_is_transient(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+    match err {
+        Error::Io(io) => io_error_is_transient(io),
+        Error::Http(response) => response.status().is_server_error(),
+        Error::ConnectionClosed
+        | Error::AlreadyClosed
+        | Error::Protocol(ProtocolError::HandshakeIncomplete) => true,
+        _ => false,
+    }
+}
+
 /// How the attaching client wants to be treated.
 #[derive(Clone, Debug)]
 pub struct AttachRequest {
@@ -117,6 +242,12 @@ impl AttachRequest {
     }
 }
 
+/// Connect to the server's terminal endpoint and present it as a byte stream,
+/// trying once ([`connect_within`] with no retry budget).
+pub async fn connect(request: AttachRequest) -> Result<DuplexStream> {
+    connect_within(request, &mut FirstConnectBackoff::new(Duration::ZERO)).await
+}
+
 /// Connect to the server's terminal endpoint and present it as a byte stream.
 ///
 /// Returns the follower's half of a duplex pair. The returned stream stays
@@ -124,12 +255,18 @@ impl AttachRequest {
 /// backoff and the server replays backlog on each attach, so the caller reads
 /// one uninterrupted session-socket stream.
 ///
-/// The first connection is NOT retried. A server that refuses the very first
-/// attach is telling the user something — no such session, not permitted, that
-/// machine is offline — and silently retrying would turn a clear refusal into
-/// a hang. The one exception is a refused credential that can be renewed (a
-/// stored session): it is renewed once and the upgrade retried.
-pub async fn connect(request: AttachRequest) -> Result<DuplexStream> {
+/// The first connection is retried only while its failure is transient
+/// ([`ws_error_is_transient`]: nothing listening yet, a dropped or timed-out
+/// connection, a `5xx`), with capped backoff until `backoff`'s deadline, after
+/// which the last failure is reported. A server that ANSWERS the first attach
+/// with a refusal is telling the user something — no such session, not
+/// permitted — and retrying that would turn a clear refusal into a hang, so a
+/// `4xx` fails at once. The one exception is a refused credential that can be
+/// renewed (a stored session): it is renewed once and the upgrade retried.
+pub async fn connect_within(
+    request: AttachRequest,
+    backoff: &mut FirstConnectBackoff,
+) -> Result<DuplexStream> {
     let url = request.url()?;
     let client = request.client.clone();
     if let Some(client) = client.as_ref() {
@@ -137,37 +274,132 @@ pub async fn connect(request: AttachRequest) -> Result<DuplexStream> {
             anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&err))
         })?;
     }
-    let socket = match open(&url, client.as_ref()).await {
-        Ok(socket) => socket,
-        Err(err) if is_unauthorized(&err) => {
-            let renewed = match client.as_ref() {
-                Some(client) => client.renew_after_unauthorized().await.map_err(|err| {
-                    anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&err))
-                })?,
-                None => false,
-            };
-            if !renewed {
+    let mut renewed = false;
+    let mut attempts = 0u32;
+    let socket = loop {
+        attempts += 1;
+        let err = match open_bounded(&url, client.as_ref()).await {
+            Ok(socket) => break socket,
+            Err(err) => err,
+        };
+        if is_unauthorized(&err) {
+            let renewable = !renewed
+                && match client.as_ref() {
+                    Some(client) => client.renew_after_unauthorized().await.map_err(|err| {
+                        anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&err))
+                    })?,
+                    None => false,
+                };
+            if !renewable {
                 bail!("{}", unauthorized_attach_message(&request));
             }
-            match open(&url, client.as_ref()).await {
-                Ok(socket) => socket,
-                Err(err) if is_unauthorized(&err) => {
-                    bail!("{}", unauthorized_attach_message(&request))
-                }
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("attach to {} at {url}", request.session_id));
-                }
-            }
+            renewed = true;
+            continue;
         }
-        Err(err) => {
+        if !ws_error_is_transient(&err) {
             return Err(err).with_context(|| format!("attach to {} at {url}", request.session_id));
+        }
+        tracing::debug!(
+            url = %url,
+            attempt = attempts,
+            error = %err,
+            "the first attach connection failed transiently; retrying"
+        );
+        if !backoff.pause().await {
+            return Err(err).with_context(|| {
+                if attempts == 1 {
+                    format!("attach to {} at {url}", request.session_id)
+                } else {
+                    format!(
+                        "attach to {} at {url}: still failing after {attempts} attempts in {}s \
+                         (--connect-timeout)",
+                        request.session_id,
+                        backoff.budget().as_secs_f32()
+                    )
+                }
+            });
         }
     };
 
+    // Said once the attachment is live, with this process's id, so whoever
+    // placed the attach (a multiplexer pane nobody may be watching) can tell
+    // from the log that it connected rather than merely that it is running:
+    // a first connection that keeps failing transiently is retried, alive,
+    // until its deadline.
+    tracing::info!(
+        pid = std::process::id(),
+        session_id = %request.session_id,
+        attempts,
+        "terminal attach connected"
+    );
     let (follower_side, pump_side) = tokio::io::duplex(DUPLEX_BUFFER);
     tokio::spawn(pump(socket, pump_side, url, client));
     Ok(follower_side)
+}
+
+/// How long the daemon keeps retrying the first connection of an attach it
+/// brokers (see [`daemon_terminal_opener`]). Shorter than the CLI's default:
+/// the server is already known to be online (the routing table hands out its
+/// pooled client only then), and the CLI waits for this answer.
+const DAEMON_FIRST_CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Self-Hosted-Fleet M13: the resident daemon's
+/// [`ah_server::upstream::TerminalOpener`].
+///
+/// `ah session attach <ID>` of a session on a connected server, with no
+/// `--server`, asks the daemon (`AttachSessionTerminal` on the control
+/// socket); the daemon resolves the session through its routing table and
+/// calls this with the server's pooled client. The attach is then exactly the
+/// one `ah session attach --server <name>` makes — this module's terminal
+/// WebSocket, its framing, its reconnect, the client's credential on the
+/// upgrade and its renewal on a `401` — only it runs in the daemon, which
+/// holds the credential, and the CLI reads the resulting session-socket
+/// stream over its control connection.
+///
+/// The WebSocket is a connection of its own from the daemon to the server
+/// for as long as the attach lasts: a WebSocket upgrade is an HTTP/1.1
+/// exchange (RFC 6455 §4.1) and cannot ride the pool's HTTP/2 connection
+/// without RFC 8441, which neither side's HTTP stack serves. The CLI itself
+/// still opens no connection to the server.
+pub fn daemon_terminal_opener() -> ah_server::upstream::TerminalOpener {
+    std::sync::Arc::new(|session_id, client, options| {
+        Box::pin(async move {
+            let request = AttachRequest {
+                server: client.base_url().as_str().trim_end_matches('/').to_string(),
+                session_id,
+                read_only: options.read_only,
+                backlog: options.backlog,
+                cols: options.cols.max(1),
+                rows: options.rows.max(1),
+                client: Some(client),
+            };
+            let mut backoff = FirstConnectBackoff::new(DAEMON_FIRST_CONNECT_DEADLINE);
+            connect_within(request, &mut backoff)
+                .await
+                .map(|stream| Box::new(stream) as ah_ipc::BoxedIpcStream)
+                .map_err(|error| format!("{error:#}"))
+        })
+    })
+}
+
+/// [`open`], bounded by [`CONNECT_ATTEMPT_TIMEOUT`]; running out of time is
+/// reported as a `TimedOut` I/O error, which is transient.
+async fn open_bounded(
+    url: &str,
+    client: Option<&ah_rest_client::RestClient>,
+) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, open(url, client)).await {
+        Ok(result) => result,
+        Err(_) => Err(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "no answer to the WebSocket upgrade within {}s",
+                    CONNECT_ATTEMPT_TIMEOUT.as_secs()
+                ),
+            ),
+        )),
+    }
 }
 
 /// Open the terminal WebSocket at `url`, presenting `client`'s current
@@ -282,9 +514,21 @@ async fn pump(
         // was interrupted. Reattaching replays the backlog, which repaints the
         // screen over whatever the drop left behind.
         loop {
+            // A follower that left while the transport was down (the user
+            // detached, or the control connection a daemon-brokered attach
+            // rides closed) ends the attachment here: nothing reads it any
+            // more, and in the resident daemon (Self-Hosted-Fleet M13) a
+            // reconnect loop nobody reads would outlive the attach for as
+            // long as the server stays unreachable or refuses the session.
+            if outbound_rx.is_closed() {
+                break 'attached;
+            }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
-            match open(&url, client.as_ref()).await {
+            if outbound_rx.is_closed() {
+                break 'attached;
+            }
+            match open_bounded(&url, client.as_ref()).await {
                 Ok(reconnected) => {
                     socket = reconnected;
                     delay = BASE_RECONNECT_DELAY;
@@ -401,6 +645,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_carries_binary_framing_and_the_viewport() {
         let url = AttachRequest {
             server: "http://example.test:8080/".into(),
@@ -423,6 +668,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn https_becomes_wss_rather_than_silently_downgrading() {
         let url = AttachRequest {
             server: "https://fleet.example".into(),
@@ -443,6 +689,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_server_without_a_scheme_is_refused_rather_than_guessed() {
         let err = AttachRequest {
             server: "fleet.example".into(),
@@ -467,6 +714,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_frame_split_across_reads_is_reassembled() {
         // This is the case the whole carry-over buffer exists for: a duplex
         // hands over whatever bytes are available, which is routinely half a
@@ -486,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn several_frames_in_one_read_come_out_one_at_a_time() {
         let mut pending = framed(b"one");
         pending.extend_from_slice(&framed(b"two"));
@@ -504,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_frame_is_handed_over_body_and_all() {
         // The prefix is read; the body is not touched. A body containing what
         // looks like another length prefix must not be re-split.
@@ -513,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absurd_length_ends_the_stream_rather_than_allocating_it() {
         // A prefix this large means the stream is already desynchronized.
         // Draining it would send garbage into somebody's live agent.
@@ -526,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reconnect_backoff_doubles_and_is_capped() {
         let mut delay = BASE_RECONNECT_DELAY;
         let mut seen = Vec::new();
@@ -544,5 +796,360 @@ mod tests {
             seen.iter().all(|d| *d <= MAX_RECONNECT_DELAY),
             "no delay may exceed the cap: {seen:?}"
         );
+    }
+
+    // -- The first connection: transient failures are retried, refusals not --
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// A budget no test here should come near: a retried attach finishes
+    /// long before it, and a refusal must not wait for it at all.
+    const GENEROUS: Duration = Duration::from_secs(60);
+
+    /// "At once", with room for a heavily loaded machine — still far below
+    /// [`GENEROUS`], which a refusal that was retried would wait out.
+    const AT_ONCE: Duration = Duration::from_secs(10);
+
+    /// How a fake server answers one connection.
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        /// A plain HTTP response with this status (no upgrade).
+        Status(u16),
+        /// Accept the WebSocket upgrade and hold the connection open.
+        Upgrade,
+        /// Accept the WebSocket upgrade, then close it at once (the
+        /// transport dropping under a live attachment).
+        UpgradeThenClose,
+    }
+
+    /// A loopback port with nothing listening on it (yet).
+    async fn unused_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    /// Read one HTTP request head off `stream`.
+    async fn read_request_head(stream: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte).await {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+    }
+
+    /// Serve `replies` on `port` (the last one repeats), counting the
+    /// connections answered; starts listening only after `after`.
+    fn serve_later(port: u16, after: Duration, replies: Vec<Reply>) -> Arc<AtomicUsize> {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let counter = answered.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("rebind the port");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let reply = replies[n.min(replies.len() - 1)];
+                tokio::spawn(async move {
+                    match reply {
+                        Reply::Upgrade => {
+                            if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                                while let Some(Ok(_)) = socket.next().await {}
+                            }
+                        }
+                        Reply::UpgradeThenClose => {
+                            if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                                let _ = socket.close(None).await;
+                            }
+                        }
+                        Reply::Status(status) => {
+                            read_request_head(&mut stream).await;
+                            let response = format!(
+                                "HTTP/1.1 {status} Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        answered
+    }
+
+    fn request_to(port: u16) -> AttachRequest {
+        AttachRequest {
+            server: format!("http://127.0.0.1:{port}"),
+            session_id: "sess-first-connect".into(),
+            read_only: false,
+            backlog: None,
+            cols: 80,
+            rows: 24,
+            client: None,
+        }
+    }
+
+    /// Regression (Self-Hosted-Fleet M6): an attach placed in a multiplexer
+    /// pane exited at once when its first connection failed, leaving a pane
+    /// with nothing in it. Started before the server listens, it now
+    /// connects once the server is up.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_attach_started_before_the_server_listens_connects_once_it_does() {
+        let port = unused_port().await;
+        let answered = serve_later(port, Duration::from_millis(1500), vec![Reply::Upgrade]);
+        let mut backoff = FirstConnectBackoff::new(GENEROUS);
+        let stream = connect_within(request_to(port), &mut backoff).await;
+        assert!(
+            stream.is_ok(),
+            "the attach must connect once the server listens: {stream:?}"
+        );
+        assert_eq!(answered.load(Ordering::SeqCst), 1);
+    }
+
+    /// Regression (Self-Hosted-Fleet M13 review): a follower that leaves
+    /// while the transport is down ends the pump. The resident daemon runs
+    /// this pump for every attach it brokers; before the fix, a detach during
+    /// a reconnect left it retrying, unread, for as long as the server kept
+    /// refusing (here `404`, as for a session that ended), backing off to
+    /// [`MAX_RECONNECT_DELAY`] and never noticing the follower was gone.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_follower_that_leaves_during_a_reconnect_ends_the_pump() {
+        let port = unused_port().await;
+        let answered = serve_later(
+            port,
+            Duration::ZERO,
+            vec![Reply::UpgradeThenClose, Reply::Status(404)],
+        );
+        let url = format!("ws://127.0.0.1:{port}/attach");
+        // The listener binds in a spawned task: wait for the first upgrade.
+        let deadline = tokio::time::Instant::now() + AT_ONCE;
+        let socket = loop {
+            match tokio_tungstenite::connect_async(url.as_str()).await {
+                Ok((socket, _)) => break socket,
+                Err(error) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the fake server never accepted: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let (follower, pump_side) = tokio::io::duplex(DUPLEX_BUFFER);
+        let pump = tokio::spawn(pump(socket, pump_side, url, None));
+
+        // The server closed the attachment; wait until the pump is retrying
+        // (a refused reconnect has been answered).
+        let deadline = tokio::time::Instant::now() + AT_ONCE;
+        while answered.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pump never tried to reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The follower leaves: the pump must end within a reconnect delay or
+        // two, not keep retrying (its delays grow towards 30 s).
+        drop(follower);
+        let ended = tokio::time::timeout(AT_ONCE, pump).await;
+        assert!(
+            ended.is_ok(),
+            "the pump kept reconnecting after its follower left ({} connections)",
+            answered.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A server that is starting (`503`) is asked again until it accepts.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_attach_answered_503_while_the_server_starts_connects_when_it_is_ready() {
+        let port = unused_port().await;
+        let answered = serve_later(
+            port,
+            Duration::ZERO,
+            vec![Reply::Status(503), Reply::Status(503), Reply::Upgrade],
+        );
+        let mut backoff = FirstConnectBackoff::new(GENEROUS);
+        let stream = connect_within(request_to(port), &mut backoff).await;
+        assert!(
+            stream.is_ok(),
+            "the attach must connect after the 503s: {stream:?}"
+        );
+        assert_eq!(answered.load(Ordering::SeqCst), 3);
+    }
+
+    /// A refusal is the server's answer: `404` (no such session), `403` and
+    /// `401` fail at the first answer, however long the budget, and a `401`
+    /// still says how to authenticate.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_refused_attach_fails_at_once() {
+        for status in [404u16, 403, 401] {
+            let port = unused_port().await;
+            let answered = serve_later(port, Duration::ZERO, vec![Reply::Status(status)]);
+            let started = std::time::Instant::now();
+            let mut backoff = FirstConnectBackoff::new(GENEROUS);
+            let err = connect_within(request_to(port), &mut backoff)
+                .await
+                .expect_err("a refusal must fail");
+            assert!(
+                started.elapsed() < AT_ONCE,
+                "a {status} must not be retried: took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(answered.load(Ordering::SeqCst), 1, "{status}: asked once");
+            let message = format!("{err:#}");
+            if status == 401 {
+                assert!(message.contains("ah login"), "{message}");
+            } else {
+                assert!(message.contains(&status.to_string()), "{message}");
+            }
+        }
+    }
+
+    /// A server that never comes up ends the attach once the budget is
+    /// spent, naming the last failure and the flag that sets the budget.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_attach_to_a_server_that_never_listens_gives_up_at_its_deadline() {
+        let port = unused_port().await;
+        let started = std::time::Instant::now();
+        let mut backoff = FirstConnectBackoff::new(Duration::from_secs(1));
+        let err = connect_within(request_to(port), &mut backoff)
+            .await
+            .expect_err("nothing ever listens");
+        let message = format!("{err:#}");
+        assert!(message.contains("--connect-timeout"), "{message}");
+        assert!(
+            started.elapsed() < AT_ONCE,
+            "the deadline bounds the wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The lookup before the upgrade retries the same way: a server that is
+    /// down, then starting (`503`), is asked until it answers; its `404`
+    /// ("no such session") is final, and a `401` fails naming `ah login`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_lookup_retries_transient_failures_and_not_refusals() {
+        let lookup = |port: u16| async move {
+            let target = crate::rest_cli::RestTarget::from_base_url(
+                &format!("http://127.0.0.1:{port}"),
+                ah_rest_client::AuthConfig::default(),
+            )
+            .expect("target");
+            let mut backoff = FirstConnectBackoff::new(GENEROUS);
+            crate::session_cmd::session_exists_in_fleet(
+                &target,
+                "sess-first-connect",
+                &format!("http://127.0.0.1:{port}"),
+                &mut backoff,
+            )
+            .await
+        };
+
+        let port = unused_port().await;
+        let answered = serve_later(
+            port,
+            Duration::from_millis(1000),
+            vec![Reply::Status(503), Reply::Status(404)],
+        );
+        assert!(!lookup(port).await.expect("a 404 is an answer"));
+        assert_eq!(
+            answered.load(Ordering::SeqCst),
+            2,
+            "the 503 was asked again"
+        );
+
+        let port = unused_port().await;
+        let answered = serve_later(port, Duration::ZERO, vec![Reply::Status(404)]);
+        let started = std::time::Instant::now();
+        assert!(!lookup(port).await.expect("a 404 is an answer"));
+        assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
+        assert_eq!(answered.load(Ordering::SeqCst), 1, "a 404 is asked once");
+
+        let port = unused_port().await;
+        let answered = serve_later(port, Duration::ZERO, vec![Reply::Status(401)]);
+        let started = std::time::Instant::now();
+        let err = lookup(port).await.expect_err("a 401 must fail");
+        assert!(format!("{err:#}").contains("ah login"), "{err:#}");
+        assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
+        assert_eq!(answered.load(Ordering::SeqCst), 1, "a 401 is asked once");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn connect_timeouts_parse_with_units() {
+        assert_eq!(parse_connect_timeout("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_connect_timeout("2m"), Ok(Duration::from_secs(120)));
+        assert_eq!(
+            parse_connect_timeout("500ms"),
+            Ok(Duration::from_millis(500))
+        );
+        assert_eq!(parse_connect_timeout("45"), Ok(Duration::from_secs(45)));
+        assert_eq!(parse_connect_timeout("0"), Ok(Duration::ZERO));
+        assert!(parse_connect_timeout("soon").is_err());
+        assert!(parse_connect_timeout("-1s").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn transient_failures_are_told_from_answers() {
+        use std::io::{Error, ErrorKind};
+        use tokio_tungstenite::tungstenite::Error as WsError;
+        use tokio_tungstenite::tungstenite::http::Response;
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert!(
+                ws_error_is_transient(&WsError::Io(Error::from(kind))),
+                "{kind:?}"
+            );
+        }
+        assert!(!ws_error_is_transient(&WsError::Io(Error::other(
+            "no such host"
+        ))));
+        let http = |status: u16| {
+            WsError::Http(Response::builder().status(status).body(None).expect("response"))
+        };
+        for status in [500u16, 502, 503, 504] {
+            assert!(ws_error_is_transient(&http(status)), "{status}");
+        }
+        for status in [400u16, 401, 403, 404] {
+            assert!(!ws_error_is_transient(&http(status)), "{status}");
+        }
+    }
+
+    /// The backoff never sleeps past its deadline, and a zero budget allows
+    /// no retry at all.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn the_first_connect_backoff_stops_at_its_deadline() {
+        assert!(!FirstConnectBackoff::new(Duration::ZERO).pause().await);
+        let started = tokio::time::Instant::now();
+        let mut backoff = FirstConnectBackoff::new(Duration::from_secs(10));
+        let mut pauses = 0;
+        while backoff.pause().await {
+            pauses += 1;
+        }
+        let waited = started.elapsed();
+        assert!(waited <= Duration::from_secs(10), "{waited:?}");
+        assert!(
+            waited >= Duration::from_secs(8),
+            "the budget is used: {waited:?}"
+        );
+        assert!(pauses > 3, "capped exponential steps: {pauses}");
     }
 }

@@ -230,6 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_refused_connection_sent_nothing() {
         // Bind and drop: nothing listens on the port afterwards.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -244,6 +245,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_accepted_connection_that_never_answers_is_ambiguous() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -265,6 +267,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_named_but_unset_credential_refuses_to_send() {
         let mut action = action("http://127.0.0.1:9/hook");
         action.bearer_token_env = Some("AH_GW2_UNSET_CREDENTIAL_VARIABLE_FOR_TEST".into());
@@ -276,6 +279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bodies_parse_as_json_or_text() {
         assert_eq!(parse_body(b"{\"ok\":true}"), json!({"ok": true}));
         assert_eq!(parse_body(b"accepted"), json!("accepted"));

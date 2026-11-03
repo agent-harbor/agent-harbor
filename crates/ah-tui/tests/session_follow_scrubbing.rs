@@ -50,7 +50,7 @@ use ah_tui::view_model::moment_source::{
     LocalMomentSource, MomentSource, RecordingRpc, RpcMomentSource,
 };
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerMsg, SessionViewerViewModel,
+    SessionViewerMode, SessionViewerMsg, SessionViewerViewModel,
 };
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -175,6 +175,8 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -343,7 +345,6 @@ fn make_follower_viewer() -> (SessionViewerViewModel, Rc<RefCell<TerminalState>>
     let mut vm = SessionViewerViewModel::new(
         task_entry,
         grid.clone(),
-        GutterConfig::default(),
         80,
         24,
         deps,
@@ -381,7 +382,6 @@ fn make_leader_viewer() -> SessionViewerViewModel {
     let mut vm = SessionViewerViewModel::new(
         task_entry,
         grid,
-        GutterConfig::default(),
         80,
         24,
         deps,

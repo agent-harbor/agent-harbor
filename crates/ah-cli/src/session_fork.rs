@@ -808,6 +808,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_fork_message_is_required_and_bounded_in_characters() {
         assert!(check_message("fix the off-by-one in the parser").is_ok());
         for blank in ["", "   ", "\n\t "] {
@@ -850,6 +851,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_fork_request_cannot_name_a_session_a_server_or_an_envelope() {
         let accepted: SessionForkRequest =
             serde_json::from_str(r#"{"protocol":1,"message":"fix it","label":"a side problem"}"#)
@@ -892,6 +894,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_fork_request_that_names_another_session_is_refused_rather_than_redirected() {
         let scope = SessionForkScope::new(
             "ses-mine".to_string(),
@@ -1016,6 +1019,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_the_fork_budget_bounds_the_branches_one_launch_can_take() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1080,6 +1084,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_a_fork_asked_before_the_launchs_daemon_is_up_waits_for_it() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1129,6 +1134,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )
                 .expect("write the pid file");
@@ -1165,6 +1171,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_fork_waits_for_an_absent_daemon_only_up_to_its_bound() {
         let home = tempfile::tempdir().expect("tempdir");
         let bound = std::time::Duration::from_millis(600);
@@ -1215,6 +1222,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_a_peer_that_sends_nothing_does_not_wedge_the_fork_endpoint() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1350,6 +1358,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_fork_endpoint_refuses_outside_its_bounds_and_only_charges_real_forks() {
         let scope = SessionForkScope::new(
             "ses-under-test".to_string(),

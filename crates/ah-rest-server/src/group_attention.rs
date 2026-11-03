@@ -254,6 +254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plain_group_text_buffers() {
         let c = classifier();
         let m = group_msg("just chatting about lunch");
@@ -261,6 +262,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bot_mention_invokes() {
         let c = classifier();
         let mut m = group_msg("hey @AgentHarborBot what's up");
@@ -269,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bot_mention_by_user_id_invokes() {
         let c = classifier();
         let mut m = group_msg("hey there");
@@ -277,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reply_to_bot_invokes() {
         let c = classifier();
         let mut m = group_msg("yes please");
@@ -288,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reply_to_other_user_buffers() {
         let c = classifier();
         let mut m = group_msg("yes please");
@@ -299,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ask_slash_invokes() {
         let c = classifier();
         let m = group_msg("/ask what is going on?");
@@ -306,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ask_slash_with_bot_suffix_invokes() {
         let c = classifier();
         let m = group_msg("/ask@AgentHarborBot what is going on?");
@@ -313,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ask_alone_invokes() {
         let c = classifier();
         let m = group_msg("/ask");
@@ -320,6 +328,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unrelated_slash_buffers() {
         let c = classifier();
         let m = group_msg("/unrelated heya");
@@ -327,6 +336,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn near_miss_slash_buffers() {
         let c = classifier();
         let m = group_msg("/asking is a verb");
@@ -334,6 +344,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn dm_always_invokes() {
         let c = classifier();
         let m = private_msg("hi");
@@ -341,6 +352,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn lookalike_handle_text_buffers() {
         let c = classifier();
         // The message TEXT contains `@AgentHarborBot_lookalike` but the
@@ -350,6 +362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn connect_slash_invokes() {
         let c = classifier();
         let m = group_msg("/connect");
@@ -357,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn status_slash_invokes() {
         let c = classifier();
         let m = group_msg("/status please");
@@ -364,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn work_slash_invokes() {
         let c = classifier();
         let m = group_msg("/work on the bug");

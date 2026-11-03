@@ -309,22 +309,32 @@ const REDACTED_CREDENTIAL: &str = "<redacted: delivered>";
 /// what a durable command keeps once it no longer needs to deliver them.
 fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
     let mut redacted = request.clone();
-    if let PullRpcRequest::ExecuteAgent {
-        credential_env,
-        credential_files,
-        credential_reference,
-        ..
-    } = &mut redacted
-    {
-        for entry in credential_env.iter_mut() {
-            entry.value = REDACTED_CREDENTIAL.to_string();
+    match &mut redacted {
+        PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_files,
+            credential_reference,
+            ..
+        } => {
+            for entry in credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            for file in credential_files.iter_mut() {
+                file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
+            }
+            if credential_reference.is_some() {
+                *credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
         }
-        for file in credential_files.iter_mut() {
-            file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
+        PullRpcRequest::ExecuteOperation(execution) => {
+            for entry in execution.credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            if execution.credential_reference.is_some() {
+                execution.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
         }
-        if credential_reference.is_some() {
-            *credential_reference = Some(REDACTED_CREDENTIAL.to_string());
-        }
+        _ => {}
     }
     redacted
 }
@@ -341,19 +351,29 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
 /// no credential is returned unchanged with no grant. A credentialed request
 /// without a configured key is refused: a durable command never carries a
 /// credential value.
+///
+/// An `ExecuteOperation` is sealed the same way: a registered command's
+/// execution carries the SDK token bound to its operation (Graph-Workflows
+/// GW4), which a durable command must not hold either.
 pub fn seal_execute_agent_credentials(
     mut request: PullRpcRequest,
     key: Option<&ah_local_db::ExecutorCredentialKey>,
     binding: &ah_local_db::GrantBinding<'_>,
 ) -> Result<(PullRpcRequest, Option<ah_local_db::SealedCredentialGrant>), PullClientError> {
-    let PullRpcRequest::ExecuteAgent {
-        credential_env,
-        credential_files,
-        credential_reference,
-        ..
-    } = &mut request
-    else {
-        return Ok((request, None));
+    let mut no_files = Vec::new();
+    let (credential_env, credential_files, credential_reference) = match &mut request {
+        PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_files,
+            credential_reference,
+            ..
+        } => (credential_env, credential_files, credential_reference),
+        PullRpcRequest::ExecuteOperation(execution) => (
+            &mut execution.credential_env,
+            &mut no_files,
+            &mut execution.credential_reference,
+        ),
+        _ => return Ok((request, None)),
     };
     if credential_env.is_empty() && credential_files.is_empty() {
         return Ok((request, None));
@@ -361,7 +381,7 @@ pub fn seal_execute_agent_credentials(
     let key = key.ok_or_else(|| {
         PullClientError::Transport(
             "this server has no executor credential key, and a durable command never carries \
-             a credential value; refusing to dispatch a credentialed ExecuteAgent"
+             a credential value; refusing to dispatch a credentialed command"
                 .to_string(),
         )
     })?;
@@ -462,17 +482,24 @@ struct DurableExecutorPullClient {
 #[async_trait]
 impl ExecutorPullClient for DurableExecutorPullClient {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
-        let execute_agent = matches!(&request, PullRpcRequest::ExecuteAgent { .. });
-        let timeout = if execute_agent {
+        // A command that can carry a credential reference keeps, once
+        // finished, a payload without it.
+        let execute_agent = matches!(
+            &request,
+            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+        );
+        // An agent or an operation's program: the placement's own launch.
+        let launch = request.is_launch();
+        let timeout = if launch {
             self.execution_timeout
         } else {
             self.command_timeout
         };
-        let command_id = if execute_agent {
+        let command_id = if launch {
             // One durable non-idempotent launch identity is allocated together
             // with the hosted assignment. Re-entering this call after an HTTP
             // replica restart observes/enqueues the same command rather than
-            // executing the agent twice.
+            // launching the agent or the program twice.
             self.assignment.command_id.clone()
         } else {
             uuid::Uuid::new_v4().to_string()
@@ -551,9 +578,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 .enqueue(&command)
                 .await
                 .map_err(|err| PullClientError::Transport(err.to_string()))?;
-            if execute_agent {
-                // A re-entered `ExecuteAgent` whose command still waits for
-                // delivery carries this dispatch's payload.
+            if launch {
+                // A re-entered launch whose command still waits for delivery
+                // carries this dispatch's payload.
                 if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
                     tracing::warn!(
                         command_id = %command_id,
@@ -1436,6 +1463,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_client_unwraps_session_diff() {
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
             diff: SessionDiffPayload {
@@ -1456,6 +1484,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_router_reuses_stable_execute_command_across_replica_reentry() {
         let db = Database::open_in_memory().await.expect("database");
         let tenant = TenantContext::default();
@@ -1499,6 +1528,8 @@ mod tests {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: Default::default(),
+                governing_data_sources: Vec::new(),
             })
             .await
             .expect("session");
@@ -1586,6 +1617,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn static_router_returns_executor_route() {
         let router = StaticExecutorRouter::new();
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1611,6 +1643,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn router_returns_none_for_unknown_session() {
         let router = StaticExecutorRouter::new();
         assert!(router.route_session("no-such-session").await.is_none());
@@ -1621,6 +1654,7 @@ mod tests {
     /// unrelated routes (other executors + server-resident routes)
     /// alone. The return value is the number of routes removed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_drops_matching_routes() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1674,6 +1708,7 @@ mod tests {
     /// only org B's routes (and a route bound to no organization) under the
     /// id are dropped; org A's route keeps resolving to its executor.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_keeps_another_orgs_routes_under_the_same_id() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1722,6 +1757,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn alias_route_with_tenant_records_executor_session_and_tenant() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1766,6 +1802,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn conditional_forget_preserves_alias_rebound_to_new_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1817,6 +1854,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exact_binding_forget_preserves_alias_rebound_to_new_child_on_same_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1879,6 +1917,7 @@ mod tests {
     /// single-use reference; a request without credentials is unchanged; a
     /// credentialed request without a key is refused rather than carried.
     #[test]
+    #[serial_test::parallel(env)]
     fn credentials_move_behind_a_reference_or_the_dispatch_is_refused() {
         let key = ah_local_db::ExecutorCredentialKey::from_bytes(&[0x61; 32]).expect("key");
         let binding = ah_local_db::GrantBinding {

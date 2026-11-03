@@ -75,6 +75,37 @@ impl Persistence {
         self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The store, locked, with everything changed so far committed: the
+    /// store then holds every version the core does, which is what a
+    /// scope's removal decides reclamation from.
+    pub(crate) fn lock_store_committed(&self) -> FsResult<MutexGuard<'_, Store>> {
+        let mut store = self.lock_store();
+        self.commit_locked(&mut store)?;
+        Ok(store)
+    }
+
+    /// Remove blobs the committed store no longer references. Returns the
+    /// bytes freed. A blob that cannot be removed now (open elsewhere on a
+    /// platform that refuses that) is left for the sweep on the next open.
+    pub(crate) fn reclaim(&self, blobs: &[u64]) -> u64 {
+        let Some(backend) = self.storage.as_any().downcast_ref::<crate::storage::HostFsBackend>()
+        else {
+            return 0;
+        };
+        let mut freed = 0;
+        for &blob in blobs {
+            let id = crate::types::ContentId::new(blob);
+            let len = backend.blob_len(id).unwrap_or(0);
+            match backend.remove_blob(id) {
+                Ok(()) => freed += len,
+                Err(error) => {
+                    tracing::warn!(blob, ?error, "could not remove a blob; the next open will")
+                }
+            }
+        }
+        freed
+    }
+
     /// Commit everything changed so far.
     pub(crate) fn commit(&self) -> FsResult<()> {
         let mut store = self.lock_store();
@@ -82,12 +113,16 @@ impl Persistence {
     }
 
     fn commit_locked(&self, store: &mut Store) -> FsResult<()> {
-        let changes = self.nodes.lock().unwrap().drain_changes(None);
+        let (changes, released) = {
+            let mut nodes = self.nodes.lock().unwrap();
+            (nodes.drain_changes(None), nodes.drain_released())
+        };
         let result = (|| {
             self.storage.sync_written()?;
             let branches: Vec<Branch> = self.branches.lock().unwrap().values().cloned().collect();
             store.commit(
                 &changes,
+                &released,
                 &branches,
                 self.next_node_id.load(Ordering::Relaxed),
             )
@@ -95,6 +130,7 @@ impl Persistence {
         if result.is_err() {
             // Not lost: the next commit retries them.
             self.restore(&changes);
+            self.nodes.lock().unwrap().restore_released(released);
         }
         result
     }

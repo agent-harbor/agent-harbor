@@ -843,16 +843,19 @@ mod tests {
     // ------------------------------------------------------------------ //
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type() {
         assert_eq!(GooseSessionWriter::new().agent_type(), AgentType::Goose);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_extension_is_db() {
         assert_eq!(GooseSessionWriter::new().file_extension(), "db");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_and_clone() {
         let writer: GooseSessionWriter = Default::default();
         let clone = writer.clone();
@@ -860,6 +863,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_storage_pattern_points_at_goose_sessions() {
         let writer = GooseSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
@@ -925,6 +929,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_has_schema_version_15() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -950,6 +955,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_id_derived_when_metadata_blank() {
         let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
         let id = GooseSessionWriter::resolve_session_id(&metadata);
@@ -962,6 +968,7 @@ mod tests {
     /// The synthesized `content_json` uses the exact serde-tagged shapes the
     /// read watcher/read side round-trips.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_json_block_shapes() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1013,6 +1020,7 @@ mod tests {
     /// Write -> read via the production Goose read watcher yields the same
     /// observed events (write->read identity).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{GooseSessionWatcher, SessionEntryType, SessionFileWatcher};
         use tokio::time::{Duration, timeout};
@@ -1061,6 +1069,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_partial_and_empty() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1078,6 +1087,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_out_of_bounds() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1086,6 +1096,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_messages_skipped() {
         let metadata = SessionMetadata::new("20260101_1".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Goose, metadata);
@@ -1116,6 +1127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_result_marks_is_error() {
         let metadata = SessionMetadata::new("20260101_1".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Goose, metadata);
@@ -1146,6 +1158,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_session_file() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1168,6 +1181,7 @@ mod tests {
     /// derived when the recorded one is blank — through generate, inject and
     /// trim.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_reports_the_stored_session_id() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1202,6 +1216,7 @@ mod tests {
     /// database". A store left in WAL mode by goose (its header says WAL; no
     /// `-wal` file travels with the bytes) still trims.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_and_inject_read_the_stored_database_through_hardened_open() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1243,6 +1258,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_nonexistent_file() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1254,6 +1270,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inject_message_appends_user_turn() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1283,6 +1300,7 @@ mod tests {
     // ------------------------------------------------------------------ //
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_name_mapping() {
         assert_eq!(map_tool_name_to_goose("Bash"), "developer__shell");
         assert_eq!(map_tool_name_to_goose("runCmd"), "developer__shell");
@@ -1299,6 +1317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_tool_call_id_format() {
         let id1 = generate_tool_call_id();
         let id2 = generate_tool_call_id();
@@ -1307,6 +1326,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_session_id_format() {
         let day = chrono::DateTime::parse_from_rfc3339("2026-07-18T10:00:00Z")
             .unwrap()
@@ -1316,12 +1336,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_datetime_to_float() {
         let ts = datetime_to_float(chrono::Utc::now());
         assert!(ts > 1_700_000_000.0);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_message_constructors() {
         let ts = chrono::Utc::now();
         assert_eq!(GooseMessage::user_text("hi".into(), ts).role, "user");
@@ -1348,6 +1370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_content_block_serialization() {
         let block = GooseContentBlock::Text { text: "hi".into() };
         let json = serde_json::to_string(&block).unwrap();
@@ -1365,6 +1388,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_header_serialization() {
         let header = GooseHeader {
             working_dir: "/ws".into(),

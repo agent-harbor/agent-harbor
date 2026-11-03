@@ -181,6 +181,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -565,6 +568,7 @@ fn require_agentharborfs_helper() -> PathBuf {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn relative_cargo_target_dir_is_resolved_from_workspace_root() {
     let resolved = normalize_target_dir(PathBuf::from("target/remote-matrix"));
 
@@ -618,6 +622,7 @@ fn fresh_cell_token() -> String {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn fresh_cell_tokens_are_unique_and_path_safe() {
     let first = fresh_cell_token();
     let second = fresh_cell_token();
@@ -1128,7 +1133,9 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
 /// @tag ah-cli ssh-remote-sessions m8 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_all_agents_ssh_localhost() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let agent = AgentType::MockAgent;
 
     let local = run_cell(agent, RemoteMode::Local).await;
@@ -1173,7 +1180,9 @@ async fn remote_agent_matrix_all_agents_ssh_localhost() {
 /// @tag ah-cli ssh-remote-sessions m8 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_command_io_is_remote_local() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let remote = run_cell(AgentType::MockAgent, RemoteMode::SshLocalhost).await;
     assert!(
         remote.command_io_remote_local,
@@ -2696,6 +2705,7 @@ fn retryable_native_sigsegv(
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn external_agent_retries_are_narrowly_scoped() {
     let refused_socket = anyhow::Error::new(ClaudeRemoteCommandExecRefused);
     assert!(retryable_external_agent_evidence_error(
@@ -2907,6 +2917,7 @@ async fn close_remote_test_session(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn remote_marker_probe_returns_marker_bytes() {
     let remote_path = "/tmp/ah-marker/m12_marker.txt";
     let marker = "edit+command marker nonce answer=notes.md\n";
@@ -2928,6 +2939,7 @@ async fn remote_marker_probe_returns_marker_bytes() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn remote_marker_probe_returns_contextual_error_on_timeout() {
     let remote_path = "/tmp/ah-marker/m12_marker.txt";
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
@@ -2964,6 +2976,7 @@ async fn remote_marker_probe_returns_contextual_error_on_timeout() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn remote_marker_probe_timeout_has_full_suite_headroom() {
     let polling_window = REMOTE_MARKER_PROBE_SLEEP
         .checked_mul(REMOTE_MARKER_PROBE_ATTEMPTS as u32)
@@ -3436,7 +3449,9 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_claude_real_agent_over_ssh() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // The allowlist path is verified only against claude-agent-acp 0.52+; older
     // builds (e.g. the 0.32 on the base nixpkgs PATH) hang during ACP init and
     // are a genuine environment skip. Gate on the version parsed from the
@@ -3475,7 +3490,9 @@ async fn remote_agent_matrix_claude_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 m18 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_goose_real_agent_over_ssh() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
 }
 
@@ -3547,7 +3564,9 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
 }
 
@@ -3711,7 +3730,9 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 /// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
 
@@ -3753,7 +3774,9 @@ async fn remote_agent_matrix_grok_real_agent_over_ssh() {
 /// @tag ah-cli agent-question aqa ra-grok m12 m19 loopback layer3
 /// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn e2e_grok_question_round_trip() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     // Genuine environment gating: both the grok binary and the proxy must be
@@ -3867,7 +3890,9 @@ async fn e2e_grok_question_round_trip() {
 /// @tag ah-cli agent-question aqa ra-qwen m12 m19 loopback layer3
 /// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn e2e_qwen_question_round_trip() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     // Genuine environment gating: both the qwen binary and the proxy must be
@@ -3998,7 +4023,9 @@ async fn e2e_qwen_question_round_trip() {
 /// @tag ah-cli agent-question aqa ra-cursor m12 m19 loopback layer3
 /// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn e2e_cursor_consent_round_trip() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     let bin = AgentType::CursorCli
@@ -4076,7 +4103,9 @@ async fn e2e_cursor_consent_round_trip() {
 /// @tag ah-cli agent-question aqa ra-goose m12 m19 loopback layer3
 /// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn e2e_goose_consent_round_trip() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     let Some(bin) = AgentType::Goose.resolve_binary() else {
@@ -4396,7 +4425,9 @@ async fn remote_agent_matrix_proxy_scenario_deterministic() {
 /// @tag ah-cli ssh-remote-sessions m12 terminal-exec loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
     let tmp = tempfile::tempdir().expect("tempdir");
     let scen_dir = tmp.path().join("scenario");
@@ -4555,7 +4586,9 @@ timeline:
 /// @tag ah-cli ssh-remote-sessions m12 fs-write loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
     let tmp = tempfile::tempdir().expect("tempdir");
     let scen_dir = tmp.path().join("scenario");
@@ -4686,7 +4719,9 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m12 native-exec loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     // Genuine environment gating: both the agent and the proxy must be present.
@@ -4755,7 +4790,9 @@ async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m12 native-exec decisiveness loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_codex_native_exec_routing_is_decisive() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     let Some(bin) = AgentType::Codex.resolve_binary() else {
@@ -4841,14 +4878,7 @@ fn write_mock_native_tui(dir: &Path, marker_rel: &str) -> PathBuf {
         marker = marker_rel
     );
     let path = dir.join("mock-native-tui.sh");
-    std::fs::write(&path, script).expect("write mock native TUI script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod script");
-    }
+    ah_test_process_tree::write_executable(&path, script).expect("write mock native TUI script");
     path
 }
 
@@ -5156,7 +5186,9 @@ fn workdir_local_leak_path(tmp_root: &Path, marker_basename: &str) -> PathBuf {
 /// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_native_tui_command_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     // Genuine environment gating: the daemon must be present (built by
@@ -5214,7 +5246,9 @@ async fn remote_agent_matrix_native_tui_command_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m12 native-tui decisiveness loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_native_tui_routing_is_decisive() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
     if find_remote_session_daemon().is_none() {
@@ -5824,7 +5858,9 @@ async fn assert_native_real_agent_lands_marker_on_remote_mode(
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 sbi native-tui loopback layer3
 /// @spec specs/Static-Binary-Command-Interception.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
 }
 
@@ -5853,7 +5889,9 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions sbi sbi-h4 native-tui loopback layer3
 /// @spec specs/Static-Binary-Command-Interception.md (SBI-H4)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // Host gate: the hybrid injects via ptrace, so the test environment must
     // provide a kernel policy that allows it.
     let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
@@ -5938,7 +5976,9 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
 /// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
 /// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_native_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
 }
 
@@ -6018,7 +6058,9 @@ async fn remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m15 m19 m20 native-tui loopback layer3
 /// @spec specs/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_native_real_agent_lands_marker_on_remote(AgentType::Gemini).await;
 }
 
@@ -6084,6 +6126,8 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
 /// @spec specs/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
+    let _env = env_snapshot::EnvSnapshot::take();
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;
 }

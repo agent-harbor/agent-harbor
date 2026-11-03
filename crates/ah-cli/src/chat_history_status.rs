@@ -1,13 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah chat-history status` (HBR7): whether history is syncing and what
-//! needs attention.
+//! `ah chat-history status` (HBR7, HBR8): whether history is syncing and
+//! what needs attention.
 //!
 //! The output is specified in `specs/CLI/chat-history.md` § "ah chat-history
 //! status" (the default view, "Needs attention", `--details` and the JSON),
 //! and its data model in `specs/Chat-History-Sync-State.md` §7.1. In this
 //! module a bare §7.1 is a section of that file.
+//!
+//! Accounts are keyed by the provider's account id (§4.1, HBR8) and shown by
+//! their email label (§4.1.3); the store's `chat_accounts` rows are the
+//! accounts. HBR7's handling of email-keyed stores (confirmed accounts, the
+//! email-change, two-email and unconfirmed-account kinds, the re-keys and
+//! the legacy cursors) is gone with those stores (§4.1.4).
 //!
 //! The work is split so that it can be tested without a store:
 //! [`StatusData`] is everything the store and the profiles' `metadata.json`
@@ -21,9 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agent_browser_profiles::SourceBrowserProfile;
 use ah_local_db::chat_history::{
-    AccountRekeyRecord, AccountSyncSummary, AccountThrottleRow, BackfillProfileStatus,
+    AccountSyncSummary, AccountThrottleRow, BackfillProfileStatus, ChatAccountRow,
     ChatSessionCount, ChatStorageTotals, ConflictingConversation, SweepReason, SyncStatusBlock,
-    email_of_account_key, parse_chat_timestamp,
+    is_archived_account_key, parse_chat_timestamp, provider_account_id_of_key,
 };
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
@@ -36,17 +42,9 @@ pub(crate) const PROVIDERS: [&str; 4] = ["chatgpt", "claude", "gemini", "grok"];
 /// Most profiles a "Needs attention" line names before `and <m> more`.
 const LISTED_PROFILES: usize = 6;
 
-/// The remedy of conversations stored under two account emails: they come
-/// from older releases, and `--details` lists them (`specs/CLI/chat-history.md`,
-/// review note of 2026-10-23).
-const OLDER_RELEASE_REMEDY: &str =
-    "These come from an older release; see ah chat-history status --details";
-
-/// The closing line of detail section 5 while it lists a group: the one-time
-/// repair procedure for stores written by older releases. It is removed in
-/// the revision that retires the procedure
-/// (`specs/Chat-History-Attribution-Repair.md` §7).
-const REPAIR_PROCEDURE_LINE: &str = "  Repair: the one-time procedure in specs/Chat-History-Attribution-Repair.md of the Agent Harbor repository";
+/// Characters of an account id shown to tell two accounts with one label
+/// apart (`specs/CLI/chat-history.md`, `(id …<last 6>)`).
+const ID_SUFFIX_CHARS: usize = 6;
 
 /// The provider's display name.
 pub(crate) fn display_name(provider: &str) -> &str {
@@ -67,7 +65,7 @@ fn provider_rank(provider: &str) -> usize {
 /// "Profile attribution"; read-only, best effort).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileMeta {
-    /// `providerEmails`, lowercased.
+    /// `providerEmails`, lowercased: labels only, never keys (§4.1.1).
     pub(crate) provider_emails: BTreeMap<String, String>,
     /// `sourceBrowserProfile`.
     pub(crate) source: Option<SourceBrowserProfile>,
@@ -108,14 +106,11 @@ pub(crate) struct StatusData {
     pub(crate) profiles: Vec<BackfillProfileStatus>,
     /// By profile name.
     pub(crate) metadata: BTreeMap<String, ProfileMeta>,
+    /// The accounts (`chat_accounts`, §7.1 "Accounts").
+    pub(crate) accounts: Vec<ChatAccountRow>,
     pub(crate) account_sync: Vec<AccountSyncSummary>,
-    /// `(provider, account_key)` of every `chat_sync_accounts` row.
-    pub(crate) listed_accounts: BTreeSet<(String, String)>,
     pub(crate) throttles: Vec<AccountThrottleRow>,
     pub(crate) conflicts: Vec<ConflictingConversation>,
-    /// The recorded automatic re-keys of email changes (`chat_account_rekeys`,
-    /// Chat-History-Sync-State.md §4.1.2), newest first.
-    pub(crate) rekeys: Vec<AccountRekeyRecord>,
     /// This device's host name (a source browser on another device takes the
     /// "re-import there" remedy).
     pub(crate) this_device: String,
@@ -139,39 +134,17 @@ pub(crate) struct StateCounts {
     pub(crate) not_yet_confirmed: u64,
 }
 
-/// Which entry of a provider block an account is.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum AccountId {
-    Email(String),
-    /// Sessions (and rows) recorded without an email.
-    NoAccount,
-    /// Profiles no sweep or `metadata.json` attributes to an email.
-    NotYetKnown,
-}
-
-impl AccountId {
-    fn email(&self) -> Option<&str> {
-        match self {
-            Self::Email(email) => Some(email),
-            Self::NoAccount | Self::NotYetKnown => None,
-        }
-    }
-
-    fn label(&self) -> &str {
-        match self {
-            Self::Email(email) => email,
-            Self::NoAccount => "(no account recorded)",
-            Self::NotYetKnown => "(account not yet known)",
-        }
-    }
-}
-
 /// One account of a provider (`summary.accounts`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountEntry {
     pub(crate) provider: String,
+    /// `null` for the "(account not yet known)" entry.
+    pub(crate) account_key: Option<String>,
+    /// The label (§4.1.3), or `null`.
     pub(crate) account_email: Option<String>,
+    pub(crate) archived: bool,
+    pub(crate) archived_at: Option<String>,
     pub(crate) stored_conversations: u64,
     pub(crate) last_synced_at: Option<String>,
     pub(crate) profiles: Vec<String>,
@@ -181,9 +154,10 @@ pub(crate) struct AccountEntry {
     pub(crate) next_attempt_at: Option<String>,
     pub(crate) throttled_until: Option<String>,
     pub(crate) deferred_count: u64,
-    pub(crate) confirmed: bool,
+    /// How the text output names the account (with the id suffix where two
+    /// labels collide).
     #[serde(skip)]
-    id: AccountId,
+    display: String,
     /// Whether any sync row belongs to the account.
     #[serde(skip)]
     has_sync_rows: bool,
@@ -221,9 +195,11 @@ pub(crate) struct BrowserRef {
 pub(crate) struct ProfileEntry {
     pub(crate) provider: String,
     pub(crate) profile_name: String,
+    /// The account of the profile's newest sweep that obtained an id (§7.1
+    /// "Profile attribution"), or `null`.
+    pub(crate) account_key: Option<String>,
+    /// That account's label, else the profile's recorded email.
     pub(crate) account_email: Option<String>,
-    /// `sweep` (the newest sweep resolved it) or `metadata` (`providerEmails`).
-    pub(crate) account_source: Option<&'static str>,
     pub(crate) browser: Option<BrowserRef>,
     pub(crate) last_outcome: Option<&'static str>,
     pub(crate) last_reason: Option<SweepReason>,
@@ -250,8 +226,17 @@ impl ProfileEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProfileRef {
     pub(crate) profile_name: String,
+    pub(crate) account_key: Option<String>,
     pub(crate) account_email: Option<String>,
     pub(crate) browser: Option<BrowserRef>,
+}
+
+/// An account as an attention entry names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountRef {
+    pub(crate) account_key: Option<String>,
+    pub(crate) account_email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -266,11 +251,10 @@ pub(crate) struct Remedy {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttentionGroup {
     pub(crate) kind: &'static str,
-    /// `null` for the kinds grouped across providers (2 and 3).
     pub(crate) provider: Option<String>,
     pub(crate) count: u64,
     pub(crate) profiles: Vec<ProfileRef>,
-    pub(crate) accounts: Vec<String>,
+    pub(crate) accounts: Vec<AccountRef>,
     pub(crate) until: Option<String>,
     pub(crate) timeout_secs: Option<u64>,
     pub(crate) remedy: Remedy,
@@ -288,22 +272,6 @@ pub(crate) struct StatusReport {
     pub(crate) profiles: Vec<ProfileEntry>,
     pub(crate) attention: Vec<AttentionGroup>,
     pub(crate) conflicting_accounts: Vec<ConflictingConversation>,
-    /// Detail section 8 and the JSON `accountRekeys`: never an attention entry.
-    pub(crate) account_rekeys: Vec<AccountRekeyEntry>,
-}
-
-/// One recorded re-key, as `accountRekeys` lists it.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AccountRekeyEntry {
-    pub(crate) provider: String,
-    pub(crate) from: String,
-    pub(crate) to: String,
-    pub(crate) rekeyed_at: String,
-    pub(crate) profile_name: String,
-    pub(crate) sessions_moved: u64,
-    pub(crate) conversations_moved: u64,
-    pub(crate) sessions_merged: u64,
 }
 
 // ===========================================================================
@@ -350,6 +318,14 @@ pub(crate) fn local_time(at: &str, now: DateTime<Utc>) -> String {
     }
 }
 
+/// A date as the text output prints it: local `YYYY-MM-DD`.
+fn local_date(at: &str) -> String {
+    match parse_chat_timestamp(at) {
+        Some(at) => at.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+        None => at.to_string(),
+    }
+}
+
 /// Compare with runs of digits taken as numbers (`profile-3` before
 /// `profile-12`), then bytewise.
 pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -386,6 +362,36 @@ pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
 /// `<n> <singular|plural>`.
 fn count(n: u64, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
+/// The last [`ID_SUFFIX_CHARS`] characters of an account key's id, after `…`.
+fn id_tail(account_key: &str) -> String {
+    let id = provider_account_id_of_key(account_key).unwrap_or(account_key);
+    let chars: Vec<char> = id.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(ID_SUFFIX_CHARS)..].iter().collect();
+    format!("\u{2026}{tail}")
+}
+
+/// How the text output names an account (`specs/CLI/chat-history.md`
+/// "Provider blocks"): its label; `account …<last 6>` without one; an
+/// archive account as `<label> (archived)` or `archived account <n>`; and,
+/// when `collides` (two live accounts of the provider print one label), the
+/// label followed by `(id …<last 6>)`.
+fn account_display(account_key: &str, label: Option<&str>, collides: bool) -> String {
+    if is_archived_account_key(account_key) {
+        return match label {
+            Some(label) => format!("{label} (archived)"),
+            None => format!(
+                "archived account {}",
+                account_key.trim_start_matches("archived:")
+            ),
+        };
+    }
+    match (label, collides) {
+        (Some(label), true) => format!("{label} (id {})", id_tail(account_key)),
+        (Some(label), false) => label.to_string(),
+        (None, _) => format!("account {}", id_tail(account_key)),
+    }
 }
 
 /// A profile as attention lines show it: `<email> (<browser>, <name>)`,
@@ -449,6 +455,14 @@ fn states_of(summary: Option<&AccountSyncSummary>) -> (StateCounts, u64, Option<
     }
 }
 
+/// The label of `(provider, account_key)`, from its `chat_accounts` row.
+fn account_label<'a>(data: &'a StatusData, provider: &str, account_key: &str) -> Option<&'a str> {
+    data.accounts
+        .iter()
+        .find(|a| a.provider == provider && a.account_key == account_key)
+        .and_then(|a| a.email.as_deref())
+}
+
 /// The recorded `(provider, profile)` rows as `profiles` entries.
 fn profile_entries(data: &StatusData) -> Vec<ProfileEntry> {
     let mut out: Vec<ProfileEntry> = data
@@ -457,25 +471,25 @@ fn profile_entries(data: &StatusData) -> Vec<ProfileEntry> {
         .filter(|p| PROVIDERS.contains(&p.provider.as_str()))
         .map(|p| {
             let meta = data.metadata.get(&p.profile_name);
-            let swept = p.last_account_email.as_deref().map(str::trim).filter(|e| !e.is_empty());
-            let recorded = meta.and_then(|m| m.provider_emails.get(&p.provider));
-            let (account_email, account_source) = match (swept, recorded) {
-                (Some(email), _) => (Some(email.to_lowercase()), Some("sweep")),
-                (None, Some(email)) => (Some(email.clone()), Some("metadata")),
-                (None, None) => (None, None),
+            let account_key = p.last_account_key.clone().filter(|k| !k.is_empty());
+            // §7.1 "Profile attribution": the account's label; a profile of no
+            // known account is labelled with its recorded email, which
+            // attributes it to nothing.
+            let account_email = match &account_key {
+                Some(key) => account_label(data, &p.provider, key).map(str::to_string),
+                None => meta.and_then(|m| m.provider_emails.get(&p.provider)).cloned(),
             };
-            let reason = p.effective_reason();
             ProfileEntry {
                 provider: p.provider.clone(),
                 profile_name: p.profile_name.clone(),
+                account_key,
                 account_email,
-                account_source,
                 browser: meta.and_then(|m| m.source.as_ref()).map(|s| BrowserRef {
                     browser: s.browser_id.clone(),
                     profile: s.display_name.clone(),
                 }),
                 last_outcome: p.effective_outcome(),
-                last_reason: reason,
+                last_reason: p.effective_reason(),
                 last_outcome_at: p.last_outcome_at.as_deref().map(utc),
                 last_success_at: p.last_success_at.as_deref().map(utc),
                 timeout_secs: p.last_timeout_secs,
@@ -493,59 +507,75 @@ fn profile_entries(data: &StatusData) -> Vec<ProfileEntry> {
     out
 }
 
-/// The accounts of every provider (§7.1 "Accounts"), in block order.
+/// The accounts of every provider (§7.1 "Accounts"), in block order: per
+/// provider, the live accounts by label, then the archive accounts, then the
+/// "(account not yet known)" entry. The accounts are the `chat_accounts`
+/// rows; a key that sessions, sync rows or a profile name without a row
+/// (which only a store an older release wrote has) is listed too, so no
+/// stored conversation goes uncounted.
 fn account_entries(data: &StatusData, profiles: &[ProfileEntry]) -> Vec<AccountEntry> {
-    let mut stored: BTreeMap<(String, AccountId), u64> = BTreeMap::new();
-    let mut ids: BTreeSet<(String, AccountId)> = BTreeSet::new();
+    // (provider, Some(key)) per account; (provider, None) for the profiles
+    // of no known account.
+    let mut ids: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for a in &data.accounts {
+        ids.insert((a.provider.clone(), Some(a.account_key.clone())));
+    }
+    let mut stored: BTreeMap<(String, String), u64> = BTreeMap::new();
     for c in &data.chat_counts {
-        let id = c.account_email.clone().map_or(AccountId::NoAccount, AccountId::Email);
-        *stored.entry((c.provider.clone(), id.clone())).or_default() += c.sessions;
-        ids.insert((c.provider.clone(), id));
-    }
-    let sync_id = |key: &str| {
-        email_of_account_key(key).map_or(AccountId::NoAccount, |e| AccountId::Email(e.to_string()))
-    };
-    let mut sync: BTreeMap<(String, AccountId), &AccountSyncSummary> = BTreeMap::new();
-    for s in &data.account_sync {
-        let id = sync_id(&s.account_key);
-        ids.insert((s.provider.clone(), id.clone()));
-        sync.insert((s.provider.clone(), id), s);
-    }
-    for (provider, key) in &data.listed_accounts {
-        if PROVIDERS.contains(&provider.as_str()) {
-            ids.insert((provider.clone(), sync_id(key)));
+        if let Some(key) = &c.account_key {
+            *stored.entry((c.provider.clone(), key.clone())).or_default() += c.sessions;
+            ids.insert((c.provider.clone(), Some(key.clone())));
         }
     }
-    let attributed =
-        |p: &ProfileEntry| p.account_email.clone().map_or(AccountId::NotYetKnown, AccountId::Email);
-    for p in profiles.iter().filter(|p| p.counted()) {
-        ids.insert((p.provider.clone(), attributed(p)));
+    let mut sync: BTreeMap<(String, String), &AccountSyncSummary> = BTreeMap::new();
+    for s in &data.account_sync {
+        ids.insert((s.provider.clone(), Some(s.account_key.clone())));
+        sync.insert((s.provider.clone(), s.account_key.clone()), s);
     }
+    for p in profiles.iter().filter(|p| p.counted()) {
+        ids.insert((p.provider.clone(), p.account_key.clone()));
+    }
+
+    // Labels that two live accounts of one provider share.
+    let mut label_uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (provider, key) in &ids {
+        if let Some(key) = key.as_deref().filter(|k| !is_archived_account_key(k)) {
+            if let Some(label) = account_label(data, provider, key) {
+                *label_uses.entry((provider.clone(), label.to_string())).or_default() += 1;
+            }
+        }
+    }
+
     let mut out = Vec::new();
-    for (provider, id) in ids {
+    for (provider, key) in ids {
         if !PROVIDERS.contains(&provider.as_str()) {
             continue;
         }
+        let row = key.as_deref().and_then(|k| {
+            data.accounts.iter().find(|a| a.provider == provider && a.account_key == k)
+        });
+        let label = row.and_then(|a| a.email.clone());
+        let archived = key.as_deref().is_some_and(is_archived_account_key);
         let mine: Vec<&ProfileEntry> = profiles
             .iter()
-            .filter(|p| p.provider == provider && p.counted() && attributed(p) == id)
+            .filter(|p| p.provider == provider && p.counted() && p.account_key == key)
             .collect();
         let mut profile_names: Vec<String> = mine.iter().map(|p| p.profile_name.clone()).collect();
         profile_names.sort_by(|a, b| natural_cmp(a, b));
-        let summary = sync.get(&(provider.clone(), id.clone())).copied();
+        let summary = key.as_ref().and_then(|k| sync.get(&(provider.clone(), k.clone())).copied());
         let (states, gone, next_attempt_at) = states_of(summary);
         let last_success =
             mine.iter().fold(None, |acc, p| later(acc, p.last_success_at.as_deref()));
         let last_synced_at = last_success
             .or_else(|| summary.and_then(|s| s.newest_fetched_at.clone()))
             .map(|at| utc(&at));
-        let (throttled_until, deferred_count) = match id.email() {
-            Some(email) => data
+        let (throttled_until, deferred_count) = match &key {
+            Some(key) => data
                 .throttles
                 .iter()
                 .find(|t| {
                     t.provider == provider
-                        && email_of_account_key(&t.account_key) == Some(email)
+                        && t.account_key == *key
                         && t.throttled_until.as_deref().is_some_and(|u| is_future(u, data.now))
                 })
                 .map_or((None, 0), |t| {
@@ -553,21 +583,23 @@ fn account_entries(data: &StatusData, profiles: &[ProfileEntry]) -> Vec<AccountE
                 }),
             None => (None, 0),
         };
-        let confirmed = match id.email() {
-            Some(email) => {
-                data.listed_accounts.contains(&(provider.clone(), format!("email:{email}")))
-                    || data.profiles.iter().any(|p| {
-                        p.provider == provider
-                            && p.last_account_email
-                                .as_deref()
-                                .is_some_and(|e| e.trim().eq_ignore_ascii_case(email))
-                    })
+        let display = match &key {
+            Some(key) => {
+                let collides = label.as_ref().is_some_and(|l| {
+                    label_uses.get(&(provider.clone(), l.clone())).copied().unwrap_or(0) > 1
+                });
+                account_display(key, label.as_deref(), collides)
             }
-            None => false,
+            None => "(account not yet known)".to_string(),
         };
         out.push(AccountEntry {
-            stored_conversations: stored.get(&(provider.clone(), id.clone())).copied().unwrap_or(0),
-            account_email: id.email().map(str::to_string),
+            stored_conversations: key
+                .as_ref()
+                .and_then(|k| stored.get(&(provider.clone(), k.clone())).copied())
+                .unwrap_or(0),
+            account_email: label,
+            archived,
+            archived_at: row.and_then(|a| a.archived_at.as_deref()).map(utc),
             last_synced_at,
             signed_in_profiles: mine.iter().filter(|p| p.signed_in()).count() as u64,
             profiles: profile_names,
@@ -576,16 +608,24 @@ fn account_entries(data: &StatusData, profiles: &[ProfileEntry]) -> Vec<AccountE
             next_attempt_at: next_attempt_at.map(|at| utc(&at)),
             throttled_until,
             deferred_count,
-            confirmed,
             has_sync_rows: summary.is_some(),
-            id,
+            display,
+            account_key: key,
             provider,
         });
     }
+    // Live accounts by label, then archive accounts, then "not yet known".
+    let rank = |a: &AccountEntry| match (&a.account_key, a.archived) {
+        (None, _) => 2,
+        (Some(_), true) => 1,
+        (Some(_), false) => 0,
+    };
     out.sort_by(|a, b| {
         provider_rank(&a.provider)
             .cmp(&provider_rank(&b.provider))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| rank(a).cmp(&rank(b)))
+            .then_with(|| a.display.cmp(&b.display))
+            .then_with(|| a.account_key.cmp(&b.account_key))
     });
     out
 }
@@ -651,10 +691,10 @@ fn sign_in_command(
     }
 }
 
-/// The remedy line of a sign-in group of kind 4 (`signed-out`) or 5
-/// (`account-unknown`).
+/// The remedy line of a sign-in group of kind 1 (`signed-out`) or 2
+/// (`account-id-unavailable`, `retry_first`: run the backfill again first).
 fn sign_in_remedy(
-    kind5: bool,
+    retry_first: bool,
     form: &SignIn,
     provider: &str,
     group: &[ProfileRef],
@@ -662,7 +702,7 @@ fn sign_in_remedy(
 ) -> Remedy {
     let command = sign_in_command(form, provider, group, data);
     let many = group.len() > 1;
-    let lead = match (form, kind5, many) {
+    let lead = match (form, retry_first, many) {
         (SignIn::LoginSession, false, true) => "Sign in to each: ".to_string(),
         (SignIn::LoginSession, false, false) => "Sign in: ".to_string(),
         (SignIn::LoginSession, true, _) => {
@@ -693,53 +733,51 @@ fn sign_in_remedy(
     }
 }
 
-/// The attention kinds of the reasons (the table's numbers).
+/// The attention kinds, by the number of the CLI page's table (HBR8).
 fn kind_number(kind: &str) -> u8 {
     match kind {
-        "account-email-changed" => 1,
-        "conflicting-accounts" => 2,
-        "unconfirmed-account" => 3,
-        "signed-out" => 4,
-        "account-unknown" => 5,
-        "browser-unreachable" => 6,
-        "timed-out" => 7,
-        "listing-failed" => 8,
-        "store-error" => 9,
-        "host-error" => 10,
-        "unreadable" => 11,
-        "throttled" => 12,
-        _ => 13,
+        "signed-out" => 1,
+        "account-id-unavailable" => 2,
+        "browser-unreachable" => 3,
+        "timed-out" => 4,
+        "listing-failed" => 5,
+        "account-changed" => 6,
+        "store-error" => 7,
+        "host-error" => 8,
+        "unreadable" => 9,
+        "throttled" => 10,
+        _ => 11,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn group(
     kind: &'static str,
-    provider: Option<&str>,
+    provider: &str,
     count: u64,
     profiles: Vec<ProfileRef>,
-    accounts: Vec<String>,
+    accounts: Vec<AccountRef>,
     until: Option<String>,
     timeout_secs: Option<u64>,
     first_line: String,
     remedy: Remedy,
     sub: u8,
 ) -> AttentionGroup {
-    let first_email = profiles
+    let first_label = profiles
         .iter()
         .find_map(|p| p.account_email.clone())
-        .or_else(|| accounts.first().cloned())
+        .or_else(|| accounts.iter().find_map(|a| a.account_email.clone()))
         .unwrap_or_default();
     let order = (
         kind_number(kind),
-        provider.map_or(0, provider_rank),
-        first_email,
+        provider_rank(provider),
+        first_label,
         sub,
         first_line.clone(),
     );
     AttentionGroup {
         kind,
-        provider: provider.map(str::to_string),
+        provider: Some(provider.to_string()),
         count,
         profiles,
         accounts,
@@ -754,8 +792,16 @@ fn group(
 fn profile_ref(p: &ProfileEntry) -> ProfileRef {
     ProfileRef {
         profile_name: p.profile_name.clone(),
+        account_key: p.account_key.clone(),
         account_email: p.account_email.clone(),
         browser: p.browser.clone(),
+    }
+}
+
+fn account_ref(a: &AccountEntry) -> AccountRef {
+    AccountRef {
+        account_key: a.account_key.clone(),
+        account_email: a.account_email.clone(),
     }
 }
 
@@ -781,133 +827,114 @@ fn profiles_colon(n: usize, provider: &str) -> String {
     )
 }
 
-/// The "Needs attention" groups, in the table's order.
+/// The retry kinds (3 to 8): one group per remedy command.
+fn retry_groups(
+    provider: &str,
+    kind: &'static str,
+    reason: SweepReason,
+    entries: Vec<&ProfileEntry>,
+    groups: &mut Vec<AttentionGroup>,
+) {
+    // `timed-out` takes `--timeout <2 × limit>`, so its limit splits groups;
+    // the others share one remedy whatever their limit.
+    let mut by_limit: BTreeMap<Option<u64>, Vec<&ProfileEntry>> = BTreeMap::new();
+    for p in entries {
+        let key = if reason == SweepReason::TimedOut {
+            p.timeout_secs
+        } else {
+            None
+        };
+        by_limit.entry(key).or_default().push(p);
+    }
+    for (_, entries) in by_limit {
+        let limit = entries.iter().filter_map(|p| p.timeout_secs).max();
+        let mut members: Vec<ProfileRef> = entries.iter().map(|p| profile_ref(p)).collect();
+        sort_profiles(&mut members);
+        let labels: Vec<String> = members.iter().map(profile_label).collect();
+        let list = names(&members).join(",");
+        let lead = profiles_colon(members.len(), provider);
+        let retry =
+            format!("ah chat-history backfill --service {provider} --browser-profile {list}");
+        let (what, remedy) = match reason {
+            SweepReason::BrowserUnreachable => (
+                format!(
+                    "couldn't start or connect to the browser{}",
+                    limit.map(|s| format!(" ({s}s limit)")).unwrap_or_default()
+                ),
+                Remedy {
+                    text: format!("Retry: {retry}; if it persists: ah health"),
+                    command: Some(retry),
+                },
+            ),
+            SweepReason::TimedOut => {
+                let command = format!(
+                    "{retry}{}",
+                    limit
+                        .map(|s| format!(" --timeout {}", s.saturating_mul(2)))
+                        .unwrap_or_default()
+                );
+                (
+                    match limit {
+                        Some(s) => format!("the backfill did not finish within {s}s"),
+                        None => "the backfill did not finish in time".to_string(),
+                    },
+                    Remedy {
+                        text: format!("Retry with more time: {command}"),
+                        command: Some(command),
+                    },
+                )
+            }
+            SweepReason::ListingFailed => (
+                "the provider did not return the conversation list".to_string(),
+                Remedy {
+                    text: format!("Retry later: {retry}"),
+                    command: Some(retry),
+                },
+            ),
+            SweepReason::AccountChanged => (
+                "the signed-in account changed during the backfill".to_string(),
+                Remedy {
+                    text: format!("Run the backfill again: {retry}"),
+                    command: Some(retry),
+                },
+            ),
+            _ => (
+                if reason == SweepReason::StoreError {
+                    "the history store could not be read or written".to_string()
+                } else {
+                    "the backfill failed".to_string()
+                },
+                Remedy {
+                    text: "See ah chat-history status --details".to_string(),
+                    command: Some("ah chat-history status --details".to_string()),
+                },
+            ),
+        };
+        let first_line = format!("{lead} {what}: {}", listed(&labels));
+        groups.push(group(
+            kind,
+            provider,
+            members.len() as u64,
+            members,
+            Vec::new(),
+            None,
+            limit,
+            first_line,
+            remedy,
+            0,
+        ));
+    }
+}
+
+/// The "Needs attention" groups, in the table's order. Archive accounts are
+/// never an entry (§7.1 "Accounts"), and conversations under two accounts
+/// are listed by `--details` only.
 fn attention_groups(
     data: &StatusData,
     profiles: &[ProfileEntry],
     accounts: &[AccountEntry],
 ) -> Vec<AttentionGroup> {
     let mut groups = Vec::new();
-
-    // 3. Unconfirmed accounts that hold sessions, by email across providers.
-    let unconfirmed: BTreeSet<(String, String)> = accounts
-        .iter()
-        .filter(|a| !a.confirmed && a.stored_conversations > 0)
-        .filter_map(|a| a.account_email.clone().map(|e| (a.provider.clone(), e)))
-        .collect();
-    let mut by_email: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
-    for a in accounts {
-        if let Some(email) = &a.account_email {
-            if unconfirmed.contains(&(a.provider.clone(), email.clone())) {
-                by_email
-                    .entry(email.clone())
-                    .or_default()
-                    .push((a.provider.clone(), a.stored_conversations));
-            }
-        }
-    }
-    for (email, per_provider) in by_email {
-        let total: u64 = per_provider.iter().map(|(_, n)| n).sum();
-        let mut via: Vec<String> = data
-            .chat_counts
-            .iter()
-            .filter(|c| {
-                c.account_email.as_deref() == Some(email.as_str())
-                    && unconfirmed.contains(&(c.provider.clone(), email.clone()))
-            })
-            .map(|c| c.profile_name.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        via.sort_by(|a, b| natural_cmp(a, b));
-        let breakdown = per_provider
-            .iter()
-            .map(|(p, n)| format!("{} {n}", display_name(p)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let first_line = format!(
-            "{} stored under {email}, which no backfill has confirmed ({breakdown}; recorded via {})",
-            if total == 1 {
-                "1 conversation is".to_string()
-            } else {
-                format!("{total} conversations are")
-            },
-            listed(&via)
-        );
-        let command = format!(
-            "ah chat-history list --browser-profile {}",
-            shell_quote(&email)
-        );
-        groups.push(group(
-            "unconfirmed-account",
-            None,
-            total,
-            Vec::new(),
-            vec![email],
-            None,
-            None,
-            first_line,
-            Remedy {
-                text: format!("If you don't recognise it: {command}"),
-                command: Some(command),
-            },
-            0,
-        ));
-    }
-
-    // 2. Conversations under two emails, by email set across providers; a
-    // conversation with a session under an unconfirmed email is in kind 3.
-    let mut by_set: BTreeMap<Vec<String>, BTreeMap<String, u64>> = BTreeMap::new();
-    for conflict in &data.conflicts {
-        let emails = conflict.emails();
-        if emails
-            .iter()
-            .any(|e| unconfirmed.contains(&(conflict.provider.clone(), e.clone())))
-        {
-            continue;
-        }
-        *by_set
-            .entry(emails.into_iter().collect())
-            .or_default()
-            .entry(conflict.provider.clone())
-            .or_default() += 1;
-    }
-    for (emails, per_provider) in by_set {
-        let total: u64 = per_provider.values().sum();
-        let mut providers: Vec<(&String, &u64)> = per_provider.iter().collect();
-        providers.sort_by_key(|(p, _)| provider_rank(p));
-        let breakdown = providers
-            .iter()
-            .map(|(p, n)| format!("{} {n}", display_name(p)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let first_line = format!(
-            "{} stored under two account emails ({breakdown}): {}",
-            if total == 1 {
-                "1 conversation is".to_string()
-            } else {
-                format!("{total} conversations are")
-            },
-            emails.join(", ")
-        );
-        groups.push(group(
-            "conflicting-accounts",
-            None,
-            total,
-            Vec::new(),
-            emails,
-            None,
-            None,
-            first_line,
-            Remedy {
-                text: OLDER_RELEASE_REMEDY.to_string(),
-                command: Some("ah chat-history status --details".to_string()),
-            },
-            0,
-        ));
-    }
-
-    // Profile kinds, per provider.
     for provider in PROVIDERS {
         let of = |reason: SweepReason| -> Vec<&ProfileEntry> {
             profiles
@@ -916,59 +943,11 @@ fn attention_groups(
                 .collect()
         };
 
-        // 1. An email change: grouped by (old, new).
-        let mut changes: BTreeMap<(Option<String>, Option<String>), Vec<ProfileRef>> =
-            BTreeMap::new();
-        for p in of(SweepReason::AccountEmailChanged) {
-            let new = p.account_email.clone().filter(|_| p.account_source == Some("sweep"));
-            let old = data
-                .metadata
-                .get(&p.profile_name)
-                .and_then(|m| m.provider_emails.get(provider))
-                .filter(|old| Some(*old) != new.as_ref())
-                .cloned();
-            changes.entry((old, new)).or_default().push(profile_ref(p));
-        }
-        for ((old, new), mut members) in changes {
-            sort_profiles(&mut members);
-            let who = listed(&names(&members));
-            let new_label = new.clone().unwrap_or_else(|| "another email".to_string());
-            let first_line = match &old {
-                Some(old) => format!(
-                    "{} account {old} now reports the email {new_label} ({who}); nothing is synced for it",
-                    display_name(provider)
-                ),
-                None => format!(
-                    "A {} account now reports the email {new_label} ({who}); nothing is synced for it",
-                    display_name(provider)
-                ),
-            };
-            let accounts = old.iter().chain(new.iter()).cloned().collect();
-            groups.push(group(
-                "account-email-changed",
-                Some(provider),
-                members.len() as u64,
-                members,
-                accounts,
-                None,
-                None,
-                first_line,
-                Remedy {
-                    // The match was ambiguous, so §4.1.2 did not re-key it.
-                    text: format!(
-                        "It could not be moved to {new_label} automatically: the store's records of this account are ambiguous; see ah chat-history status --details"
-                    ),
-                    command: Some("ah chat-history status --details".to_string()),
-                },
-                0,
-            ));
-        }
-
-        // 4 and 5. Signed out, or signed in to an account the provider did
-        // not name: one group per sign-in form.
+        // 1 and 2. Signed out, or signed in without a valid account id: one
+        // group per sign-in form.
         for (kind, reason) in [
             ("signed-out", SweepReason::SignedOut),
-            ("account-unknown", SweepReason::AccountUnknown),
+            ("account-id-unavailable", SweepReason::AccountIdUnavailable),
         ] {
             let mut forms: BTreeMap<SignIn, Vec<ProfileRef>> = BTreeMap::new();
             for p in of(reason) {
@@ -988,16 +967,21 @@ fn attention_groups(
                     )
                 } else {
                     format!(
-                        "{} signed in, but the provider did not name the account: {}",
+                        "{} signed in, but the provider did not report the account id: {}",
                         profiles_are(members.len(), provider),
                         listed(&labels)
                     )
                 };
-                let remedy =
-                    sign_in_remedy(kind == "account-unknown", &form, provider, &members, data);
+                let remedy = sign_in_remedy(
+                    kind == "account-id-unavailable",
+                    &form,
+                    provider,
+                    &members,
+                    data,
+                );
                 groups.push(group(
                     kind,
-                    Some(provider),
+                    provider,
                     members.len() as u64,
                     members,
                     Vec::new(),
@@ -1010,114 +994,26 @@ fn attention_groups(
             }
         }
 
-        // 6 to 10. Retries: one group per remedy command.
+        // 3 to 8. Retries.
         for (kind, reason) in [
             ("browser-unreachable", SweepReason::BrowserUnreachable),
             ("timed-out", SweepReason::TimedOut),
             ("listing-failed", SweepReason::ListingFailed),
+            ("account-changed", SweepReason::AccountChanged),
             ("store-error", SweepReason::StoreError),
             ("host-error", SweepReason::HostError),
         ] {
-            // `timed-out` takes `--timeout <2 × limit>`, so its limit splits
-            // groups; the others share one remedy whatever their limit.
-            let mut by_limit: BTreeMap<Option<u64>, Vec<&ProfileEntry>> = BTreeMap::new();
-            for p in of(reason) {
-                let key = if reason == SweepReason::TimedOut {
-                    p.timeout_secs
-                } else {
-                    None
-                };
-                by_limit.entry(key).or_default().push(p);
-            }
-            for (_, entries) in by_limit {
-                let limit = entries.iter().filter_map(|p| p.timeout_secs).max();
-                let mut members: Vec<ProfileRef> = entries.iter().map(|p| profile_ref(p)).collect();
-                sort_profiles(&mut members);
-                let labels: Vec<String> = members.iter().map(profile_label).collect();
-                let list = names(&members).join(",");
-                let lead = profiles_colon(members.len(), provider);
-                let (what, remedy) = match reason {
-                    SweepReason::BrowserUnreachable => {
-                        let command = format!(
-                            "ah chat-history backfill --service {provider} --browser-profile {list}"
-                        );
-                        (
-                            format!(
-                                "couldn't start or connect to the browser{}",
-                                limit.map(|s| format!(" ({s}s limit)")).unwrap_or_default()
-                            ),
-                            Remedy {
-                                text: format!("Retry: {command}; if it persists: ah health"),
-                                command: Some(command),
-                            },
-                        )
-                    }
-                    SweepReason::TimedOut => {
-                        let command = format!(
-                            "ah chat-history backfill --service {provider} --browser-profile {list}{}",
-                            limit
-                                .map(|s| format!(" --timeout {}", s.saturating_mul(2)))
-                                .unwrap_or_default()
-                        );
-                        (
-                            match limit {
-                                Some(s) => format!("the backfill did not finish within {s}s"),
-                                None => "the backfill did not finish in time".to_string(),
-                            },
-                            Remedy {
-                                text: format!("Retry with more time: {command}"),
-                                command: Some(command),
-                            },
-                        )
-                    }
-                    SweepReason::ListingFailed => {
-                        let command = format!(
-                            "ah chat-history backfill --service {provider} --browser-profile {list}"
-                        );
-                        (
-                            "the provider did not return the conversation list".to_string(),
-                            Remedy {
-                                text: format!("Retry later: {command}"),
-                                command: Some(command),
-                            },
-                        )
-                    }
-                    _ => (
-                        if reason == SweepReason::StoreError {
-                            "the history store could not be read or written".to_string()
-                        } else {
-                            "the backfill failed".to_string()
-                        },
-                        Remedy {
-                            text: "See ah chat-history status --details".to_string(),
-                            command: Some("ah chat-history status --details".to_string()),
-                        },
-                    ),
-                };
-                let first_line = format!("{lead} {what}: {}", listed(&labels));
-                groups.push(group(
-                    kind,
-                    Some(provider),
-                    members.len() as u64,
-                    members,
-                    Vec::new(),
-                    None,
-                    limit,
-                    first_line,
-                    remedy,
-                    0,
-                ));
-            }
+            retry_groups(provider, kind, reason, of(reason), &mut groups);
         }
 
-        // 11. Unreadable conversations, over the provider's accounts.
+        // 9. Unreadable conversations, over the provider's live accounts.
         let unreadable: Vec<&AccountEntry> = accounts
             .iter()
-            .filter(|a| a.provider == provider && a.states.unreadable > 0)
+            .filter(|a| a.provider == provider && !a.archived && a.states.unreadable > 0)
             .collect();
         if !unreadable.is_empty() {
             let total: u64 = unreadable.iter().map(|a| a.states.unreadable).sum();
-            let emails: Vec<String> = unreadable.iter().map(|a| a.id.label().to_string()).collect();
+            let labels: Vec<String> = unreadable.iter().map(|a| a.display.clone()).collect();
             let command =
                 format!("ah chat-history backfill --service {provider} --retry-unreadable");
             let first_line = format!(
@@ -1127,14 +1023,14 @@ fn attention_groups(
                     &format!("{} conversation", display_name(provider)),
                     &format!("{} conversations", display_name(provider))
                 ),
-                emails.join(", ")
+                labels.join(", ")
             );
             groups.push(group(
                 "unreadable",
-                Some(provider),
+                provider,
                 total,
                 Vec::new(),
-                unreadable.iter().filter_map(|a| a.account_email.clone()).collect(),
+                unreadable.iter().map(|a| account_ref(a)).collect(),
                 None,
                 None,
                 first_line,
@@ -1146,15 +1042,13 @@ fn attention_groups(
             ));
         }
 
-        // 12. Throttled accounts whose window is still open.
+        // 10. Throttled accounts whose window is still open.
         let mut throttled: BTreeMap<Option<String>, Vec<&ProfileEntry>> = BTreeMap::new();
         for p in of(SweepReason::Throttled) {
-            throttled.entry(p.account_email.clone()).or_default().push(p);
+            throttled.entry(p.account_key.clone()).or_default().push(p);
         }
-        for (email, members) in throttled {
-            let account = accounts.iter().find(|a| {
-                a.provider == provider && a.account_email == email && a.throttled_until.is_some()
-            });
+        for (key, members) in throttled {
+            let account = accounts.iter().find(|a| a.provider == provider && a.account_key == key);
             let until = account.and_then(|a| a.throttled_until.clone()).or_else(|| {
                 members
                     .iter()
@@ -1166,7 +1060,7 @@ fn attention_groups(
                 // The window has passed: the next backfill resumes.
                 continue;
             };
-            let deferred = account.map_or_else(
+            let deferred = account.filter(|a| a.throttled_until.is_some()).map_or_else(
                 || members.iter().map(|p| p.deferred_count).sum(),
                 |a| a.deferred_count,
             );
@@ -1176,16 +1070,16 @@ fn attention_groups(
             let first_line = format!(
                 "{} account {} is rate-limited until {at} ({}); {} deferred",
                 display_name(provider),
-                email.as_deref().unwrap_or("(account not yet known)"),
+                account.map_or("(account not yet known)", |a| a.display.as_str()),
                 listed(&names(&refs)),
                 count(deferred, "conversation", "conversations")
             );
             groups.push(group(
                 "throttled",
-                Some(provider),
+                provider,
                 refs.len() as u64,
                 refs,
-                email.into_iter().collect(),
+                account.map(account_ref).into_iter().collect(),
                 Some(until),
                 None,
                 first_line,
@@ -1226,20 +1120,6 @@ pub(crate) fn build_report(data: &StatusData) -> StatusReport {
         profiles,
         attention,
         conflicting_accounts: data.conflicts.clone(),
-        account_rekeys: data
-            .rekeys
-            .iter()
-            .map(|r| AccountRekeyEntry {
-                provider: r.provider.clone(),
-                from: r.from_email().to_string(),
-                to: r.to_email().to_string(),
-                rekeyed_at: utc(&r.rekeyed_at),
-                profile_name: r.profile_name.clone(),
-                sessions_moved: r.sessions_moved,
-                conversations_moved: r.conversations_moved,
-                sessions_merged: r.sessions_merged,
-            })
-            .collect(),
     }
 }
 
@@ -1252,11 +1132,13 @@ pub(crate) fn render_text(report: &StatusReport, data: &StatusData) -> String {
     let now = data.now;
     let mut out = String::new();
     let summary = &report.summary;
+    // `<A>`: the distinct (provider, account key) pairs among the sessions,
+    // archive accounts included.
     let accounts: BTreeSet<(String, Option<String>)> = data
         .chat_counts
         .iter()
         .filter(|c| c.sessions > 0)
-        .map(|c| (c.provider.clone(), c.account_email.clone()))
+        .map(|c| (c.provider.clone(), c.account_key.clone()))
         .collect();
     out.push_str(&format!(
         "Chat history: {} from {}",
@@ -1293,14 +1175,26 @@ pub(crate) fn render_text(report: &StatusReport, data: &StatusData) -> String {
         out.push_str(display_name(provider));
         out.push('\n');
         for a in entries {
-            out.push_str(&format!(
-                "  {}   {}   {}\n",
-                a.id.label(),
-                count(a.stored_conversations, "conversation", "conversations"),
+            let when = if a.archived {
+                format!(
+                    "archived {}",
+                    a.archived_at.as_deref().map_or("(date unknown)".to_string(), local_date)
+                )
+            } else {
                 a.last_synced_at.as_deref().map_or("last synced: unknown".to_string(), |at| {
                     format!("last synced {}", local_time(at, now))
                 })
+            };
+            out.push_str(&format!(
+                "  {}   {}   {when}\n",
+                a.display,
+                count(a.stored_conversations, "conversation", "conversations"),
             ));
+            // An archive account is never swept (§4.1.4).
+            if a.archived {
+                out.push_str("    not synced\n");
+                continue;
+            }
             let mut parts = Vec::new();
             if a.profiles.is_empty() {
                 parts.push("no profile signed in to it".to_string());
@@ -1422,8 +1316,21 @@ pub(crate) struct DetailData<'a> {
         &'a BTreeMap<String, ah_local_db::chat_history::ProviderMergeCounts>,
 }
 
-/// The detail view: its sections, in order (the eighth only when a re-key is
-/// recorded).
+/// How the detail view names `(provider, account_key)`: as its provider
+/// block does.
+fn account_shown(report: &StatusReport, provider: &str, account_key: Option<&str>) -> String {
+    match account_key {
+        Some(key) => report
+            .summary
+            .accounts
+            .iter()
+            .find(|a| a.provider == provider && a.account_key.as_deref() == Some(key))
+            .map_or_else(|| account_display(key, None, false), |a| a.display.clone()),
+        None => "(no account recorded)".to_string(),
+    }
+}
+
+/// The detail view: its six sections, in order.
 pub(crate) fn render_details(
     report: &StatusReport,
     data: &StatusData,
@@ -1468,11 +1375,6 @@ pub(crate) fn render_details(
     }
     for p in &report.profiles {
         let label = profile_label(&profile_ref(p));
-        let label = if p.account_email.is_some() || p.browser.is_some() {
-            label
-        } else {
-            p.profile_name.clone()
-        };
         let mut line = format!(
             "  {:<8} {label}: {}",
             display_name(&p.provider),
@@ -1511,7 +1413,7 @@ pub(crate) fn render_details(
         out.push_str("  none\n");
     }
     for (block, context) in d.sync_blocks.iter().zip(sync_context_labels(d.sync_blocks)) {
-        let account = email_of_account_key(&block.account).unwrap_or("(no account recorded)");
+        let account = account_shown(report, &block.provider, Some(&block.account));
         let states = block
             .by_state
             .iter()
@@ -1541,7 +1443,9 @@ pub(crate) fn render_details(
         out.push('\n');
     }
 
-    out.push_str("\nConversations under two account emails\n");
+    // 5. Conversations under two accounts (§6.3, §7.1): listed, with no
+    // remedy, since no product action applies.
+    out.push_str("\nConversations under two accounts\n");
     if report.conflicting_accounts.is_empty() {
         out.push_str("  none\n");
     }
@@ -1553,7 +1457,7 @@ pub(crate) fn render_details(
                 format!(
                     "{} ({}, {}, {})",
                     s.session_id,
-                    s.account_email.as_deref().unwrap_or("no email"),
+                    account_shown(report, &c.provider, s.account_key.as_deref()),
                     s.profile_name,
                     s.updated_at
                 )
@@ -1565,11 +1469,6 @@ pub(crate) fn render_details(
             display_name(&c.provider),
             c.provider_conversation_id
         ));
-    }
-    if !report.conflicting_accounts.is_empty() {
-        // Removed with the procedure (Chat-History-Attribution-Repair.md §7).
-        out.push_str(REPAIR_PROCEDURE_LINE);
-        out.push('\n');
     }
 
     out.push_str("\nOpen-time maintenance\n");
@@ -1584,57 +1483,6 @@ pub(crate) fn render_details(
             counts.rows_removed
         ));
     }
-
-    let legacy: Vec<&BackfillProfileStatus> =
-        data.profiles.iter().filter(|p| p.has_legacy_values()).collect();
-    if !legacy.is_empty() {
-        out.push_str(
-            "\nLegacy backfill cursors (written by releases before HBR6; no longer updated)\n",
-        );
-        for p in legacy {
-            let mut line = format!(
-                "  {:<8} {}: tail reached once={} failures before HBR6={}",
-                p.provider,
-                p.profile_name,
-                if p.legacy_backfill_complete {
-                    "yes"
-                } else {
-                    "no"
-                },
-                p.legacy_consecutive_failures
-            );
-            if let Some(at) = &p.legacy_last_sync_started_at {
-                line.push_str(&format!(" last_sync_started_at={at}"));
-            }
-            if let Some(error) = &p.legacy_last_error {
-                line.push_str(&format!(
-                    " last_error={}",
-                    error.lines().next().unwrap_or("")
-                ));
-            }
-            out.push_str(&line);
-            out.push('\n');
-        }
-    }
-
-    // 8. The recorded re-keys of email changes, newest first; omitted when
-    // there are none.
-    if !report.account_rekeys.is_empty() {
-        out.push_str("\nAccount email changes\n");
-        for r in &report.account_rekeys {
-            out.push_str(&format!(
-                "  {} {} -> {} at {} (via {}): moved {}, {}, merged {}\n",
-                display_name(&r.provider),
-                r.from,
-                r.to,
-                local_time(&r.rekeyed_at, now),
-                r.profile_name,
-                count(r.conversations_moved, "conversation", "conversations"),
-                count(r.sessions_moved, "session", "sessions"),
-                r.sessions_merged
-            ));
-        }
-    }
     out
 }
 
@@ -1643,6 +1491,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn natural_order_compares_digit_runs_as_numbers() {
         let mut names = vec![
             "profile-12",
@@ -1668,6 +1517,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_lists_stop_after_six() {
         let labels: Vec<String> = (1..=8).map(|i| format!("p{i}")).collect();
         assert_eq!(listed(&labels[..2]), "p1, p2");
@@ -1676,6 +1526,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_labels_put_the_email_first() {
         let browser = Some(BrowserRef {
             browser: "Google Chrome".to_string(),
@@ -1684,6 +1535,7 @@ mod tests {
         let label = |email: Option<&str>, browser: Option<BrowserRef>| {
             profile_label(&ProfileRef {
                 profile_name: "profile-2".to_string(),
+                account_key: None,
                 account_email: email.map(str::to_string),
                 browser,
             })
@@ -1698,5 +1550,32 @@ mod tests {
         );
         assert_eq!(label(None, browser), "profile-2 (Google Chrome \"Work\")");
         assert_eq!(label(None, None), "profile-2");
+    }
+
+    /// `specs/CLI/chat-history.md` "Provider blocks": the label, the id
+    /// suffix when two accounts of a provider share a label, `account …<last
+    /// 6>` without a label, and the archived forms.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn accounts_are_shown_by_label() {
+        let key = "id:user-Ex4mpleAcc0untId00000001";
+        assert_eq!(
+            account_display(key, Some("avery@example.test"), false),
+            "avery@example.test"
+        );
+        assert_eq!(
+            account_display(key, Some("avery@example.test"), true),
+            "avery@example.test (id \u{2026}000001)"
+        );
+        assert_eq!(account_display(key, None, false), "account \u{2026}000001");
+        assert_eq!(
+            account_display("archived:3", Some("b.lee@example.org"), false),
+            "b.lee@example.org (archived)"
+        );
+        assert_eq!(
+            account_display("archived:3", None, false),
+            "archived account 3"
+        );
+        assert_eq!(id_tail("id:12345"), "\u{2026}12345");
     }
 }

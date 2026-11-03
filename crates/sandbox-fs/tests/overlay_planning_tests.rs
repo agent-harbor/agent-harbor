@@ -785,6 +785,7 @@ fn test_config_accessor() {
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(custom_config);
@@ -944,6 +945,7 @@ async fn test_overlay_planning_integration() {
         static_mode: false,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(config);

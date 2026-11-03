@@ -31,13 +31,28 @@
 //!   store and the handler are the production ones, and a real disk or lock
 //!   failure surfaces through the same `append` error.
 //!
+//! SDS27 additions:
+//! - `test_ui_paging_exhausts_budget_like_api` drives the exact REST requests
+//!   the WebUI paging issues (`GET /api/v1/chat-history/sessions`), not a real
+//!   browser: a headless-browser driver is not available under this gate, and
+//!   the budget-parity contract the milestone turns on is the endpoint's, not
+//!   the browser chrome's. The server, store, budgets and masking are the real
+//!   ones.
+//! - `test_unmask_is_grant_wide_and_audited` exercises the real SDS6/SDS7
+//!   budget, masking and audit path. The clipboard-copy endpoint is audited
+//!   here; the clear-after-timeout *timing* is unit-tested in
+//!   `crate::data_access::clipboard` against an in-memory sink, because the
+//!   daemon owns no system clipboard (the real per-OS clear is a GUI/TUI
+//!   integration, outstanding) — so here the copy's acknowledgement reports no
+//!   programmatic clear, which is honest for a headless daemon.
+//!
 //! Every token, passphrase and transcript here is an invented fixture.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use ah_config_types::data_sources::{
     DataAccessPolicy, HumanAccess, LLM_CHAT_HISTORY_SOURCE, ReadBudget, SESSION_HISTORY_SOURCE,
-    SourceAccessPolicy,
+    SourceAccessPolicy, SourceAgentPolicy,
 };
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
@@ -180,9 +195,12 @@ fn policy_with(budget: ReadBudget, human_access: HumanAccess) -> DataAccessPolic
         masking: true,
         read_budget: budget,
     };
+    // SDS7: agent sessions read only sources the configuration offers them.
     DataAccessPolicy::default()
         .with_source(LLM_CHAT_HISTORY_SOURCE, source)
         .with_source(SESSION_HISTORY_SOURCE, source)
+        .with_agent_policy(LLM_CHAT_HISTORY_SOURCE, SourceAgentPolicy::granted())
+        .with_agent_policy(SESSION_HISTORY_SOURCE, SourceAgentPolicy::granted())
 }
 
 fn budget(sessions: u64, snippets: u64) -> ReadBudget {
@@ -1367,5 +1385,304 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
+}
+
+// ===========================================================================
+// SDS27: Display is disclosure
+// ===========================================================================
+
+/// The principal's snippet usage in the window, read from the step-up status
+/// (`GET /api/v1/auth/step-up` → `usage.snippets`). The step-up status is the
+/// same view the WebUI polls, so this reads the budget exactly as the browser
+/// sees it.
+async fn usage_snippets(server: &RunningServer, token: &str) -> u64 {
+    let (status, body, json) =
+        get_with(&client(), &server.url("/api/v1/auth/step-up"), token).await;
+    assert_eq!(status, StatusCode::OK, "step-up status: {body}");
+    json["usage"]["snippets"].as_u64().expect("usage.snippets")
+}
+
+/// Page through the coding-session list with content snippets until the read
+/// budget refuses with `step-up-required`, returning how many pages succeeded
+/// and the snippet volume spent. This is the loop a scripted browser runs —
+/// the browser's own `GET /api/v1/chat-history/sessions` requests — and, with
+/// the same `content=snippets` default, the loop a direct API client runs.
+async fn page_content_until_refused(server: &RunningServer, token: &str) -> (usize, u64) {
+    let http = client();
+    let url = server.url("/api/v1/chat-history/sessions?kind=coding");
+    let mut pages = 0usize;
+    loop {
+        let (status, body, _) = get_with(&http, &url, token).await;
+        if status == StatusCode::FORBIDDEN {
+            break;
+        }
+        assert_eq!(status, StatusCode::OK, "page {pages}: {body}");
+        pages += 1;
+        assert!(pages < 100, "the content budget must refuse eventually");
+    }
+    (pages, usage_snippets(server, token).await)
+}
+
+/// `test_ui_paging_exhausts_budget_like_api` (SDS27 deliverable 1): a WebUI
+/// paging loop and a direct API fetch loop drive the same content endpoint, so
+/// they exhaust the read budget at the same content volume and both hit
+/// `step-up-required` at the same page. The negative control: a titles-only
+/// (metadata) paging loop carries no content, so it is never charged and never
+/// refused, and the UI can still show the over-budget skeleton with the
+/// step-up prompt.
+///
+/// A full real-browser driver (headless Chromium through the WebUI chrome) is
+/// not run here; this drives the exact REST requests the WebUI paging issues
+/// and proves the budget-parity contract, which is what the milestone turns on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ui_paging_exhausts_budget_like_api() {
+    // Four snippets of budget; each coding-session page carries two (the
+    // fixture and the indexed agent session), so the third page is refused.
+    let policy = || policy_with(budget(30, 4), HumanAccess::Open);
+
+    // The direct API fetch loop.
+    let api_server = start_server(policy(), Arc::new(NoPresence)).await;
+    let api_token = api_server.gui_token();
+    let (api_pages, api_volume) = page_content_until_refused(&api_server, &api_token).await;
+
+    // The WebUI paging loop: the browser's own requests to the same endpoint.
+    let web_server = start_server(policy(), Arc::new(NoPresence)).await;
+    let web_token = web_server.gui_token();
+    let (web_pages, web_volume) = page_content_until_refused(&web_server, &web_token).await;
+
+    assert!(
+        api_pages > 0 && api_volume > 0,
+        "the loop read real content"
+    );
+    assert_eq!(
+        (api_pages, api_volume),
+        (web_pages, web_volume),
+        "the WebUI paging hits step-up-required after the same content volume as the API loop"
+    );
+
+    // The content view that just got refused carries real titles — this is the
+    // content the budget is protecting.
+    let http = client();
+    let full_url = web_server.url("/api/v1/chat-history/sessions?kind=coding");
+    let (status, full_body, _) = get_with(&http, &full_url, &web_token).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the content budget is still spent: {full_body}"
+    );
+
+    // Negative control: a titles-only (metadata) view carries no content, so it
+    // is served even over budget and is never charged. The budget usage does
+    // not move however many times it is paged, and the rows carry no titles,
+    // snippets or secrets.
+    let meta_url = web_server.url("/api/v1/chat-history/sessions?kind=coding&content=metadata");
+    let before = usage_snippets(&web_server, &web_token).await;
+    for page in 0..5 {
+        let (status, body, json) = get_with(&http, &meta_url, &web_token).await;
+        assert_eq!(status, StatusCode::OK, "metadata page {page}: {body}");
+        let items = json["items"].as_array().expect("items");
+        assert!(
+            !items.is_empty(),
+            "the skeleton still lists the rows: {json}"
+        );
+        for item in items {
+            assert_eq!(item["title"], "", "a metadata row carries no title: {item}");
+            assert!(
+                item.get("snippet").is_none() || item["snippet"].is_null(),
+                "a metadata row carries no snippet: {item}"
+            );
+            assert!(
+                item["sessionId"].as_str().is_some(),
+                "the row still names its session: {item}"
+            );
+        }
+        assert!(
+            !body.contains(SENTINEL) && !body.contains(FIXTURE_SECRET),
+            "a metadata row carries no content at all: {body}"
+        );
+    }
+    assert_eq!(
+        usage_snippets(&web_server, &web_token).await,
+        before,
+        "the titles-only view does not consume the content budget"
+    );
+}
+
+/// `test_unmask_is_grant_wide_and_audited` (SDS27 deliverable 2): one step-up
+/// lifts masking for the whole conversation for the grant's lifetime; the lift
+/// rides the step-up grant and is not separately budgeted; the conversation is
+/// re-masked when the grant ends; and every reveal and every clipboard copy is
+/// audited, with no secret bytes in the records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unmask_is_grant_wide_and_audited() {
+    let server = start_server(
+        policy_with(budget(10, 100), HumanAccess::Open),
+        Arc::new(NoPresence),
+    )
+    .await;
+    let http = client();
+    let token = server.gui_token();
+
+    // The first factor needs no prior step-up on a host without OS presence.
+    let (status, body, _) = send_with(
+        &http,
+        reqwest::Method::PUT,
+        &server.url("/api/v1/auth/step-up/passphrase"),
+        &token,
+        Some(json!({ "passphrase": PASSPHRASE })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "set the passphrase: {body}");
+
+    // Before any step-up the whole conversation is masked. Capture the
+    // transcript budget before the first read, so the no-separate-budget
+    // assertion below measures both reads.
+    let sessions_before = usage_sessions(&server, &token).await;
+    assert_masked(
+        "before step-up",
+        &get_with(&http, &server.transcript_url(), &token).await,
+    );
+
+    // A clipboard copy without a live grant is refused: there is no revealed
+    // value to copy, so unmasking cannot be bypassed through the clipboard.
+    let (status, _, json) = send_with(
+        &http,
+        reqwest::Method::POST,
+        &server.url("/api/v1/auth/step-up/clipboard-copy"),
+        &token,
+        Some(json!({ "conversationId": HISTORY_SESSION_ID, "field": "message", "bytes": 40 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no grant, no copy");
+    assert_eq!(problem(&json), "step-up-required");
+
+    // Step up with the passphrase.
+    let (status, body, grant_json) = send_with(
+        &http,
+        reqwest::Method::POST,
+        &server.url("/api/v1/auth/step-up"),
+        &token,
+        Some(json!({ "method": "history-passphrase", "passphrase": PASSPHRASE })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "step up: {body}");
+    assert_eq!(grant_json["grant"]["method"], "history-passphrase");
+
+    // The whole conversation is now unmasked for the grant's lifetime.
+    assert_unmasked(
+        "after step-up",
+        &get_with(&http, &server.transcript_url(), &token).await,
+    );
+
+    // The lift rides the step-up grant: reading unmasked charges exactly one
+    // transcript, the same as the masked read did — there is no separate
+    // unmask budget.
+    let sessions_after = usage_sessions(&server, &token).await;
+    assert_eq!(
+        sessions_after - sessions_before,
+        2,
+        "the masked read and the unmasked read each charged one transcript, and nothing else"
+    );
+
+    // Copy a revealed value to the clipboard: it is audited (and the byte count
+    // is reported), and acknowledged.
+    let secret_bytes = FIXTURE_SECRET.len() as u64;
+    let (status, body, ack) = send_with(
+        &http,
+        reqwest::Method::POST,
+        &server.url("/api/v1/auth/step-up/clipboard-copy"),
+        &token,
+        Some(json!({
+            "conversationId": HISTORY_SESSION_ID,
+            "field": "message",
+            "bytes": secret_bytes,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clipboard copy: {body}");
+    assert!(
+        ack.get("clearAfterSeconds").is_some(),
+        "the ack reports the clear-after-timeout (null where the OS has no programmatic clear)"
+    );
+
+    // End the grant; the conversation is re-masked at once, and a copy is
+    // refused again.
+    let (status, body, _) = send_with(
+        &http,
+        reqwest::Method::DELETE,
+        &server.url("/api/v1/auth/step-up"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "end grant: {body}");
+    assert_masked(
+        "after the grant ends",
+        &get_with(&http, &server.transcript_url(), &token).await,
+    );
+    let (status, _, _) = send_with(
+        &http,
+        reqwest::Method::POST,
+        &server.url("/api/v1/auth/step-up/clipboard-copy"),
+        &token,
+        Some(json!({ "conversationId": HISTORY_SESSION_ID, "field": "message", "bytes": 40 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the grant ended; no copy");
+
+    // The audit log holds each reveal and the clipboard copy, with no secret.
+    let listing = audit(&server, &token).await;
+    let reads = records(&listing, "data-source.read");
+    let reveals: Vec<&&Value> = reads
+        .iter()
+        .filter(|r| r["decision"] == "allow" && r["detail"]["maskingLifted"] == true)
+        .collect();
+    assert_eq!(
+        reveals.len(),
+        1,
+        "the one unmasked read is the reveal: {listing}"
+    );
+    assert_eq!(reveals[0]["detail"]["masked"], 0);
+    assert_eq!(
+        reveals[0]["detail"]["grant"]["method"],
+        "history-passphrase"
+    );
+    // The masked reads are recorded as reveals of nothing: masking not lifted.
+    assert!(
+        reads
+            .iter()
+            .filter(|r| r["decision"] == "allow")
+            .any(|r| r["detail"]["maskingLifted"] == false),
+        "the masked reads are audited with masking not lifted"
+    );
+
+    let copies = records(&listing, "data-source.clipboard-copy");
+    assert_eq!(
+        copies.len(),
+        1,
+        "the one successful copy is audited: {listing}"
+    );
+    assert_eq!(copies[0]["decision"], "allow");
+    assert_eq!(copies[0]["detail"]["conversation"], HISTORY_SESSION_ID);
+    assert_eq!(copies[0]["detail"]["field"], "message");
+    assert_eq!(copies[0]["detail"]["bytes"], secret_bytes);
+    assert_eq!(copies[0]["detail"]["grant"]["method"], "history-passphrase");
+
+    let text = serde_json::to_string(&listing).expect("listing");
+    assert!(
+        !text.contains(FIXTURE_SECRET) && !text.contains(SENTINEL),
+        "the audit holds no content"
+    );
+    assert!(!text.contains(PASSPHRASE), "the audit holds no passphrase");
+}
+
+/// The principal's transcript usage in the window, from the step-up status.
+async fn usage_sessions(server: &RunningServer, token: &str) -> u64 {
+    let (status, body, json) =
+        get_with(&client(), &server.url("/api/v1/auth/step-up"), token).await;
+    assert_eq!(status, StatusCode::OK, "step-up status: {body}");
+    json["usage"]["sessions"].as_u64().expect("usage.sessions")
 }

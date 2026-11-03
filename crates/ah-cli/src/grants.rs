@@ -382,6 +382,7 @@ mod tests {
     /// The positive control. Without it every refusal below would be satisfied
     /// by a renderer that refuses everything.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_complete_grant_renders_every_bound_thing() {
         let grant = complete_grant();
         assert_eq!(missing_bound_things(&grant), Vec::<&str>::new());
@@ -407,6 +408,7 @@ mod tests {
     /// A grant missing ANY ONE of the six is refused — each of the six
     /// separately, so the check cannot be satisfied by noticing only one.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_grant_missing_any_one_bound_thing_is_refused() {
         for dropped in CONSENTED_BINDINGS {
             let mut grant = complete_grant();
@@ -436,6 +438,7 @@ mod tests {
 
     /// Several missing at once are all reported, in the spec's order.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_missing_bound_thing_is_reported_in_order() {
         let mut grant = complete_grant();
         grant.bound.retain(|row| row.binding == "data_and_tool_scope");
@@ -458,6 +461,7 @@ mod tests {
     /// list is an expectation of what must be present, not a whitelist of what
     /// may be.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_seventh_bound_thing_is_rendered_rather_than_refused() {
         let mut grant = complete_grant();
         grant.bound.push(row("something_new"));
@@ -468,6 +472,7 @@ mod tests {
 
     /// The suspended banner appears only when the grant needs re-consent.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_reconsent_banner_tracks_the_flag() {
         let mut grant = complete_grant();
         assert!(!render_grant(&grant).expect("renders").join("\n").contains("suspended"));
@@ -486,6 +491,7 @@ mod tests {
     /// Pinned as a literal rather than round-tripped through this module's own
     /// `Serialize`, which would pass even if both sides were wrong together.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_platform_payload_decodes() {
         let payload = r#"{
           "grant_id": "grant-1",
@@ -516,6 +522,7 @@ mod tests {
 
     /// Values render readably rather than as raw JSON where it matters.
     #[test]
+    #[serial_test::parallel(env)]
     fn values_render_readably() {
         assert_eq!(
             render_value(&json!("https://app.example.com")),

@@ -220,6 +220,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_line_parses_with_every_field_optional() {
         let entry = AgyHistoryEntry::parse(
             r#"{"conversationId":" c1 ","display":" hi ","timestamp":1,"workspace":"C:\\w\\p"}"#,
@@ -247,6 +248,7 @@ mod tests {
     /// directory) give its working directory in the first entry's spelling;
     /// other conversations' entries and entries without an ID do not count.
     #[test]
+    #[serial_test::parallel(env)]
     fn agreeing_entries_give_the_workspace_as_written() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = history(
@@ -270,6 +272,7 @@ mod tests {
     /// Entries of one conversation that name different directories, or a
     /// relative one, name no working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn disagreeing_or_relative_entries_give_no_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = history(
@@ -307,6 +310,7 @@ mod tests {
     /// part (its unread entries could disagree); one exactly at the limit is
     /// read to its end.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_history_past_the_byte_limit_is_refused_whole() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = history(
@@ -332,6 +336,7 @@ mod tests {
     /// A conversation of the `antigravity` root (`--app_data_dir`) finds
     /// the CLI's history too; the CLI's own root does not list it twice.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_cli_history_serves_every_root_of_its_gemini_dir() {
         let gemini = tempfile::tempdir().expect("tempdir");
         let cli = gemini.path().join(CLI_STATE_ROOT_NAME);

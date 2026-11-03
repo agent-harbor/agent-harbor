@@ -527,6 +527,13 @@ pub struct TaskCreateArgs {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// Priority of the sessions this task creates: urgent, high, normal or
+    /// low. Precedence-participating (no clap default): `--priority` >
+    /// `AH_PRIORITY` > `[inbox] default-priority`; `normal` when none is set.
+    /// See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "priority", value_enum, value_name = "LEVEL")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -856,6 +863,7 @@ impl Default for TaskCreateArgs {
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         }
     }
 }
@@ -1140,6 +1148,7 @@ impl TaskCreateArgs {
         prepared_workspace: &PreparedWorkspace,
         agent_choices: &[AgentChoice],
         labels: &[(String, String)],
+        priority: ah_domain_types::SessionPriority,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -1198,6 +1207,10 @@ impl TaskCreateArgs {
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
             sub_session_launch: None,
+            // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
+            // by the caller (`crate::session_priority`).
+            priority: Some(priority),
+            allowed_tools: None,
         }
     }
 
@@ -1315,6 +1328,20 @@ impl TaskCreateArgs {
             return self.print_voice_prompt().await;
         }
 
+        // The session a detached launch registers records its priority before
+        // the child runs, so the level is resolved here too (`--priority` >
+        // `AH_PRIORITY` > `[inbox] default-priority` > normal); an invalid
+        // level refuses the launch before anything is started.
+        let priority_repo = repo_override
+            .clone()
+            .or_else(|| std::env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned()));
+        let priority_config =
+            crate::config::load_config(priority_repo.as_deref(), global_config, None)?;
+        let detach_priority = crate::session_priority::resolve_session_priority_from_config(
+            self.priority,
+            &priority_config,
+        )?;
+
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the task is created: a detached
         // launch must cost the caller a liveness grace, not a session. The
@@ -1340,6 +1367,8 @@ impl TaskCreateArgs {
             json,
             branch: None,
             final_message: None,
+            priority: Some(detach_priority),
+            description: None,
         };
         crate::detach::run_detachable(
             work,
@@ -1422,6 +1451,13 @@ impl TaskCreateArgs {
         let resolved_config = self
             .load_config(global_config, repo.root())
             .context("Failed to load configuration layers")?;
+
+        // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
+        // resolved now so an invalid level fails before any side effect.
+        let session_priority = crate::session_priority::resolve_session_priority(
+            self.priority,
+            &resolved_config.provenance,
+        )?;
 
         // Validate remote starting-point selector boundaries before branch or
         // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
@@ -1709,6 +1745,7 @@ impl TaskCreateArgs {
                     &prepared_workspace,
                     &agent_choices,
                     &label_vec,
+                    session_priority,
                 );
                 // The task names the enrolled workspace it runs in, so its
                 // sessions record it and resolve its DB workspace layer
@@ -1890,6 +1927,8 @@ impl TaskCreateArgs {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: session_priority,
+                governing_data_sources: Vec::new(),
             };
 
             let tenant_ctx = ah_local_db::TenantContext::default();
@@ -2206,15 +2245,10 @@ impl TaskCreateArgs {
         primaries.contains(branch)
     }
 
-    /// Ensure the working tree is clean before creating a metadata commit.
-    ///
-    /// The task-file case used to be exempt: those commits were path-limited to
-    /// the file being written, so a user's own changes were left alone. Only
-    /// metadata-only commits remain, and they are NOT path-limited, so the
-    /// guard now applies whenever one is going to be made — including under an
-    /// explicitly dirty starting point, which previously skipped it.
+    /// Default task creation requires a clean tree. Explicit dirty captures
+    /// preserve user staging through the index-safe metadata-only commit.
     fn should_require_clean_working_tree(&self, create_metadata_commits: bool) -> bool {
-        create_metadata_commits
+        create_metadata_commits && self.starting_point != Some(StartingPointMode::Dirty)
     }
 
     /// Ensure working tree is clean before creating commits or task files.
@@ -3084,7 +3118,7 @@ impl TaskCreateArgs {
 
         let message = self.build_metadata_commit_message(repo, branch_name);
         let status = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", &message])
+            .args(["commit", "--allow-empty", "--only", "-m", &message])
             .current_dir(repo.root())
             .status()
             .context("Failed to spawn git commit for metadata-only commit")?;
@@ -4146,6 +4180,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_persists_the_workspace_returned_by_production_launch() {
         let dir = unique_task_test_log_dir("task-persists-production-workspace");
         let log = dir.join("full-output.log");
@@ -4255,6 +4290,7 @@ fi
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_snapshot_cleanup_deletes_only_manifest_owned_snapshots() -> Result<()> {
         let log_dir =
             unique_task_test_log_dir("zfs_snapshot_cleanup_deletes_only_manifest_owned_snapshots");
@@ -4304,6 +4340,7 @@ fi
     /// `integration_test_agent_start_fs_snapshots` in the full suite while it
     /// passed in isolation.
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot() -> Result<()> {
         let log_dir = unique_task_test_log_dir(
             "zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot",
@@ -4357,6 +4394,7 @@ fi
     /// exact target takes foreign snapshots with it, and nothing else on a
     /// shared dataset can remove them.
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot() -> Result<()> {
         let log_dir = unique_task_test_log_dir(
             "zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot",
@@ -4393,6 +4431,7 @@ fi
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_snapshot_cleanup_attempts_all_owned_snapshots_and_reports_residuals() -> Result<()> {
         let log_dir = unique_task_test_log_dir(
             "zfs_snapshot_cleanup_attempts_all_owned_snapshots_and_reports_residuals",
@@ -4453,6 +4492,7 @@ fi
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_snapshot_cleanup_drop_reclaims_manifest_owned_allocation_after_error() -> Result<()> {
         let log_dir = unique_task_test_log_dir(
             "zfs_snapshot_cleanup_drop_reclaims_manifest_owned_allocation_after_error",
@@ -4561,10 +4601,12 @@ fi
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn voice_required_leader_strips_activation_phrase() {
         let mut args = base_task_args();
         args.voice_required_leader = Some("Harbor, please".to_owned());
@@ -4583,7 +4625,7 @@ fi
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn print_voice_prompt_transcribes_without_creating_a_task() {
         let mut args = base_task_args();
         args.print_voice_prompt = true;
@@ -4612,7 +4654,7 @@ fi
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn voice_prompt_file_uses_transcription_provider_compatibility_path() {
         let temp_dir = TempDir::new().unwrap();
         let audio_path = temp_dir.path().join("voice-prompt.wav");
@@ -4667,6 +4709,7 @@ fi
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn voice_prompt_file_transcript_is_launched_task_content_with_mock_manager() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice launch test");
         let (_temp_home, repo_dir, _remote_dir) =
             setup_git_repo_integration().expect("setup voice launch git repo");
@@ -4741,6 +4784,7 @@ fi
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn voice_prompt_file_transcription_failure_does_not_route_to_manager() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice failure test");
         let (_temp_home, repo_dir, _remote_dir) =
             setup_git_repo_integration().expect("setup voice failure git repo");
@@ -4807,8 +4851,9 @@ fi
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn voice_prompt_file_uses_registry_pipeline_for_leader_stripping_and_mock_launch() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp_dir = TempDir::new().unwrap();
         let audio_path = temp_dir.path().join("voice-prompt-registry.wav");
         let wav_data = ah_voice::AudioRecorder::encode_wav(&vec![0.25; 1_600], 16_000)
@@ -4907,6 +4952,7 @@ kind = "fixture"
 
     /// Tests CLI parses extended task flags like --agent, --model, --delivery.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_extended_task_flags() {
         let cli = crate::on_ah_main_stack(move || {
             crate::Cli::try_parse_from([
@@ -4966,6 +5012,7 @@ kind = "fixture"
 
     /// Tests `ah task create --agent grok` maps to the Grok domain agent.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_task_agent_grok_selection() {
         let cli = crate::on_ah_main_stack(move || {
             crate::Cli::try_parse_from([
@@ -5006,6 +5053,7 @@ kind = "fixture"
 
     /// Tests agent selection converts to AgentChoice and rejects cloud agents.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_choice_conversion_and_cloud_rejection() {
         let args = base_task_args();
         let selections = vec![
@@ -5045,6 +5093,7 @@ kind = "fixture"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_browser_automation_is_validated_without_runtime_state() {
         for enabled in ["yes", "true", "1", "YES", "True"] {
             let args = TaskCreateArgs {
@@ -5071,6 +5120,7 @@ kind = "fixture"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_automation_resolution_preserves_cli_precedence() {
         for disabled in ["no", "false", "0", "NO", "False"] {
             let args = TaskCreateArgs {
@@ -5115,6 +5165,7 @@ kind = "fixture"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn plan_workspace_in_place_uses_repo_root_without_snapshot_provider() {
         let repo_dir = TempDir::new().expect("temp repo dir");
         let args = TaskCreateArgs {
@@ -5147,6 +5198,7 @@ kind = "fixture"
     /// `ah task create` leaked one detached-HEAD worktree under
     /// `~/.cache/ah/git-worktrees`, and the repo accumulated them permanently.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn plan_workspace_does_not_allocate_a_git_worktree() {
         use std::process::Command;
 
@@ -5197,6 +5249,7 @@ kind = "fixture"
     /// the caller's own working copy, so the plan must still say `InPlace` for
     /// it after planning was made allocation-free.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn plan_workspace_disable_keeps_the_callers_working_copy() {
         let repo_dir = TempDir::new().expect("temp repo dir");
 
@@ -5222,6 +5275,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn explicit_remote_server_routes_to_that_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let mut args = base_task_args();
@@ -5239,6 +5293,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn no_named_server_defaults_to_local() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let args = base_task_args();
@@ -5254,6 +5309,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn configured_remote_server_routes_to_that_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let args = base_task_args();
@@ -5275,6 +5331,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn execution_server_without_a_named_server_uses_the_local_rest_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let mut args = base_task_args();
@@ -5291,6 +5348,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn execution_local_overrides_a_configured_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3001");
         let mut args = base_task_args();
         args.execution = TaskExecutionMode::Local;
@@ -5307,6 +5365,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn execution_local_with_an_explicit_remote_server_is_refused() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let mut args = base_task_args();
@@ -5329,6 +5388,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn routing_is_the_same_for_a_former_magic_phrase_and_an_ordinary_prompt() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
         let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
         let magic = "Fix all failing tests and keep going until green.";
@@ -5357,6 +5417,7 @@ kind = "fixture"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_driver_rest_request_preserves_codex_agent_and_in_place_workspace() {
         let workspace = TempDir::new().expect("temp workspace");
         let prepared = PreparedWorkspace {
@@ -5388,6 +5449,12 @@ kind = "fixture"
             &prepared,
             &agents,
             &labels,
+            ah_domain_types::SessionPriority::High,
+        );
+        assert_eq!(
+            request.priority,
+            Some(ah_domain_types::SessionPriority::High),
+            "the resolved priority rides on the REST request"
         );
 
         assert_eq!(
@@ -5419,6 +5486,7 @@ kind = "fixture"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_driver_task_create_json_outputs_created_task_response() {
         let response = CreateTaskResponse {
             task_id: "task-json".to_string(),
@@ -5433,6 +5501,7 @@ kind = "fixture"
             phase: Some("startup".to_string()),
             executive_summary: None,
             elapsed_ms: Some(12),
+            origins: Vec::new(),
         };
 
         let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
@@ -5453,6 +5522,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn loop_driver_rest_base_url_prefers_campaign_remote_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3125");
         let _rest = EnvVarGuard::set_str("AH_REST_BASE_URL", "http://127.0.0.1:3001");
 
@@ -5465,6 +5535,7 @@ kind = "fixture"
     #[test]
     #[serial_test::serial(env)]
     fn loop_driver_rest_base_url_prefers_cli_remote_server_over_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3001");
         let mut args = base_task_args();
         args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
@@ -5477,6 +5548,7 @@ kind = "fixture"
 
     /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_truthy() {
         assert!(parse_push_to_remote_flag("1").unwrap());
         assert!(parse_push_to_remote_flag("true").unwrap());
@@ -5488,6 +5560,7 @@ kind = "fixture"
 
     /// Tests parse_push_to_remote_flag handles falsy values (0, false, no, n).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_falsy() {
         assert!(!parse_push_to_remote_flag("0").unwrap());
         assert!(!parse_push_to_remote_flag("false").unwrap());
@@ -5499,6 +5572,7 @@ kind = "fixture"
 
     /// Tests parse_push_to_remote_flag rejects invalid values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_invalid() {
         assert!(parse_push_to_remote_flag("maybe").is_err());
         assert!(parse_push_to_remote_flag("invalid").is_err());
@@ -5509,6 +5583,7 @@ kind = "fixture"
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn integration_task_records_workspace_metadata() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_dir = unique_task_test_log_dir("integration-task-records-workspace-metadata")
             .canonicalize()?;
         let log_path = log_dir.join("full-output.log");
@@ -5605,6 +5680,7 @@ kind = "fixture"
 
     /// Tests TaskCreateArgs builder sets all fields correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_create_args_builder() {
         let args = TaskCreateArgs {
             branch: Some("feature-branch".to_string()),
@@ -5624,11 +5700,8 @@ kind = "fixture"
 
     /// Tests get_prompt_content returns content from --prompt option.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_prompt_content_from_prompt_option() {
-        let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
-
         let args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
             prompt: Some("Test task content".to_string()),
@@ -5638,12 +5711,11 @@ kind = "fixture"
 
         let content = args.get_prompt_content().await.unwrap();
         assert_eq!(content, Some("Test task content".to_string()));
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Tests get_prompt_content reads content from --prompt-file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_prompt_content_from_file() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -5664,6 +5736,7 @@ kind = "fixture"
 
     /// Verifies --prompt and --prompt-file are mutually exclusive.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_args_mutually_exclusive() {
         // Test that clap properly rejects mutually exclusive --prompt and --prompt-file
         // This would be caught by clap's validation, but we test the logic that would
@@ -5683,10 +5756,9 @@ kind = "fixture"
 
     /// Tests get_prompt_content returns error for non-existent file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_prompt_content_file_not_found() {
         let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
 
         let args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
@@ -5699,12 +5771,11 @@ kind = "fixture"
         let content = args.get_prompt_content().await;
         assert!(content.is_err());
         assert!(content.unwrap_err().to_string().contains("Failed to read prompt file"));
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Verifies empty task content is detected as invalid.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_validation_empty_content() {
         let _args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
@@ -5720,6 +5791,7 @@ kind = "fixture"
 
     /// Verifies whitespace-only task content is detected as invalid.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_validation_whitespace_only() {
         let _args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
@@ -5735,6 +5807,7 @@ kind = "fixture"
 
     /// Tests branch name validation accepts valid names, rejects invalid.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_name_validation_regex() {
         use ah_repo::VcsRepo;
 
@@ -5753,6 +5826,7 @@ kind = "fixture"
 
     /// Tests branch name validation and primary branch protection.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_validate_branch_name_and_primary_guard() {
         TaskCreateArgs::validate_branch_name("feat-123").unwrap();
         assert!(TaskCreateArgs::validate_branch_name("with space").is_err());
@@ -5768,6 +5842,7 @@ kind = "fixture"
 
     /// Tests protected branch detection for main, master, trunk, default.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_main_branch_protection() {
         use ah_repo::VcsType;
 
@@ -5795,6 +5870,7 @@ kind = "fixture"
     /// one flag and no combination to reject, so what is left to check is that
     /// the remaining flags still parse.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_metadata_commit_flags_parse() {
         let args = TaskCreateArgs {
             create_metadata_commits: "yes".into(),
@@ -5813,10 +5889,9 @@ kind = "fixture"
 
     /// Tests devshell validation fails when flake.nix is missing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_validation_no_flake() {
         let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
 
         // Create a mock VcsRepo-like structure for testing
         // Since we can't easily mock the full VcsRepo, we'll test the logic indirectly
@@ -5836,13 +5911,13 @@ kind = "fixture"
 
         // Verify flake.nix doesn't exist
         assert!(!temp_dir.path().join("flake.nix").exists());
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Tests devshell validation parses shells from flake.nix.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_devshell_validation_with_flake() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp_dir = TempDir::new().unwrap();
 
         // Save original HOME and set it to a proper location for nix
@@ -5890,6 +5965,7 @@ kind = "fixture"
 
     /// Tests model/instances flags apply to default implicit agent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_flag_precedence_default_and_pending() {
         // model/instances before any agent apply to default implicit agent
         let args = TaskCreateArgs {
@@ -5913,6 +5989,7 @@ kind = "fixture"
 
     /// Tests model/instances flags apply to last specified agent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_flag_precedence_applies_to_last_agent() {
         let args = TaskCreateArgs {
             agents: vec!["claude@2".to_string(), "codex".to_string()],
@@ -5945,6 +6022,7 @@ kind = "fixture"
 
     /// Tests default-agents config parsing extracts agent selections.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_agents_from_config() {
         let config_json = serde_json::json!({
             "default-agents": [
@@ -5996,6 +6074,7 @@ kind = "fixture"
 
     /// Tests push preference resolves from flag, --yes, or defaults None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_push_preference_flags_and_yes() {
         // Explicit flag true
         let args = TaskCreateArgs {
@@ -6025,6 +6104,7 @@ kind = "fixture"
 
     /// Tests process_prompt removes comment lines and collapses blank lines.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_process_prompt_strips_comments_and_collapses_blanks() {
         let raw = "# comment line\nLine 1\r\n\r\n# another\nLine 2\n\nLine 3";
         let processed = TaskCreateArgs::process_prompt(raw, "#");
@@ -6038,7 +6118,9 @@ kind = "fixture"
 
     /// Tests metadata commit message includes remote URL and devshell.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_metadata_commit_message_includes_remote_and_devshell() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
         let repo = VcsRepo::new(repo_dir.path()).expect("vcs repo");
 
@@ -6057,6 +6139,7 @@ kind = "fixture"
 
     /// Tests parse_labels extracts key=value pairs, rejects invalid format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_labels() {
         let labels =
             TaskCreateArgs::parse_labels(&["k1=v1".to_string(), "foo=bar".to_string()]).unwrap();
@@ -6068,6 +6151,7 @@ kind = "fixture"
 
     /// Tests comment prefix resolution from defaults and git config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_resolve_comment_prefix_defaults_and_git_config() -> Result<()> {
         // Default prefix when no config/git override
         let repo = ah_repo::test_helpers::create_git_repo(None)
@@ -6096,6 +6180,7 @@ kind = "fixture"
 
     /// Tests process_prompt removes only lines with specified prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_process_prompt_removes_only_prefixed_comments() {
         let raw = "# keep this\n// actual content\n#another";
         // prefix "# " should remove only # lines
@@ -6107,6 +6192,7 @@ kind = "fixture"
 
     /// Tests process_prompt removes hints but preserves inline # in text.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_process_prompt_ignores_editor_hints_and_preserves_inline_hashes() {
         let raw = r#"# Please write your task prompt above.
 # Enter an empty prompt to abort the task creation process.
@@ -6126,6 +6212,7 @@ Ensure MFA is enforced
 
     /// Tests MCP config path with tilde expands to home directory.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_mcp_config_tilde_expansion() -> Result<()> {
         use std::fs;
 
@@ -6245,11 +6332,8 @@ Ensure MFA is enforced
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         };
-
-        // Change to repo directory
-        let original_dir = std::env::current_dir()?;
-        std::env::set_current_dir(repo_path)?;
 
         // This should not panic - the tilde expansion should work
         // We can't actually run the full task creation in a unit test,
@@ -6273,9 +6357,6 @@ Ensure MFA is enforced
         );
         assert_eq!(expanded_path, test_file);
 
-        // Restore original directory
-        std::env::set_current_dir(original_dir)?;
-
         // Clean up
         fs::remove_file(&test_file).ok();
 
@@ -6284,6 +6365,7 @@ Ensure MFA is enforced
 
     /// Tests MCP config with absolute path loads servers correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_mcp_config_absolute_path() -> Result<()> {
         use std::fs;
         use std::io::Write;
@@ -6408,11 +6490,8 @@ Ensure MFA is enforced
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         };
-
-        // Change to repo directory
-        let original_dir = std::env::current_dir()?;
-        std::env::set_current_dir(repo_path)?;
 
         // Verify the absolute path doesn't need expansion
         let path_str = args.mcp_config.as_ref().unwrap().to_string_lossy();
@@ -6433,14 +6512,12 @@ Ensure MFA is enforced
         );
         assert_eq!(expanded_path, config_path);
 
-        // Restore original directory
-        std::env::set_current_dir(original_dir)?;
-
         Ok(())
     }
 
     /// Tests lone tilde "~" expands to home directory correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_mcp_config_just_tilde() -> Result<()> {
         // Test that just "~" expands to home directory
         let home = dirs::home_dir().expect("Home directory should be available");
@@ -6468,7 +6545,9 @@ Ensure MFA is enforced
 
     /// Tests config precedence: system enforced > user > repo > env.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_config_precedence_merging_for_task() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::fs;
 
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -6542,6 +6621,7 @@ Ensure MFA is enforced
 
     /// Verifies existing branch validation rejects primary branches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_validate_existing_branch_rejects_primary_branch() -> Result<()> {
         let repo = ah_repo::test_helpers::create_git_repo(None)
             .await
@@ -6559,6 +6639,7 @@ Ensure MFA is enforced
 
     /// Verifies devshell option is rejected on follow-up tasks.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_validate_existing_branch_rejects_devshell_on_follow_up() -> Result<()> {
         let repo = ah_repo::test_helpers::create_git_repo(None)
             .await
@@ -6582,6 +6663,7 @@ Ensure MFA is enforced
 
     /// Verifies non-interactive mode requires --prompt or --prompt-file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_non_interactive_mode_requires_input() {
         let args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
@@ -6598,6 +6680,7 @@ Ensure MFA is enforced
 
     /// Verifies devshell option is only allowed for new branches.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_devshell_only_for_new_branches() {
         let args = TaskCreateArgs {
             branch: None, // No branch means append to existing
@@ -6615,6 +6698,7 @@ Ensure MFA is enforced
 
     /// Tests error messages contain expected text for invalid input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_messages_format() {
         // Test that error messages contain expected text
         let err1 = parse_push_to_remote_flag("invalid");
@@ -6735,8 +6819,7 @@ exit {}
                     editor_exit_code
                 );
 
-                fs::write(&script_path, &script_content)?;
-                Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                ah_test_process_tree::write_executable(&script_path, &script_content)?;
                 editor_script = Some(script_path);
             }
 
@@ -6922,7 +7005,9 @@ exit {}
 
     /// Tests task create fails on dirty repository with staged changes.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_dirty_repo_rejected() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::process::Command;
 
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -6953,7 +7038,9 @@ exit {}
 
     /// Tests --prompt option creates task without invoking editor.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_prompt_option() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
 
@@ -6982,7 +7069,9 @@ exit {}
 
     /// Tests --prompt-file option reads task from file.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_prompt_file_option() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
 
@@ -7016,7 +7105,9 @@ exit {}
 
     /// Tests task create fails when editor exits with error.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_editor_failure() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7040,7 +7131,9 @@ exit {}
 
     /// Tests task create fails when prompt file is empty.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_empty_file() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         // Create an empty prompt file
@@ -7068,7 +7161,9 @@ exit {}
 
     /// Tests task create fails on dirty repo and preserves staged changes.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_dirty_repo_staged() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         use std::process::Command;
 
@@ -7130,10 +7225,21 @@ exit {}
         Ok(())
     }
 
-    /// Tests explicit dirty starting-point mode accepts a dirty repo without
-    /// sweeping pre-existing staged changes into the task metadata commit.
+    /// An explicit dirty starting point continues from the working copy as it
+    /// is, staged changes included, and never sweeps them into a commit.
+    ///
+    /// Since task files were retired (328e73b25) the only commit `ah task
+    /// create` makes is the metadata-only one, which is not path-limited, so
+    /// the clean-tree guard applies whenever that commit is asked for — under
+    /// a dirty starting point too. So: with metadata commits (the default) the
+    /// launch is refused before anything changes; without them it succeeds,
+    /// the task branch carries no commit, and the staged change is still
+    /// staged. This test used to expect the first case to succeed, which was
+    /// the pre-328e73b25 behaviour.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         use std::process::Command;
@@ -7148,82 +7254,111 @@ exit {}
             "integration_test_dirty_starting_point_preserves_staged_changes-{}-{timestamp}.log",
             std::process::id(),
         ));
+        let mut evidence = String::new();
 
-        let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
+        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
         Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
 
-        let status_before_output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo_dir)
-            .output()?;
-        let status_before = String::from_utf8(status_before_output.stdout)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let output = Command::new("git").args(args).current_dir(&repo_dir).output()?;
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        let status_before = git(&["status", "--porcelain"])?;
+        assert_eq!(status_before, "A  foo.txt\n");
 
-        let output = Command::new(get_ah_binary_path())
-            .args([
-                "task",
-                "create",
-                "dirty-starting-point",
-                "--prompt",
-                "task",
-                "--push-to-remote",
-                "false",
-                "--starting-point",
-                "dirty",
-                "--non-interactive",
-                "--yes",
-            ])
-            .current_dir(repo_dir.path())
-            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "echo")
-            .env("SSH_ASKPASS", "echo")
-            .env("AH_HOME", ah_home_dir.path())
-            .output()?;
+        let create = |evidence: &mut String,
+                      branch: &str,
+                      metadata_commits: &str|
+         -> Result<bool> {
+            let output = Command::new(get_ah_binary_path())
+                .args([
+                    "task",
+                    "create",
+                    branch,
+                    "--prompt",
+                    "task",
+                    "--push-to-remote",
+                    "false",
+                    "--starting-point",
+                    "dirty",
+                    "--create-metadata-commits",
+                    metadata_commits,
+                    "--non-interactive",
+                    "--yes",
+                ])
+                .current_dir(repo_dir.path())
+                .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "echo")
+                .env("SSH_ASKPASS", "echo")
+                .env("AH_HOME", ah_home_dir.path())
+                .output()?;
+            evidence.push_str(&format!(
+                "== {branch} (metadata commits: {metadata_commits}) status={:?}\nstdout:\n{}\nstderr:\n{}\n",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            ));
+            fs::write(&log_path, &*evidence)?;
+            Ok(output.status.success())
+        };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        fs::write(
-            &log_path,
-            format!(
-                "status={:?}\nstdout:\n{}\nstderr:\n{}",
-                output.status, stdout, stderr
-            ),
-        )?;
-
+        // A metadata commit is not path-limited: refused, nothing changed.
         assert!(
-            output.status.success(),
-            "dirty starting point should allow dirty task creation; log={}",
+            !create(&mut evidence, "dirty-with-metadata", "yes")?,
+            "a metadata commit over a dirty working copy must be refused; log={}",
+            log_path.display()
+        );
+        assert!(
+            evidence.contains("uncommitted or staged changes"),
+            "refused for another reason; log={}",
+            log_path.display()
+        );
+        assert_eq!(git(&["status", "--porcelain"])?, status_before);
+        assert_eq!(git(&["branch", "--show-current"])?.trim(), "main");
+        assert!(
+            git(&["branch", "--list", "dirty-with-metadata"])?.trim().is_empty(),
+            "the refused launch left its branch behind; log={}",
             log_path.display()
         );
 
-        let status_after_output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo_dir)
-            .output()?;
-        let status_after = String::from_utf8(status_after_output.stdout)?;
+        // Without one, the dirty starting point is accepted as it is.
+        assert!(
+            create(&mut evidence, "dirty-starting-point", "no")?,
+            "a dirty starting point without metadata commits must be accepted; log={}",
+            log_path.display()
+        );
         assert_eq!(
+            git(&["status", "--porcelain"])?,
             status_before,
-            status_after,
-            "pre-existing staged changes must be preserved; log={}",
+            "pre-existing staged changes must stay staged; log={}",
             log_path.display()
         );
-
-        assert_task_branch_created_integration(
-            repo_dir.path(),
-            remote_dir.path(),
-            "dirty-starting-point",
-            false,
-        )?;
+        assert_eq!(
+            git(&["rev-list", "--count", "main..dirty-starting-point"])?.trim(),
+            "0",
+            "no commit may be made on the task branch; log={}",
+            log_path.display()
+        );
+        assert!(
+            git(&["show", "--name-only", "--format=", "dirty-starting-point"])?
+                .lines()
+                .all(|file| file != "foo.txt"),
+            "the staged change was committed; log={}",
+            log_path.display()
+        );
 
         Ok(())
     }
 
     /// Tests task create fails on dirty repo and preserves unstaged changes.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_dirty_repo_unstaged() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         use std::process::Command;
 
@@ -7264,25 +7399,18 @@ exit {}
         Ok(())
     }
 
-    /// Verifies the clean-tree guard now follows the metadata-commit flag alone.
-    ///
-    /// This replaces a test of the task-file exemption: those commits were
-    /// path-limited to the file being written, so an explicitly dirty starting
-    /// point was allowed to keep the user's own changes unstaged. Only
-    /// metadata-only commits remain and they are not path-limited, so the
-    /// exemption went with the files — a dirty starting point no longer skips
-    /// the guard, which is a deliberate tightening and the reason this test
-    /// asserts the opposite of what it used to.
+    /// Explicit dirty captures preserve staging while default task creation
+    /// continues to require a clean tree when metadata commits are enabled.
     #[test]
-    fn test_clean_tree_guard_follows_metadata_commit_flag() {
+    #[serial_test::parallel(env)]
+    fn test_clean_tree_guard_preserves_explicit_dirty_metadata_mode() {
         let dirty_args = TaskCreateArgs {
             starting_point: Some(StartingPointMode::Dirty),
             ..base_task_args()
         };
         assert!(
-            dirty_args.should_require_clean_working_tree(true),
-            "metadata-only commits are not path-limited, so even an explicit dirty \
-             starting point must require a clean tree"
+            !dirty_args.should_require_clean_working_tree(true),
+            "explicit dirty captures preserve staging through index-safe metadata commits"
         );
         assert!(
             !dirty_args.should_require_clean_working_tree(false),
@@ -7302,7 +7430,9 @@ exit {}
 
     /// Tests --devshell option creates task with specified nix shell.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_devshell_option() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::process::Command;
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
@@ -7349,7 +7479,9 @@ exit {}
 
     /// Tests task create fails when specified devshell does not exist.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_devshell_option_invalid() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::process::Command;
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
@@ -7392,7 +7524,9 @@ exit {}
 
     /// Tests task create fails when devshell requested but no flake.nix.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_devshell_without_flake() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7416,7 +7550,9 @@ exit {}
 
     /// Tests task create fails when --prompt contains only whitespace.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_prompt_option_empty() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7440,7 +7576,9 @@ exit {}
 
     /// Tests task create fails when prompt file contains only whitespace.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_prompt_file_empty() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         // Create a prompt file with only whitespace
@@ -7468,7 +7606,9 @@ exit {}
 
     /// Tests task create fails for invalid branch names without invoking editor.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_invalid_branch() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         let (status, _output, editor_called) = run_ah_task_create_integration(
@@ -7496,12 +7636,9 @@ exit {}
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_basic() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
-
-        // Change to the repo directory so that prepare_workspace_with_fallback uses the correct path
-        let original_cwd = std::env::current_dir()?;
-        std::env::set_current_dir(repo_dir.path())?;
 
         let (status, output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7531,9 +7668,6 @@ exit {}
             false,
         )?;
 
-        // Restore original working directory
-        std::env::set_current_dir(original_cwd)?;
-
         Ok(())
     }
 
@@ -7541,6 +7675,7 @@ exit {}
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_network() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Isolate AH_HOME for this test. Passing `None` would let the spawned
         // `ah` process inherit a stale AH_HOME left by an earlier test in the
         // `serial(env)` group whose temp dir has since been deleted, which
@@ -7580,6 +7715,7 @@ exit {}
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_seccomp() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Isolate AH_HOME for this test (see `integration_test_sandbox_with_network`).
         let ah_home_dir = reset_ah_home()?;
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
@@ -7614,7 +7750,9 @@ exit {}
 
     /// Tests agent start with TUI screenshot capture integration.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn integration_test_agent_start_with_screenshots() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         if !get_workspace_root()
             .join("tests/scenarios/agent_start_screenshot_test.yaml")
             .exists()
@@ -7644,17 +7782,16 @@ exit {}
             "tcp://127.0.0.1:5555".to_string(),
         ];
 
-        // Change to the repository directory for the test
-        let original_cwd = std::env::current_dir()?;
-        std::env::set_current_dir(repo_dir.path())?;
-
         // Build the path to the ah binary
         let binary_path = get_ah_binary_path();
 
         // Note: TUI_TESTING_URI is now passed explicitly in agent_flags to avoid global state issues
 
         // Use tui-testing framework to run the ah agent start command with mock agent demo
+        // Run in the repository directory (the `--working-copy in-place`
+        // workspace), set on the child rather than on this test process.
         let mut runner = TestedTerminalProgram::new(binary_path.to_string_lossy().to_string())
+            .current_dir(repo_dir.path())
             .args([
                 "agent",
                 "start",
@@ -7687,9 +7824,6 @@ exit {}
         // Wait for the agent to complete
         runner.wait().await?;
 
-        // Restore original working directory
-        std::env::set_current_dir(original_cwd)?;
-
         // Get the captured screenshots
         let screenshots = runner.get_screenshots().await;
 
@@ -7709,8 +7843,10 @@ exit {}
 
     /// Tests agent start creates ZFS snapshots during execution.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial(zfs_snapshot_lifecycle)]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         // This exercises the real ZFS SUBSTRATE, not just the write-ahead
         // ledger protocol: it shells out to the `zfs` userland, needs a mounted
         // test dataset with the delegated permission set, and drives the
@@ -7791,12 +7927,17 @@ exit {}
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("agent_start_fs_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
+        // A dataset of this test's own, not a subdirectory of the shared test
+        // dataset: a retained snapshot is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture"). Dropped after the snapshot
+        // cleanup below, which it outlives.
+        let owned_dataset = crate::test_config::OwnedZfsTestDataset::create(
+            daemon.socket_path(),
+            "agent_start_fs",
+        )?;
+        let repo_dir = owned_dataset.mountpoint.clone();
+        let zfs_dataset = owned_dataset.dataset.clone();
 
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
@@ -7990,6 +8131,7 @@ exit {}
 
     /// Tests branch-points extraction from recording matches golden snapshot.
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_agent_record_branch_points() -> Result<()> {
         // Get the shared test context
@@ -8060,6 +8202,7 @@ exit {}
 
     /// Tests viewer navigation with instruction overlay and arrow keys.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[ignore = "requires manual setup and can hang indefinitely"]
     async fn integration_test_viewer_navigation() -> Result<()> {
         use tui_testing::TestedTerminalProgram;
@@ -8192,7 +8335,9 @@ exit {}
 
     /// Tests task create fails for invalid sandbox type.
     #[test]
+    #[serial_test::serial(env)]
     fn integration_test_sandbox_invalid_type() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -8405,6 +8550,7 @@ exit {}
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn reaped_test_child_terminates_descendant_process_groups() -> Result<()> {
         let log_dir =
@@ -8823,6 +8969,7 @@ expect:
 
     /// Tests Codex CLI integration with in-place working copy mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn integration_test_codex_in_place() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_in_place")?;
         let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
@@ -8846,10 +8993,65 @@ expect:
     }
 
     /// Tests Codex CLI with deterministic Git-backed isolation.
+    ///
+    /// The session runs in a Git worktree of its own and the launch removes
+    /// it when the session ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+    /// § "Cleanup"), so what the session saw is recorded by the agent itself,
+    /// while it runs, into the test's log directory: its working directory,
+    /// that directory's Git directory, and the file it wrote there.
     #[test]
+    #[serial_test::parallel(env)]
     fn integration_test_codex_git_isolation() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
-        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let observed = context.log_dir.join("session-workspace.txt");
+        let observe_command = format!(
+            "{{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; cat test.txt; }} > '{}'",
+            observed.display()
+        );
+        let scenario_path = context.log_dir.join("git-isolation-scenario.yaml");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_git_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Recording the workspace.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-record-workspace
+      args:
+        command: "{}"
+      result: Workspace recorded
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#,
+                observe_command.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+        )?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
@@ -8860,35 +9062,49 @@ expect:
             context.repo.path().display(),
             context.full_output_hint()
         );
+        let observed = fs::read_to_string(&observed).with_context(|| {
+            format!(
+                "read {}; {}",
+                observed.display(),
+                context.full_output_hint()
+            )
+        })?;
+        let mut observed = observed.lines();
+        let session_cwd = PathBuf::from(observed.next().unwrap_or_default());
+        let session_common_dir = PathBuf::from(observed.next().unwrap_or_default());
+        let session_file = observed.collect::<Vec<_>>().join("\n");
         let worktree_root = context.git_worktree_root();
+        anyhow::ensure!(
+            session_cwd.parent() == Some(worktree_root.canonicalize()?.as_path()),
+            "the session did not run in a Git worktree under {}: {}; {}",
+            worktree_root.display(),
+            session_cwd.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_common_dir == context.repo.path().canonicalize()?.join(".git"),
+            "the session's workspace is not a worktree of the source repository: {}; {}",
+            session_common_dir.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_file == CODEX_TEST_CONTENT.trim_end_matches('\n'),
+            "the session's test.txt content mismatch: {session_file:?}; {}",
+            context.full_output_hint()
+        );
+
+        // The session's worktree ended with it: nothing under the root and
+        // no registration left in the source repository.
         let mut worktrees = fs::read_dir(&worktree_root)
             .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         worktrees.retain(|path| path.is_dir());
         anyhow::ensure!(
-            worktrees.len() == 1,
-            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktrees.is_empty(),
+            "the ended session left Git workspaces under {}: {:?}; {}",
             worktree_root.display(),
             worktrees,
-            context.full_output_hint()
-        );
-        let worktree = &worktrees[0];
-        context.assert_expected_file(worktree)?;
-        anyhow::ensure!(
-            worktree.canonicalize()? != context.repo.path().canonicalize()?,
-            "Git-isolated workspace resolved to the source checkout; {}",
-            context.full_output_hint()
-        );
-        let git_dir = std::process::Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(worktree)
-            .env("HOME", context._home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        anyhow::ensure!(
-            git_dir.status.success(),
-            "isolated workspace is not a valid Git worktree; {}",
             context.full_output_hint()
         );
         let worktree_list = std::process::Command::new("git")
@@ -8908,8 +9124,8 @@ expect:
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            registered.len() == 2 && registered.iter().any(|path| path == worktree),
-            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            registered.len() == 1,
+            "the ended session left a registered worktree: {registered:?}; {}",
             context.full_output_hint()
         );
         server.assert_observed()?;
@@ -8929,6 +9145,7 @@ expect:
 
     /// Tests Codex CLI with sandbox workspace isolation.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn integration_test_codex_sandbox() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_sandbox")?;
@@ -9040,8 +9257,10 @@ expect:
 
     /// Tests session recording captures mock agent execution and replay.
     #[test]
+    #[serial_test::serial(env)]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_session_recording_mock_agent() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
 
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -9157,8 +9376,10 @@ expect:
 
     /// Tests session recording captures Codex CLI execution and replay.
     #[test]
+    #[serial_test::serial(env)]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_session_recording_codex() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
 
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -9295,6 +9516,7 @@ expect:
     /// Verify `--starting-point clean` produces a `FilesystemSnapshot` whose
     /// ID encodes the "clean" mode for the given repository.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_starting_point_clean() {
         let sp = resolve_starting_point_from_args(
             &None,
@@ -9319,6 +9541,7 @@ expect:
     /// Verify `--starting-point dirty` produces a `FilesystemSnapshot` whose
     /// ID encodes the "dirty" mode for the given repository.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_starting_point_dirty() {
         let sp = resolve_starting_point_from_args(
             &None,
@@ -9343,6 +9566,7 @@ expect:
     /// Verify `--starting-point <specific-id>` passes the ID through
     /// as a `FilesystemSnapshot` without modification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_starting_point_specific() {
         let specific_id = "sp-abc-123-deadbeef";
         let sp = resolve_starting_point_from_args(
@@ -9370,6 +9594,7 @@ expect:
     /// Verify `--from-snapshot <id>` is equivalent to `--starting-point <id>`
     /// and produces a `FilesystemSnapshot` with the given ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_from_snapshot() {
         let snapshot_id = "snap-999-foobar";
         let sp = resolve_starting_point_from_args(
@@ -9421,6 +9646,7 @@ expect:
     /// Verify `--starting-point auto` is preserved as an explicit selector
     /// so launch code can consider image-backed artifacts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_starting_point_auto_preserves_selector() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
         fs::create_dir_all(&log_dir).expect("create task test log directory");
@@ -9462,6 +9688,7 @@ expect:
 
     /// Verify the default (no flags) produces `RepositoryBranch`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_task_starting_point_default_is_repo_branch() {
         let sp = resolve_starting_point_from_args(&None, &None, "/repos/my-project", "main");
         match sp {
@@ -9774,15 +10001,62 @@ fn save_viewer_golden_snapshot(scenario_name: &str, step_name: &str, content: &s
     Ok(())
 }
 
-/// Reset AH_HOME to a fresh temporary directory for test isolation.
-/// This ensures each test gets its own database and configuration.
-/// Returns the temp directory that should be kept alive for the duration of the test.
+/// Point `AH_HOME` (and the daemon database inside it) at a fresh temporary
+/// directory for test isolation, so each test gets its own database and
+/// configuration.
+///
+/// The variables are process-wide and a plain `cargo test` runs every test in
+/// one process, so a caller is `#[serial_test::serial(env)]`, and the returned
+/// [`IsolatedAhHome`] puts both variables back when the test ends. Without
+/// that, every later test in the process inherited an `AH_HOME` naming a
+/// directory that had already been deleted.
 #[cfg(test)]
-fn reset_ah_home() -> Result<tempfile::TempDir> {
-    let temp_dir = tempfile::TempDir::new()?;
-    std::env::set_var("AH_HOME", temp_dir.path());
-    std::env::set_var("AH_DAEMON_DB_PATH", temp_dir.path().join("daemon.sqlite"));
-    Ok(temp_dir)
+fn reset_ah_home() -> Result<IsolatedAhHome> {
+    let dir = tempfile::TempDir::new()?;
+    let saved = IsolatedAhHome::VARS.map(|key| (key, std::env::var_os(key)));
+    std::env::set_var("AH_HOME", dir.path());
+    std::env::set_var("AH_DAEMON_DB_PATH", dir.path().join("daemon.sqlite"));
+    Ok(IsolatedAhHome {
+        dir: Some(dir),
+        saved,
+    })
+}
+
+/// An isolated `AH_HOME` from [`reset_ah_home`]: restores `AH_HOME` and
+/// `AH_DAEMON_DB_PATH`, then deletes the directory, when dropped.
+#[cfg(test)]
+struct IsolatedAhHome {
+    dir: Option<tempfile::TempDir>,
+    saved: [(&'static str, Option<std::ffi::OsString>); 2],
+}
+
+#[cfg(test)]
+impl IsolatedAhHome {
+    const VARS: [&'static str; 2] = ["AH_HOME", "AH_DAEMON_DB_PATH"];
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.as_ref().expect("the isolated AH_HOME is live").path()
+    }
+
+    /// Keep the directory, and `AH_HOME` naming it, past this value: for a
+    /// fixture cached for the rest of the process.
+    fn into_path(mut self) -> PathBuf {
+        let dir = self.dir.take().expect("the isolated AH_HOME is live");
+        self.saved = Self::VARS.map(|key| (key, std::env::var_os(key)));
+        dir.keep()
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedAhHome {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
 
 /// Compare actual output with golden snapshot, allowing for some flexibility

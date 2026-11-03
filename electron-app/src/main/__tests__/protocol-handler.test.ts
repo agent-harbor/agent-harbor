@@ -31,6 +31,7 @@ import {
   isValidChatSessionId,
   isValidTaskRouteId,
   PROTOCOL_SCHEME,
+  ACCOUNT_LIMITS_ROUTE,
   TASK_ID_PATTERN,
   type ParsedUrl,
   type TaskUrlAction,
@@ -850,6 +851,37 @@ test.describe('parseAgentHarborUrl - chat-history session ids', () => {
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.error).toContain('extra path segments');
+    }
+  });
+});
+
+test.describe('parseAgentHarborUrl - account limits (AL21)', () => {
+  test('opens the account limits dashboard', () => {
+    for (const url of ['agent-harbor://account-limits', 'agent-harbor://account-limits/']) {
+      const result = parseAgentHarborUrl(url);
+      expect(result.success, url).toBe(true);
+      if (result.success) {
+        expect(result.action).toEqual({ type: 'account-limits' });
+        expect(getWebuiRoute(result.action)).toBe('/portal/account-limits');
+      }
+    }
+    expect(ACCOUNT_LIMITS_ROUTE).toBe('/portal/account-limits');
+    expect(getRouteFromUrl('agent-harbor://account-limits')).toBe('/portal/account-limits');
+  });
+
+  test('refuses a path, a query or a fragment after account-limits', () => {
+    for (const url of [
+      'agent-harbor://account-limits/claude%3Awork-a',
+      'agent-harbor://account-limits/../tasks/abc123',
+      // Nor a query or a fragment, even an empty one.
+      'agent-harbor://account-limits?account=claude%3Awork-a',
+      'agent-harbor://account-limits/?next=https%3A%2F%2Fexample.invalid%2F',
+      'agent-harbor://account-limits#claude%3Awork-a',
+      'agent-harbor://account-limits?',
+      'agent-harbor://account-limits#',
+    ]) {
+      const result = parseAgentHarborUrl(url);
+      expect(result.success, url).toBe(false);
     }
   });
 });

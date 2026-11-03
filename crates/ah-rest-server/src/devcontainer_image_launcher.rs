@@ -554,6 +554,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launches_devcontainer_oci_image_with_image_workspace_mount_mode() {
         let mut log =
             TestLog::create("launches_devcontainer_oci_image_with_image_workspace_mount_mode");
@@ -679,6 +680,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn custom_bootstrap_access_point_port_reaches_launch_spec() {
         let mut log = TestLog::create("custom_bootstrap_access_point_port_reaches_launch_spec");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49280));
@@ -719,6 +721,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_runtime_manager_options_use_custom_bootstrap_access_point_port() {
         let mut log =
             TestLog::create("real_runtime_manager_options_use_custom_bootstrap_access_point_port");
@@ -757,6 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn routed_launcher_preserves_devcontainer_oci_remote_rest_handoff() {
         let mut log =
             TestLog::create("routed_launcher_preserves_devcontainer_oci_remote_rest_handoff");
@@ -805,6 +809,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_spec_carries_stable_deterministic_container_name() {
         let mut log = TestLog::create("launch_spec_carries_stable_deterministic_container_name");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49154));
@@ -873,6 +878,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_removes_retained_launch_and_drops_handle_idempotently() {
         let mut log =
             TestLog::create("cleanup_removes_retained_launch_and_drops_handle_idempotently");
@@ -960,6 +966,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_after_registry_miss_uses_deterministic_container_name_idempotently() {
         let mut log =
             TestLog::create("cleanup_after_registry_miss_uses_deterministic_container_name");
@@ -1003,6 +1010,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_after_registry_miss_surfaces_runtime_errors() {
         let mut log = TestLog::create("cleanup_after_registry_miss_surfaces_runtime_errors");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49156));
@@ -1040,6 +1048,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejects_non_devcontainer_runtime_before_runtime_launch() {
         let mut log = TestLog::create("rejects_non_devcontainer_runtime_before_runtime_launch");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
@@ -1074,6 +1083,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejects_non_oci_artifact_before_runtime_launch() {
         let mut log = TestLog::create("rejects_non_oci_artifact_before_runtime_launch");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
@@ -1108,6 +1118,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejects_empty_provider_ref_fields_and_unsupported_provider() {
         let mut log = TestLog::create("rejects_empty_provider_ref_fields_and_unsupported_provider");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
@@ -1178,6 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn does_not_retain_launch_when_runtime_launch_fails() {
         let mut log = TestLog::create("does_not_retain_launch_when_runtime_launch_fails");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
@@ -1213,6 +1225,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn does_not_retain_launch_when_bootstrap_reports_failure() {
         let mut log = TestLog::create("does_not_retain_launch_when_bootstrap_reports_failure");
         let runtime = Arc::new(FakeDevcontainerOciLaunchRuntime::new(49152));
@@ -1248,6 +1261,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn accepts_supported_oci_provider_names_case_insensitively() {
         let mut log = TestLog::create("accepts_supported_oci_provider_names_case_insensitively");
         for provider in ["docker", "podman", "oci", "devcontainer", "Docker"] {

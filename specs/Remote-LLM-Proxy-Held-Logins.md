@@ -47,12 +47,14 @@ token and a placeholder.
 
 ## Scope
 
-Holding is defined for two login shapes, whose refresh behaviour
+Holding is defined for the login shapes whose refresh behaviour
 was read from the agents themselves
 ([Remote-LLM-Proxy-Placeholder-Logins.md § Rationale](Remote-LLM-Proxy-Placeholder-Logins.md#rationale-how-the-agents-refresh)): Codex ChatGPT
-logins (`auth_mode` `chatgpt`) and Grok OIDC logins (an
-`https://auth.x.ai::<client-id>` entry). Every other rotating credential
-keeps the Q10 refusal.
+logins (`auth_mode` `chatgpt`), Grok OIDC logins (an
+`https://auth.x.ai::<client-id>` entry), Amp OAuth (WorkOS) logins
+([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6) and Claude Code's
+claude.ai login (`claudeAiOauth`, decision Q40). Every other rotating
+credential keeps the Q10 refusal.
 
 ## Holding a login
 
@@ -189,18 +191,20 @@ removed on the proxy host applies without a restart.
 
 ## Failure behaviour of held logins
 
-| Condition                                                                                                                                 | Code                                               | Answer to the agent           | Account state         |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------- | --------------------- |
-| Refresh rejected: `invalid_grant`, `refresh_token_expired`, `refresh_token_invalidated`, a `401`, or an unrecoverable interrupted refresh | `remote_proxy_held_credential_needs_login`         | `502`                         | `needs_login`         |
-| Refresh rejected as reuse (`refresh_token_reused`)                                                                                        | `remote_proxy_held_credential_reuse_detected`      | `502`                         | `reuse_detected`      |
-| Provider unreachable, `5xx`, unparseable answer, interrupted refresh being retried                                                        | `remote_proxy_held_credential_refresh_unavailable` | `503` with `Retry-After`      | `refresh_unavailable` |
-| Request to an auth host that is not a placeholder refresh or discovery                                                                    | `remote_proxy_auth_host_refused`                   | `403`                         | unchanged             |
-| Refresh grant with a non-placeholder refresh token                                                                                        | `remote_proxy_device_refresh_token_refused`        | `403`                         | unchanged             |
-| Held Codex or Grok account (or agy Google account), CA without its auth host                                                              | `remote_proxy_ca_rotation_required`                | capture session refused `502` | unchanged             |
-| Rotating login not held by this host                                                                                                      | `remote_proxy_rotating_credential_unsupported`     | `502` (unchanged)             | unchanged             |
-| agy Google login: Google rejected the refresh ([Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md))                                  | `remote_proxy_google_login_needs_login`            | `502`                         | in memory only        |
-| agy Google login: token endpoint unreachable, `5xx`, unparseable                                                                          | `remote_proxy_google_login_refresh_unavailable`    | `503` with `Retry-After`      | in memory only        |
-| Request to the identity host that is not the user-info lookup                                                                             | `remote_proxy_identity_path_refused`               | `403`                         | unchanged             |
+| Condition                                                                                                                                                                                                               | Code                                               | Answer to the agent           | Account state         |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------- | --------------------- |
+| Refresh rejected: `invalid_grant`, `refresh_token_expired`, `refresh_token_invalidated`, a `401`, or an unrecoverable interrupted refresh                                                                               | `remote_proxy_held_credential_needs_login`         | `502`                         | `needs_login`         |
+| Refresh rejected as reuse (`refresh_token_reused`)                                                                                                                                                                      | `remote_proxy_held_credential_reuse_detected`      | `502`                         | `reuse_detected`      |
+| Provider unreachable, `5xx`, unparseable answer, interrupted refresh being retried                                                                                                                                      | `remote_proxy_held_credential_refresh_unavailable` | `503` with `Retry-After`      | `refresh_unavailable` |
+| Request to an auth host that is not a placeholder refresh or discovery                                                                                                                                                  | `remote_proxy_auth_host_refused`                   | `403`                         | unchanged             |
+| Refresh grant with a non-placeholder refresh token                                                                                                                                                                      | `remote_proxy_device_refresh_token_refused`        | `403`                         | unchanged             |
+| Held Codex or Grok account (or agy Google account), CA without its auth host                                                                                                                                            | `remote_proxy_ca_rotation_required`                | capture session refused `502` | unchanged             |
+| Rotating login not held by this host                                                                                                                                                                                    | `remote_proxy_rotating_credential_unsupported`     | `403` (Q111)                  | unchanged             |
+| agy Google login: Google rejected the refresh ([Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md))                                                                                                                | `remote_proxy_google_login_needs_login`            | `502`                         | in memory only        |
+| agy Google login: token endpoint unreachable, `5xx`, unparseable                                                                                                                                                        | `remote_proxy_google_login_refresh_unavailable`    | `503` with `Retry-After`      | in memory only        |
+| Request to the identity host that is not the user-info lookup                                                                                                                                                           | `remote_proxy_identity_path_refused`               | `403`                         | unchanged             |
+| Request to an injected host outside its allowlist (a credential-minting or account endpoint among others, Q42)                                                                                                          | `remote_proxy_path_refused`                        | `403`                         | unchanged             |
+| A refusal decided from the proxy host's registry or configuration: no account, not found, inactive, locked, held secret missing, unsupported credential, provider not routed, host not served, no injection rule (Q111) | the refusal's code                                 | `403`                         | unchanged             |
 
 - The provider's error code is classified as Codex classifies it
   (`classify_refresh_token_failure`): `refresh_token_reused` is reuse;
@@ -289,7 +293,7 @@ and 7 in [Remote-LLM-Proxy-Placeholder-Logins.md § Verification](Remote-LLM-Pro
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q44) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
   rotate on use. A proxy injecting them centrally must be their only user, or
@@ -306,9 +310,9 @@ Resolved open questions of this part. The index of every decision
   request. The refusal stays, unchanged, for every rotating credential the
   proxy host does not hold: an imported or pulled login that was never
   taken into custody, a login another device holds, a browser session, and
-  every rotating kind holding is not defined for (Claude Code's interactive
-  OAuth login, goose, Cline). Holding is defined for Codex ChatGPT logins
-  and `grok login` OIDC logins only.
+  every rotating kind holding is not defined for (goose, Cline). Holding
+  is defined for Codex ChatGPT logins and `grok login` OIDC logins, and since
+  then for Amp OAuth logins (G6) and Claude Code's claude.ai login (Q40).
 
 - **Who refreshes a held login, and how a crash is survived.**
 
@@ -353,3 +357,306 @@ Resolved open questions of this part. The index of every decision
   failure after the request was written (timeout, reset, `5xx`) is the same
   ambiguity and takes the same path; a rejection of that retry is reported
   as `needs_login` (`interrupted_refresh`), never as reuse.
+
+- **Which agents a held login serves.** OpenCode signs in to ChatGPT with
+  Codex's own OAuth client, and to SuperGrok with the grok CLI's
+  ([OpenCode.md § Credentials](3rd-Party-Agents/OpenCode.md#credentials)),
+  so the tokens are interchangeable between the two agents.
+
+  _Resolved (Q39, 2026-10-23):_ a held login belongs to a **provider-level
+  login family**, not to one agent. One held ChatGPT account on the proxy
+  host serves both `codex` and `opencode` sessions, and one held `grok
+login` OIDC account serves both `grok` and OpenCode's SuperGrok login: the
+  proxy's account-agent match treats each of these login kinds as serving
+  both agents. Importing an OpenCode ChatGPT (or SuperGrok) login creates or
+  joins that family on the proxy host and retires OpenCode's local copy
+  exactly as a Codex (or grok) import retires its own (Q19). Rationale:
+  single-holder custody means one refresh family per login; a second family
+  per subscription, one per agent, gains nothing and doubles the
+  device-side retirement work. Selection and rollover
+  ([Account selection](Remote-LLM-Proxy-Account-Selection.md)) then count
+  load and limits per account across both agents, which is what the
+  provider meters.
+
+  _Amended (Q57, 2026-10-25):_ Goose's `chatgpt_codex` and `xai_oauth`
+  providers sign in with the same two clients, so the families serve `goose`
+  sessions too; `ah credentials import goose` on the proxy's store takes
+  Goose's login into custody and retires its `tokens.json`
+  ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Goose's ChatGPT and SuperGrok logins](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#gooses-chatgpt-and-supergrok-logins-decision-q57)).
+
+- **Claude Code's claude.ai login** (`specs/Remote-LLM-Proxy-Coverage.md`
+  G2). Claude Code's interactive subscription login (`claudeAiOauth` in
+  `~/.claude/.credentials.json`; on macOS the login Keychain item
+  `Claude Code-credentials`) was refused as rotating: holding was not
+  defined for it, so only API keys and minted setup tokens were served.
+
+  _Research (Claude Code 2.1.300, the bundle's own code):_ the refresh is a
+  JSON `POST https://platform.claude.com/v1/oauth/token` (`TOKEN_URL` since
+  at least 2.1.77; `console.anthropic.com` before that) with
+  `grant_type=refresh_token`, the refresh token, client id
+  `9d1c250a-e61b-44d9-88ed-5944d1962f5e` and the login's scopes. The answer
+  carries `access_token`, `expires_in`, `scope` and a `refresh_token`
+  (Claude Code keeps the old one only if the answer omits it), and the
+  refreshed token is single-use: refreshing invalidates every other holder
+  of the previous value
+  ([Credentials-Management.md § Claude Code](Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Whether a reused token revokes the whole family is not documented, so
+  reuse is treated as for grok (`invalid_grant`, the login needs a new
+  login). Claude Code refreshes when `expiresAt` (milliseconds) is at most
+  five minutes away and after a `401` (it first re-reads its store in case
+  another process refreshed); `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`
+  and `ANTHROPIC_API_KEY` take precedence over the stored login. Its store is
+  `.credentials.json` of its secure-storage directory
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`, honoured since at least 2.1.146) on Linux, and on macOS the
+  Keychain item `Claude Code-credentials` (with `-<first 8 hex of the
+directory's SHA-256>` appended when either variable is set), falling back
+  to that file.
+
+  _Resolved (Q40, 2026-10-24):_ Claude Code's claude.ai login is a **held
+  login** (`HeldLoginShape::ClaudeAiOauth`), with the machinery of Q17-Q27
+  unchanged:
+  1. **Custody** through `ah credentials add` / `import claude` on the
+     proxy's store. The copy retired is the `claudeAiOauth` entry of
+     Claude Code's `.credentials.json` (the file's other logins,
+     `mcpOAuth`, stay; a file holding nothing else is renamed). On **macOS**
+     custody is refused, naming why: the login is in the Keychain, which
+     Agent Harbor never modifies, so Claude Code's own copy would stay live.
+  2. **Refresh** on the proxy host with Claude Code's own grant (JSON,
+     its client id, the login's recorded scopes), due at `expiresAt` minus
+     five minutes; the answer is merged as Claude Code stores it
+     (`accessToken`, `refreshToken`, `expiresAt` in milliseconds, `scopes`
+     from `scope`; the plan fields stay).
+  3. **Placeholder** in Claude Code's own format: a `claudeAiOauth` with a
+     placeholder access token, refresh token `ah-proxy-managed`,
+     `expiresAt` a year ahead, the held login's scopes, `subscriptionType`
+     and `rateLimitTier` (descriptor `{"shape": "claude-ai-oauth", …}`), in
+     `.credentials.json` of a session-scoped directory named by
+     `CLAUDE_SECURESTORAGE_CONFIG_DIR`. That variable moves only the login
+     store, so Claude Code keeps its configuration, settings and transcripts
+     in the managed home, and on macOS it names a Keychain item no other
+     login uses, so Claude Code falls back to the file. Rejected:
+     `CLAUDE_CODE_OAUTH_TOKEN` (the setup-token path). Claude Code treats such
+     a token as inference-only with no plan and no refresh, so a `401` could
+     not be recovered and the plan-dependent defaults would be lost.
+  4. **The agent's own refresh never reaches the provider.**
+     `platform.claude.com` joins the auth hosts: the proxy answers the
+     placeholder refresh itself, with the held login's `scope` (Claude Code
+     stores the answer's scopes, and without `user:inference` it would leave
+     subscription mode). It refuses every other request there. The host is
+     **session-scoped** (it is also the Claude Console and the OAuth
+     authorization pages, which every other session reaches directly) and an
+     optional CA host: a CA from before G2 refuses a held Claude login with
+     `remote_proxy_ca_rotation_required` (Q26). The launch also removes
+     `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CLAUDE_CODE_OAUTH_CLIENT_ID`,
+     `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` and the
+     credential file-descriptor variables, each of which would move the
+     login or its refresh elsewhere.
+  5. **Selection and rollover** (Q33-Q38) apply unchanged: a held Claude
+     login is one more `claude` account. API keys and setup tokens are still
+     served without custody.
+
+  Rationale: the login rotates, so only a single holder can keep it alive
+  across a fleet (Q10). Running the device's Claude Code on its own
+  subscription login, rather than on a setup-token stand-in, keeps the
+  behaviour of a real subscription session, including the `401` recovery.
+
+- **Credential minting through injection.** The proxy presents a held
+  login's access token (and every other credential it serves) to the hosts
+  that credential belongs to. Presented on any path there, it serves more
+  than the agent's turns. The bearer that serves Claude Code's
+  `POST /v1/messages` also serves
+  `POST api.anthropic.com/api/oauth/claude_cli/create_api_key`, which
+  answers with a new, durable API key. A device could then keep a credential
+  minted from the held login, and the single holder (Q17) and the rule that
+  devices hold only placeholders (Q20) would no longer hold. Other providers
+  have the same kind of endpoint: OpenAI's admin and project API keys
+  (`/v1/organization/...`) and realtime client secrets, Cursor's
+  `/auth/exchange_user_api_key`, Amp's `createAccessToken`,
+  `createGitAccessToken` and `mintPortalLoginURL`, Anthropic's
+  trusted-device enrollment, and the billing, plugin-install and
+  organisation endpoints, which change the account.
+
+  _Resolved (Q42, 2026-10-24):_ every injected host has an **allowlist** of
+  the requests (method and path) that the agents the proxy serves send there
+  for inference and for the normal operation of a session. Every other
+  request is refused `403` `remote_proxy_path_refused` before any credential
+  is looked up, and nothing is forwarded. Every credential kind is covered,
+  held or not: an API key cannot mint another key on most hosts, but
+  billing, organisation and file endpoints should not receive it either.
+  The path matched is the one the provider receives, with dot segments
+  resolved; a path with `%`, `\`, `;` or an empty segment matches nothing.
+  Two hosts multiplex operations on one path, so their allowlists are of
+  operations. Amp's `POST /api/internal?<method>` needs both the query's
+  method and the body's `"method"` on a list of the 40 session methods Amp
+  0.0.1792022479 calls (of the 117 it calls in all). The Cloud Code API
+  (agy's Google login, not held, Q32) allows its `/v1internal:` namespace
+  less the methods that mint, list or revoke device credentials or write
+  settings, because agy adds methods between releases and no agy 1.4 binary
+  was available to observe. The allowlists, their evidence and the endpoints
+  refused are in
+  [LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)
+  ("Path allowlist"). An allowlist was preferred to a denylist of known
+  minting endpoints because a provider's next endpoint is not known to be
+  harmless. It costs a refusal of any new endpoint an agent starts calling,
+  which the agent sees as `403` with the code and which the real-binary
+  checks are there to catch.
+
+- **grok's session reports and context snapshot.** A macOS device running
+  grok 1.0.70 on a held SuperGrok login (`ai --ah-lite -p hi grok`) found
+  the proxy refusing requests on both xAI hosts. grok 1.0.52 and 1.0.70
+  send them whenever their product telemetry is on, which a real SuperGrok
+  account's settings turn on (measured with the real binaries against the
+  rotating-provider simulator, 2026-10-29, `GROK_TELEMETRY_ENABLED=1`):
+  `POST cli-chat-proxy.grok.com/v1/sessions/<id>/signals` (the session's
+  counters, at start, periodically and at exit),
+  `POST cli-chat-proxy.grok.com/v1/sessions/<id>/turn-deltas` (one per
+  turn) and `POST api.x.ai/v1/tokenize-text` (three per session: the
+  context snapshot counts the tokens of the system prompt, the tools and
+  the project's `AGENTS.md`). The allowlist had none of them.
+
+  _Resolved (Q100, 2026-10-29):_ the three are on the allowlist, exactly
+  (`*` is the session id; no other method, no deeper path, none of the
+  session service's other requests). They carry the session's credential
+  like every allowlisted request on those hosts: a held `grok login`'s
+  access token, which is what grok itself presents there, or an xAI API
+  key. None of them can mint a credential or change the account: the
+  reports are counters, and the tokenizer generates nothing. The
+  tokenizer is **not inference**: the capture does not record it as a model
+  request. Like every forwarded request, its answer still feeds the
+  account's limit observations and health (Q95), so a `401` to the held
+  token there counts as the account's, and a fault there is handled like a
+  fault to any other allowlisted request (detour, switch, and the switch
+  coordinator's answer, Credential-Switching Q1); grok skips a failed
+  tokenizer or report request and does not retry it, so an M1′ switch
+  ordered from one has no retry to judge its adoption by. A refused request is still
+  answered `403 remote_proxy_path_refused` at once; its body now also names
+  the request (`host`, `method`, `path`, no query), so the agent's error and
+  the operator's report say which request the allowlist lacks. grok treats
+  that answer as final: a refused turn ends `grok -p` at once ("API error
+  (status 403 Forbidden): remote_proxy_path_refused"), and a refused report
+  or tokenizer call is logged and skipped. The refusals therefore did not
+  hang the session in any measured run (HTTP/1.1 and HTTP/2, request bodies
+  larger than the stream window included); the hang the device showed is
+  not explained by them and stays open in
+  [Grok-Build.md § Remote LLM proxy requests](3rd-Party-Agents/Grok-Build.md#remote-llm-proxy-requests).
+
+- **Which model a device's OpenCode runs on a held login.** A macOS device
+  (`ai --ah-lite -p hi opencode`, enrolled in remote mode) found the proxy
+  selecting a held ChatGPT login for OpenCode (Q39) and OpenCode then
+  sending its turn to the OpenCode Zen gateway, where the proxy does not
+  present that account: `502` (`account … is not presented to
+opencode.ai`), surfaced only by the one-shot silence watchdog after
+  about two minutes. OpenCode's placeholder login (`OPENCODE_AUTH_CONTENT`)
+  makes its provider usable but does not choose a model. OpenCode 1.19 takes
+  its configured `model`, else the first `model.json` recent whose provider
+  is usable, else a model of the first usable provider in its catalogue
+  order. Agent Harbor's model policy left any configured or remembered model
+  to OpenCode, and on a configuration without one named an `openai/` model
+  only when `OPENAI_API_KEY` was exported, a variable a held-login launch
+  then removes from OpenCode's environment: the policy ran before the
+  session's login was known. So the outcome depended on the operator's own
+  OpenCode files (a host-home launch reads them) and environment. Reproduced
+  with the real OpenCode 1.19.4: an `opencode.json` choosing
+  `opencode/big-pickle` sent the turn to `opencode.ai`, which the proxy
+  refused (`502`). The Linux hosts that passed presumably had no such choice,
+  or an exported OpenAI key.
+
+  _Resolved (Q106, 2026-10-29):_ a remote-mode OpenCode whose capture
+  session carries a placeholder login runs a model of **that login's
+  provider**, the key it is filed under in `OPENCODE_AUTH_CONTENT`: `openai`
+  for a held ChatGPT login, `xai` for a held SuperGrok login, `opencode`,
+  `opencode-go` or `github-copilot` for an OpenCode key, and `openai`,
+  `anthropic` or `google` for an OpenCode account that is that provider's API
+  key (`PlaceholderDescriptor::opencode_provider`). In order:
+  1. An explicit model stands: Agent Harbor's `--model`, or `--model` / `-m`
+     after `--`. It is the operator's word, even when it names another
+     provider (the proxy then refuses it, as before).
+  2. The model OpenCode would choose itself stands when it is on that
+     provider: the effective configured `model` (`OPENCODE_CONFIG_CONTENT`,
+     the working directory's `opencode.json(c)`, `OPENCODE_CONFIG`, the
+     global configuration files), else the first `model.json` recent whose
+     provider the session can use (the login's, or the keyless Zen).
+  3. Otherwise the launch passes `--model <provider>/<built-in model>`
+     (the one exception to [Model-Selection.md](Model-Selection.md);
+     `AH_MODEL_DEFAULT_<PROVIDER>` overrides the built-in name) for `openai` and `xai` (and `anthropic` and `google`,
+     should a login of theirs be served to OpenCode). The gateways and
+     Copilot have no policy model, so OpenCode's own choice stands; on a
+     fresh configuration with only a Zen key that is a Zen model.
+
+  The choice is made from the launch's arguments and files only, and is
+  platform-independent: OpenCode reads the same XDG paths on macOS as on
+  Linux (`~/.config/opencode`, `~/.local/state/opencode`, or the
+  `XDG_CONFIG_HOME` / `XDG_STATE_HOME` the launch has). Nothing is written to
+  OpenCode's configuration.
+
+  _Amended (2026-11-02):_ the rule applies to every OpenCode account. An
+  `opencode` account that is a provider API key (`openai` or `anthropic`;
+  `ah credentials import opencode` stores them, and a `google` key too, which
+  the remote proxy does not serve to OpenCode because it routes no Google host
+  for it, `remote_proxy_provider_not_routed`) now also carries an
+  `opencode-key` descriptor naming that provider, so the device's OpenCode
+  runs with that provider's placeholder entry alone and the launch passes
+  `--model <provider>/<built-in model>` as for a held ChatGPT login (the one
+  exception to [Model-Selection.md](Model-Selection.md)). Before, such a
+  session carried no descriptor: the device's OpenCode ran with the
+  placeholder keys of every provider and chose its own model, and a configured
+  or remembered Zen model was sent to `opencode.ai`, where the proxy refused
+  it. The status of that refusal is decision Q111.
+
+- **Which status a policy refusal is answered with (decision Q111,
+  2026-11-02).** Until Q111 every `InjectionError` but the transient kinds
+  was answered `502 Bad Gateway`, on a `CONNECT` and on a base-URL request
+  alike, and an agent took it for a bad hop and retried: a device's OpenCode
+  whose account did not serve `opencode.ai` (the FC4 failure behind Q106)
+  retried the `CONNECT` silently until the one-shot silence watchdog stopped
+  it, 116 s in, and a session bound to a single-provider account whose child
+  tools inherit `HTTPS_PROXY` filled the proxy host's journal with hundreds of
+  refusals a minute. RFC 9110 §15.6.3 defines `502` as "received an invalid
+  response from an inbound server", which a decision the proxy makes from its
+  own registry is not; §15.5.4 defines `403` as "understood the request but
+  refuses to fulfill it".
+
+  _Rule._ A refusal the proxy decides from the proxy host's own registry and
+  configuration, before any upstream contact, is **final** and answered
+  `403 Forbidden` with the JSON body `{"error": "<code>", "message": "..."}`:
+  `remote_proxy_no_account`, `remote_proxy_account_not_found`,
+  `remote_proxy_account_inactive`, `remote_proxy_account_locked`,
+  `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_held_credential_missing`,
+  `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
+  `remote_proxy_host_not_served_by_account` and
+  `remote_proxy_no_injection_rule`, beside the `403`s that already existed
+  (`disjoint-repository-llm-policy`, `remote_proxy_path_refused`, the
+  auth-host and identity-path refusals). Retrying changes nothing until an
+  operator acts on the proxy host, and `403` says so. Unchanged: the
+  transient kinds stay `503` with `Retry-After`
+  (`..._refresh_unavailable`, `..._exchange_unavailable`); a provider's
+  verdict on the account's credential, which the proxy relays rather than
+  decides, stays `502` (`..._needs_login`, `..._reuse_detected`,
+  `remote_proxy_google_login_needs_login`, the Cursor key rejected or login
+  expired; the status table above), as does
+  `remote_proxy_credential_store_unavailable` (a fault of the proxy host that
+  a retry may find cured) and the capture-session refusal
+  `remote_proxy_ca_rotation_required`, which fails a launch before its agent
+  starts. The device relay passes the status and body on verbatim (Q104), so
+  the agent sees the proxy's answer, and `ah` prints the relay's refusals on
+  its stderr when the agent exits.
+
+  _Which agents it makes fail fast (measured with the real binaries and a
+  stand-in proxy answering every `CONNECT` with one status)._ OpenCode 1.19.4
+  (`opencode run`, `openai/gpt-5.5` on a placeholder key): `502` is retried
+  with backoff, 9 `CONNECT`s to `api.openai.com` over 66 s, before
+  `Error: Proxy refused to open a tunnel: 502 Bad Gateway`; `403` is retried
+  once, 2 `CONNECT`s in 4.8 s, before `Error: Proxy refused to open a tunnel:
+403 Forbidden`. So a one-shot OpenCode on a mismatched account now ends in
+  seconds, not at the watchdog, and the proxy's log shows one or two
+  refusals per turn. Claude Code 2.1.312 retries a `CONNECT` `403` as it
+  retries a `502` (Q104), so Q111 does not change what it does; its policy
+  refusals are rare, because its capture session already fails at launch for
+  an account the proxy cannot present. The other agents were not measured.
+  The tests: `remote_policy_refusals_are_final_4xx`
+  (`crates/llm-api-proxy/tests/remote_injection.rs`) for the statuses and
+  codes, and `e2e_real_opencode_reports_a_refused_account_at_once`
+  (`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`) for the real
+  OpenCode on a held ChatGPT login with an explicit Zen model.

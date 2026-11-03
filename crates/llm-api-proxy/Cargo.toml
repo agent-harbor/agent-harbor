@@ -14,6 +14,11 @@ repository.workspace = true
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
 ah-account-limits = { workspace = true }
+# The breakage report contract (milestone AL22): the events the limit
+# recorder hands the daemon's outbox route (`src/breakage_outbox.rs`).
+# Default features only (pure: no I/O); the outbox and the sender are the
+# daemon's.
+ah-breakage-report = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -44,6 +49,13 @@ ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
+# TPWI M29 unit D2: `request_recorder::RequestRecorder::record` appends through
+# `ah_third_party_sinks::request_capture::RequestCaptureSink`, whose
+# payload-bearing surface cannot be constructed without the trusted-local
+# witness. A session under a third-party grant records one metadata-only line
+# per request instead of the body — §"Request-capture defaults"'s
+# "metadata/hashes only".
+ah-third-party-sinks = { workspace = true }
 amp-poc-backend = { workspace = true }
 zeroize = "1.8"
 
@@ -133,16 +145,28 @@ x509-parser = "0.16"
 # skip end to end. ah-agents depends on this crate only as a dev-dependency,
 # so its normal build carries no second copy of llm-api-proxy.
 ah-agents = { workspace = true }
+# Account Limits Dashboard AL22: the daemon's real breakage-reports outbox
+# (`OutboxService`, its consent gate and aggregator) behind the real daemon
+# route, which the proxy recorder posts to (`tests/account_limits_breakage.rs`).
+ah-breakage-report = { workspace = true, features = ["client"] }
 # Account Limits Dashboard AL2: the inference fixture that answers with the
 # Anthropic unified and Codex limit-header families
 # (`tests/account_limits_recording.rs`).
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Decision Q95 (account health): `test-support` lets the account-health tests
+# move the `serve-remote` binary's health clock past the persistence window
+# (`ah_credentials::account_health::TEST_CLOCK_OFFSET_FILE_ENV`) instead of
+# waiting minutes; a shipped proxy never reads it.
+ah-credentials = { workspace = true, features = ["test-support"] }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
 # Test fixtures spelled absolute on every platform (`platform_absolute`): a
 # rooted Unix path is not absolute on Windows.
 ah-test-paths = { workspace = true }
+# The account-health tests implement the second-channel check trait
+# (`ah_credentials::account_health::SecondChannelCheck`) with a test double.
+async-trait = { workspace = true }
 base64 = "0.22"
 # Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
 brotli = "8.0"
@@ -176,6 +200,9 @@ which = { workspace = true }
 # addressed to the wrapper reach it, and it dies with the wrapper.
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
+# Account Limits AL19: collection mode confines the collected agent's TCP
+# egress to the collection listener with a Landlock ruleset.
+sandbox-landlock = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }
@@ -183,3 +210,16 @@ ah-credential-broker = { workspace = true }
 # hand two directories to two different uids inside a user namespace. Unix-only
 # for the same reason the line above is.
 libc = { workspace = true }
+
+# Decision Q97: the device relay's credential hand-off on Windows, a named
+# pipe with an owner-only DACL (`src/remote/credential_pipe.rs`): the user's
+# SID, the pipe's security descriptor in SDDL and its check. The same
+# version `ah-cli` and `ah-sandbox-windows` already link.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }

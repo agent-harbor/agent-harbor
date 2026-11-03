@@ -904,6 +904,34 @@ impl<'a> LeaseStore<'a> {
         rows.iter().map(row_to_lease).collect()
     }
 
+    /// Whether any lease, in any state (terminal ones included), names
+    /// `orchestrator`: whether this store has ever launched on it.
+    ///
+    /// The reconciler asks this before inventorying an orchestrator that
+    /// resolved only to a built-in default endpoint
+    /// (`specs/Durable-Execution-State-and-HA.md` §3). Terminal rows count
+    /// because a terminal lease does not prove its resource is gone: a
+    /// `creating` lease that passes its TTL is marked `failed` while a slow
+    /// create can still bring the resource up afterwards, and only an
+    /// inventory finds it. An unscoped store answers for every organization;
+    /// an organization-scoped store only for its own.
+    pub async fn any_for_orchestrator(&self, orchestrator: &str) -> LeaseResult<bool> {
+        let mut tx = self.begin().await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "SELECT lease_id FROM instance_leases WHERE orchestrator = ?{} LIMIT 1",
+                self.org_predicate()
+            ),
+        );
+        let row = self
+            .bind_org(sqlx::query(&sql).bind(orchestrator))
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row.is_some())
+    }
+
     /// Count rows for a lease id (used by tests to prove idempotency — a
     /// repeated `intend()` must not create a second row).
     pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
@@ -1128,6 +1156,34 @@ mod tests {
         assert!(
             lease.vm_id.is_none(),
             "create never ran, so no vm_id was recorded"
+        );
+    }
+
+    /// `any_for_orchestrator` answers "has this store ever launched on the
+    /// orchestrator": false with no row, true for a live lease, and still
+    /// true once that lease is terminal (a `failed` create may yet have left
+    /// a resource behind), and only for the orchestrator the lease names.
+    #[tokio::test]
+    async fn any_for_orchestrator_counts_leases_in_every_state() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+        assert!(!store.any_for_orchestrator("aws-ec2").await.unwrap());
+
+        store
+            .intend(&intend_params("lease-any", LeaseKind::SessionInstance))
+            .await
+            .unwrap();
+        assert!(store.any_for_orchestrator("aws-ec2").await.unwrap());
+        assert!(!store.any_for_orchestrator("nomad-job").await.unwrap());
+
+        store.mark_failed("lease-any").await.unwrap();
+        assert!(
+            store.list_active_by_orchestrator("aws-ec2").await.unwrap().is_empty(),
+            "the lease is terminal"
+        );
+        assert!(
+            store.any_for_orchestrator("aws-ec2").await.unwrap(),
+            "a terminal lease still counts"
         );
     }
 

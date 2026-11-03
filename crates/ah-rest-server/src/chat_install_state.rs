@@ -207,6 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn issued_state_round_trips_with_its_tenant() {
         let store: InstallStateStore<()> = InstallStateStore::new();
         let state = store.issue("org-a", "principal-a", ());
@@ -217,6 +218,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unissued_state_is_rejected() {
         let store: InstallStateStore<()> = InstallStateStore::new();
         // A value shaped exactly like a real state, but minted by
@@ -229,6 +231,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn state_is_single_use() {
         let store: InstallStateStore<()> = InstallStateStore::new();
         let state = store.issue("org-a", "principal-a", ());
@@ -240,6 +243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expired_state_is_rejected_and_dropped() {
         let store: InstallStateStore<()> = InstallStateStore::with_ttl(Duration::from_millis(0));
         let state = store.issue("org-a", "principal-a", ());
@@ -251,6 +255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn states_for_different_tenants_do_not_alias() {
         let store: InstallStateStore<()> = InstallStateStore::new();
         let a = store.issue("org-a", "principal-a", ());

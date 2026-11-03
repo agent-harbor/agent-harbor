@@ -37,8 +37,8 @@ use ah_cloud_bootstrap::{
 };
 use ah_cloud_vm::CloudOrchestrator;
 use ah_local_db::{
-    AnyPool, ClaimedOp, ConnectionBudget, LeaseStore, OperationsStore, ShardStore, Workload,
-    lease_tags,
+    AnyPool, ClaimedOp, ConnectionBudget, DesiredState, LeaseState, LeaseStore, OperationsStore,
+    ShardStore, Workload, lease_tags,
 };
 use ah_vm::{VmCreateOptions, VmError};
 use tracing::{info, warn};
@@ -198,6 +198,36 @@ async fn process_create(
             .await;
         return;
     };
+    // A create runs only under a lease that is still waiting for it:
+    // `creating` (or `intended`) with goal `running`. The REST handler reserves
+    // a session's lease before it mints the token (Batch K2a), so a concurrent
+    // stop can flip the goal to `terminated` after the launch checked its
+    // reservation but before the launch enqueued this op. That stop's delete
+    // op may already have run and found no resource to delete, and the
+    // launch's own second teardown is the same (deduplicated) delete op, so a
+    // resource created now would be left for the reconciler. A lease that is
+    // torn down, failed or already adopted never gets a resource from here
+    // (Durable-Execution-State-and-HA §2 I1, I3).
+    let awaits_create = matches!(lease.state, LeaseState::Creating | LeaseState::Intended)
+        && lease.desired == DesiredState::Running;
+    if !awaits_create {
+        warn!(
+            operation_id = %op.operation_id,
+            lease_id = %lease_id,
+            state = lease.state.as_str(),
+            desired = lease.desired.as_str(),
+            "M4: the lease no longer awaits its create (torn down before the create ran); \
+             failing the op without touching the provider"
+        );
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"refused":"lease no longer awaits its create"}"#),
+                Some(worker_node),
+            )
+            .await;
+        return;
+    }
     let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
         warn!(operation_id = %op.operation_id, orchestrator = %lease.orchestrator, "M4: no adapter for orchestrator; requeueing");
         let _ = ops.requeue(&op.operation_id, 30, Some(worker_node)).await;

@@ -51,8 +51,11 @@ use ah_vault::{
     LocalObject, SharedObject, TeamKey, TeamState, Vault, VaultError, validate_object_id,
 };
 
+use std::sync::Arc;
+
 use crate::conflict::{Candidate, Winner, resolve};
 use crate::error::{Result, SyncError};
+use crate::merge::{ConflictDecision, ObjectMerger, PullDecision};
 use crate::objectkind::{self, WireObject};
 use crate::transport::{PutOutcome, VaultSyncTransport};
 
@@ -72,6 +75,14 @@ pub struct SyncReport {
     /// to verify against the team's authorized refresher (M7). These are never
     /// installed; they are surfaced so a caller can audit a relay tampering.
     pub rejected: Vec<String>,
+    /// Object ids whose two concurrent versions the installed
+    /// [`ObjectMerger`] merged into a new version (pushed, or sealed locally
+    /// for the next push).
+    pub merged: Vec<String>,
+    /// Object ids whose remote copy the installed [`ObjectMerger`] refused on
+    /// pull (a sealed revision lower than the local one); the local copy
+    /// stays.
+    pub refused: Vec<String>,
 }
 
 /// What a sync pass is allowed to do.
@@ -89,12 +100,28 @@ pub enum SyncDirection {
 /// [`VaultSyncTransport`].
 pub struct VaultSyncClient {
     transport: VaultSyncTransport,
+    merger: Option<Arc<dyn ObjectMerger>>,
 }
 
 impl VaultSyncClient {
     /// Build a client over a transport.
     pub fn new(transport: VaultSyncTransport) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            merger: None,
+        }
+    }
+
+    /// Install a plaintext-level merge policy for the objects it handles
+    /// ([`crate::merge`]).
+    pub fn with_merger(mut self, merger: Arc<dyn ObjectMerger>) -> Self {
+        self.merger = Some(merger);
+        self
+    }
+
+    /// The installed merger, when it handles the personal object `id`.
+    fn merger_for(&self, id: &str) -> Option<&Arc<dyn ObjectMerger>> {
+        self.merger.as_ref().filter(|merger| merger.handles(id))
     }
 
     /// The underlying transport (e.g. to start an SSE subscriber).
@@ -316,6 +343,50 @@ impl VaultSyncClient {
             }
             Err(e) => return Err(e),
         };
+        // A merged object: the merger decides, on the plaintexts.
+        if let (Some(merger), WireObject::Personal(_)) = (self.merger_for(id), &remote_object) {
+            match merger.on_conflict(id, &local_plain, &remote_plain) {
+                ConflictDecision::Default => {}
+                ConflictDecision::TakeRemote => {
+                    Self::install(vault, &remote_object, remote.version as u64)?;
+                    report.pulled.push(id.to_string());
+                    return Ok(());
+                }
+                ConflictDecision::Push(merged) => {
+                    vault.seal_personal_with_id(id, &merged)?;
+                    let Some(sealed) = vault.read_object(id)? else {
+                        return Err(SyncError::Malformed(format!(
+                            "{id}: the merged object was not stored"
+                        )));
+                    };
+                    let ciphertext = objectkind::encode(&Self::to_wire(sealed))?;
+                    let next = remote.version + 1;
+                    match self
+                        .transport
+                        .put_object(id, ciphertext, next, Some(remote.version))
+                        .await?
+                    {
+                        PutOutcome::Stored(resp) => {
+                            Self::ensure_stored_response_matches(
+                                "put response",
+                                id,
+                                &resp.object_id,
+                            )?;
+                            vault.set_object_version(id, resp.version as u64)?;
+                            report.pushed.push(id.to_string());
+                            report.merged.push(id.to_string());
+                        }
+                        PutOutcome::Conflict(detail) => {
+                            return Err(SyncError::Conflict {
+                                object_id: id.to_string(),
+                                detail,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let local_cand = Candidate::new(local_plain, vault.object_mtime_unix(id)?);
         // The remote object has no local mtime; rely on its embedded timestamps,
         // with `None` mtime so an explicitly-timestamped side always decides.
@@ -399,12 +470,47 @@ impl VaultSyncClient {
                 }
             }
 
+            let decision = self.pull_decision(vault, &id, &object);
+            if decision == PullDecision::Refuse {
+                if !report.refused.contains(&id) {
+                    report.refused.push(id.clone());
+                }
+                continue;
+            }
             Self::install(vault, &object, remote.version as u64)?;
+            if let PullDecision::InstallThenSeal(merged) = decision {
+                vault.seal_personal_with_id(&id, &merged)?;
+                if !report.merged.contains(&id) {
+                    report.merged.push(id.clone());
+                }
+            }
             if !report.pulled.contains(&id) {
                 report.pulled.push(id.clone());
             }
         }
         Ok(())
+    }
+
+    /// The installed merger's decision about a pulled personal object, or
+    /// [`PullDecision::Install`] when no merger handles it, the vault is
+    /// locked (nothing can be opened: the ciphertext is installed as it is),
+    /// or the remote copy does not open (it is installed, as without a
+    /// merger, and its reader reports it).
+    fn pull_decision(&self, vault: &mut Vault, id: &str, object: &WireObject) -> PullDecision {
+        let (Some(merger), WireObject::Personal(remote)) = (self.merger_for(id), object) else {
+            return PullDecision::Install;
+        };
+        if !vault.is_unlocked() {
+            return PullDecision::Install;
+        }
+        let Ok(remote_plain) = vault.open_sealed_object(remote) else {
+            return PullDecision::Install;
+        };
+        let local_plain = match vault.read_object(id) {
+            Ok(Some(LocalObject::Personal(local))) => vault.open_sealed_object(&local).ok(),
+            _ => None,
+        };
+        merger.on_pull(id, local_plain.as_deref(), &remote_plain)
     }
 
     /// Install a wire object locally at the server-acknowledged version,

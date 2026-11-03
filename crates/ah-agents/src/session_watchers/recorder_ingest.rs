@@ -40,6 +40,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
@@ -165,6 +166,83 @@ pub struct NativeSessionWatchPlan {
     expected_cwd: PathBuf,
     launch_started_at: SystemTime,
     ownership_locks: Arc<Vec<File>>,
+    /// The one pre-spawn transcript the launcher named as the session the
+    /// child resumes ([`prepare_recorder_session_watcher_resuming`]).
+    resumed: Option<ResumedNativeSource>,
+    /// Where each native session file this launch pins is listed, so that
+    /// `ah session import --upload` does not upload it a second time
+    /// ([`Self::listing_sessions_in`]).
+    ledger: Option<RecordedNativeSessionsLedger>,
+    /// The resumed transcript is a native session resumed in place, whose
+    /// history before the resume this recording does not hold: it is not
+    /// listed.
+    resumed_in_place: bool,
+}
+
+impl NativeSessionWatchPlan {
+    /// List every native session file the watcher pins in `ledger`
+    /// (`specs/Fleet-Session-Archive.md` §3 "Exclusions"): each discovered
+    /// file, and the resumed transcript unless `resumed_in_place`.
+    ///
+    /// A transcript the launcher installed from an archived recording is all
+    /// on the server already, so it is listed; a native session resumed in
+    /// place (`resumed_in_place`, FSA7b) holds history this recording never
+    /// saw, which only the import uploads, so it is not.
+    #[must_use]
+    pub fn listing_sessions_in(
+        mut self,
+        ledger: RecordedNativeSessionsLedger,
+        resumed_in_place: bool,
+    ) -> Self {
+        self.ledger = Some(ledger);
+        self.resumed_in_place = resumed_in_place;
+        self
+    }
+}
+
+/// List the native session file a launch pinned in its ledger, if it has one.
+/// A failure is logged, never fatal: it costs a duplicate upload later.
+fn list_pinned_session(
+    ledger: Option<&RecordedNativeSessionsLedger>,
+    agent: &AgentType,
+    native_session_id: &str,
+    session_file: &Path,
+) {
+    let Some(ledger) = ledger else {
+        return;
+    };
+    if let Err(error) = ledger.record(agent, native_session_id, session_file) {
+        warn!(
+            ?agent,
+            %error,
+            ledger = %ledger.path().display(),
+            "recorder session watcher: could not list the pinned native session; a later \
+             import may upload it a second time"
+        );
+    }
+}
+
+/// A native transcript that existed before the child started and that the
+/// launcher named as the session the child resumes (`ah agent record
+/// --follow-native-session`, which `ah session resume --agent` and
+/// `ah session resume-ahr` pass after installing it).
+///
+/// It is the one exception to the pre-spawn baseline, and a narrow one: it is
+/// followed from `start_offset`, its length when the launch was prepared, so
+/// only what the resumed agent appends is forwarded and none of the history it
+/// already held. Every other baseline file stays ineligible.
+#[derive(Debug)]
+struct ResumedNativeSource {
+    /// Canonical path, inside one of the plan's roots.
+    path: PathBuf,
+    /// The native session ID its first record declares.
+    session_id: String,
+    identity: NativeSessionFileIdentity,
+    created: Option<SystemTime>,
+    /// The file's length when the launch was prepared: a record boundary.
+    start_offset: u64,
+    /// The file, open, so its inode number cannot be recycled.
+    inode_pin: Option<Arc<File>>,
 }
 
 /// Filesystem-assigned identity of a session source or watched root. An
@@ -214,6 +292,11 @@ struct NativeSessionSourceProof {
     /// The selected file, open, so its inode number cannot be recycled
     /// (`None` on Windows and for shared SQLite stores).
     _inode_pin: Option<Arc<File>>,
+    /// `Some(offset)` for the transcript the launcher named as the resumed
+    /// session ([`ResumedNativeSource`]): ownership is the launcher's naming,
+    /// not the launch time boundary, and nothing before `offset` is ever
+    /// forwarded.
+    resumed_from: Option<u64>,
 }
 
 /// Two proofs are equal when they name the same session in the same file; the
@@ -224,6 +307,7 @@ impl PartialEq for NativeSessionSourceProof {
             && self.parent_session_id == other.parent_session_id
             && self.identity == other.identity
             && self.created == other.created
+            && self.resumed_from == other.resumed_from
     }
 }
 
@@ -258,6 +342,16 @@ impl NativeSessionSourceProof {
         expected_cwd: &Path,
         launch_started_at: SystemTime,
     ) -> bool {
+        if let Some(start_offset) = self.resumed_from {
+            return resumed_native_source_still_matches(
+                path,
+                agent,
+                expected_cwd,
+                &self.session_id,
+                self.identity,
+                start_offset,
+            );
+        }
         native_session_source_still_matches(
             path,
             agent,
@@ -1082,6 +1176,37 @@ pub fn prepare_recorder_session_watcher(
     env: &[(String, String)],
     expected_cwd: &Path,
 ) -> io::Result<NativeSessionWatchPlan> {
+    prepare_recorder_session_watcher_resuming(agent, env, expected_cwd, None)
+}
+
+/// [`prepare_recorder_session_watcher`] for a launch that resumes the native
+/// session in `resumed`, a transcript the launcher itself installed (or
+/// otherwise owns) and names to the recorder (`ah agent record
+/// --follow-native-session`).
+///
+/// `resumed` exists before the child starts, so the pre-spawn baseline holds
+/// it and ordinary discovery would never forward it. Named here, it is
+/// followed from its current length: the child's appended records are
+/// forwarded, the history it already held is not
+/// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant").
+/// Naming it reaches no other file. It is refused, and the launch with it,
+/// unless it is:
+///
+/// * a regular file with one link (not a symlink, not a hard link) that the
+///   baseline scan found as a session file of `agent` under one of the
+///   launch's native roots;
+/// * one agent's own append-only JSONL transcript (Claude Code, Codex), whose
+///   watcher starts at an exact byte offset;
+/// * a main transcript (not a sub-agent's) whose first record declares a
+///   native session ID and the launch's workspace;
+/// * empty, or ending at a record boundary (`\n`), so the offset is the start
+///   of the next record.
+pub fn prepare_recorder_session_watcher_resuming(
+    agent: &AgentType,
+    env: &[(String, String)],
+    expected_cwd: &Path,
+    resumed: Option<&Path>,
+) -> io::Result<NativeSessionWatchPlan> {
     let expected_cwd = canonical_workspace(expected_cwd)?;
     let requested_roots = native_session_watch_roots(agent, env);
     if requested_roots.is_empty() {
@@ -1160,6 +1285,9 @@ pub fn prepare_recorder_session_watcher(
     }
 
     let baseline = capture_native_session_watch_baseline(agent, &roots)?;
+    let resumed = resumed
+        .map(|path| resumed_native_source(path, agent, &baseline, &expected_cwd))
+        .transpose()?;
     Ok(NativeSessionWatchPlan {
         roots,
         root_identities,
@@ -1167,7 +1295,194 @@ pub fn prepare_recorder_session_watcher(
         expected_cwd,
         launch_started_at: SystemTime::now(),
         ownership_locks: Arc::new(ownership_locks),
+        resumed,
+        ledger: None,
+        resumed_in_place: false,
     })
+}
+
+/// Whether the recorder can follow a resumed transcript of `agent` from a byte
+/// offset ([`crate::session_watchers::WatchStart::Offset`]).
+fn agent_follows_resumed_transcripts(agent: &AgentType) -> bool {
+    matches!(agent, AgentType::ClaudeCode | AgentType::Codex)
+}
+
+/// Check the transcript a launcher named as the resumed session and take its
+/// proof ([`prepare_recorder_session_watcher_resuming`] lists the rules).
+/// Runs after the ownership leases are held and the baseline is taken, before
+/// the child is spawned.
+fn resumed_native_source(
+    path: &Path,
+    agent: &AgentType,
+    baseline: &NativeSessionWatchBaseline,
+    expected_cwd: &Path,
+) -> io::Result<ResumedNativeSource> {
+    let refuse = |kind: io::ErrorKind, why: String| {
+        io::Error::new(
+            kind,
+            format!(
+                "cannot follow the resumed native session {}: {why}",
+                path.display()
+            ),
+        )
+    };
+    if !agent_follows_resumed_transcripts(agent) {
+        return Err(refuse(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the recorder follows a resumed transcript of Claude Code or Codex, not {agent:?}"
+            ),
+        ));
+    }
+    let link_metadata =
+        std::fs::symlink_metadata(path).map_err(|error| refuse(error.kind(), error.to_string()))?;
+    if !link_metadata.file_type().is_file() {
+        return Err(refuse(
+            io::ErrorKind::InvalidInput,
+            "it is not a regular file (a symlink is never followed)".to_string(),
+        ));
+    }
+    let canonical = path.canonicalize().map_err(|error| refuse(error.kind(), error.to_string()))?;
+    // The baseline holds exactly the regular session files of this agent the
+    // bounded scan of the launch's own roots found, reached without a symlink.
+    if !baseline.files.contains(&canonical) {
+        return Err(refuse(
+            io::ErrorKind::PermissionDenied,
+            "it is not a session file of this agent in the native homes this launch records"
+                .to_string(),
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(&canonical)
+        .map_err(|error| refuse(error.kind(), error.to_string()))?;
+    let identity = native_session_file_identity(&canonical, &metadata);
+    if !identity.is_available() || !baseline.holds_object(identity, metadata.created().ok()) {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            "its filesystem identity is not the one the baseline recorded".to_string(),
+        ));
+    }
+    // One name only: an agent writes its transcript as a file of its own, and
+    // a hard link would make the same object reachable from somewhere this
+    // launch does not record (another workspace's or another home's path).
+    if has_other_hard_links(&metadata) {
+        return Err(refuse(
+            io::ErrorKind::InvalidInput,
+            "it has more than one hard link, so it is not a transcript this launch alone names"
+                .to_string(),
+        ));
+    }
+    let declared = native_session_file_declared_metadata(&canonical, agent);
+    let session_id = declared.session_id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+        refuse(
+            io::ErrorKind::InvalidData,
+            "it declares no session ID".to_string(),
+        )
+    })?;
+    if declared.is_subagent || declared.parent_session_id.is_some() {
+        return Err(refuse(
+            io::ErrorKind::InvalidInput,
+            "it is a sub-agent's transcript, not a session the agent resumes".to_string(),
+        ));
+    }
+    if !declared
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
+    {
+        return Err(refuse(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "it does not declare the launch's workspace {}",
+                expected_cwd.display()
+            ),
+        ));
+    }
+    let inode_pin = if cfg!(unix) {
+        Some(Arc::new(
+            open_native_session_inode(&canonical, identity).ok_or_else(|| {
+                refuse(
+                    io::ErrorKind::InvalidData,
+                    "it changed while it was being opened".to_string(),
+                )
+            })?,
+        ))
+    } else {
+        None
+    };
+    let start_offset = metadata.len();
+    if start_offset > 0 && !ends_at_record_boundary(&canonical, start_offset)? {
+        return Err(refuse(
+            io::ErrorKind::InvalidData,
+            "it does not end at a record boundary, so the next record's offset is unknown"
+                .to_string(),
+        ));
+    }
+    Ok(ResumedNativeSource {
+        path: canonical,
+        session_id,
+        identity,
+        created: metadata.created().ok(),
+        start_offset,
+        inode_pin,
+    })
+}
+
+/// Whether the file has a hard link besides the path it was reached by (Unix;
+/// elsewhere the link count is not read, and the identity checks stand).
+fn has_other_hard_links(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Whether the byte before `len` in `path` is a newline: a JSONL transcript of
+/// that length ends with a complete record, and `len` starts the next one.
+fn ends_at_record_boundary(path: &Path, len: u64) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
+/// Revalidate the resumed transcript before forwarding one of its events: the
+/// same file (identity), never shorter than where the follow started (an
+/// append-only transcript only grows), still declaring the pinned session and
+/// the launch's workspace. The launch time boundary does not apply: the
+/// session predates the launch by construction.
+fn resumed_native_source_still_matches(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    expected_session_id: &str,
+    expected_identity: NativeSessionFileIdentity,
+    start_offset: u64,
+) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file()
+        || !expected_identity.is_available()
+        || native_session_file_identity(path, &metadata) != expected_identity
+        || has_other_hard_links(&metadata)
+        || metadata.len() < start_offset
+    {
+        return false;
+    }
+    let declared = native_session_file_declared_metadata(path, agent);
+    declared.session_id.as_deref() == Some(expected_session_id)
+        && declared.parent_session_id.is_none()
+        && declared
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
 }
 
 /// Workspace and start metadata declared by a native agent session file.
@@ -2728,6 +3043,7 @@ fn native_session_file_source_proof(
         identity,
         created: file_metadata.created().ok(),
         _inode_pin: inode_pin,
+        resumed_from: None,
     })
 }
 
@@ -2897,6 +3213,80 @@ async fn run_watch_loop(
     let mut forwarders = Vec::new();
     let mut drain_discovery_started_at = None;
     let mut reported_late_antigravity_full = HashSet::new();
+    let mut plan = plan;
+
+    // The transcript the launcher named as the resumed session is followed
+    // first, from its pre-spawn length, and pins the session: what the child
+    // appends to it is this launch's, and a sub-agent transcript it spawns
+    // joins it as for any discovered session. A second independent session
+    // still fails closed below.
+    if let Some(resumed) = plan.resumed.take() {
+        let started = match make_watcher(&agent, resumed.path.clone(), &resumed.session_id) {
+            Some(mut watcher) => match watcher
+                .start_at(crate::session_watchers::WatchStart::Offset(
+                    resumed.start_offset,
+                ))
+                .await
+            {
+                Ok(rx) => Some((watcher, rx)),
+                Err(error) => {
+                    warn!(
+                        ?agent,
+                        error = %error,
+                        session_file = %resumed.path.display(),
+                        "recorder session watcher: failed to follow the resumed native session"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some((watcher, rx)) = started else {
+            // The launch said which session it resumes; recording another
+            // in its place would be wrong, so nothing native is forwarded.
+            fail_closed.store(true, Ordering::Relaxed);
+            return;
+        };
+        info!(
+            ?agent,
+            session_file = %resumed.path.display(),
+            start_offset = resumed.start_offset,
+            "recorder session watcher: following the resumed native session from its pre-spawn length"
+        );
+        let source_proof = NativeSessionSourceProof {
+            session_id: resumed.session_id.clone(),
+            parent_session_id: None,
+            identity: resumed.identity,
+            created: resumed.created,
+            _inode_pin: resumed.inode_pin,
+            resumed_from: Some(resumed.start_offset),
+        };
+        if !plan.resumed_in_place {
+            list_pinned_session(
+                plan.ledger.as_ref(),
+                &agent,
+                &resumed.session_id,
+                &resumed.path,
+            );
+        }
+        pinned_session_id = Some(resumed.session_id);
+        watched_sources.insert(resumed.path.clone(), source_proof.clone());
+        forwarders.push(tokio::spawn(forward_events(
+            watcher,
+            rx,
+            tx.clone(),
+            NativeSessionForwardContext {
+                stop: stop.clone(),
+                session_file: resumed.path,
+                agent: agent.clone(),
+                expected_cwd: plan.expected_cwd.clone(),
+                launch_started_at: plan.launch_started_at,
+                source_proof,
+                ownership_locks: Arc::clone(&plan.ownership_locks),
+                fail_closed: Arc::clone(&fail_closed),
+            },
+        )));
+    }
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
@@ -3143,6 +3533,7 @@ async fn run_watch_loop(
                 }
             };
             pending_sources.remove(&session_file);
+            list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
             watched_sources.insert(session_file, source_proof.clone());
@@ -3316,6 +3707,26 @@ async fn forward_event(
         context.fail_closed.store(true, Ordering::Relaxed);
         context.stop.store(true, Ordering::Relaxed);
         return false;
+    }
+    // A resumed transcript's history, everything before the length it had when
+    // the launch was prepared, is never this launch's to forward. A watcher
+    // only reaches it again when the file was rewritten or truncated, which
+    // the identity and length checks above refuse first; this is the last
+    // gate, and it fails the whole source closed.
+    if let Some(start_offset) = context.source_proof.resumed_from {
+        if ev.file_offset < start_offset {
+            warn!(
+                agent = ?context.agent,
+                session_file = %context.session_file.display(),
+                file_offset = ev.file_offset,
+                start_offset,
+                "recorder session watcher: an event of the resumed session's history reached the \
+                 forwarder; failing closed"
+            );
+            context.fail_closed.store(true, Ordering::Relaxed);
+            context.stop.store(true, Ordering::Relaxed);
+            return false;
+        }
     }
     if context.fail_closed.load(Ordering::Relaxed) {
         return false;
@@ -3707,6 +4118,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_watch_root_prefers_codex_home() {
         let roots =
             native_session_watch_roots(&AgentType::Codex, &env(&[("CODEX_HOME", "/w/.codex")]));
@@ -3722,6 +4134,7 @@ mod tests {
     /// its own working directory, falls back to the child's HOME instead of
     /// becoming a root relative to the recorder's working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_watch_root_follows_a_rooted_xdg_data_home_only() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-watch-root-xdg-data-home")?;
         let local_app_data = r"C:\Users\u\AppData\Local";
@@ -3757,6 +4170,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_watch_root_honors_explicit_child_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("codex-watch-root-explicit-child-home")?;
         let roots = native_session_watch_roots(&AgentType::Codex, &env(&[("HOME", "/home/u")]));
@@ -3771,6 +4185,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_watch_root_prefers_explicit_gemini_cli_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-watch-root-explicit-cli-home")?;
         let roots = native_session_watch_roots(
@@ -3793,6 +4208,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
         let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
@@ -3856,6 +4272,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_metadata_rejects_linked_special_and_replaced_ownership_files() -> Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::symlink;
@@ -3950,6 +4367,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn gemini_recorder_watcher_projects_one_owned_turn_and_fails_closed_on_ambiguity()
     -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-owned-turn-and-ambiguity")?;
@@ -4058,6 +4476,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_runtime_override_and_metadata_bind_exact_session_workspace() -> Result<()> {
         let log = RecorderIngestTestLog::new("qwen-runtime-and-ownership-metadata")?;
         let roots = native_session_watch_roots(
@@ -4141,6 +4560,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_metadata_rejects_links_special_files_and_source_replacement() -> Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::symlink;
@@ -4237,6 +4657,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn qwen_recorder_projects_exact_owned_turn_and_rejects_ambiguity() -> Result<()> {
         let log = RecorderIngestTestLog::new("qwen-owned-turn-and-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create Qwen watcher fixture")?;
@@ -4339,6 +4760,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_environment_adds_explicit_ah_managed_native_roots() -> Result<()> {
         let log = RecorderIngestTestLog::new("wrapper-environment-ah-managed-native-roots")?;
         let wrapper_env = env(&[
@@ -4428,6 +4850,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_root_and_file_filter_follow_installed_1_0_40_layout() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-root-and-file-filter")?;
         let roots = native_session_watch_roots(
@@ -4472,6 +4895,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_ownership_requires_matching_header_path_workspace_and_start_time() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-ownership-metadata")?;
         let temp = tempfile::TempDir::new().context("create Copilot ownership fixture")?;
@@ -4555,6 +4979,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn copilot_recorder_discovers_only_new_launch_owned_events_jsonl() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-recorder-launch-isolation")?;
         let temp = tempfile::TempDir::new().context("create Copilot recorder fixture")?;
@@ -4675,6 +5100,7 @@ mod tests {
     /// directory, which is what `prepare_session_home` provisions and what the
     /// launched goose actually writes) so the two can never drift again.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_watch_root_matches_the_launcher_session_store() -> Result<()> {
         use crate::traits::AgentExecutor as _;
 
@@ -4740,6 +5166,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_roots_exclude_ambient_native_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("default-roots-exclude-ambient-native-home")?;
         let roots = native_session_watch_roots(
@@ -4762,6 +5189,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_watch_root_uses_config_dir_then_home() {
         let roots = native_session_watch_roots(
             &AgentType::ClaudeCode,
@@ -4774,6 +5202,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_watch_root_and_file_classification_are_production_scoped() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-watch-root-and-classification")?;
         let roots = native_session_watch_roots(
@@ -4816,6 +5245,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_ownership_requires_unique_prompt_history_correlation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-ownership-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity ownership fixture")?;
@@ -4909,6 +5339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_headless_ownership_uses_conversation_workspace_metadata() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-headless-metadata-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity metadata fixture")?;
@@ -5066,6 +5497,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_headless_ownership_uses_log_project_correlation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-log-project-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity log fixture")?;
@@ -5328,6 +5760,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_classification_and_ownership_accept_either_transcript() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-either-transcript-ownership")?;
         let fixture = AgyRecorderFixture::new("either transcript prompt")?;
@@ -5370,6 +5803,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_discovery_keeps_one_transcript_per_conversation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-collapse-transcripts")?;
         let logs = |id: &str| {
@@ -5386,6 +5820,7 @@ mod tests {
             identity: NativeSessionFileIdentity::default(),
             created: None,
             _inode_pin: None,
+            resumed_from: None,
         };
         let none_watched = HashMap::new();
         let no_baseline = HashSet::new();
@@ -5459,6 +5894,7 @@ mod tests {
     /// content, each step exactly once, and the second file is not a second
     /// session (no ambiguity, no fail-closed).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_recorder_tails_the_full_transcript_once() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-recorder-tails-full")?;
         let fixture = AgyRecorderFixture::new("record the full transcript")?;
@@ -5524,6 +5960,7 @@ mod tests {
     /// once, nothing from the full file is replayed, and the recording is not
     /// failed closed as a second session.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_recorder_falls_back_and_ignores_a_late_full_transcript() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-recorder-late-full")?;
         let fixture = AgyRecorderFixture::new("record the lossy fallback")?;
@@ -5594,6 +6031,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_file_classification() {
         assert!(is_native_session_file(
             Path::new("/x/rollout-2026-01-01-abc.jsonl"),
@@ -5618,6 +6056,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_discovery_and_metadata_reads_are_resource_bounded() -> Result<()> {
         use std::io::Write as _;
 
@@ -5702,12 +6141,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_watcher_for_unwatched_agent() {
         assert!(!agent_has_recorder_session_watcher(&AgentType::MockAgent));
         assert!(agent_has_recorder_session_watcher(&AgentType::Codex));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_api_projection_truncates_agent_messages_on_char_boundaries() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "native-api-projection-truncates-agent-messages-on-char-boundaries",
@@ -5746,6 +6187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_api_projection_correlates_tool_result_name_and_execution_id() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "native-api-projection-correlates-tool-result-name-and-execution-id",
@@ -5834,6 +6276,7 @@ mod tests {
     /// `agy:<step>:<ordinal>`, have no tool name in them: splitting one made
     /// a tool `agy` with execution ID `3:0`.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_uncorrelated_result_keeps_its_id_and_names_no_tool() -> Result<()> {
         let log = RecorderIngestTestLog::new("uncorrelated-result-keeps-its-id")?;
         for (agent, tool_id) in [
@@ -5879,6 +6322,7 @@ mod tests {
     /// must select exactly one launch-owned row and pin its ID; another matching
     /// row makes the store ambiguous and therefore ineligible.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_sqlite_discovery_pins_one_launch_owned_session() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-sqlite-discovery-pins-one-session")?;
         let temp = tempfile::TempDir::new().context("create OpenCode fixture")?;
@@ -5960,6 +6404,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn opencode_sqlite_baseline_rejects_preexisting_row_but_accepts_new_session() -> Result<()>
     {
         let log = RecorderIngestTestLog::new("opencode-sqlite-row-baseline")?;
@@ -6075,6 +6520,7 @@ mod tests {
     /// later. The recorder must stop all forwarding as soon as a second
     /// launch-valid same-workspace identity appears.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watched_opencode_store_fails_closed_on_late_identity_ambiguity() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-late-identity-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create OpenCode ambiguity fixture")?;
@@ -6210,6 +6656,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replaced_shared_sqlite_store_cannot_inherit_pre_spawn_trust() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-shared-sqlite-store-is-rejected")?;
         let temp = tempfile::TempDir::new().context("create SQLite replacement fixture")?;
@@ -6309,6 +6756,7 @@ mod tests {
     /// guards the Windows `GetFileInformationByHandle` path against silently
     /// degrading to a constant — which would disable rotation detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn native_file_identity_distinguishes_files_and_is_stable() -> Result<()> {
         let log =
             RecorderIngestTestLog::new("native-file-identity-distinguishes-files-and-is-stable")?;
@@ -6360,6 +6808,7 @@ mod tests {
     /// the same workspace and a launch-adjacent timestamp. A running forwarder
     /// must stop rather than cross into the replacement session.
     #[test]
+    #[serial_test::parallel(env)]
     fn replaced_codex_rollout_invalidates_pinned_source() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-codex-rollout-invalidates-pinned-source")?;
         let temp = tempfile::TempDir::new().context("create replacement fixture directory")?;
@@ -6429,6 +6878,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_size_copilot_replacement_cannot_inherit_recorder_source_proof() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-same-size-replacement-source-proof")?;
         let temp = tempfile::TempDir::new().context("create Copilot replacement fixture")?;
@@ -6478,6 +6928,7 @@ mod tests {
     /// is simulated: the candidate carries a baseline `(dev, ino)` but was
     /// created later, as a new file given a deleted baseline file's number is.
     #[test]
+    #[serial_test::parallel(env)]
     fn baseline_identity_match_with_a_later_creation_time_is_a_recycled_inode() -> Result<()> {
         let log = RecorderIngestTestLog::new("baseline-recycled-inode-identity")?;
         let reused = NativeSessionFileIdentity {
@@ -6524,6 +6975,7 @@ mod tests {
     /// A pre-spawn rollout renamed within the watched root keeps its identity
     /// and creation time, so it stays a baseline object.
     #[test]
+    #[serial_test::parallel(env)]
     fn renamed_baseline_rollout_stays_a_baseline_object() -> Result<()> {
         let log = RecorderIngestTestLog::new("renamed-baseline-rollout-stays-baseline")?;
         let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
@@ -6568,6 +7020,7 @@ mod tests {
     /// baseline: the new rollout's identity is entered with the deleted
     /// file's creation time, exactly what a recycled number leaves behind.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn new_rollout_given_a_deleted_baseline_files_inode_is_recorded() -> Result<()> {
         let log = RecorderIngestTestLog::new("new-rollout-recycled-baseline-inode")?;
         let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
@@ -6705,6 +7158,7 @@ mod tests {
     /// Codex rollout. Mutation after the baseline is not ownership proof, even
     /// when the old header has a launch-adjacent timestamp.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_baseline_ignores_historical_rollouts_and_bounds_descriptors() -> Result<()> {
         const HISTORICAL_FILES: usize = 256;
         let log = RecorderIngestTestLog::new(
@@ -6828,11 +7282,392 @@ mod tests {
         Ok(())
     }
 
+    /// An isolated Codex home with two rollouts already there, one of them
+    /// the session a launch resumes (Fleet-Session-Archive FSA7).
+    struct ResumedRolloutFixture {
+        temp: tempfile::TempDir,
+        workspace: PathBuf,
+        sessions: PathBuf,
+        resumed: PathBuf,
+        other: PathBuf,
+    }
+
+    impl ResumedRolloutFixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+            let sessions = temp.path().join(".codex/sessions/2026/10/25");
+            std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).context("create workspace")?;
+            let resumed = sessions.join("rollout-resumed.jsonl");
+            std::fs::write(&resumed, codex_session(&workspace, "RESUMED-HISTORY"))
+                .context("write the resumed rollout")?;
+            let other = sessions.join("rollout-other.jsonl");
+            std::fs::write(&other, codex_session(&workspace, "OTHER-HISTORY"))
+                .context("write another rollout")?;
+            Ok(Self {
+                temp,
+                workspace,
+                sessions,
+                resumed,
+                other,
+            })
+        }
+
+        fn env(&self) -> Result<Vec<(String, String)>> {
+            Ok(env(&[(
+                "CODEX_HOME",
+                self.temp.path().join(".codex").to_str().context("UTF-8 Codex home")?,
+            )]))
+        }
+
+        fn prepare(&self, resumed: &Path) -> io::Result<NativeSessionWatchPlan> {
+            prepare_recorder_session_watcher_resuming(
+                &AgentType::Codex,
+                &self.env().map_err(io::Error::other)?,
+                &self.workspace,
+                Some(resumed),
+            )
+        }
+    }
+
+    fn append(path: &Path, text: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open {} for appending", path.display()))?;
+        file.write_all(text.as_bytes()).context("append")?;
+        file.sync_all().context("sync")
+    }
+
+    /// The transcript a launcher names as the resumed session is followed
+    /// from the length it had when the launch was prepared: what the child
+    /// appends is forwarded, byte-exactly from that offset, and neither the
+    /// history it held nor anything appended to another pre-existing
+    /// transcript is.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_named_resumed_transcript_is_followed_from_its_pre_spawn_length_only() -> Result<()> {
+        let log = RecorderIngestTestLog::new("resumed-transcript-followed-from-its-length")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let start_offset = std::fs::metadata(&fixture.resumed).context("resumed length")?.len();
+        let plan = fixture.prepare(&fixture.resumed)?;
+        log.append(format!(
+            "resumed={} start_offset={start_offset}",
+            fixture.resumed.display()
+        ))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        append(&fixture.resumed, &codex_user_message("RESUMED-NEW-TURN"))?;
+        append(&fixture.other, &codex_user_message("OTHER-MUTATION"))?;
+        let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .with_context(|| format!("wait for the resumed turn; {}", log.failure_hint()))?
+            .with_context(|| format!("the watcher closed; {}", log.failure_hint()))?;
+        stop.store(true, Ordering::Relaxed);
+        let mut forwarded = vec![first];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(15), events.recv()).await
+        {
+            forwarded.push(event);
+        }
+        let messages: Vec<(u64, String)> = forwarded
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => {
+                    Some((event.file_offset, content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        log.append(format!("forwarded={messages:?}"))?;
+        anyhow::ensure!(
+            messages == vec![(start_offset, "RESUMED-NEW-TURN".to_string())],
+            "only the appended turn, at the pre-spawn length, may be forwarded: {messages:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            forwarded.iter().all(|event| event.file_offset >= start_offset),
+            "an event of the history was forwarded: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Naming a transcript reaches that one file and no other: a file outside
+    /// the launch's native homes, a symlink, a sub-agent's transcript, one
+    /// declaring another workspace, one that does not end at a record
+    /// boundary and an agent whose watcher cannot start at an offset are each
+    /// refused before the child would start.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn naming_a_resumed_transcript_reaches_no_other_file() -> Result<()> {
+        let log = RecorderIngestTestLog::new("resumed-transcript-reaches-no-other-file")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let outside = fixture.temp.path().join("rollout-outside.jsonl");
+        std::fs::write(&outside, codex_session(&fixture.workspace, "OUTSIDE"))?;
+        let link = fixture.sessions.join("rollout-link.jsonl");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fixture.resumed, &link)?;
+        let subagent = fixture.sessions.join("rollout-subagent.jsonl");
+        std::fs::write(
+            &subagent,
+            codex_session_with_lineage(
+                &fixture.workspace,
+                &uuid::Uuid::new_v4().to_string(),
+                Some(&uuid::Uuid::new_v4().to_string()),
+                "SUBAGENT",
+            ),
+        )?;
+        let elsewhere = fixture.temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere)?;
+        let foreign = fixture.sessions.join("rollout-foreign.jsonl");
+        std::fs::write(&foreign, codex_session(&elsewhere, "FOREIGN"))?;
+        let partial = fixture.sessions.join("rollout-partial.jsonl");
+        let mut unterminated = codex_session(&fixture.workspace, "PARTIAL");
+        unterminated.push_str(r#"{"type":"response_item""#);
+        std::fs::write(&partial, unterminated)?;
+
+        let mut cases = vec![
+            (&outside, io::ErrorKind::PermissionDenied),
+            (&subagent, io::ErrorKind::InvalidInput),
+            (&foreign, io::ErrorKind::InvalidInput),
+            (&partial, io::ErrorKind::InvalidData),
+        ];
+        if cfg!(unix) {
+            cases.push((&link, io::ErrorKind::InvalidInput));
+        }
+        for (path, kind) in cases {
+            let refused = fixture.prepare(path).err().with_context(|| {
+                format!("{} was accepted; {}", path.display(), log.failure_hint())
+            })?;
+            log.append(format!("{} -> {refused}", path.display()))?;
+            anyhow::ensure!(
+                refused.kind() == kind,
+                "{}: expected {kind:?}, got {refused}; {}",
+                path.display(),
+                log.failure_hint()
+            );
+        }
+        let gemini = prepare_recorder_session_watcher_resuming(
+            &AgentType::Gemini,
+            &env(&[("HOME", fixture.temp.path().to_str().context("UTF-8 home")?)]),
+            &fixture.workspace,
+            Some(&fixture.resumed),
+        )
+        .err()
+        .context("a Gemini follow was accepted")?;
+        anyhow::ensure!(
+            gemini.kind() == io::ErrorKind::Unsupported,
+            "{gemini}; {}",
+            log.failure_hint()
+        );
+        // The named file itself is accepted, and takes nothing else with it.
+        let plan = fixture.prepare(&fixture.resumed)?;
+        anyhow::ensure!(
+            plan.resumed.as_ref().is_some_and(
+                |resumed| resumed.path == fixture.resumed.canonicalize().expect("canonical")
+            ),
+            "the resumed source is the named file; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The forwarder's last gate: an event of a resumed transcript before the
+    /// length it was followed from (a rewritten or truncated file read again
+    /// from the start) is never forwarded, and fails the source closed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_event_before_the_resumed_offset_fails_the_source_closed() -> Result<()> {
+        let fixture = ResumedRolloutFixture::new()?;
+        let mut plan = fixture.prepare(&fixture.resumed)?;
+        let resumed = plan.resumed.take().context("the resumed source")?;
+        let start_offset = resumed.start_offset;
+        let (tx, mut rx) = mpsc::channel(4);
+        let context = NativeSessionForwardContext {
+            stop: Arc::new(AtomicBool::new(false)),
+            session_file: resumed.path.clone(),
+            agent: AgentType::Codex,
+            expected_cwd: plan.expected_cwd.clone(),
+            launch_started_at: plan.launch_started_at,
+            source_proof: NativeSessionSourceProof {
+                session_id: resumed.session_id.clone(),
+                parent_session_id: None,
+                identity: resumed.identity,
+                created: resumed.created,
+                _inode_pin: resumed.inode_pin.clone(),
+                resumed_from: Some(start_offset),
+            },
+            ownership_locks: Arc::clone(&plan.ownership_locks),
+            fail_closed: Arc::new(AtomicBool::new(false)),
+        };
+        let event = |offset: u64| {
+            SessionFileEvent::new(
+                format!("e{offset}"),
+                SessionEntryType::UserMessage {
+                    content: "x".to_string(),
+                },
+                offset,
+                AgentType::Codex,
+            )
+        };
+        anyhow::ensure!(
+            forward_event(&tx, &context, event(start_offset)).await,
+            "an event at the offset is forwarded"
+        );
+        anyhow::ensure!(rx.recv().await.is_some(), "it reached the recorder");
+        anyhow::ensure!(
+            !forward_event(&tx, &context, event(0)).await,
+            "an event of the history is not forwarded"
+        );
+        anyhow::ensure!(
+            context.fail_closed.load(Ordering::Relaxed) && context.stop.load(Ordering::Relaxed),
+            "the source failed closed"
+        );
+        anyhow::ensure!(
+            !forward_event(&tx, &context, event(start_offset + 1)).await,
+            "nothing more is forwarded from a failed-closed source"
+        );
+        Ok(())
+    }
+
+    /// What a followed resumed transcript forwards in `window`: the
+    /// user-message contents and every event's offset.
+    async fn forwarded_within(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        window: Duration,
+    ) -> Vec<(u64, Option<String>)> {
+        let mut forwarded = Vec::new();
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+            let content = match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(content.clone()),
+                _ => None,
+            };
+            forwarded.push((event.file_offset, content));
+        }
+        forwarded
+    }
+
+    /// A named transcript that is a hard link is refused: the same object
+    /// would also be reachable from a path the launch does not record (here a
+    /// file outside its native homes), so naming it is not a claim on one
+    /// transcript alone.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_hard_linked_resumed_transcript_is_refused() -> Result<()> {
+        let log = RecorderIngestTestLog::new("resumed-transcript-hard-link")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let outside = fixture.temp.path().join("rollout-outside.jsonl");
+        std::fs::write(&outside, codex_session(&fixture.workspace, "OUTSIDE"))?;
+        let linked = fixture.sessions.join("rollout-hardlink.jsonl");
+        std::fs::hard_link(&outside, &linked)?;
+        let refused = fixture.prepare(&linked).err().with_context(|| {
+            format!(
+                "a hard-linked transcript was accepted; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!("{} -> {refused}", linked.display()))?;
+        anyhow::ensure!(
+            refused.kind() == io::ErrorKind::InvalidInput
+                && refused.to_string().contains("hard link"),
+            "expected the hard-link refusal, got {refused}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The named transcript replaced between the launch's preparation and the
+    /// follow (renamed away, another file with the same content put at its
+    /// path): neither the replacement nor the original, appended to under its
+    /// new name, is forwarded.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_transcript_replaced_before_the_follow_forwards_nothing() -> Result<()> {
+        let log = RecorderIngestTestLog::new("resumed-transcript-replaced")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let plan = fixture.prepare(&fixture.resumed)?;
+        let moved = fixture.sessions.join("rollout-moved-away.jsonl");
+        std::fs::rename(&fixture.resumed, &moved)?;
+        std::fs::write(&fixture.resumed, std::fs::read(&moved)?)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        append(&fixture.resumed, &codex_user_message("REPLACEMENT-TURN"))?;
+        append(&moved, &codex_user_message("MOVED-ORIGINAL-TURN"))?;
+        let forwarded = forwarded_within(&mut events, Duration::from_secs(3)).await;
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("forwarded={forwarded:?}"))?;
+        anyhow::ensure!(
+            forwarded.is_empty(),
+            "a replaced transcript forwarded events: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The named transcript truncated while it is followed and grown again
+    /// past its start offset with other records: nothing of the rewrite is
+    /// forwarded (the watcher reads it from below the start offset, which fails
+    /// the source closed), and nothing after it either.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_transcript_truncated_and_regrown_forwards_nothing_more() -> Result<()> {
+        let log = RecorderIngestTestLog::new("resumed-transcript-truncated")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let start_offset = std::fs::metadata(&fixture.resumed)?.len();
+        let original = std::fs::read_to_string(&fixture.resumed)?;
+        let plan = fixture.prepare(&fixture.resumed)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        append(&fixture.resumed, &codex_user_message("LEGITIMATE-TURN"))?;
+        let first = forwarded_within(&mut events, Duration::from_secs(5)).await;
+        anyhow::ensure!(
+            first.iter().any(|(offset, content)| *offset == start_offset
+                && content.as_deref() == Some("LEGITIMATE-TURN")),
+            "the appended turn is forwarded first: {first:?}; {}",
+            log.failure_hint()
+        );
+        // Truncate in place (the same filesystem object), let the watcher see
+        // it, then grow it past the start offset with other records.
+        std::fs::OpenOptions::new().write(true).open(&fixture.resumed)?.set_len(0)?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The same history (same session, same workspace), so only the
+        // offsets tell the rewrite apart from the transcript that was named.
+        let mut rewrite = original.clone();
+        while (rewrite.len() as u64) <= start_offset + 256 {
+            rewrite.push_str(&codex_user_message("REWRITTEN-TURN"));
+        }
+        append(&fixture.resumed, &rewrite)?;
+        append(&fixture.resumed, &codex_user_message("AFTER-THE-REWRITE"))?;
+        let after = forwarded_within(&mut events, Duration::from_secs(3)).await;
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("first={first:?} after={after:?}"))?;
+        anyhow::ensure!(
+            after.is_empty(),
+            "a truncated and regrown transcript forwarded events: {after:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// Production `ah codex` launches receive both a generic child `HOME` and
     /// an explicit `AH_HOME`; the wrapper writes rollouts below the latter.
     /// A delegated rollout has its own thread ID and must join the pinned
     /// recording only through Codex's declared `parent_thread_id` lineage.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_wrapper_home_records_lineage_bound_subagents() -> Result<()> {
         let log = RecorderIngestTestLog::new("codex-wrapper-home-lineage-subagents")?;
         let temp = tempfile::TempDir::new().context("create Codex wrapper-home fixture")?;
@@ -6932,6 +7767,7 @@ mod tests {
     /// poll, as happens for short delegated turns, and must be drained without
     /// admitting an arbitrary second same-workspace transcript.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_wrapper_home_records_canonical_sidechain_family() -> Result<()> {
         let log = RecorderIngestTestLog::new("claude-wrapper-home-canonical-sidechain-family")?;
         let temp = tempfile::TempDir::new().context("create Claude wrapper-home fixture")?;
@@ -7033,6 +7869,7 @@ mod tests {
     /// home, but its declared workspace is not the recorder's workspace and no
     /// payload from it may cross the watcher channel.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_concurrent_foreign_workspace_never_enters_target_stream() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "claude-concurrent-foreign-workspace-never-enters-target-stream",
@@ -7131,6 +7968,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_same_workspace_session_ids_are_ambiguous_and_emit_nothing() -> Result<()> {
         let log = RecorderIngestTestLog::new("claude-same-workspace-session-id-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create same-workspace Claude fixture")?;
@@ -7171,6 +8009,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_workspace_shared_home_is_exclusive_but_isolated_homes_are_independent() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "same-workspace-shared-home-is-exclusive-but-isolated-homes-are-independent",
@@ -7216,6 +8055,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn canonical_roots_share_one_lease_and_session_symlinks_are_rejected() -> Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -7280,6 +8120,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replaced_native_root_stops_discovery_before_forwarding() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-native-root-stops-discovery")?;
         let temp = tempfile::TempDir::new().context("create root replacement fixture")?;
@@ -7335,6 +8176,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_request_performs_final_discovery_and_drains_events() -> Result<()> {
         let log = RecorderIngestTestLog::new("stop-request-final-discovery-and-drain")?;
         let temp = tempfile::TempDir::new().context("create final-drain fixture")?;
@@ -7403,6 +8245,7 @@ mod tests {
     /// record every time, and one that drains the channel until it closes
     /// keeps it.
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn stop_delivers_records_the_causal_gate_still_holds() -> Result<()> {
         let log = RecorderIngestTestLog::new("stop-delivers-records-the-causal-gate-still-holds")?;
         let temp = tempfile::TempDir::new().context("create held-record fixture")?;
@@ -7489,6 +8332,7 @@ mod tests {
     /// the expected one exists. The decision is pure, so it is checked for the
     /// Windows forms on every host.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_forward_slash_cwd_matches_the_native_windows_recorder_cwd() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "opencode-forward-slash-cwd-matches-the-native-windows-recorder-cwd",
@@ -7555,6 +8399,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ownership_filter_handles_time_bounds_partial_metadata_and_aliases() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "ownership-filter-handles-time-bounds-partial-metadata-and-aliases",
@@ -7690,6 +8535,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_uuid_v7_path_proves_session_time_without_filesystem_timestamps() -> Result<()> {
         let log = RecorderIngestTestLog::new("grok-uuid-v7-path-proves-session-time")?;
         let temp = tempfile::TempDir::new().context("create Grok ownership fixture")?;
@@ -7753,6 +8599,7 @@ mod tests {
     /// structured events when the expected replacement arrives.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_initial_atomic_replacement_requires_consecutive_source_proof() -> Result<()> {
         let log = RecorderIngestTestLog::new("grok-initial-atomic-replacement-stability")?;
         let temp = tempfile::TempDir::new().context("create Grok replacement fixture")?;
@@ -7838,6 +8685,7 @@ mod tests {
     /// workflow journal for the session it records. It sits in the projects
     /// store beside the workflow's sub-agent transcripts, which are sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_claude_workflow_journal_is_not_a_native_session_file() -> Result<()> {
         let log = RecorderIngestTestLog::new("class9-claude-workflow-journal")?;
         let workflow = Path::new(

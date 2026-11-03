@@ -59,12 +59,26 @@ pub fn server_config() -> (ServerConfig, CertificateDer<'static>) {
         .with_single_cert(vec![cert_der.clone()], key)
         .expect("server config");
     crypto.alpn_protocols = vec![b"hq-29".to_vec()];
-    (
-        ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic server"),
-        )),
-        cert_der,
-    )
+    let mut server = ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic server"),
+    ));
+    server.transport_config(kept_alive_transport());
+    (server, cert_der)
+}
+
+/// QUIC transport settings that keep an idle hub ↔ executor connection open.
+///
+/// quinn closes a connection that carries nothing for its idle timeout (30 s
+/// by default, <https://docs.rs/quinn/latest/quinn/struct.TransportConfig.html#method.max_idle_timeout>)
+/// unless keep-alives are sent. A real executor's enrollment channel
+/// heartbeats; this fixture's carries only attach streams, so between two
+/// attaches more than 30 s apart — routine on a heavily loaded host, where
+/// opening the next multiplexer pane took minutes — the connection died and
+/// the hub answered every later attach `503 executor_unreachable` ("lost").
+fn kept_alive_transport() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    Arc::new(transport)
 }
 
 pub fn client_config(cert: CertificateDer<'static>) -> ClientConfig {
@@ -75,9 +89,11 @@ pub fn client_config(cert: CertificateDer<'static>) -> ClientConfig {
         .with_root_certificates(roots)
         .with_no_client_auth();
     crypto.alpn_protocols = vec![b"hq-29".to_vec()];
-    ClientConfig::new(Arc::new(
+    let mut client = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic client"),
-    ))
+    ));
+    client.transport_config(kept_alive_transport());
+    client
 }
 
 /// An executor endpoint that serves every attach stream it is offered.
@@ -178,13 +194,20 @@ pub struct RecordedSession {
 
 impl RecordedSession {
     pub async fn start(root: PathBuf, id: &str, marker: &str) -> Result<Self> {
+        Self::start_script(root, id, &format!("echo {marker}; cat")).await
+    }
+
+    /// [`Self::start`] running `script` (`sh -c`) as the session's command,
+    /// for a test that needs the session to answer its input in a way only
+    /// the session can — not a local echo of what was typed.
+    pub async fn start_script(root: PathBuf, id: &str, script: &str) -> Result<Self> {
         let socket = root.join("s.sock");
         let child = tokio::process::Command::new(ah_bin())
             .args(["agent", "record", "--out-file"])
             .arg(root.join("s.ahr"))
             .args(["--headless", "--session-id", id, "--session-socket"])
             .arg(&socket)
-            .args(["--", "sh", "-c", &format!("echo {marker}; cat")])
+            .args(["--", "sh", "-c", script])
             .env("HOME", &root)
             .env("AH_HOME", &root)
             .stdin(Stdio::null())

@@ -230,6 +230,8 @@ mod tests {
 
     /// Test that pidfd_available() returns a consistent result and is cached.
     #[test]
+    // Changes the process-wide pidfd availability every pidfd user reads.
+    #[serial_test::serial(process_state)]
     fn test_pidfd_availability() {
         // Reset any cached state
         reset_pidfd_availability();
@@ -255,6 +257,8 @@ mod tests {
 
     /// Test that force_pidfd_unavailable works for testing fallback paths.
     #[test]
+    // Changes the process-wide pidfd availability every pidfd user reads.
+    #[serial_test::serial(process_state)]
     fn test_force_pidfd_unavailable() {
         // Reset any cached state
         reset_pidfd_availability();
@@ -277,6 +281,8 @@ mod tests {
 
     /// Test kill_process with fallback behavior.
     #[test]
+    // Changes the process-wide pidfd availability every pidfd user reads.
+    #[serial_test::serial(process_state)]
     fn test_pidfd_fallback() {
         // Reset any cached state
         reset_pidfd_availability();
@@ -299,6 +305,8 @@ mod tests {
 
     /// Test kill_process sends a signal to self (signal 0 = check existence).
     #[test]
+    // Resets the process-wide pidfd availability every pidfd user reads.
+    #[serial_test::serial(process_state)]
     fn test_kill_process_self() {
         reset_pidfd_availability();
 
@@ -317,6 +325,8 @@ mod tests {
 
     /// Test that invalid PID (0) is rejected.
     #[test]
+    // Resets the process-wide pidfd availability every pidfd user reads.
+    #[serial_test::serial(process_state)]
     fn test_invalid_pid() {
         reset_pidfd_availability();
 

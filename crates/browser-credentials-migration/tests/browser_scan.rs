@@ -284,7 +284,8 @@ fn firefox_cookie_db(db_path: &Path, cookies: &[FixtureCookie<'_>]) {
 }
 
 /// Paths of the files the scan must never open, as placed by
-/// [`build_fixture_home`].
+/// [`build_fixture_home`]. Only the Unix FIFO-tripwire test reads them.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct ForbiddenFiles(Vec<PathBuf>);
 
 /// Build the multi-browser fixture home. `make_forbidden` creates each

@@ -2372,6 +2372,8 @@ fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 

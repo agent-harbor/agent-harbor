@@ -257,6 +257,11 @@ path = "tests/codetracer_contract_m0.rs"
 harness = true
 
 [[test]]
+name = "rest_cache_warmth"
+path = "tests/rest_cache_warmth.rs"
+harness = true
+
+[[test]]
 name = "rest_harness_real_agent"
 path = "tests/rest_harness_real_agent.rs"
 harness = true
@@ -386,7 +391,26 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-manager-agent = { workspace = true }
+# TPWI M29 unit C1 serves its REST server from a REAL PostgreSQL database that
+# carries the platform's signed-org-context security layer, because
+# `Database::begin_tenant_tx` fails closed on PostgreSQL without an explicit
+# org-context authority. `ah-migrate` is the designated migrator that installs
+# that layer (`run_migration` with `platform_names`); `ah-platform-api` supplies
+# the PRODUCTION `security::OrgContextSigner` the server is then configured with
+# — the same type `DefaultServerDependencies` uses in a hosted deployment, not a
+# stand-in — plus the `test_support` org-context-key and designated-migrator
+# fixtures and the `HostedFixture` teardown guard the cluster-global role
+# footprint requires.
+#
+# `ah-platform-api` lives in the `platform/` submodule, which is its own Cargo
+# workspace, so it is referenced by a cross-workspace `path` dependency exactly
+# as `crates/ah-rest-server/Cargo.toml` references it. This adds no new coupling:
+# `ah-rest-server`, which this crate already depends on, declares the same
+# unconditional path dependency, so the parent workspace already cannot build
+# without the submodule checked out.
+ah-migrate = { path = "../../../crates/ah-migrate" }
 ah-mux-core = { workspace = true }
+ah-platform-api = { path = "../../../platform/crates/ah-platform-api" }
 ah-running-agent = { workspace = true }
 # Agent Activity UI view model + catch-up hydration (Session-Viewer-UI-Extensions M1).
 ah-tui = { workspace = true }
@@ -532,11 +556,30 @@ ah-safety-harness = { workspace = true }
 # server's in-process cancel).
 ah-scheduled-tasks-runtime = { workspace = true }
 mock-agent = { workspace = true }
+# TPWI M29 unit C2
+# (`tests/scenario_session_through_the_real_relay_m29.rs`) drives the two
+# already-`Covered` relay planes through their declared production entry points,
+# `RelaySessionSupervisor::{attach, accept_frame}`. Every privileged frame
+# carries an ES256 DPoP proof over its body (the TPWI M1 contract), so the test
+# has to sign one: the same `p256` / `rand` pair `ah-platform-api` itself uses
+# (`platform/crates/ah-platform-api/Cargo.toml:95-96`), at the same versions, so
+# the `SigningKey` and `Signature` types are the platform's own rather than a
+# second, incompatible copy.
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
 # Additional test dependencies if needed
 serial_test = { workspace = true }
+# `any` + `postgres`: TPWI M29 unit C1
+# (`tests/scenario_task_only_llm_mocked_m29.rs`) provisions a per-test
+# PostgreSQL database from the ephemeral cluster's admin `DATABASE_URL` and
+# then reads the session row back through the REST server's OWN `AnyPool`, so
+# the assertion is made against the pool the request path used rather than a
+# second connection that only looks like it.
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio-rustls",
   "sqlite",
+  "postgres",
+  "any",
 ] }
 # WA5 conversation dispatch (`wa5_admission_e2e`): the Telegram Bot API the
 # test channel talks to.
@@ -652,4 +695,39 @@ harness = true
 [[test]]
 name = "claude_safety_prompt_catalogue"
 path = "tests/claude_safety_prompt_catalogue.rs"
+harness = true
+
+# Milestone S4 verification: the layered-safety real-agent scenario test.
+# The path is the one the milestone names.
+[[test]]
+name = "claude_safety_prompts_layered"
+path = "tests/claude_safety_prompts_layered.rs"
+harness = true
+
+# TPWI M29 unit C1: a scenario task end to end against real PostgreSQL with
+# `llm-api-proxy test-server` as the only mock, plus its negative control. Named
+# explicitly so `just test-tpwi-m29-c1` can build this ONE target
+# (`cargo nextest run -p acp-client-runs-scenario --test ...`) instead of this
+# package's ~110 test binaries.
+[[test]]
+name = "scenario_task_only_llm_mocked_m29"
+path = "tests/scenario_task_only_llm_mocked_m29.rs"
+harness = true
+
+# TPWI M29 unit C2: the same vehicle at the API LLM boundary (a real
+# `opencode-local acp` agent issuing real HTTP requests to
+# `llm-api-proxy test-server`), extended to a real relay attach and a real relay
+# frame, plus the three controls those readings need. Named explicitly for the
+# same reason C1 is: so `just test-tpwi-m29-c2` builds this ONE target.
+[[test]]
+name = "scenario_session_through_the_real_relay_m29"
+path = "tests/scenario_session_through_the_real_relay_m29.rs"
+harness = true
+
+# Milestone S4 measurement: whether Claude Code consults
+# `--permission-prompt-tool` for the bypass-immune `dangerousRemoval` circuit
+# breaker. The answer decides whether the headless relay is worth building.
+[[test]]
+name = "claude_headless_permission_prompt_tool"
+path = "tests/claude_headless_permission_prompt_tool.rs"
 harness = true

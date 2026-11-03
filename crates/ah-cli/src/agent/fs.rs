@@ -261,14 +261,15 @@ pub enum AgentHarborFsCommands {
 }
 
 impl AgentHarborFsCommands {
-    /// `fs_snapshots` is the global `--fs-snapshots` selector. `status` is the
-    /// only subcommand that consumes it; the others address an already-mounted
+    /// `fs_snapshots` is the global `--fs-snapshots` selector. `status` reports
+    /// on it; `snapshot` takes it as its opt-in and provider (continuous
+    /// snapshots are opt-in); the others address an already-mounted
     /// AgentHarborFS control plane directly.
     pub async fn run(self, fs_snapshots: Option<crate::tui::FsSnapshotsType>) -> Result<()> {
         match self {
             AgentHarborFsCommands::Status(opts) => Self::status(opts, fs_snapshots).await,
             AgentHarborFsCommands::InitSession(opts) => Self::init_session(opts).await,
-            AgentHarborFsCommands::Snapshot(opts) => Self::snapshot(opts).await,
+            AgentHarborFsCommands::Snapshot(opts) => Self::snapshot(opts, fs_snapshots).await,
             AgentHarborFsCommands::Snapshots(opts) => Self::list_snapshots(opts).await,
             AgentHarborFsCommands::Branch { subcommand } => match subcommand {
                 BranchCommands::Create {
@@ -491,7 +492,10 @@ impl AgentHarborFsCommands {
         Ok(())
     }
 
-    async fn snapshot(opts: SnapshotOptions) -> Result<()> {
+    async fn snapshot(
+        opts: SnapshotOptions,
+        fs_snapshots: Option<crate::tui::FsSnapshotsType>,
+    ) -> Result<()> {
         if let Some(activity) = &opts.activity {
             let socket = opts
                 .recorder_socket
@@ -513,6 +517,45 @@ impl AgentHarborFsCommands {
             }
             return Ok(());
         }
+
+        // Continuous snapshots are opt-in, and this command is what snapshot
+        // hooks run — including hooks an older build left in a settings file.
+        // Decide before touching any provider whether this invocation was
+        // asked for a snapshot at all
+        // (`crate::continuous_snapshots::snapshot_command_decision`).
+        let sandbox_context = ah_snapshot_service::read_sandbox_context();
+        let branch_provider = std::env::var("AH_SNAPSHOT_PROVIDER").is_ok_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "auto" | "disable" | "none"
+            )
+        });
+        let decision = crate::continuous_snapshots::snapshot_command_decision(
+            &crate::continuous_snapshots::SnapshotCommandSignals {
+                flag: fs_snapshots,
+                launch_env: std::env::var(crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV)
+                    .ok()
+                    .as_deref()
+                    .and_then(crate::continuous_snapshots::parse_env_value),
+                sandbox_context: sandbox_context.is_some(),
+                branch_provider,
+                configured: crate::continuous_snapshots::configured_fs_snapshots(),
+            },
+        );
+        let selected_provider = match decision {
+            crate::continuous_snapshots::SnapshotCommandDecision::Take(provider) => provider,
+            crate::continuous_snapshots::SnapshotCommandDecision::Skip(reason) => {
+                // Exit 0: a hook must never fail the agent's tool call. Say why
+                // on stderr for an operator who ran the command by hand (hooks
+                // discard it).
+                #[allow(clippy::disallowed_methods)]
+                {
+                    eprintln!("ah agent fs snapshot: no snapshot taken: {reason}");
+                }
+                return Ok(());
+            }
+        };
+
         let repo_path = match std::env::current_dir() {
             Ok(p) => p,
             Err(e) => {
@@ -555,7 +598,7 @@ impl AgentHarborFsCommands {
 
         // When running inside a sandbox, use the provider and cleanup token
         // from the sandbox context file instead of auto-detection.
-        if let Some(ctx) = ah_snapshot_service::read_sandbox_context() {
+        if let Some(ctx) = sandbox_context {
             request.provider = ctx.provider;
             request.cleanup_token = Some(ctx.workspace_token);
             if let Some(socket) = ctx.daemon_socket {
@@ -578,6 +621,9 @@ impl AgentHarborFsCommands {
                     "disable" | "none" => ah_fs_snapshots::SnapshotProviderKind::Disable,
                     _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
                 };
+            } else if let Some(selected) = selected_provider {
+                // The provider the opted-in hook (or the operator) named.
+                request.provider = selected.provider_kind();
             }
             // The sandbox launcher exports AH_SNAPSHOT_CLEANUP_TOKEN with the
             // workspace token it registered against the provider. Without it
@@ -1164,6 +1210,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn suppresses_known_provider_unavailable_errors() {
         let mut log = TestLog::new("suppresses_known_provider_unavailable_errors");
         let err = ah_fs_snapshots::Error::provider(
@@ -1178,6 +1225,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn does_not_suppress_unexpected_provider_failures() {
         let mut log = TestLog::new("does_not_suppress_unexpected_provider_failures");
         let err = anyhow::Error::from(ah_fs_snapshots::Error::provider(
@@ -1189,6 +1237,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn does_not_suppress_non_provider_errors() {
         let mut log = TestLog::new("does_not_suppress_non_provider_errors");
         let err = anyhow::Error::from(ah_fs_snapshots::Error::snapshot_creation(

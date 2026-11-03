@@ -120,6 +120,7 @@ fn claude_metadata_records() -> Vec<serde_json::Value> {
 /// nothing to convert, not a file of the wrong kind: its records are read, and
 /// recognised as Claude Code's own.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_metadata_only_claude_transcript_is_recognized_as_claude_records() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("metadata-only.jsonl");
@@ -144,6 +145,7 @@ async fn class2_metadata_only_claude_transcript_is_recognized_as_claude_records(
 /// `agent-setting` was in [`super::claude_code::CLAUDE_RECORD_TYPES`] the
 /// read refused it as `read:no-events`.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("metadata-only-2.1.280.jsonl");
@@ -175,6 +177,7 @@ async fn fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized() {
 /// non-transcript JSONL, or another agent's rollout handed to the Claude
 /// parser) are not recognised, so such a file is still refused.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_records_claude_does_not_write_are_not_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let foreign = dir.path().join("foreign.jsonl");
@@ -195,7 +198,7 @@ async fn class2_records_claude_does_not_write_are_not_recognized() {
     assert!(!holds_recognized_records(&AgentType::ClaudeCode, &events));
     assert!(
         !holds_recognized_records(&AgentType::Codex, &events),
-        "no other agent's vocabulary is pinned yet"
+        "the Claude parser's events of another agent's records are not Codex's"
     );
 }
 
@@ -205,6 +208,7 @@ async fn class2_records_claude_does_not_write_are_not_recognized() {
 /// `attachment` are common words), and a Claude Code record type the
 /// vocabulary does not know yet must be reported, not passed over.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("mixed.jsonl");
@@ -223,6 +227,194 @@ async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
     );
 }
 
+// --- FSA8: sessions that never got a prompt ---------------------------------
+
+/// The records Codex writes for a session that recorded its initial context
+/// and never got a prompt (FSA8 dry run: 1,863 rollouts of `cli_version`
+/// 0.0.0, a build from source, each of exactly these three records): the
+/// `session_meta` header, then two `user`-role messages that are both
+/// injected context, the `# AGENTS.md instructions` fragment and the
+/// `<environment_context>` block. Neither is a prompt
+/// (`docs/research/Codex-Session-File-Format.md`, "Injected user messages").
+fn codex_no_prompt_records() -> Vec<serde_json::Value> {
+    let time = "2026-10-01T10:00:00.000Z";
+    let message = |text: &str| {
+        json!({"timestamp": time, "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": text}]}})
+    };
+    vec![
+        json!({"timestamp": time, "type": "session_meta",
+               "payload": {"id": "00000000-0000-4000-8000-0000000000c1", "timestamp": time,
+                           "cwd": "/work/project", "originator": "codex_cli_rs",
+                           "cli_version": "0.0.0", "source": "unknown",
+                           "model_provider": "openai", "instructions": "base instructions",
+                           "git": {"commit_hash": "0000000",
+                                   "repository_url": "https://example.invalid/repo.git"}}}),
+        message(
+            "# AGENTS.md instructions for /work/project\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+        ),
+        message(
+            "<environment_context>\n  <cwd>/work/project</cwd>\n  <approval_policy>never</approval_policy>\n  <sandbox_mode>danger-full-access</sandbox_mode>\n  <network_access>enabled</network_access>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+    ]
+}
+
+/// FSA8: a Codex session that never got a prompt is an empty session, not a
+/// file of the wrong kind. Its injected context projects to no event, so the
+/// read yields only the header, and the header and the injected messages are
+/// all records Codex writes.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_codex_session_without_a_prompt_is_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("rollout-no-prompt.jsonl");
+    write_jsonl(&path, &codex_no_prompt_records());
+
+    let events = read_all(CodexSessionWatcher::new(path)).await;
+
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(
+        holds_recognized_records(&AgentType::Codex, &events),
+        "the records are Codex's own: {events:?}"
+    );
+}
+
+/// The negative controls: a Codex rollout with a record of a type Codex is
+/// not known to write is still suspect, and so is one without its
+/// `session_meta` header, which is what says the file is a Codex session.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_codex_records_without_a_header_or_with_an_unknown_one_are_not_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+
+    let unknown = dir.path().join("rollout-unknown.jsonl");
+    let mut records = codex_no_prompt_records();
+    records.push(
+        json!({"timestamp": "2026-10-01T10:00:01.000Z", "type": "fsa8_future_record",
+                        "payload": {"marker": "x"}}),
+    );
+    write_jsonl(&unknown, &records);
+    let events = read_all(CodexSessionWatcher::new(unknown)).await;
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(!holds_recognized_records(&AgentType::Codex, &events));
+
+    let headless = dir.path().join("rollout-headless.jsonl");
+    write_jsonl(&headless, &codex_no_prompt_records()[1..]);
+    let events = read_all(CodexSessionWatcher::new(headless)).await;
+    assert!(!holds_recognized_records(&AgentType::Codex, &events));
+}
+
+/// A record of the user's input is never one of Codex's non-conversational
+/// records, even when it projects to no event (the UI copy of a prompt, a
+/// prompt of images only), while each record of a session without a prompt
+/// is one.
+#[test]
+fn fsa8_codex_user_input_is_not_a_non_conversational_record() {
+    for record in codex_no_prompt_records() {
+        assert!(
+            CodexSessionWatcher::is_non_conversational_record(&record),
+            "{record}"
+        );
+        assert!(
+            !CodexSessionWatcher::carries_user_input(&record),
+            "{record}"
+        );
+    }
+    let user = |content: serde_json::Value| {
+        json!({"type": "response_item",
+               "payload": {"type": "message", "role": "user", "content": content}})
+    };
+    for record in [
+        json!({"type": "event_msg",
+               "payload": {"type": "user_message", "message": "Open the PR."}}),
+        json!({"type": "event_msg", "payload": {"type": "user_message", "message": ""}}),
+        user(json!([{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])),
+        user(json!([
+            {"type": "input_text", "text": "<environment_context>\n</environment_context>"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+        ])),
+        json!({"type": "message", "role": "user", "content": "Open the PR."}),
+    ] {
+        assert!(CodexSessionWatcher::carries_user_input(&record), "{record}");
+        assert!(
+            !CodexSessionWatcher::is_non_conversational_record(&record),
+            "{record}"
+        );
+    }
+}
+
+/// The record envelope of a Muse `session.jsonl` (`docs/research/Muse-Session-File-Format.md`).
+fn muse_record(sequence: u64, payload_type: &str, payload: serde_json::Value) -> serde_json::Value {
+    json!({"schema_version": 1, "id": format!("rec-{sequence}"), "sequence": sequence,
+           "record_type": "event", "payload_type": payload_type, "payload_schema_version": 1,
+           "payload": payload, "durability": "durable", "causation_id": null,
+           "recorded_at": 1_790_000_000_000_u64 + sequence,
+           "stream": {"kind": "session", "id": "00000000-0000-4000-8000-0000000000d1"}})
+}
+
+/// The records Muse writes for a session opened, named and closed without a
+/// turn (FSA8 dry run: one such session, structure only): metadata, session
+/// lifecycle, the session-name command and task telemetry, each a record the
+/// reader knows and converts to nothing, and no `run` event.
+fn muse_no_turn_records() -> Vec<serde_json::Value> {
+    vec![
+        muse_record(
+            1,
+            "runtime.session.metadata",
+            json!({"kind": "metadata", "record": {"workspace_root": "/work/project",
+                                                          "provider_id": "p"}}),
+        ),
+        muse_record(
+            2,
+            "runtime.session.route_facts",
+            json!({"kind": "route_facts"}),
+        ),
+        muse_record(
+            3,
+            "session.opened.observed",
+            json!({"kind": "session_opened"}),
+        ),
+        muse_record(
+            4,
+            "runtime.session",
+            json!({"kind": "agent_tree_initialized"}),
+        ),
+        muse_record(
+            5,
+            "runtime.command_intake.session_name.received",
+            json!({"kind": "command_intake"}),
+        ),
+        muse_record(6, "runtime.session.task", json!({"state": "proposed"})),
+        muse_record(7, "session.name.changed", json!({"name": "synthetic-name"})),
+        muse_record(8, "session.end", json!({"kind": "session_end"})),
+    ]
+}
+
+/// FSA8: a Muse session that never ran a turn yields only its header, and
+/// is an empty session; one with a record the reader does not know is not.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn fsa8_muse_session_without_a_turn_is_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("session.jsonl");
+    write_jsonl(&path, &muse_no_turn_records());
+    let events = read_all(super::MuseSessionWatcher::new(path)).await;
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(
+        holds_recognized_records(&AgentType::Muse, &events),
+        "the records are Muse's own: {events:?}"
+    );
+
+    let unknown = dir.path().join("unknown/session.jsonl");
+    std::fs::create_dir_all(unknown.parent().expect("parent")).expect("mkdir");
+    let mut records = muse_no_turn_records();
+    records.push(muse_record(9, "fsa8.future.record", json!({})));
+    write_jsonl(&unknown, &records);
+    let events = read_all(super::MuseSessionWatcher::new(unknown)).await;
+    assert!(!holds_recognized_records(&AgentType::Muse, &events));
+}
+
 // --- Class 3: Claude Code sub-agent transcripts ------------------------------
 
 /// A sub-agent transcript (`<session>/subagents/agent-<id>.jsonl`): every
@@ -230,6 +422,7 @@ async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
 /// `parentUuid` names a record in the PARENT session's file, so the whole
 /// chain hangs from a parent this file does not hold.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class3_subagent_transcript_yields_its_whole_conversation() {
     let dir = TempDir::new().expect("temp dir");
     let subagents = dir.path().join("00000000-0000-4000-8000-000000000001/subagents");
@@ -300,6 +493,7 @@ async fn class3_subagent_transcript_yields_its_whole_conversation() {
 /// conversation chains from it. Those records must be read, and stay in file
 /// order relative to the records around them.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class4_records_under_a_missing_parent_are_kept_in_file_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("resumed.jsonl");
@@ -362,6 +556,7 @@ async fn class4_records_under_a_missing_parent_are_kept_in_file_order() {
 /// written before the question it answers (Claude Code's inverted batches),
 /// the question, which the file does hold, is waited for.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_keeps_restoring_causal_order_of_inverted_batches() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("inverted.jsonl");
@@ -390,6 +585,7 @@ async fn complete_read_keeps_restoring_causal_order_of_inverted_batches() {
 /// a parent: the gate still holds both records when the file ends, and
 /// stopping the watcher releases them in file order.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_returns_when_a_chain_never_resolves() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("cycle.jsonl");
@@ -420,6 +616,7 @@ async fn complete_read_returns_when_a_chain_never_resolves() {
 /// A last line without a newline (a transcript cut off mid-write) does not
 /// keep a complete read waiting for the rest of the line.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_returns_when_the_last_line_is_unterminated() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("cut.jsonl");
@@ -434,6 +631,7 @@ async fn complete_read_returns_when_the_last_line_is_unterminated() {
 /// Copilot's watcher reports itself caught up only once a partial last line is
 /// complete; a complete read must stop at the end of the bytes instead.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_copilot_returns_when_the_last_line_is_unterminated() {
     let dir = TempDir::new().expect("temp dir");
     let session = dir.path().join("session-state/00000000-0000-4000-8000-000000000003");
@@ -488,6 +686,7 @@ fn codex_tail_records(count: usize) -> Vec<serde_json::Value> {
 /// first read was lost. A complete read waits for the watcher to reach the end
 /// of the file, however long that takes.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class5_starved_codex_watcher_loses_no_tail() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("rollout-2026-10-01T10-00-00-starved.jsonl");
@@ -513,6 +712,7 @@ async fn class5_starved_codex_watcher_loses_no_tail() {
 
 /// The same starvation under the Claude Code watcher.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class5_starved_claude_watcher_loses_no_tail() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("starved.jsonl");
@@ -557,6 +757,7 @@ async fn class5_starved_claude_watcher_loses_no_tail() {
 /// waiting forever.
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_an_unreadable_file_fails_instead_of_hanging() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -600,6 +801,7 @@ async fn complete_read_of_an_unreadable_file_fails_instead_of_hanging() {
 /// A directory opens like a file on Unix but cannot be read as one; the read
 /// reports that instead of retrying the read forever.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_a_directory_fails_instead_of_hanging() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("not-a-file.jsonl");
@@ -618,6 +820,7 @@ async fn complete_read_of_a_directory_fails_instead_of_hanging() {
 
 /// A source that does not exist is an error, not an empty session.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_a_missing_file_fails() {
     let dir = TempDir::new().expect("temp dir");
     let mut watcher = ClaudeCodeSessionWatcher::new(dir.path().join("missing.jsonl"));
@@ -637,6 +840,7 @@ async fn complete_read_of_a_missing_file_fails() {
 /// instead, and reports that it did not reach the end of the store rather
 /// than returning an empty session.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_an_unscannable_sqlite_store_fails_as_stopped() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("sessions.db");
@@ -710,6 +914,7 @@ const SETTLE: Duration = Duration::from_millis(200);
 /// consumer that drains the channel until it closes after `stop` always
 /// returns, in every steady state.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn stop_and_drain_returns_for_every_watcher_in_every_state() {
     let (_dir, sources) = live_watcher_sources();
     for path in &sources {
@@ -742,6 +947,7 @@ async fn stop_and_drain_returns_for_every_watcher_in_every_state() {
 /// forwarding task (`pty_running_agent`), and the in-VM `--follow` child ends
 /// a file's forwarding task when its output fails.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn dropping_a_running_watcher_ends_its_task_in_every_state() {
     let (_dir, sources) = live_watcher_sources();
     for path in &sources {
@@ -769,6 +975,7 @@ async fn dropping_a_running_watcher_ends_its_task_in_every_state() {
 /// `CAUSAL_HOLD_LIMIT`, and `stop_and_drain` releases it at once, after its
 /// predecessor in the file.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn stop_and_drain_delivers_what_the_live_causal_gate_holds() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("live.jsonl");
@@ -907,6 +1114,7 @@ const MULTI_BLOCK_TURN: [&str; 9] = [
 /// causal gate keeps a record's blocks together when it puts the records in
 /// order: the calls and results are on disk before the prompt they hang from.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_complete_read_yields_every_block_of_every_record_in_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block.jsonl");
@@ -922,6 +1130,7 @@ async fn c2_complete_read_yields_every_block_of_every_record_in_order() {
 /// the file yet, and releases all of its blocks, in block order, when the
 /// parent arrives, before the records that hang from it.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_live_watcher_releases_every_block_of_a_held_record_in_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block-live.jsonl");
@@ -981,6 +1190,7 @@ async fn c2_live_watcher_releases_every_block_of_a_held_record_in_order() {
 /// of its blocks until the line is complete, and then converts all of them,
 /// in block order, once.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block-partial.jsonl");
@@ -1032,4 +1242,112 @@ async fn c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole
     events.extend(super::stop_and_drain(&mut watcher, &mut rx).await.expect("stop"));
 
     assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+}
+
+// --- A re-appended Claude Code record (issue 2026-10-22) -------------------
+
+/// The re-appended copies a read yields: `Unknown` events that keep the
+/// copy's raw line, in the order of the copies in the file.
+fn re_appended_copies(events: &[SessionFileEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(&event.entry_type, SessionEntryType::Unknown { description }
+                if description.starts_with("Claude Code record written again"))
+        })
+        .map(|event| event.raw_json.clone().expect("a copy keeps its raw line"))
+        .collect()
+}
+
+/// Claude Code 2.1 sometimes writes a transcript record a second time,
+/// whole (the same `uuid` and `parentUuid`), far after the first copy. It
+/// keys a transcript's messages by `uuid` when it loads one, so the copy is
+/// the same message: the read converts it once, at its first place, and
+/// hands the copy on as an `Unknown` event that keeps its raw line
+/// (Native-Session-Migration.md R2, "A record written again").
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_re_appended_claude_record_converts_once() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("re-appended.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(
+        &path,
+        &[
+            prompt,
+            calls.clone(),
+            results.clone(),
+            answer,
+            results.clone(),
+            calls.clone(),
+        ],
+    );
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+    assert_eq!(
+        re_appended_copies(&events),
+        [results.to_string(), calls.to_string()],
+        "each copy is kept as its raw line, once"
+    );
+}
+
+/// A watch that starts at a byte offset (a resumed transcript followed from
+/// its length) has not read the records before it, but they converted
+/// earlier: a copy of one of them appended after the offset converts to
+/// nothing new either.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_watch_from_an_offset_does_not_convert_a_copy_of_an_earlier_record() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("re-appended-after-offset.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(&path, &[prompt, calls, results.clone(), answer]);
+    let start = std::fs::metadata(&path).expect("metadata").len();
+
+    let mut watcher = ClaudeCodeSessionWatcher::new(path.clone());
+    let mut rx = watcher.start_at(super::WatchStart::Offset(start)).await.expect("start");
+    let next = claude_user("c2-next", Some("c2-answer"), "Thanks.");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+    std::io::Write::write_all(&mut file, format!("{results}\n{next}\n").as_bytes())
+        .expect("append");
+    drop(file);
+    tokio::time::timeout(HANG_GUARD, async {
+        while !(watcher.has_read_to_end() && watcher.is_caught_up()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher reads the appended records");
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events.extend(super::stop_and_drain(&mut watcher, &mut rx).await.expect("stop"));
+
+    assert_eq!(blocks(&events), ["user:Thanks."]);
+    assert_eq!(re_appended_copies(&events), [results.to_string()]);
+}
+
+/// Only an identical line is a copy. A record that reuses an earlier
+/// record's `uuid` with different content is not shown to be the same
+/// message, so it converts as written: treating it as a copy would drop its
+/// content (Native-Session-Migration.md R2, "A record written again").
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_record_reusing_a_uuid_with_other_content_converts_as_written() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("reused-uuid.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    let mut reused = answer.clone();
+    reused["message"]["content"] = json!([{"type": "text", "text": "Done, and checked."}]);
+    write_jsonl(&path, &[prompt, calls, results, answer, reused]);
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    let mut expected = MULTI_BLOCK_TURN.map(str::to_string).to_vec();
+    expected.push("assistant:Done, and checked.".to_string());
+    assert_eq!(blocks(&events), expected);
+    assert!(re_appended_copies(&events).is_empty(), "{events:?}");
 }

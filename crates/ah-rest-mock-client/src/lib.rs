@@ -512,6 +512,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     phase: None,
                     executive_summary: None,
                     elapsed_ms: None,
+                    origins: Vec::new(),
                 })
             }
             ah_core::TaskLaunchResult::Failure { error } => {
@@ -576,6 +577,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::ContextFiles { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::AgentQuestion { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::SessionAccount { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::PriorityChanged { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -1012,6 +1014,11 @@ impl ah_core::RestApiClient for MockRestClient {
                                 &event, timestamp,
                             )
                         }
+                        ah_core::SessionEvent::PriorityChanged { from, to, by, .. } => {
+                            ah_rest_api_contract::SessionEvent::priority_changed(
+                                from, to, &by, timestamp,
+                            )
+                        }
                     };
 
                     Some((Ok(session_event), receiver))
@@ -1071,6 +1078,8 @@ impl ah_core::RestApiClient for MockRestClient {
                         mount_path: "/tmp".to_string(),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: ah_rest_api_contract::VcsInfo {
                         repo_url: Some(task.repository),
@@ -1109,11 +1118,15 @@ impl ah_core::RestApiClient for MockRestClient {
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", task.id),
                         events: format!("/api/v1/sessions/{}/events", task.id),
                         logs: format!("/api/v1/sessions/{}/logs", task.id),
                     },
+                    priority: Default::default(),
+                    allowed_tools: None,
                 }
             })
             .collect();

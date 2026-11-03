@@ -27,11 +27,14 @@
 //!   an injected [`Clock`].
 //!
 //! The default feature set is pure: no I/O and no network. The `client`
-//! feature (the consent gate, outbox and sender) is filled by a later
-//! milestone (BI5).
+//! feature adds [`client`] (milestone BI5): the consent gate, the outbox, the
+//! sender, the installation credential and the local log. It is the only
+//! module that does I/O, and the only one behind a feature.
 
 pub mod aggregate;
 pub mod builder;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod detectors;
 pub mod field_path;
 pub mod fingerprint;

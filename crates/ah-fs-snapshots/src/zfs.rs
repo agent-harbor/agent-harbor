@@ -382,6 +382,109 @@ enum ZfsDaemonDatasetAccess {
     Denied(String),
 }
 
+/// The locally-set (`source` = `local`) `ah:owner` and `ah:lifecycle` of a
+/// dataset, `None` for a property that is unset or only inherited.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LocalOwnership {
+    pub owner: Option<String>,
+    pub lifecycle: Option<String>,
+}
+
+/// Parse `zfs get -H -p -o property,value,source ah:owner,ah:lifecycle <ds>`.
+/// Only locally-set values count: an inherited `ah:owner` says nothing about
+/// whether *this* dataset is an Agent Harbor workspace.
+pub(crate) fn parse_local_ownership(output: &str) -> LocalOwnership {
+    let mut ownership = LocalOwnership::default();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let (Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if source.trim() != "local" || value.is_empty() || value == "-" {
+            continue;
+        }
+        match property {
+            "ah:owner" => ownership.owner = Some(value.to_string()),
+            "ah:lifecycle" => ownership.lifecycle = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    ownership
+}
+
+/// Read [`LocalOwnership`] of `dataset` (an unprivileged `zfs get`).
+fn query_local_ownership(dataset: &str) -> Result<LocalOwnership> {
+    let output = std::process::Command::new("zfs")
+        .args([
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,source",
+            "ah:owner,ah:lifecycle",
+            dataset,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "could not read the Agent Harbor ownership of ZFS dataset '{dataset}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_local_ownership(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Decide whether a retained snapshot of `dataset` may be taken for a
+/// workspace at `workspace`.
+///
+/// A ZFS snapshot always captures a whole dataset, and a retained one pins
+/// every block of it for its lease and beyond. Taken for a workspace that is
+/// only a subdirectory of a larger dataset — a repository in the user's home —
+/// it pins the user's entire home on every call
+/// (`issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`:
+/// 2.9 TB of `/home` snapshots filled a host). So it is taken only of a
+/// dataset the session owns:
+///
+/// - the workspace **is** the dataset's mount point (the dataset holds the
+///   workspace and nothing else the session did not choose), or
+/// - the dataset is an Agent Harbor workspace of this deployment: its
+///   `ah:owner` is `deployment` and it carries an `ah:lifecycle`, both set
+///   locally (a session clone or a branch).
+///
+/// Anything else is refused with an error naming the dataset and the ways out.
+/// `ownership` is only consulted when the first rule does not decide.
+pub(crate) fn retained_snapshot_scope(
+    workspace: &Path,
+    dataset: &str,
+    mountpoint: &Path,
+    deployment: &str,
+    ownership: impl FnOnce() -> Result<LocalOwnership>,
+) -> Result<()> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canonical(workspace) == canonical(mountpoint) {
+        return Ok(());
+    }
+    let ownership = ownership()?;
+    if ownership.owner.as_deref() == Some(deployment) && ownership.lifecycle.is_some() {
+        return Ok(());
+    }
+    Err(ah_fs_snapshots_traits::Error::provider(format!(
+        "refusing to take a retained ZFS snapshot of dataset '{dataset}' (mounted at {}): the \
+         workspace {} is only a subdirectory of it, and the dataset is not an Agent Harbor \
+         workspace of this deployment. A snapshot would capture and pin the whole dataset, not \
+         the workspace. Run the session in an isolated working copy (--working-copy auto), give \
+         the workspace a ZFS dataset of its own, or use --fs-snapshots git",
+        mountpoint.display(),
+        workspace.display(),
+    )))
+}
+
 impl ZfsProvider {
     const DEFAULT_LEASE_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -469,6 +572,17 @@ impl ZfsProvider {
         let token = format!("zfs-retained-snapshot-{operation_id}");
         let (dataset, dataset_mountpoint) =
             self.get_dataset_and_mountpoint_for_path(&workspace.exec_path)?;
+        // Bound before anything is asked of the daemon: a retained snapshot
+        // pins the WHOLE dataset, so it is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture").
+        retained_snapshot_scope(
+            &workspace.exec_path,
+            &dataset,
+            &dataset_mountpoint,
+            &Self::resource_owner(),
+            || query_local_ownership(&dataset),
+        )?;
         self.daemon_client.validate_zfs_owned_protocol(&dataset).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "ZFS daemon cannot perform owned operations on dataset '{dataset}': {error}"
@@ -1004,6 +1118,20 @@ impl ZfsProvider {
         let mut partial_cleanup =
             PartialZfsCleanup::new_exact(&self.daemon_client, branch, lease_id);
         if let Some(snapshot) = &plan.private_snapshot {
+            // Opt-in free-space guard: refuse a *new* branch snapshot when the
+            // dataset is below the operator-configured floor. Only fresh
+            // branches carry a `private_snapshot`; a re-clone from an existing
+            // snapshot (resume) has none and is never blocked here. The guard
+            // fails open on any probe error so it never spuriously blocks.
+            if let Some(floor) = configured_min_free_bytes() {
+                if let Some(available) = dataset_available_bytes(&plan.source_dataset) {
+                    if let Some(message) =
+                        insufficient_free_space_refusal(&plan.source_dataset, available, floor)
+                    {
+                        return Err(ah_fs_snapshots_traits::Error::provider(message));
+                    }
+                }
+            }
             partial_cleanup.track_snapshot(snapshot.clone());
             timed_zfs_operation("zfs_snapshot_create", snapshot, || {
                 self.daemon_client.snapshot_zfs_owned(
@@ -2396,7 +2524,8 @@ fn zfs_cleanup_error_is_idempotent_absence(
         DaemonError::DaemonError(message) => crate::resource_provider::is_absent_error(message),
         DaemonError::ConnectionError(_)
         | DaemonError::CommunicationError(_)
-        | DaemonError::ProtocolError(_) => false,
+        | DaemonError::ProtocolError(_)
+        | DaemonError::RefusedUnderTest(_) => false,
     }
 }
 
@@ -3167,6 +3296,99 @@ fn refreservation_snapshot_hint(
     ))
 }
 
+/// Environment variable naming an opt-in minimum free-space floor, below which
+/// [`ZfsProvider::allocate_workspace_plan`] refuses to take a new branch
+/// snapshot (`issues/2026-10-18-zfs-branch-snapshots-...`, "No free-space
+/// check before snapshotting"). A branch snapshot of a whole dataset is cheap
+/// when taken but pins everything deleted from the dataset for as long as the
+/// branch lives, so on a nearly full pool it is what finally fills it and
+/// drives agents into `ENOSPC`. The guard is **off unless this is set**: it
+/// encodes an operator policy (the floor) with host-wide blast radius, so it
+/// changes nothing by default and an operator opts in per host.
+///
+/// The value is a byte count, optionally suffixed with a single binary unit
+/// `K`/`M`/`G`/`T` (1024-based), e.g. `AH_ZFS_MIN_FREE_BYTES=20G`.
+const MIN_FREE_ENV: &str = "AH_ZFS_MIN_FREE_BYTES";
+
+/// Parse a [`MIN_FREE_ENV`] value: a plain byte count, or an integer followed
+/// by a single binary-unit suffix `K`/`M`/`G`/`T` (case-insensitive, 1024
+/// based). Returns `None` for an empty or unparseable value. Pure so the floor
+/// grammar is unit-testable without the environment.
+fn parse_min_free_bytes(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (digits, multiplier) = match raw.chars().next_back() {
+        Some(unit) if unit.is_ascii_alphabetic() => {
+            let multiplier = match unit.to_ascii_uppercase() {
+                'K' => 1u64 << 10,
+                'M' => 1u64 << 20,
+                'G' => 1u64 << 30,
+                'T' => 1u64 << 40,
+                _ => return None,
+            };
+            (raw[..raw.len() - unit.len_utf8()].trim(), multiplier)
+        }
+        _ => (raw, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+/// The configured floor, or `None` when the guard is disabled (unset or empty).
+/// A set-but-unparseable value is treated as disabled and warned about, so a
+/// typo never silently blocks every branch create.
+fn configured_min_free_bytes() -> Option<u64> {
+    let raw = std::env::var(MIN_FREE_ENV).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match parse_min_free_bytes(&raw) {
+        floor @ Some(_) => floor,
+        None => {
+            tracing::warn!(
+                env = MIN_FREE_ENV,
+                value = %raw,
+                "ignoring an unparseable ZFS minimum-free-space floor; expected a byte count \
+                 optionally suffixed with K/M/G/T"
+            );
+            None
+        }
+    }
+}
+
+/// Read the dataset's currently available bytes with an unprivileged
+/// `zfs get`. `None` when the read fails, so the guard fails open (a probe
+/// error must not block a branch create).
+fn dataset_available_bytes(dataset: &str) -> Option<u64> {
+    let output = std::process::Command::new("zfs")
+        .args(["get", "-Hp", "-o", "value", "available", dataset])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()
+}
+
+/// The refusal message when `available` is below `floor`, or `None` when there
+/// is enough space. Pure so the threshold decision and its remediation text
+/// are unit-testable without a pool.
+fn insufficient_free_space_refusal(dataset: &str, available: u64, floor: u64) -> Option<String> {
+    if available >= floor {
+        return None;
+    }
+    let gib = |bytes: u64| format!("{:.2} GiB", bytes as f64 / f64::from(1u32 << 30));
+    Some(format!(
+        "refusing to take a branch snapshot of dataset '{dataset}': only {} is free, below the \
+         configured floor of {} ({MIN_FREE_ENV}). A branch snapshot pins everything later \
+         deleted from the dataset, so taking one now risks filling the pool. Free space first — \
+         `ah branch rm <id>` for unused branches, or `ah gc zfs-snapshots` — or lower/unset \
+         {MIN_FREE_ENV}.",
+        gib(available),
+        gib(floor),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3175,6 +3397,47 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn min_free_floor_parses_bytes_and_binary_suffixes() {
+        assert_eq!(parse_min_free_bytes("1073741824"), Some(1u64 << 30));
+        assert_eq!(parse_min_free_bytes("20G"), Some(20u64 << 30));
+        assert_eq!(parse_min_free_bytes("512m"), Some(512u64 << 20));
+        assert_eq!(parse_min_free_bytes("4k"), Some(4u64 << 10));
+        assert_eq!(parse_min_free_bytes("2T"), Some(2u64 << 40));
+        // Surrounding whitespace and whitespace before the unit are tolerated.
+        assert_eq!(parse_min_free_bytes("  8 G "), Some(8u64 << 30));
+    }
+
+    #[test]
+    fn min_free_floor_rejects_empty_and_malformed_values() {
+        assert_eq!(parse_min_free_bytes(""), None);
+        assert_eq!(parse_min_free_bytes("   "), None);
+        assert_eq!(parse_min_free_bytes("lots"), None);
+        // An unrecognised unit (bytes "B" included) is rejected rather than
+        // silently treated as bytes.
+        assert_eq!(parse_min_free_bytes("5GiB"), None);
+        assert_eq!(parse_min_free_bytes("5B"), None);
+        assert_eq!(parse_min_free_bytes("-1"), None);
+        // Overflow is rejected, not wrapped.
+        assert_eq!(parse_min_free_bytes("999999999999T"), None);
+    }
+
+    #[test]
+    fn free_space_refusal_fires_only_below_the_floor() {
+        let floor = 20u64 << 30;
+        // At or above the floor: no refusal.
+        assert!(insufficient_free_space_refusal("pool/home", floor, floor).is_none());
+        assert!(insufficient_free_space_refusal("pool/home", floor + 1, floor).is_none());
+        // Below the floor: a refusal that names the dataset, the floor knob and
+        // the remediation commands an operator needs.
+        let message = insufficient_free_space_refusal("pool/home", 1u64 << 30, floor)
+            .expect("below the floor must refuse");
+        assert!(message.contains("pool/home"), "{message}");
+        assert!(message.contains(MIN_FREE_ENV), "{message}");
+        assert!(message.contains("ah branch rm"), "{message}");
+        assert!(message.contains("ah gc zfs-snapshots"), "{message}");
+    }
 
     #[derive(Default)]
     struct RecordingZfsCleanupExecutor {
@@ -3356,7 +3619,7 @@ mod tests {
             .path()
             .join("missing-daemon.sock");
         let provider = ZfsProvider {
-            daemon_client: DaemonClient::with_socket_path(unavailable_socket),
+            daemon_client: DaemonClient::for_fake_daemon(unavailable_socket),
             wait_out_busy_teardown: false,
         };
         let presence = provider.snapshot_presence(&snapshot);
@@ -4307,7 +4570,7 @@ mod tests {
             identity: identity.clone(),
         };
         let provider = ZfsProvider {
-            daemon_client: DaemonClient::with_socket_path(&socket)
+            daemon_client: DaemonClient::for_fake_daemon(&socket)
                 .with_io_timeout(std::time::Duration::from_secs(2)),
             wait_out_busy_teardown: false,
         };
@@ -5560,7 +5823,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
                 // The space figures share the same level budget, and their extra
                 // `zfs list` must not be paid for at info either.
                 log_zfs_space_before_destroy(
-                    &DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock"),
+                    &DaemonClient::for_fake_daemon("/nonexistent/ah-cost-logging.sock"),
                     "ah_cost_pool/dataset@ah_snapshot_cost",
                 );
                 planned
@@ -5759,7 +6022,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
             // Diagnostics must not be able to change a teardown's outcome, so the
             // query has no error path of its own: an absent dataset, an absent
             // `zfs`, and an absent daemon all mean "no figure".
-            let client = DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock");
+            let client = DaemonClient::for_fake_daemon("/nonexistent/ah-cost-logging.sock");
             let (measured, _events) =
                 capture_debug(|| query_zfs_space(&client, "ah_cost_pool_absent/dataset_absent"));
             assert_eq!(measured, None);
@@ -5771,7 +6034,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
         /// without a pool, a daemon, or root.
         fn unreachable_provider() -> ZfsProvider {
             ZfsProvider {
-                daemon_client: DaemonClient::with_socket_path(
+                daemon_client: DaemonClient::for_fake_daemon(
                     "/nonexistent/ah-cost-logging-provider.sock",
                 ),
                 wait_out_busy_teardown: false,
@@ -6061,5 +6324,88 @@ mod refreservation_hint_tests {
             refreservation_snapshot_hint("tank/home", 158 * GIB, 158 * GIB),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_snapshot_scope_tests {
+    use super::{LocalOwnership, parse_local_ownership, retained_snapshot_scope};
+    use std::path::Path;
+
+    fn owned_by(owner: &str) -> LocalOwnership {
+        LocalOwnership {
+            owner: Some(owner.to_string()),
+            lifecycle: Some("ephemeral-workspace".to_string()),
+        }
+    }
+
+    /// The dataset's own mount point is the session's to snapshot; the
+    /// ownership properties are not even read.
+    #[test]
+    fn the_dataset_root_is_always_in_scope() {
+        retained_snapshot_scope(
+            Path::new("/zfs/ws"),
+            "tank/ws",
+            Path::new("/zfs/ws"),
+            "ah-local",
+            || panic!("ownership must not be consulted for the dataset root"),
+        )
+        .expect("the dataset root is owned by the session");
+    }
+
+    /// The leak: a repository inside the user's home dataset. Refused, and
+    /// the message names the dataset, its mount point and the ways out.
+    #[test]
+    fn a_subdirectory_of_a_foreign_dataset_is_refused() {
+        let error = retained_snapshot_scope(
+            Path::new("/home/user/src/repo"),
+            "zfs_root/root/home",
+            Path::new("/home"),
+            "ah-local",
+            || Ok(LocalOwnership::default()),
+        )
+        .expect_err("a home subdirectory must not pin the whole home dataset");
+        let message = error.to_string();
+        assert!(
+            message.contains("dataset 'zfs_root/root/home' (mounted at /home)"),
+            "{message}"
+        );
+        assert!(message.contains("--working-copy auto"), "{message}");
+        assert!(message.contains("--fs-snapshots git"), "{message}");
+    }
+
+    /// A subdirectory of an Agent Harbor workspace clone of this deployment
+    /// (a branch view's repository) is in scope; another deployment's clone,
+    /// or one without a lifecycle, is not.
+    #[test]
+    fn a_subdirectory_of_this_deployments_workspace_is_in_scope() {
+        let call = |ownership: LocalOwnership| {
+            retained_snapshot_scope(
+                Path::new("/zfs/ws-ah_branch_b/repo"),
+                "tank/ws-ah_branch_b",
+                Path::new("/zfs/ws-ah_branch_b"),
+                "ah-local",
+                move || Ok(ownership),
+            )
+        };
+        call(owned_by("ah-local")).expect("this deployment's workspace");
+        call(owned_by("other-deployment")).expect_err("another deployment's dataset");
+        call(LocalOwnership {
+            owner: Some("ah-local".to_string()),
+            lifecycle: None,
+        })
+        .expect_err("no AH lifecycle");
+    }
+
+    /// Only locally-set values count.
+    #[test]
+    fn inherited_ownership_does_not_count() {
+        let ownership = parse_local_ownership(
+            "ah:owner\tah-local\tinherited from tank\nah:lifecycle\tephemeral-workspace\tlocal\n",
+        );
+        assert_eq!(ownership.owner, None);
+        assert_eq!(ownership.lifecycle.as_deref(), Some("ephemeral-workspace"));
+        let ownership = parse_local_ownership("ah:owner\t-\t-\nah:lifecycle\t-\t-\n");
+        assert_eq!(ownership, LocalOwnership::default());
     }
 }

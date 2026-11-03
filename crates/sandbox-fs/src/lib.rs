@@ -69,6 +69,14 @@ pub struct FilesystemConfig {
     /// (`specs/Agent-Safety-Prompts.md` § Testing, layer 4).
     #[serde(default)]
     pub readonly_bind_mounts: Vec<(String, String)>,
+    /// Paths hidden in **every** posture, exactly like Agent Harbor's own
+    /// state (`ah_domain_types::agent_harbor_state`): a directory is covered
+    /// by an empty tmpfs and a file by `/dev/null`, and a failure aborts the
+    /// launch. SDS7 puts every directory data source the session is not
+    /// granted here (`specs/Sensitive-Data-Sources.md` § "Directory
+    /// sources"). A path that does not exist has nothing to hide.
+    #[serde(default)]
+    pub hidden_paths: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -99,6 +107,7 @@ impl Default for FilesystemConfig {
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         }
     }
 }

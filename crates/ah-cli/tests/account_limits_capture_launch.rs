@@ -306,7 +306,7 @@ fn write_stand_in_claude(dir: &Path) -> (PathBuf, PathBuf) {
     // command-trace shim the wrapper preloads before it starts the
     // interpreter (as the monitor-bootstrap harness's stand-in does): the
     // stand-in reaches the wrapper through its address, not the shim.
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &program,
         format!(
             "#!/bin/sh\n\
@@ -318,14 +318,7 @@ fn write_stand_in_claude(dir: &Path) -> (PathBuf, PathBuf) {
         ),
     )
     .expect("write the stand-in");
-    make_executable(&program);
     (program, out)
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
 }
 
 /// The workspace's `llm-api-proxy` next to `ah`, and the command-trace shim
@@ -358,7 +351,7 @@ fn llm_api_proxy_and_shim() -> (PathBuf, PathBuf) {
 /// `argv_file`, NUL-separated, and `exec`s the real binary with it unchanged.
 fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> PathBuf {
     let front = dir.join("llm-api-proxy-front");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &front,
         format!(
             "#!/bin/sh\nprintf '%s\\0' \"$@\" > {argv}\nexec {proxy} \"$@\"\n",
@@ -367,7 +360,6 @@ fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> Pa
         ),
     )
     .expect("write the recording front");
-    make_executable(&front);
     front
 }
 
@@ -488,6 +480,10 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
         .env("AH_HOME", &ah_home)
         // This run's daemon sockets, never a suite-wide or another run's.
         .env("AH_SOCKET_DIR", &sockets)
+        // A daemon this launch starts holds the fixture account; its
+        // scheduler's refresh must not leave loopback, whichever `ah` runs
+        // (`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`).
+        .env(ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV, "1")
         .env("AH_CLAUDE_BINARY", &claude)
         // The capture wrapper is NOT forced on (`AH_REQUEST_CAPTURE` stays
         // unset): the launch takes the default decision, as a workstation's
@@ -651,7 +647,9 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
 // ---------------------------------------------------------------------------
 
 /// The invented stored Claude account of the sandboxed launch. The account
-/// and the credential are AL2b's: only the posture differs.
+/// and the credential are AL2b's: only the posture differs. Linux only, like
+/// the one test that uses it.
+#[cfg(target_os = "linux")]
 const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
 
 /// Whether the Linux namespace sandbox can run here with the network the
@@ -659,8 +657,16 @@ const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
 /// the real tool as the repository's other sandboxed-launch tests do.
 #[cfg(target_os = "linux")]
 fn networked_sandbox_available() -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(["sandbox", "--allow-network", "true", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {

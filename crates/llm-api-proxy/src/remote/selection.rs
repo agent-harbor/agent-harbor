@@ -1,0 +1,926 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Proxy-side account selection for capture sessions
+//! (`specs/Remote-LLM-Proxy-Account-Selection.md`, decisions Q33-Q38;
+//! RLP-AREQ1, RLP-AREQ6, `RAR-AREQ4`, `RAR-AREQ6`).
+//!
+//! The selection policy is the one local launches use
+//! (`ah_credentials::selection`, `SelectionStrategy::Auto`); this module
+//! feeds it what the proxy host knows and orders the accounts a capture
+//! session tries:
+//!
+//! 1. a named account (resolved by the caller, never here);
+//! 2. the proxy's affinity record for the AH session id, then the device's
+//!    `associated_account` hint — when still a permitted, active account;
+//! 3. the scored selection over the permitted, active accounts that the
+//!    [`LimitBook`] does not hold as limited, with the fleet-wide live load,
+//!    the per-account cap and preference tiers (policy-preferred, then the
+//!    host's configured default);
+//! 4. the load fallback: the least-loaded permitted account.
+//!
+//! [`candidate_order`] is pure (no I/O, no clock but `now`), so the order is
+//! unit-tested here; `RegistryCredentialSource::select` (`super::injection`)
+//! resolves the accounts it returns, in order, until one can be presented.
+//!
+//! The [`LimitBook`] is the proxy process's in-memory telemetry (Q38): the
+//! latest windows parsed from the limit headers of the responses it serves,
+//! and the accounts it holds as limited after a limit or credential fault.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_account_limits::{
+    ObservedAccount, WindowKind, WindowObservation, WindowValues, account_id, limit_provider_for,
+    parse_limit_headers,
+};
+use ah_credentials::account_health::HealthSettings;
+use ah_credentials::config::EffectiveRepoLlmPolicy;
+use ah_credentials::routing::ConfiguredAccount;
+use ah_credentials::{
+    Account, AccountCandidate, AccountStatus, LiveSessionCounts, NoPermittedAccountError,
+    PolicyWeights, RotationState, StoreLimitSnapshots, filter_candidates_by_repo_policy,
+    select_assignments_with_tiers,
+};
+use ah_domain_types::AgentSoftware;
+use chrono::{DateTime, Utc};
+
+use crate::account_limits::AccountLimitSink;
+
+/// A capture session counts toward its account's live load while it was
+/// used within this long (`concurrent_sessions` of the scored selection).
+pub const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// How long an account that hit a limit without a reset time, or answered
+/// an account-level `403` (suspended, out of credit), is held back from
+/// selection. A `401` is not held back here: account health decides on it
+/// (decision Q95, [`super::health`]).
+pub const BACKOFF_WITHOUT_RESET: Duration = Duration::from_secs(5 * 60);
+
+/// Most wait-out holds of one request: replays on an account the request has
+/// tried already (decision Q94). Switches are not counted here: each one
+/// moves to an account the request has not tried, so they are bounded by the
+/// number of accounts the session may use, and an account the limit book
+/// holds as limited is skipped without an upstream request at all.
+pub const MAX_HOLDS_PER_REQUEST: u32 = 4;
+
+/// The safety bound on the replays of one request that has tried `tried`
+/// distinct accounts: one attempt per account tried plus
+/// [`MAX_HOLDS_PER_REQUEST`] holds (decision Q94), so one replay fewer than
+/// that, as the first attempt is no replay. A request on one account is
+/// held at most [`MAX_HOLDS_PER_REQUEST`] times, as before Q94. `tried` never
+/// exceeds the accounts the session may use, so the bound grows with them
+/// instead of stopping a roll-over at a fixed count.
+pub fn replay_bound(tried: usize) -> u32 {
+    u32::try_from(tried)
+        .unwrap_or(u32::MAX)
+        .saturating_sub(1)
+        .saturating_add(MAX_HOLDS_PER_REQUEST)
+}
+
+/// Largest fault body the proxy reads to classify it; a larger one is
+/// passed on untouched.
+pub const MAX_INSPECTED_FAULT_BODY_BYTES: usize = 64 * 1024;
+
+/// The device id the limit book attributes its observations to. The server
+/// a reporting book posts them to ignores it and stores them under the
+/// proxy's own device, `proxy:<service token id>` (milestone AL17).
+pub(crate) const LIMIT_BOOK_DEVICE: &str = "remote-proxy";
+
+/// Why a capture session is bound to its account (`selection_reason` of the
+/// capture-session answer, `account_source` of `session.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionReason {
+    /// The device named it (`--account`).
+    Named,
+    /// The proxy's affinity record for the AH session id.
+    SessionAffinity,
+    /// The device's persisted `associated_account` hint.
+    AssociatedAccount,
+    /// The scored selection had one candidate.
+    OnlyAccount,
+    /// The scored selection ranked it first.
+    Policy,
+    /// Every candidate was at the cap, backed off or limited; the least
+    /// loaded permitted account.
+    LoadFallback,
+    /// A runtime switch moved the session to it.
+    Switched,
+}
+
+impl SelectionReason {
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::SessionAffinity => "session_affinity",
+            Self::AssociatedAccount => "associated_account",
+            Self::OnlyAccount => "only_account",
+            Self::Policy => "policy",
+            Self::LoadFallback => "load_fallback",
+            Self::Switched => "switched",
+        }
+    }
+
+    /// Parse the wire spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        [
+            Self::Named,
+            Self::SessionAffinity,
+            Self::AssociatedAccount,
+            Self::OnlyAccount,
+            Self::Policy,
+            Self::LoadFallback,
+            Self::Switched,
+        ]
+        .into_iter()
+        .find(|reason| reason.as_str() == text)
+    }
+}
+
+/// The selection and switching settings of the proxy host's configuration
+/// file (`serve-remote --credentials-config`): `[credentials.selection]`
+/// and `[credentials.switching]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionSettings {
+    /// `max-concurrent-per-account` (at least 1).
+    pub max_concurrent_per_account: u32,
+    /// `wait-out-session-limit-up-to`.
+    pub wait_out_up_to: Duration,
+    /// `auth-failure-persists-for` and `auth-failure-min-count`: when `401`s
+    /// mark an account unhealthy (decision Q95).
+    pub health: HealthSettings,
+}
+
+impl Default for SelectionSettings {
+    fn default() -> Self {
+        Self {
+            max_concurrent_per_account: PolicyWeights::default().max_concurrent_per_account,
+            wait_out_up_to: crate::rate_limit_wait::DEFAULT_WAIT_OUT_SESSION_LIMIT_UP_TO,
+            health: HealthSettings::default(),
+        }
+    }
+}
+
+impl SelectionSettings {
+    /// The settings of an Agent Harbor configuration document's
+    /// `[credentials]` table. A missing key keeps its default; a malformed
+    /// table is reported (by name only) and keeps the defaults.
+    pub fn from_document(document: &toml::Table) -> Self {
+        let mut settings = Self::default();
+        let credentials = document.get("credentials").and_then(toml::Value::as_table);
+        let table = |name: &str| credentials.and_then(|table| table.get(name)).cloned();
+        if let Some(value) = table("selection") {
+            match value.try_into::<ah_credentials::config::CredentialSelectionConfig>() {
+                Ok(selection) => {
+                    if let Some(cap) = selection.max_concurrent_per_account {
+                        settings.max_concurrent_per_account = cap.max(1);
+                    }
+                }
+                Err(_) => tracing::warn!(
+                    "[credentials.selection] of the proxy host's configuration is invalid; \
+                     using the default cap"
+                ),
+            }
+        }
+        if let Some(value) = table("switching") {
+            match value.try_into::<ah_credentials::config::CredentialSwitchingConfig>() {
+                Ok(switching) => {
+                    if let Some(threshold) = switching.wait_out_session_limit_up_to {
+                        settings.wait_out_up_to = threshold.duration();
+                    }
+                    settings.health = HealthSettings::from_config(
+                        switching.auth_failure_persists_for.map(|window| window.duration()),
+                        switching.auth_failure_min_count,
+                    );
+                }
+                Err(_) => tracing::warn!(
+                    "[credentials.switching] of the proxy host's configuration is invalid; \
+                     using the default wait-out threshold"
+                ),
+            }
+        }
+        settings
+    }
+
+    /// The settings of the configuration file at `path` (defaults when it
+    /// cannot be read or parsed; the reason is logged without the content).
+    pub fn from_file(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        {
+            Some(document) => Self::from_document(&document),
+            None => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "cannot read the proxy host's configuration; using the default selection \
+                     settings"
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// The scored selection's weights under these settings.
+    pub fn weights(&self) -> PolicyWeights {
+        PolicyWeights {
+            max_concurrent_per_account: self.max_concurrent_per_account.max(1),
+            ..PolicyWeights::default()
+        }
+    }
+}
+
+/// The proxy's in-memory account telemetry (decision Q38), and, when the
+/// proxy is linked to a server, the reporter that hands every window it
+/// parses to the server (sink (c), milestone AL17,
+/// [`LimitBook::set_reporter`]).
+#[derive(Debug, Default)]
+pub struct LimitBook {
+    inner: Mutex<BookInner>,
+    reporter: std::sync::OnceLock<Arc<dyn AccountLimitSink>>,
+    /// Account health (decision Q95): which accounts `401`s marked
+    /// unhealthy. Selection holds them back like limited accounts.
+    health: super::health::AccountHealthMonitor,
+}
+
+#[derive(Debug, Default)]
+struct BookInner {
+    /// `<agent>:<name>` -> Unix ms until which the account is held back.
+    limited_until: HashMap<String, i64>,
+    /// `<agent>:<name>` -> (window kind, scope) -> latest values.
+    windows: HashMap<String, HashMap<(WindowKind, String), WindowValues>>,
+}
+
+impl LimitBook {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BookInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The process's account health (decision Q95).
+    pub fn health(&self) -> &super::health::AccountHealthMonitor {
+        &self.health
+    }
+
+    /// Whether `name` of `agent` (the account's own agent) is held back from
+    /// selection with no reset to wait for: it is unhealthy (decision Q95).
+    pub fn is_unhealthy(&self, agent: AgentSoftware, name: &str) -> bool {
+        self.health.is_unhealthy(agent, name)
+    }
+
+    /// Hold `name` of `agent` back from selection until `until_ms` (a later
+    /// mark wins; an earlier one never shortens it).
+    pub fn mark_limited(&self, agent: AgentSoftware, name: &str, until_ms: i64) {
+        let mut inner = self.lock();
+        let entry = inner.limited_until.entry(account_id(agent, name)).or_insert(until_ms);
+        *entry = (*entry).max(until_ms);
+    }
+
+    /// Whether `name` of `agent` is held back at `now_ms`.
+    pub fn is_limited(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> bool {
+        self.limited_until(agent, name, now_ms).is_some()
+    }
+
+    /// Until when (Unix ms) `name` of `agent` is held back, when it is held
+    /// back at `now_ms`.
+    pub fn limited_until(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> Option<i64> {
+        self.lock()
+            .limited_until
+            .get(&account_id(agent, name))
+            .copied()
+            .filter(|until| *until > now_ms)
+    }
+
+    /// The accounts of `agent` held back at `now_ms`, by name.
+    pub fn limited_names(&self, agent: AgentSoftware, now_ms: i64) -> HashSet<String> {
+        let prefix = format!("{}:", agent.cli_arg());
+        self.lock()
+            .limited_until
+            .iter()
+            .filter(|(_, until)| **until > now_ms)
+            .filter_map(|(id, _)| id.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    /// The book's own latest reading of the window `(kind, scope)` of
+    /// `account_id` (`<agent>:<name>`): when it was observed (Unix ms) and
+    /// whether it holds the account back at `now_ms` (limited, with a reset
+    /// still to come). The limit view of the custodian's sync defers to a
+    /// later reading of the same window (decision Q86).
+    pub fn window_reading(
+        &self,
+        account_id: &str,
+        kind: &str,
+        scope: &str,
+        now_ms: i64,
+    ) -> Option<(i64, bool)> {
+        let kind = WindowKind::parse(kind).ok()?;
+        let inner = self.lock();
+        let values = inner.windows.get(account_id)?.get(&(kind, scope.to_string()))?;
+        let holds = values.status == ah_account_limits::WindowStatus::Limited
+            && values.reset_at_ms.is_some_and(|reset| reset > now_ms);
+        Some((values.observed_at_ms, holds))
+    }
+
+    /// Hand every window this book records from now on to `reporter` too
+    /// (sink (c): the server ingest, milestone AL17). Set once; a second
+    /// call is ignored and returns `false`.
+    pub fn set_reporter(&self, reporter: Arc<dyn AccountLimitSink>) -> bool {
+        self.reporter.set(reporter).is_ok()
+    }
+
+    /// Hand `observations` to the reporter, off the response path. A
+    /// reporter failure is logged at debug level and never affects the
+    /// proxied request (spec § Rank 1, "Sink").
+    pub fn report(&self, observations: Vec<WindowObservation>) {
+        let Some(reporter) = self.reporter.get().cloned() else {
+            return;
+        };
+        if observations.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(error) = reporter.record(observations).await {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "remote proxy: the limit observations were not reported to the server"
+                );
+            }
+        });
+    }
+
+    /// Record the limit headers of one response presented as `name` of
+    /// `agent` (the AL2 header table), and return the observations recorded.
+    /// Only numbers, statuses and window names are kept.
+    pub fn observe_headers<'h>(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+        now_ms: i64,
+    ) -> Vec<WindowObservation> {
+        let observed = ObservedAccount {
+            account_id: account_id(agent, name),
+            agent: agent.cli_arg().to_string(),
+            limit_provider: limit_provider_for(agent, None),
+        };
+        let windows = parse_limit_headers(observed.limit_provider, headers, now_ms);
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let observations: Vec<WindowObservation> = windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms))
+            .collect();
+        let mut inner = self.lock();
+        let entry = inner.windows.entry(observed.account_id.clone()).or_default();
+        for observation in &observations {
+            let values = observation.values.clone();
+            entry.insert((values.window_kind, values.scope.clone()), values);
+        }
+        observations
+    }
+
+    /// What the book holds now, for the admin surface
+    /// (`crate::remote::observability`): the accounts held back at `now_ms`
+    /// with until when (Unix ms), and the latest reading of every window.
+    pub fn observed(&self, now_ms: i64) -> LimitBookSnapshot {
+        let inner = self.lock();
+        let mut limited: Vec<(String, i64)> = inner
+            .limited_until
+            .iter()
+            .filter(|(_, until)| **until > now_ms)
+            .map(|(id, until)| (id.clone(), *until))
+            .collect();
+        limited.sort();
+        let mut windows: Vec<WindowValues> =
+            inner.windows.values().flat_map(|windows| windows.values().cloned()).collect();
+        windows.sort_by(|a, b| {
+            (&a.account_id, a.window_kind, &a.scope).cmp(&(&b.account_id, b.window_kind, &b.scope))
+        });
+        LimitBookSnapshot { limited, windows }
+    }
+
+    /// The reporter's buffer counters, when the reporter buffers
+    /// (`crate::account_limits::IngestBufferSink`).
+    pub fn ingest_snapshot(&self) -> Option<crate::account_limits::IngestSnapshot> {
+        self.reporter.get().and_then(|reporter| reporter.ingest_snapshot())
+    }
+
+    /// The latest windows, as the selection's and the switcher's
+    /// `LimitSnapshotSource`.
+    pub fn snapshots(&self) -> StoreLimitSnapshots {
+        let inner = self.lock();
+        StoreLimitSnapshots::from_windows(
+            inner
+                .windows
+                .values()
+                .flat_map(|windows| windows.values().cloned())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// What a [`LimitBook`] holds at one instant ([`LimitBook::observed`]).
+#[derive(Debug, Clone, Default)]
+pub struct LimitBookSnapshot {
+    /// `(<agent>:<name>, until Unix ms)` of the accounts held back.
+    pub limited: Vec<(String, i64)>,
+    /// The latest reading of every window of every account.
+    pub windows: Vec<WindowValues>,
+}
+
+/// Everything [`candidate_order`] decides on.
+pub struct OrderInputs<'a> {
+    /// The agent.
+    pub agent: AgentSoftware,
+    /// The proxy host's registry accounts of the agent (any status).
+    pub accounts: &'a [Account],
+    /// The session's policy evaluated against the proxy host's accounts, or
+    /// `None` when the session has none (or it restricts nothing).
+    pub policy: Option<&'a EffectiveRepoLlmPolicy>,
+    /// The proxy host's configured default account for the agent.
+    pub default_account: Option<&'a str>,
+    /// The proxy's affinity record for the session's AH session id.
+    pub session_affinity: Option<&'a str>,
+    /// The device's `associated_account` hint.
+    pub associated_account: Option<&'a str>,
+    /// Accounts never to return (a runtime switch's current account).
+    pub exclude: &'a [String],
+    /// A runtime switch: only alternates that are not limited, no affinity
+    /// steps and no load fallback.
+    pub alternates_only: bool,
+    /// Live sessions per account name.
+    pub live: &'a LiveSessionCounts,
+    /// The accounts the limit book holds back now, by name.
+    pub limited: &'a HashSet<String>,
+    /// Usage windows.
+    pub limits: &'a dyn ah_credentials::LimitSnapshotSource,
+    /// Weights (with the configured cap).
+    pub weights: &'a PolicyWeights,
+    /// Rotation tie-break state.
+    pub rotation: &'a RotationState,
+    /// Now.
+    pub now: DateTime<Utc>,
+}
+
+/// The accounts to try for a capture session, in order, each with why.
+///
+/// Empty when the agent has no active account outside `exclude`. A
+/// [`NoPermittedAccountError`] when it has some but the policy permits none
+/// (the fail-closed `disjoint-repository-llm-policy`, decision Q36).
+pub fn candidate_order(
+    inputs: &OrderInputs<'_>,
+) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
+    let eligible: Vec<&Account> = inputs
+        .accounts
+        .iter()
+        .filter(|account| account.status == AccountStatus::Active && !account.encrypted)
+        .filter(|account| !inputs.exclude.contains(&account.name))
+        .collect();
+    let as_candidates = |accounts: &[&Account]| -> Vec<AccountCandidate> {
+        accounts
+            .iter()
+            .map(|account| AccountCandidate {
+                account: (*account).clone(),
+                limits: inputs.limits.account_limits(account),
+                concurrent_sessions: inputs.live.get(&account.name).copied().unwrap_or(0),
+            })
+            .collect()
+    };
+    // Policy first: nothing it excludes is ever returned.
+    let permitted: Vec<AccountCandidate> = match inputs.policy {
+        Some(policy) => {
+            filter_candidates_by_repo_policy(&as_candidates(&eligible), policy, &inputs.agent)?
+                .candidates
+        }
+        None => as_candidates(&eligible),
+    };
+    let tier = |account: &Account| -> usize {
+        let policy_tier = inputs
+            .policy
+            .map(|policy| policy.preference_tier(&ConfiguredAccount::from_account(account)))
+            .unwrap_or(0);
+        policy_tier * 2 + usize::from(inputs.default_account != Some(account.name.as_str()))
+    };
+
+    let mut order: Vec<(String, SelectionReason)> = Vec::new();
+    let push = |order: &mut Vec<(String, SelectionReason)>, name: &str, reason| {
+        if !order.iter().any(|(existing, _)| existing == name) {
+            order.push((name.to_string(), reason));
+        }
+    };
+    let is_permitted = |name: &str| permitted.iter().any(|c| c.account.name == name);
+
+    // FC10: affinity and the device's hint are preferences; neither binds a
+    // session to an account the limit book holds as limited while a permitted
+    // account is free. Such an account then ranks with the other limited ones
+    // below (a last resort). With no free account, they still lead.
+    let any_free = permitted.iter().any(|c| !inputs.limited.contains(&c.account.name));
+    let hint_applies = |name: &str| !(any_free && inputs.limited.contains(name));
+    if !inputs.alternates_only {
+        for (hint, reason) in [
+            (inputs.session_affinity, SelectionReason::SessionAffinity),
+            (
+                inputs.associated_account,
+                SelectionReason::AssociatedAccount,
+            ),
+        ] {
+            if let Some(name) = hint.filter(|name| is_permitted(name) && hint_applies(name)) {
+                push(&mut order, name, reason);
+            }
+        }
+    }
+
+    // The scored selection, repeated to rank every eligible candidate.
+    let mut pool: Vec<AccountCandidate> = permitted
+        .iter()
+        .filter(|candidate| !inputs.limited.contains(&candidate.account.name))
+        .cloned()
+        .collect();
+    let scored_reason = if permitted.len() == 1 {
+        SelectionReason::OnlyAccount
+    } else {
+        SelectionReason::Policy
+    };
+    while !pool.is_empty() {
+        let tiers: Vec<usize> = pool.iter().map(|candidate| tier(&candidate.account)).collect();
+        let picked = select_assignments_with_tiers(
+            &pool,
+            1,
+            inputs.weights,
+            inputs.rotation,
+            &inputs.agent,
+            inputs.now,
+            &tiers,
+        );
+        let Some(first) = picked.into_iter().next() else {
+            break;
+        };
+        push(&mut order, &first.account_name, scored_reason);
+        pool.retain(|candidate| candidate.account.name != first.account_name);
+    }
+
+    // What the scored selection excluded (at the cap, backed off, limited).
+    let mut rest: Vec<&AccountCandidate> = permitted
+        .iter()
+        .filter(|candidate| !order.iter().any(|(name, _)| *name == candidate.account.name))
+        .collect();
+    rest.sort_by(|a, b| {
+        let limited = |c: &AccountCandidate| usize::from(inputs.limited.contains(&c.account.name));
+        limited(a)
+            .cmp(&limited(b))
+            .then(a.concurrent_sessions.cmp(&b.concurrent_sessions))
+            .then(tier(&a.account).cmp(&tier(&b.account)))
+            .then(a.account.name.cmp(&b.account.name))
+    });
+    for candidate in rest {
+        // A switch never moves to a limited account; at the cap it may.
+        if inputs.alternates_only && inputs.limited.contains(&candidate.account.name) {
+            continue;
+        }
+        let reason = if inputs.alternates_only {
+            scored_reason
+        } else {
+            SelectionReason::LoadFallback
+        };
+        push(&mut order, &candidate.account.name, reason);
+    }
+    Ok(order)
+}
+
+/// Live sessions per session agent and bound account name, every device
+/// (decision Q39: an account of a login family is bound by sessions of more
+/// than one agent; `super::injection::live_load` turns it into the load of
+/// each candidate account).
+pub type LiveBindings = HashMap<(AgentSoftware, String), u32>;
+
+/// The live load of a capture session table: how many sessions bound to
+/// each account were used within [`LIVE_SESSION_WINDOW`] of `now`.
+pub fn live_counts<'a>(
+    bound: impl IntoIterator<Item = (&'a str, DateTime<Utc>)>,
+    now: DateTime<Utc>,
+) -> LiveSessionCounts {
+    let window = chrono::Duration::from_std(LIVE_SESSION_WINDOW).unwrap_or(chrono::Duration::MAX);
+    let mut counts = LiveSessionCounts::new();
+    for (account, last_used) in bound {
+        if now.signed_duration_since(last_used) < window {
+            *counts.entry(account.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
+
+    fn account(name: &str) -> Account {
+        Account::new(name.to_string(), AgentSoftware::Claude)
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000, 0).expect("timestamp")
+    }
+
+    struct Fixture {
+        accounts: Vec<Account>,
+        live: LiveSessionCounts,
+        limited: HashSet<String>,
+        limits: StoreLimitSnapshots,
+        weights: PolicyWeights,
+        rotation: RotationState,
+    }
+
+    impl Fixture {
+        fn new(names: &[&str], cap: u32) -> Self {
+            Self {
+                accounts: names.iter().map(|name| account(name)).collect(),
+                live: LiveSessionCounts::new(),
+                limited: HashSet::new(),
+                limits: StoreLimitSnapshots::default(),
+                weights: SelectionSettings {
+                    max_concurrent_per_account: cap,
+                    ..SelectionSettings::default()
+                }
+                .weights(),
+                rotation: RotationState::default(),
+            }
+        }
+
+        fn inputs<'a>(
+            &'a self,
+            policy: Option<&'a EffectiveRepoLlmPolicy>,
+            default_account: Option<&'a str>,
+        ) -> OrderInputs<'a> {
+            OrderInputs {
+                agent: AgentSoftware::Claude,
+                accounts: &self.accounts,
+                policy,
+                default_account,
+                session_affinity: None,
+                associated_account: None,
+                exclude: &[],
+                alternates_only: false,
+                live: &self.live,
+                limited: &self.limited,
+                limits: &self.limits,
+                weights: &self.weights,
+                rotation: &self.rotation,
+                now: now(),
+            }
+        }
+    }
+
+    fn names(order: &[(String, SelectionReason)]) -> Vec<&str> {
+        order.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    fn policy_of(
+        accounts: &[Account],
+        tokens: &[&str],
+        preferred: &[&str],
+    ) -> EffectiveRepoLlmPolicy {
+        PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "governed".into(),
+                allowed_providers: None,
+                account_sets: vec![tokens.iter().map(|t| t.to_string()).collect()],
+            }],
+            preferred_accounts: preferred.iter().map(|t| t.to_string()).collect(),
+        }
+        .evaluate(&accounts.iter().map(ConfiguredAccount::from_account).collect::<Vec<_>>())
+        .expect("permitted")
+    }
+
+    #[test]
+    fn the_least_loaded_account_ranks_first_and_the_cap_falls_back_to_load() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.live.insert("a".into(), 1);
+        fixture.live.insert("b".into(), 0);
+        fixture.live.insert("c".into(), 2);
+        let order = candidate_order(&fixture.inputs(None, None)).expect("order");
+        // c is at the cap: last, as the load fallback.
+        assert_eq!(names(&order), vec!["b", "a", "c"]);
+        assert_eq!(order[0].1, SelectionReason::Policy);
+        assert_eq!(order[2].1, SelectionReason::LoadFallback);
+
+        // Every account at the cap: the least loaded first.
+        fixture.live.insert("a".into(), 3);
+        fixture.live.insert("b".into(), 2);
+        let order = candidate_order(&fixture.inputs(None, None)).expect("order");
+        assert_eq!(names(&order), vec!["b", "c", "a"]);
+        assert!(order.iter().all(|(_, reason)| *reason == SelectionReason::LoadFallback));
+    }
+
+    #[test]
+    fn the_default_is_a_preference_and_affinity_comes_first() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        let order = candidate_order(&fixture.inputs(None, Some("c"))).expect("order");
+        assert_eq!(order[0].0, "c", "the default ranks first among equals");
+        // ...but not past the cap.
+        fixture.live.insert("c".into(), 2);
+        let order = candidate_order(&fixture.inputs(None, Some("c"))).expect("order");
+        assert_ne!(order[0].0, "c");
+
+        // Affinity first, the device's hint second, even at the cap.
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(&names(&order)[..2], &["c", "b"]);
+        assert_eq!(order[0].1, SelectionReason::SessionAffinity);
+        assert_eq!(order[1].1, SelectionReason::AssociatedAccount);
+    }
+
+    /// FC10, requirement 3: neither the session's affinity record nor the
+    /// device's hint binds a session to an account the limit book holds as
+    /// limited while another account is free; both still lead when the
+    /// account is not limited. With every account limited, the affinity
+    /// account still leads (the order must name one, and a wait-out on it
+    /// keeps the session's prompt cache).
+    #[test]
+    fn affinity_and_the_hint_never_lead_with_a_limited_account() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.limited.insert("c".into());
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "c", "{order:?}");
+        assert_eq!(order[0].1, SelectionReason::Policy);
+        assert!(
+            names(&order).contains(&"c"),
+            "still a last resort: {order:?}"
+        );
+
+        let mut inputs = fixture.inputs(None, None);
+        inputs.associated_account = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "c", "{order:?}");
+
+        // Every account limited: the affinity account leads.
+        fixture.limited.extend(["a".to_string(), "b".to_string()]);
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(
+            order[0],
+            ("c".to_string(), SelectionReason::SessionAffinity)
+        );
+    }
+
+    #[test]
+    fn the_policy_filters_before_everything_and_ranks_preferred_first() {
+        let fixture = Fixture::new(&["a", "b", "c"], 2);
+        let policy = policy_of(&fixture.accounts, &["b", "c"], &["c"]);
+        let mut inputs = fixture.inputs(Some(&policy), Some("b"));
+        inputs.session_affinity = Some("a");
+        let order = candidate_order(&inputs).expect("order");
+        // a is excluded even as the affinity account; the preferred c beats
+        // the default b.
+        assert_eq!(names(&order), vec!["c", "b"]);
+
+        // A policy permitting none of the agent's accounts fails closed.
+        let other = Fixture::new(&["x"], 2);
+        let error = candidate_order(&other.inputs(Some(&policy), None)).expect_err("disjoint");
+        assert_eq!(error.candidates, vec!["x".to_string()]);
+        assert!(error.to_string().starts_with("disjoint-repository-llm-policy"));
+    }
+
+    #[test]
+    fn a_switch_takes_only_unlimited_alternates_and_inactive_accounts_never_count() {
+        let mut fixture = Fixture::new(&["a", "b", "c", "d"], 2);
+        fixture.accounts[3].status = AccountStatus::Inactive;
+        fixture.limited.insert("b".into());
+        fixture.live.insert("c".into(), 5);
+        let exclude = vec!["a".to_string()];
+        let mut inputs = fixture.inputs(None, None);
+        inputs.exclude = &exclude;
+        inputs.alternates_only = true;
+        inputs.session_affinity = Some("a");
+        let order = candidate_order(&inputs).expect("order");
+        // a is the current account, b is limited, d inactive: only c, though
+        // it is over the cap.
+        assert_eq!(names(&order), vec!["c"]);
+
+        // A fresh session may still fall back to the limited b, last.
+        let order = candidate_order(&fixture.inputs(None, None)).expect("order");
+        assert_eq!(names(&order), vec!["a", "c", "b"]);
+        assert!(
+            candidate_order(&Fixture::new(&[], 2).inputs(None, None))
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn limit_book_marks_back_off_and_keeps_windows() {
+        let book = LimitBook::default();
+        book.mark_limited(AgentSoftware::Claude, "a", 2_000);
+        book.mark_limited(AgentSoftware::Claude, "a", 1_000);
+        assert!(
+            book.is_limited(AgentSoftware::Claude, "a", 1_500),
+            "never shortened"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", 1_500),
+            Some(2_000)
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "a", 2_000), None);
+        assert!(!book.is_limited(AgentSoftware::Claude, "a", 2_000));
+        assert!(!book.is_limited(AgentSoftware::Codex, "a", 1_500));
+        assert_eq!(
+            book.limited_names(AgentSoftware::Claude, 1_500),
+            HashSet::from(["a".to_string()])
+        );
+
+        let reset = 1_800_000_000_i64 + 3_600;
+        let reset_text = reset.to_string();
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "a",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.25"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_text.as_str()),
+                ("content-type", "application/json"),
+            ],
+            1_800_000_000_000,
+        );
+        let limits =
+            ah_credentials::LimitSnapshotSource::account_limits(&book.snapshots(), &account("a"));
+        assert!(limits.rolling_5h.is_some(), "{limits:?}");
+    }
+
+    /// Decision Q94: the replay bound grows with the accounts a request has
+    /// tried (one attempt each) plus the holds, instead of a fixed count.
+    #[test]
+    fn the_replay_bound_grows_with_the_accounts_tried() {
+        // One account: its first attempt and at most the holds.
+        assert_eq!(replay_bound(1), MAX_HOLDS_PER_REQUEST);
+        assert_eq!(replay_bound(0), MAX_HOLDS_PER_REQUEST);
+        // Nine accounts: eight switches and the holds.
+        assert_eq!(replay_bound(9), 8 + MAX_HOLDS_PER_REQUEST);
+        assert!(
+            replay_bound(40) >= 39,
+            "every account of a large fleet is tried"
+        );
+        assert_eq!(replay_bound(usize::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn settings_read_the_cap_and_the_threshold() {
+        let document: toml::Table = toml::from_str(
+            "[credentials.selection]\nmax-concurrent-per-account = 4\n\
+             [credentials.switching]\nwait-out-session-limit-up-to = \"2m\"\n\
+             [credentials.default-accounts]\nclaude = \"a\"\n",
+        )
+        .expect("toml");
+        let settings = SelectionSettings::from_document(&document);
+        assert_eq!(settings.max_concurrent_per_account, 4);
+        assert_eq!(settings.wait_out_up_to, Duration::from_secs(120));
+        assert_eq!(settings.weights().max_concurrent_per_account, 4);
+        assert_eq!(
+            settings.health,
+            HealthSettings::default(),
+            "no health keys: 3m, at least two 401s"
+        );
+        // Decision Q95: the persistence window and count are configurable.
+        let health: toml::Table = toml::from_str(
+            "[credentials.switching]\nauth-failure-persists-for = \"5m\"\n\
+             auth-failure-min-count = 4\n",
+        )
+        .expect("toml");
+        let health = SelectionSettings::from_document(&health).health;
+        assert_eq!(health.window, Duration::from_secs(300));
+        assert_eq!(health.min_failures, 4);
+        let zero: toml::Table =
+            toml::from_str("[credentials.selection]\nmax-concurrent-per-account = 0\n")
+                .expect("toml");
+        assert_eq!(
+            SelectionSettings::from_document(&zero).max_concurrent_per_account,
+            1
+        );
+        assert_eq!(
+            SelectionSettings::from_document(&toml::Table::new()),
+            SelectionSettings::default()
+        );
+
+        let t = |minutes: i64| now() - chrono::Duration::minutes(minutes);
+        let counts = live_counts(
+            [("a", t(1)), ("a", t(29)), ("a", t(31)), ("b", t(0))],
+            now(),
+        );
+        assert_eq!(counts.get("a"), Some(&2));
+        assert_eq!(counts.get("b"), Some(&1));
+    }
+}

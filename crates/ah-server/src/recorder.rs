@@ -87,6 +87,11 @@ pub struct RecordingAggregator {
     /// (what `/pty` and `/terminal` stream). See
     /// [`Self::with_prompt_subscriber_controller`].
     prompt_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+    /// Self-Hosted-Fleet M20: told of every session that registers here and
+    /// of every event it writes, so the session is registered with and
+    /// streamed to every connected server ([`crate::direct_upstream`]). It
+    /// never blocks the write.
+    direct_upstream: Option<crate::direct_upstream::DirectUpstream>,
 }
 
 struct RecordingAggregatorInner {
@@ -242,6 +247,7 @@ impl RecordingAggregator {
                 startup_reconciliation_candidates,
             }),
             prompt_controller: None,
+            direct_upstream: None,
         }
     }
 
@@ -261,6 +267,18 @@ impl RecordingAggregator {
         controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
     ) -> Self {
         self.prompt_controller = controller;
+        self
+    }
+
+    /// Register every session of this aggregator with every connected server
+    /// and stream its events there (Self-Hosted-Fleet M20,
+    /// `specs/Auto-Daemonization.md` § AHR streaming upstream).
+    #[must_use]
+    pub fn with_direct_upstream(
+        mut self,
+        upstream: Option<crate::direct_upstream::DirectUpstream>,
+    ) -> Self {
+        self.direct_upstream = upstream;
         self
     }
 
@@ -293,19 +311,42 @@ impl RecordingAggregator {
     /// reconnect and keep the session running. Sessions with no active
     /// recorder after the grace period are marked stopped.
     pub fn spawn_startup_stale_recording_reconciliation(&self) {
+        self.spawn_startup_stale_recording_reconciliation_then(|_| async {});
+    }
+
+    /// [`Self::spawn_startup_stale_recording_reconciliation`], then `after`
+    /// with the sessions that still have a connected recorder once the grace
+    /// period has passed. That set is the daemon's answer to "which of the
+    /// sessions a previous daemon left behind are still running": the cue for
+    /// finishing what the predecessor owed to the sessions that did not
+    /// survive it, such as the task manager's workspace removals
+    /// (Git-Based-Snapshots.md § Cleanup, "Task session worktrees"), without
+    /// touching a session whose recorder reconnected within the grace period.
+    pub fn spawn_startup_stale_recording_reconciliation_then<F, Fut>(&self, after: F)
+    where
+        F: FnOnce(HashSet<String>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let this = self.clone();
         tokio::spawn(async move {
             let grace = this.inner.disconnected_recorder_grace;
             if !grace.is_zero() {
                 tokio::time::sleep(grace).await;
             }
-            let marked = this.reconcile_stale_recordings_on_startup();
+            // Self-Hosted-Fleet M20: a direct session registered here runs on
+            // another machine and its recording is that machine's upload, record
+            // for record. It has no recorder on this daemon by design, so it is
+            // never "stale" here, and a status event written into it would
+            // take the sequence number of the origin's next record.
+            let uploaded = this.direct_session_ids().await;
+            let marked = this.mark_stale_recordings_stopped_except(&uploaded);
             if marked > 0 {
                 tracing::info!(
                     marked,
                     "marked stale non-terminal recording sessions as stopped on daemon startup"
                 );
             }
+            after(this.sessions_with_active_recorder()).await;
         });
     }
 
@@ -459,6 +500,9 @@ impl RecordingAggregator {
         self.initialize_session_cursor(&session_id, claimed_last_seq);
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
+        if let Some(upstream) = self.direct_upstream.as_ref() {
+            upstream.session_started(&session_id);
+        }
 
         debug!(
             session_id = %session_id,
@@ -485,10 +529,16 @@ impl RecordingAggregator {
             }
         };
 
-        // Flush any buffered events without finalizing — the recorder may
-        // reconnect (M9) and continue streaming for the same session.
-        self.inner.registry.flush_session(&session_id);
+        // Close the session's events writer: its recorder is gone, and an
+        // open writer per ended session would hold a descriptor for the
+        // daemon's lifetime (Auto-Daemonization.md § "Event writer lifetime").
+        // Closing seals nothing: a recorder that reconnects (M9) reopens the
+        // file in append mode and continues the same recording.
+        self.inner.registry.finalize_session(&session_id);
         self.sync_recordings_index(&session_id).await;
+        if let Some(upstream) = self.direct_upstream.as_ref() {
+            upstream.session_disconnected(&session_id);
+        }
         self.schedule_disconnected_recorder_marker(
             &session_id,
             connection_generation,
@@ -738,14 +788,32 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(disconnected_status, ts);
         self.write_event(session_id, &event);
-        self.inner.registry.flush_session(session_id);
+        // The marker is terminal: the session has ended, so its writer closes.
+        self.inner.registry.finalize_session(session_id);
         self.sync_recordings_index(session_id).await;
     }
 
     fn mark_stale_recordings_stopped(&self) -> usize {
+        self.mark_stale_recordings_stopped_except(&HashSet::new())
+    }
+
+    /// The direct sessions this daemon's database holds (sessions another
+    /// machine registered and uploads; `ah_local_db::DirectSessions`). Empty
+    /// without a database, or when it cannot be read.
+    async fn direct_session_ids(&self) -> HashSet<String> {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return HashSet::new();
+        };
+        ah_local_db::DirectSessions::all_session_ids(&index.pool)
+            .await
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
         let mut marked = 0;
         for session_id in &self.inner.startup_reconciliation_candidates {
-            if self.session_has_active_connection(session_id) {
+            if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
             }
 
@@ -766,11 +834,25 @@ impl RecordingAggregator {
             let ts = chrono::Utc::now().timestamp_millis() as u64;
             let event = SessionEvent::status(SessionStatus::Stopped, ts);
             self.write_event(session_id, &event);
-            self.inner.registry.flush_session(session_id);
+            // A terminal marker for a session nobody records any more.
+            self.inner.registry.finalize_session(session_id);
             self.spawn_recordings_index_sync(session_id);
             marked += 1;
         }
         marked
+    }
+
+    /// The sessions with a recorder connected right now.
+    fn sessions_with_active_recorder(&self) -> HashSet<String> {
+        let guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .filter(|(_, state)| !state.active_generations.is_empty())
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
     }
 
     fn session_has_active_connection(&self, session_id: &str) -> bool {
@@ -1197,6 +1279,9 @@ impl RecordingAggregator {
         match self.inner.registry.write_event(session_id, event, idx) {
             Ok(()) => {
                 let acknowledged_seq = self.increment_session_event_count(session_id);
+                if let Some(upstream) = self.direct_upstream.as_ref() {
+                    upstream.events_written(session_id);
+                }
                 self.spawn_recordings_index_ack_update(session_id, acknowledged_seq);
             }
             Err(err) => {
@@ -1528,6 +1613,21 @@ impl DaemonSessionClient {
             overall_timeout: Duration::from_secs(5),
             runner_protocol_version: runner_protocol_version_from_env(),
         }
+    }
+
+    /// Start this client inside the backoff window of a daemon discovery that
+    /// already failed in this process, after `failed_attempt_cost`.
+    ///
+    /// For a caller that ran the same discovery itself moments ago — a
+    /// launcher starts the daemon before it registers a session row, and the
+    /// recorder it then runs dials the same daemon. Without this, the client's
+    /// first `send` repeats the whole failing discovery and the launch waits
+    /// for it twice. The window is the one a failure of this client's own
+    /// would open (see `bump_backoff`): later sends retry once it has passed,
+    /// so a daemon that becomes reachable is still used, and `close` does not
+    /// wait the window out.
+    pub fn defer_discovery_after_failure(&mut self, failed_attempt_cost: Duration) {
+        self.bump_backoff(failed_attempt_cost);
     }
 
     /// Highest seq we believe is durable on the daemon side. Survives
@@ -3288,6 +3388,88 @@ mod tests {
         );
     }
 
+    /// The descriptors this process holds open on `path`, from
+    /// `/proc/self/fd`.
+    #[cfg(target_os = "linux")]
+    fn open_descriptors_on(path: &std::path::Path) -> usize {
+        let target = path.canonicalize().expect("canonicalize the recording");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .flatten()
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+            .count()
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": when a recorder's
+    /// connection ends — after a terminal status, or with none and then the
+    /// disconnect marker — the daemon releases the session's `events.ahr`
+    /// writer instead of holding its descriptor for the daemon's lifetime.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_closed_recorder_connection_releases_the_events_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(10),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        for (session_id, statuses) in [
+            (
+                "sess-completed",
+                vec![SessionStatus::Running, SessionStatus::Completed],
+            ),
+            ("sess-abandoned", vec![SessionStatus::Running]),
+        ] {
+            let agg_clone = agg.clone();
+            let accept = listener.accept_with_peer();
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            let (stream, peer) = accept.await.unwrap();
+            let server =
+                tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            for (ts, status) in statuses.into_iter().enumerate() {
+                TaskManagerMessage::SessionEvent(SessionEvent::status(status, ts as u64 + 1))
+                    .write_to(&mut client)
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.ok();
+            drop(client);
+            server.await.unwrap().unwrap();
+        }
+        // Past the disconnect grace, so the abandoned session's marker is in.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for session_id in ["sess-completed", "sess-abandoned"] {
+            let path = events_ahr_path(tmp.path(), session_id);
+            let statuses: Vec<_> = reconstruct_session_events(&path)
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.last().is_some_and(is_terminal_status),
+                "{session_id} ends terminal: {statuses:?}"
+            );
+            assert_eq!(
+                open_descriptors_on(&path),
+                0,
+                "{session_id}'s events.ahr is still held open after its recorder left"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn startup_reconciliation_marks_previous_daemon_running_sessions_stopped() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3524,6 +3706,95 @@ mod tests {
             ],
             "startup reconciliation must not inject stopped when the recorder reconnects inside the grace window"
         );
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": the daemon
+    /// finishes a predecessor's workspace removals only for the sessions that
+    /// did not survive it. The continuation of the startup reconciliation
+    /// therefore runs after the reconnect grace period and receives exactly the
+    /// sessions whose recorder is connected at that moment: a session whose
+    /// recorder reconnected within the grace is reported live; one left
+    /// non-terminal by the previous daemon with no recorder is not.
+    #[tokio::test]
+    async fn startup_reconciliation_reports_the_sessions_whose_recorder_reconnected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reconnecting = "sess-startup-live";
+        let abandoned = "sess-startup-abandoned";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        for session_id in [reconnecting, abandoned] {
+            before_restart
+                .write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+            before_restart.registry().flush_session(session_id);
+        }
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(80),
+        );
+        let (live_tx, live_rx) = tokio::sync::oneshot::channel();
+        restarted.spawn_startup_stale_recording_reconciliation_then(move |live| async move {
+            let _ = live_tx.send(live);
+        });
+
+        // The reconnecting session's recorder registers before the grace
+        // period ends and stays connected until the decision was reported.
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = restarted.clone();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            agg_clone.handle_connection_from(stream, peer).await
+        });
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: reconnecting.as_bytes().to_vec(),
+            last_event_seq: 1,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 2))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+
+        let live = tokio::time::timeout(Duration::from_secs(10), live_rx)
+            .await
+            .expect("the continuation runs once the grace period has passed")
+            .expect("the continuation reports the live sessions");
+        assert_eq!(
+            live,
+            HashSet::from([reconnecting.to_string()]),
+            "the continuation receives the sessions with a connected recorder and no other"
+        );
+
+        // The stale marking itself is unchanged by the continuation: the
+        // abandoned session was marked stopped, the live one was not. Read
+        // while the recorder is still connected, so no disconnect marking can
+        // interleave.
+        let statuses_of = |session_id: &str| -> Vec<SessionStatus> {
+            reconstruct_session_events(&events_ahr_path(tmp.path(), session_id))
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            statuses_of(abandoned),
+            vec![SessionStatus::Running, SessionStatus::Stopped]
+        );
+        assert_eq!(
+            statuses_of(reconnecting),
+            vec![SessionStatus::Running, SessionStatus::Running]
+        );
+
+        client.shutdown().await.ok();
+        drop(client);
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

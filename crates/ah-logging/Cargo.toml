@@ -46,7 +46,7 @@ required-features = ["exec-test-bins"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-nix = { workspace = true, features = ["dir", "fs"] }
+nix = { workspace = true, features = ["dir", "fs", "user"] }
 
 [[bin]]
 name = "exec-test-child-cli"

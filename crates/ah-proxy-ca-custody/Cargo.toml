@@ -16,7 +16,13 @@ description = "Where the private keys of Agent Harbor's LLM proxy CAs are kept: 
 # The OS keystore plumbing the chat-history master key uses: the native store
 # installer and the bounded, prompt-aware keystore calls.
 ah-vault = { workspace = true }
+# hex, serde, serde_json and sha2: the debug-build-only simulated Keychain
+# (`simulated_keychain`), its state file and its model of a code identity.
+hex = { workspace = true }
 keyring-core = "1.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 zeroize = "1.8"
@@ -26,3 +32,8 @@ tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ah-macos-keychain = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# geteuid(2) and O_NOFOLLOW for reading a systemd credential (decision Q62);
+# bindings only, no C library is built.
+libc = { workspace = true }

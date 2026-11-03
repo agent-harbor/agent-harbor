@@ -1,0 +1,28 @@
+{
+  "plan_type": "pro",
+  "user_id": "user-fixture-al24-0001",
+  "account_id": "account-fixture-al24-0001",
+  "email": "work-a@example.com",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {"used_percent": 37, "limit_window_seconds": 18000,
+                       "reset_after_seconds": 1200, "reset_at": 1792846800},
+    "secondary_window": {"used_percent": 64, "limit_window_seconds": 604800,
+                         "reset_after_seconds": 86400, "reset_at": 1793350800}
+  },
+  "credits": {"has_credits": true, "unlimited": false, "balance": "37.5",
+              "approx_local_messages": [10, 20], "approx_cloud_messages": [5, 8]},
+  "spend_control": null,
+  "additional_rate_limits": [{
+    "limit_name": "Fixture Feature",
+    "metered_feature": "fixture_feature",
+    "rate_limit": {
+      "allowed": true,
+      "limit_reached": false,
+      "primary_window": {"used_percent": 90, "limit_window_seconds": 18000,
+                         "reset_after_seconds": 600, "reset_at": 0}
+    }
+  }],
+  "rate_limit_reached_type": null
+}

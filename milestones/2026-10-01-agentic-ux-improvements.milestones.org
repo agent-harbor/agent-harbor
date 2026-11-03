@@ -254,7 +254,7 @@
   - *The include mechanism has no TypeScript reader, so the =ah-lib= cells
     assert the marker and not the expansion.* There is no TS loader for
     =roles/<role>/{lite,full}-prompt.md= at all —
-    =crates/ah-cli/src/role_prompt.rs= is the single reader — so
+    =crates/ah-prompt-assembly/src/includes.rs= is the single reader — so
     =ah-lib/tests/role-prompt-capabilities.test.ts= asserts what it can see from
     the files (every prompt carries the marker, no prompt carries a copy, the
     fragments exist and are bounded) and the expansion is pinned in the crate.
@@ -3416,17 +3416,17 @@
     - test_name: test_the_role_registry_resolves_through_three_configuration_layers
       description: The rule below the flag: a built-in role resolves with no configuration at all, [prompts.roles.<role>] overrides the mode and the asset AND makes a new role known, [prompts] supplies the default a role did not state, and an unknown role's refusal lists the built-ins and the configured ones together. Pure over the merged document, because a refusal worth testing is a refusal worth testing without a filesystem
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/role.rs
 
     - test_name: test_the_delivery_channel_follows_the_adapters_capability
       description: The channel is the configuration's own auto rule over the adapter's capabilities, and the three modes are three predicates. Fails if auto ignores what the agent can do, which is how a role gets parsed, printed and never delivered; and fails if an explicitly requested lite/full is honoured against an adapter that cannot carry it
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/role.rs
 
     - test_name: test_every_built_in_role_has_both_tiers_on_disk
       description: Every role the refusal message recommends is a role the loader can load, at both tiers, and two roles' prompts differ. Fails if BUILT_IN_ROLES names a role whose assets were renamed or removed -- a list that advertises a role nothing can load is worse than a short list, because the refusal recommends it
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/role.rs
 
     - test_name: test_session_new_resolves_the_agent_from_configuration
       description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Availability is a parameter, which is what makes "the first configured agent that is installed" assertable on any host: with the first entry absent the second is chosen, which is the cell that proves availability is consulted at all. The last row matters most -- with nothing configured this refuses rather than defaulting. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
@@ -3767,7 +3767,7 @@
     copy per tier. =ah-lib/roles/fragments/session-capabilities.md= and
     =…-lite.md= hold the text; the twelve prompts hold an
     =<!-- ah-lib:include roles/fragments/… -->= marker;
-    =crates/ah-cli/src/role_prompt.rs::expand_includes= expands it at load time,
+    =crates/ah-prompt-assembly/src/includes.rs::expand_includes= expands it at load time,
     which is the one place role prompts are read, so one expansion site covers
     all twelve documents and both tiers. The include resolves through the
     =ah-lib= overlay chain (so a project replaces a fragment by dropping its own
@@ -3955,17 +3955,17 @@
     - test_name: test_every_working_role_prompt_states_the_in_session_capabilities
       description: Every built-in role, at both tiers, AFTER expansion and through `RoleSelection::load` (the function production calls), tells its reader how to fork itself, ask a peer and report a confirmed defect — and the raw file carries the marker and no copy. Driven through `load` rather than through `expand_includes` because a version that called the pure function stayed green with the call site mutated away, which is the "the rule is pinned and the reader is not" shape five of M8's eight unpinned sites had
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/role.rs
 
     - test_name: test_an_include_marker_is_expanded_once_and_refuses_what_it_cannot_resolve
       description: Six rows on one contract — a marker is replaced in place with the surrounding text kept, two markers are both expanded, text with no marker is returned unchanged, an unresolvable fragment refuses, an unterminated marker refuses, and a marker naming `../` or a URI refuses at the `ah-lib://` parser rather than by a string check here
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/includes.rs
 
     - test_name: test_a_fragment_that_nests_an_include_is_refused
       description: Driven through a temporary ah-lib OVERLAY, because the shipped fragments do not nest and cannot be made to from inside the test — and an overlay is exactly how a project's own fragment would arrive. The one row of the expansion's contract no assertion over the shipped files can reach
       status: passing
-      file: crates/ah-cli/src/role_prompt.rs
+      file: crates/ah-prompt-assembly/src/includes.rs
 
     - test_name: test_the_capability_fragment_reaches_a_launched_session_as_its_system_prompt
       description: A launched `--role implementation` session's upstream request carries the fragment's text, read off the proxy capture, together with a second phrase from the same fragment so a one-command coincidence cannot carry the cell — and the include marker itself must be ABSENT, because an unexpanded marker reaching the agent is a prompt with the section cut out of it. Needs a real `claude` on PATH and bails rather than passing without one

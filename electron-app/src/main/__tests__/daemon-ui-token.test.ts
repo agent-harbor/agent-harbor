@@ -20,6 +20,7 @@ import {
   type GuiCredential,
   type HeaderHook,
   dataEndpointPatterns,
+  guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
   isDataEndpointRequest,
   obtainGuiCredential,
@@ -227,6 +228,37 @@ test.describe('installDaemonAuthorization', () => {
     }
   });
 
+  // Account-Limits-Dashboard AL11b: the dashboard's Refresh buttons POST to
+  // `/api/v1/account-limits/{account_id}/refresh` and
+  // `/api/v1/account-limits/refresh`. The whole `account-limits` tree takes
+  // the token whatever the method, so the GUI window's refreshes are signed
+  // (the browser's cookie is accepted there only with
+  // `X-AH-Requested-With: webui`, which the page also sends and which must
+  // pass through unchanged). Falsified by moving `/api/v1/account-limits` to
+  // READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES (no token on the POSTs).
+  test('daemon-ui-token injects the GUI token into account-limits refresh POSTs', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const signed = { Authorization: 'AhUiToken invented-gui-token' };
+    const one = 'http://127.0.0.1:3001/api/v1/account-limits/claude%3Awork-a/refresh';
+    const all = 'http://127.0.0.1:3001/api/v1/account-limits/refresh';
+    const page = { 'X-AH-Requested-With': 'webui' };
+
+    for (const url of [one, all]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(true);
+      expect(
+        fake.send(url, page, { webContentsId: GUI_WEB_CONTENTS_ID, method: 'POST' }),
+        url,
+      ).toEqual({ ...page, ...signed });
+      // Another web contents of the session, or none, posts unsigned.
+      expect(
+        fake.send(url, page, { webContentsId: GUI_WEB_CONTENTS_ID + 1, method: 'POST' }),
+        url,
+      ).toEqual(page);
+      expect(fake.send(url, page, { method: 'POST' }), url).toEqual(page);
+    }
+  });
+
   // Account-Limits-Dashboard AL7: the reads of `/api/v1/credentials` serve the
   // registry's account names, expiry and limit summaries, so the daemon gates
   // its `GET` and `HEAD` requests as data endpoints of the `account-limits`
@@ -262,5 +294,22 @@ test.describe('installDaemonAuthorization', () => {
     expect(isDataEndpointRequest(CREDENTIAL, list)).toBe(false);
     expect(fake.send('http://127.0.0.1:3001/api/v1/credentialsx')).toEqual({});
     expect(fake.send(list, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
+  });
+});
+
+test.describe("guiTokenWithWebuiUrlEnabled (the Electron tests' seam)", () => {
+  test('is honoured in an unpackaged build only', () => {
+    const env = { AH_GUI_TOKEN_WITH_WEBUI_URL: '1' };
+    expect(guiTokenWithWebuiUrlEnabled(env, false)).toBe(true);
+    // A packaged app never signs a WEBUI_URL page's requests with the token.
+    expect(guiTokenWithWebuiUrlEnabled(env, true)).toBe(false);
+  });
+
+  test('needs exactly 1', () => {
+    for (const value of [undefined, '', '0', 'true', 'yes', ' 1']) {
+      const env = { AH_GUI_TOKEN_WITH_WEBUI_URL: value };
+      expect(guiTokenWithWebuiUrlEnabled(env, false), String(value)).toBe(false);
+    }
+    expect(guiTokenWithWebuiUrlEnabled({}, false)).toBe(false);
   });
 });

@@ -37,6 +37,19 @@ pub const TIMEOUT_MS_ENV: &str = "AH_GUIASSERT_TIMEOUT_MS";
 /// The binary name resolved on `PATH` when [`BIN_ENV`] is unset.
 pub const DEFAULT_BINARY: &str = "guiassert";
 
+/// What to do about a `guiassert` binary that is missing or not executable,
+/// for both transports' errors. GuiAssert is Agent Harbor's default desktop
+/// substrate on Linux, so a missing binary there is the default failing and
+/// must name every way out: the environments that ship it, an explicit
+/// binary, or the native substrate. Never a silent fallback.
+pub fn missing_binary_remedy() -> String {
+    format!(
+        "enter the Agent Harbor Nix dev shell or install the `ah` package (both provide \
+         `guiassert`), point {BIN_ENV} at a guiassert binary, or select the native desktop \
+         substrate (`ah desktop --substrate native`, or AH_DESKTOP_SUBSTRATE=native)"
+    )
+}
+
 /// How verbs reach GuiAssert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {

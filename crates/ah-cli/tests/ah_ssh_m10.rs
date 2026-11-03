@@ -12,6 +12,11 @@
 //!
 //! @tag ah-cli ssh-remote-sessions m10
 //! @spec specs/SSH-Remote-Sessions.md §1.2, §1.3, §3
+//!
+//! Every test runs on the stack `ah` parses its command line on
+//! ([`ah_cli::on_ah_main_stack`]): building the whole `ah` command tree in a
+//! debug build takes about 1.5 MiB of stack, at the edge of a test thread's
+//! 2 MiB, and these tests used to overflow it.
 
 use std::path::PathBuf;
 
@@ -74,6 +79,10 @@ fn resolve_for_ssh(args: &SshArgs) -> ResolvedRemoteSession {
 /// @spec specs/SSH-Remote-Sessions.md §1.1, §1.3, §3
 #[test]
 fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
+    ah_cli::on_ah_main_stack(ah_ssh_command_defaults_to_inplace_no_sandbox_body)
+}
+
+fn ah_ssh_command_defaults_to_inplace_no_sandbox_body() {
     // Default: in-place, no sandbox.
     let default_args = ssh_args(
         "alice@host.example",
@@ -169,6 +178,10 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
 /// @spec specs/SSH-Remote-Sessions.md §1.3
 #[test]
 fn ah_task_remote_alias_maps_to_ah_ssh() {
+    ah_cli::on_ah_main_stack(ah_task_remote_alias_maps_to_ah_ssh_body)
+}
+
+fn ah_task_remote_alias_maps_to_ah_ssh_body() {
     // `ah ssh user@host --key …` (default in-place, no sandbox).
     let ssh = ssh_args(
         "bob@10.0.0.5:2222",
@@ -225,6 +238,10 @@ fn ah_task_remote_alias_maps_to_ah_ssh() {
 /// @spec specs/SSH-Remote-Sessions.md §1.2, §6
 #[test]
 fn ah_winrm_resolves_and_reports_not_yet_implemented() {
+    ah_cli::on_ah_main_stack(ah_winrm_resolves_and_reports_not_yet_implemented_body)
+}
+
+fn ah_winrm_resolves_and_reports_not_yet_implemented_body() {
     let ssh = ssh_args(
         "admin@winhost:5985",
         Some("/keys/k"),
@@ -278,6 +295,10 @@ fn validate_remote_starting_point_for_args(
 
 #[test]
 fn test_remote_inplace_rejects_managed_starting_point_selector() {
+    ah_cli::on_ah_main_stack(test_remote_inplace_rejects_managed_starting_point_selector_body)
+}
+
+fn test_remote_inplace_rejects_managed_starting_point_selector_body() {
     let mut ssh = ssh_args(
         "alice@host.example",
         Some("/keys/id"),
@@ -350,6 +371,10 @@ fn test_remote_inplace_rejects_managed_starting_point_selector() {
 
 #[test]
 fn test_remote_agentharborfs_starting_point_selector_is_explicit() {
+    ah_cli::on_ah_main_stack(test_remote_agentharborfs_starting_point_selector_is_explicit_body)
+}
+
+fn test_remote_agentharborfs_starting_point_selector_is_explicit_body() {
     let agentharborfs_task = RemoteTaskArgs {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
@@ -429,6 +454,10 @@ fn test_remote_agentharborfs_starting_point_selector_is_explicit() {
 
 #[test]
 fn test_remote_session_metadata_records_starting_point_mode() {
+    ah_cli::on_ah_main_stack(test_remote_session_metadata_records_starting_point_mode_body)
+}
+
+fn test_remote_session_metadata_records_starting_point_mode_body() {
     let agentharborfs_task = RemoteTaskArgs {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
@@ -463,6 +492,10 @@ fn test_remote_session_metadata_records_starting_point_mode() {
 
 #[test]
 fn ah_ssh_winrm_help_and_parsing_expose_starting_point_flags() {
+    ah_cli::on_ah_main_stack(ah_ssh_winrm_help_and_parsing_expose_starting_point_flags_body)
+}
+
+fn ah_ssh_winrm_help_and_parsing_expose_starting_point_flags_body() {
     let mut command = Cli::command();
     let ssh_help = command
         .find_subcommand_mut("ssh")

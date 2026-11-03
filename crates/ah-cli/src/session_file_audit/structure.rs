@@ -32,10 +32,10 @@ use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
-    CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
-    CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason, QwenSessionWatcher, ZedSessionWatcher,
-    jsonl_record_text,
+    ClaudeRecordsSeen, CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher,
+    CopilotSessionWatcher, CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader,
+    GeminiSessionWatcher, GrokSessionWatcher, IgnoredRecordReason, MuseSessionWatcher,
+    QwenSessionWatcher, ZedSessionWatcher, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -248,6 +248,8 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Copilot => &["/data/copilotVersion"],
         // The session JSON's `version`.
         SessionFileAgent::Opencode => &["/version"],
+        // `runtime.session.metadata`'s `record.build.semver`.
+        SessionFileAgent::Muse => &["/payload/record/build/semver"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
         // Cursor's stores and transcripts record no agent version either,
@@ -449,29 +451,45 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         SessionFileAgent::Qwen => {
             QwenSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
+        SessionFileAgent::Muse => {
+            MuseSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
         _ => None,
     }
 }
 
 /// [`ignored_reason`] for a file's records, record by record in file order.
 ///
-/// The Gemini CLI converter ([`GeminiNoEventReason`]) needs the records
-/// before a record to name its reason, since a message Gemini CLI appended
-/// again converts only once, so this keeps a [`GeminiRecordReader`] across
-/// the file's records (FSA2m class M11); every other agent's reason comes
-/// from the record alone.
+/// The Gemini CLI and Claude Code converters need the records before a
+/// record to name its reason, since a message Gemini CLI appended again
+/// (FSA2m class M11; [`GeminiNoEventReason`]) and a record Claude Code wrote
+/// again (`duplicate-record`, Native-Session-Migration.md R2) convert only
+/// once. This keeps a [`GeminiRecordReader`] and a [`ClaudeRecordsSeen`]
+/// across the file's records; every other agent's reason comes from the
+/// record alone.
 #[derive(Debug, Default)]
 pub(crate) struct IgnoredReasons {
     gemini: GeminiRecordReader,
+    claude: ClaudeRecordsSeen,
 }
 
 impl IgnoredReasons {
-    /// The reason for the file's next record, `record`.
-    pub(crate) fn next(&mut self, agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
+    /// The reason for the file's next record, `record`, parsed from the
+    /// line `line`.
+    pub(crate) fn next(
+        &mut self,
+        agent: SessionFileAgent,
+        line: &str,
+        record: &Value,
+    ) -> Option<&'static str> {
         match agent {
             SessionFileAgent::Gemini => {
                 GeminiSessionWatcher::no_event_reason(&mut self.gemini, record)
                     .map(GeminiNoEventReason::as_str)
+            }
+            SessionFileAgent::ClaudeCode => {
+                ClaudeCodeSessionWatcher::ignored_reason_in_order(&mut self.claude, line, record)
+                    .map(IgnoredRecordReason::as_str)
             }
             _ => ignored_reason(agent, record),
         }
@@ -551,7 +569,7 @@ pub(crate) fn scan_jsonl(
         let kind = match serde_json::from_str::<Value>(trimmed) {
             Ok(record) if record.is_object() => {
                 thread = ThreadLink::of(&record);
-                skip_reason = reasons.next(agent, &record);
+                skip_reason = reasons.next(agent, trimmed, &record);
                 if structure.version.is_none() {
                     structure.version = agent_version(agent, &record);
                 }
@@ -642,6 +660,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn identifiers_pass_and_free_text_and_tokens_are_redacted() {
         for kept in [
             "assistant",
@@ -674,6 +693,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn versions_are_kept_only_when_version_shaped() {
         assert_eq!(version("2.1.272").as_deref(), Some("2.1.272"));
         assert_eq!(
@@ -694,6 +714,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_known_extensions_are_named() {
         assert_eq!(file_extension("JSONL"), "jsonl");
         assert_eq!(file_extension("db-wal"), "db-wal");
@@ -702,6 +723,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signature_lists_discriminants_to_depth_three_only() {
         let record = json!({
             "type": "assistant",
@@ -722,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signature_redacts_free_text_under_a_discriminant_key() {
         let record = json!({"type": "a secret sentence"});
         assert_eq!(record_signature(&record), "type=<redacted>");
@@ -730,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn field_paths_stop_at_depth_two_and_redact_dynamic_keys() {
         let record = json!({
             "type": "file-history-snapshot",
@@ -751,6 +775,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_versions_come_from_each_formats_field() {
         let codex = json!({"type": "session_meta", "payload": {"cli_version": "0.153.3"}});
         assert_eq!(
@@ -766,6 +791,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_classifies_lines_and_marks_an_unterminated_tail() {
         let input = b"{\"type\":\"user\",\"version\":\"2.1.1\",\"cwd\":\"/tmp/x\"}\n\n  not json\n[1,2]\n{\"type\":\"assist";
         let structure = scan_jsonl(SessionFileAgent::ClaudeCode, &input[..]).expect("scan");
@@ -796,6 +822,7 @@ mod tests {
     /// 5.1 writes one) has its first record read without it, at offset 0 and
     /// with the converter's hash; a BOM later in the file is malformed.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_leading_bom_is_not_part_of_the_first_record() {
         let first = r#"{"type":"user","version":"2.1.1"}"#;
         let input = format!("\u{feff}{first}\n\u{feff}{first}\n{first}\n");
@@ -817,6 +844,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signatures_overflow_into_one_bucket() {
         // Distinct by letters: a type with many digits would be redacted
         // into one signature.

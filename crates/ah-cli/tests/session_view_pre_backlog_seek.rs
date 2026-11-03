@@ -53,7 +53,7 @@ use ah_tui::theme::Theme;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::moment_source::RpcMomentSource;
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerMsg, SessionViewerViewModel,
+    SessionViewerMode, SessionViewerMsg, SessionViewerViewModel,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::io::duplex;
@@ -166,6 +166,8 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -371,7 +373,6 @@ async fn pre_backlog_seek_fires_in_production_path() -> anyhow::Result<()> {
         let mut vm = SessionViewerViewModel::new(
             task_entry,
             grid.clone(),
-            GutterConfig::default(),
             80,
             24,
             deps,

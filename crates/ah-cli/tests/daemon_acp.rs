@@ -18,6 +18,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -197,8 +200,9 @@ async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<
 ///      reachable end-to-end.
 ///   5. Asserts the spawn closure ran exactly once (no extra children).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn acp_thin_client_uses_unified_daemon() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("acp-thin-client-uses-unified-daemon");
     // This acceptance test covers daemon discovery and the ACP bridge. The
     // filesystem reconciler deliberately completes host-wide recovery before
@@ -378,7 +382,7 @@ async fn acp_thin_client_uses_unified_daemon() {
 /// (with `acp_sock: Some(...)`, `no_acp: false`) binds the ACP UDS and
 /// records it in the PID file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn pid_file_carries_acp_sock() {
     let env = TestEnv::new();
     let args = env.serve_args_with_acp(60, None);
@@ -411,6 +415,7 @@ async fn pid_file_carries_acp_sock() {
 /// through `ensure_daemon_running` now, and the source must reflect
 /// that.
 #[test]
+#[serial_test::parallel(env)]
 fn legacy_spawn_helpers_are_removed() {
     let acp_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/acp.rs"))
         .expect("read acp.rs");
@@ -431,7 +436,7 @@ fn legacy_spawn_helpers_are_removed() {
 /// `--no-acp` honors the disable-ACP override: the daemon binds only
 /// the control socket and `daemon.pid.acp_sock` stays unset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn no_acp_flag_skips_acp_listener() {
     let env = TestEnv::new();
     let mut args = env.serve_args_with_acp(60, None);

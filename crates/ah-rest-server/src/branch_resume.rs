@@ -203,6 +203,8 @@ mod tests {
                 mount_path: workspace.to_string_lossy().into_owned(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -234,11 +236,15 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/child".to_string(),
                 events: "/api/v1/sessions/child/events".to_string(),
                 logs: "/api/v1/sessions/child/logs".to_string(),
             },
+            priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -249,6 +255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_branch_record_rebuilds_the_forkers_resume_launch() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().to_path_buf();
@@ -279,6 +286,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_without_a_record_launches_as_before() {
         let temp = tempfile::tempdir().expect("tempdir");
         let session = branch_session(temp.path(), AgentSoftware::Claude);
@@ -286,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_record_that_cannot_be_honoured_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("workspace");
@@ -352,6 +361,7 @@ mod tests {
     /// is lexically inside the workspace.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_record_that_escapes_through_a_symlink_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("workspace");

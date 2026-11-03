@@ -196,16 +196,34 @@ pub struct SessionAccountBinding {
     /// records none.
     #[serde(default)]
     pub device_id: Option<String>,
+    /// SDS7: the session's data-source governing set (the sources whose
+    /// content is in its transcript, with the governance each imposed). Every
+    /// runtime switch stays inside all of them. Refreshed from the session row
+    /// before each switch decision
+    /// ([`SessionAccountLedger::governing_data_sources`]), because a source read
+    /// after launch adds to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// Account Limits Dashboard AL26: where the session's limit recorder
+    /// reports breakage (the daemon's outbox route and the launch's GUI
+    /// token), handed over only while the operator's consent gate is on and
+    /// only with a recorder (`device_id`). Without it the session reports
+    /// nothing, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakage_outbox: Option<crate::breakage_outbox::BreakageOutboxCoordinates>,
 }
 
 impl SessionAccountBinding {
-    /// Whether the session's repository LLM policy lets `account` receive
-    /// its requests.
+    /// Whether the session's repository LLM policy and its data-source
+    /// governing set let `account` receive its requests.
     pub fn permits(&self, account: &str) -> bool {
         let label = account_label(account);
         self.permitted_accounts.as_ref().is_none_or(|permitted| {
             permitted.iter().any(|name| name == account || account_label(name) == label)
-        })
+        }) && self
+            .governing_data_sources
+            .iter()
+            .all(|governance| governance.permits(Some(account), self.provider.as_deref()))
     }
 
     /// The `preferred-accounts` tier of `account` (lower is preferred; every
@@ -308,6 +326,20 @@ impl SessionAccountLedger {
         Ok(previous)
     }
 
+    /// SDS7: the session's data-source governing set as the session row holds
+    /// it now (a source the agent read after launch is in it).
+    pub async fn governing_data_sources(
+        &self,
+    ) -> Result<Vec<ah_domain_types::DataSourceGovernance>> {
+        Ok(self
+            .store()
+            .account_affinity(&self.session_id)
+            .await
+            .context("read the session's data-source governing set")?
+            .map(|affinity| affinity.governing_data_sources)
+            .unwrap_or_default())
+    }
+
     /// Record `SessionWaitingForRateLimitReset` for an in-flight hold.
     pub async fn record_waiting(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<()> {
         self.events()
@@ -358,6 +390,19 @@ impl SessionAccountLedger {
         .await
         .context("park the session until its rate-limit reset")
     }
+}
+
+/// SDS7: whether `error` (from [`SessionAccountLedger::record_switch`]) is the
+/// session row refusing the switch because the new account is outside a data
+/// source in the session's governing set (`disjoint-data-source-policy`), as
+/// opposed to a failure to write.
+pub fn is_data_source_policy_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ah_local_db::Error>(),
+            Some(ah_local_db::Error::DataSourcePolicy(_))
+        )
+    })
 }
 
 /// The current Unix time in milliseconds.

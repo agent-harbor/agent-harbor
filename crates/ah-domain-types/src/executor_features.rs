@@ -632,6 +632,8 @@ pub mod canonical {
     canonical_feature!(OS_LINUX, "os.linux");
     canonical_feature!(OS_MACOS, "os.macos");
     canonical_feature!(OS_WINDOWS, "os.windows");
+    canonical_feature!(OPERATIONS_PROGRAM, "operations.program");
+    canonical_feature!(SESSIONS_RESUME, "sessions.resume");
 
     /// All canonical feature names, in the order they appear in the
     /// Executor Enrollment §6.8 catalog table.
@@ -662,6 +664,8 @@ pub mod canonical {
             &OS_LINUX,
             &OS_MACOS,
             &OS_WINDOWS,
+            &OPERATIONS_PROGRAM,
+            &SESSIONS_RESUME,
         ];
         ALL
     }
@@ -765,10 +769,12 @@ mod tests {
 
     #[test]
     fn canonical_catalog_has_every_documented_name() {
-        // The §6.8 catalog table lists 25 canonical names; verify
-        // all 25 are present and the helper returns them all.
+        // The §6.8 catalog table lists 27 canonical names; verify
+        // all 27 are present and the helper returns them all.
         let names: Vec<&str> = canonical::all().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 27);
+        assert!(names.contains(&"operations.program"));
+        assert!(names.contains(&"sessions.resume"));
         assert!(names.contains(&"browser.automation"));
         assert!(names.contains(&"messaging.imessage"));
         assert!(names.contains(&"os.linux"));
@@ -1265,5 +1271,212 @@ pub mod capability_vocabulary {
         }
         profiles.sort();
         profiles
+    }
+}
+
+/// Whether the account an executor runs agent sessions as can become root:
+/// the informational exposure label of Executor-Enrollment §3.1.1 ("Identity
+/// domains") and §6.8 (`session.root_access`).
+///
+/// An agent session that can become root on its executor can read the
+/// executor's SVID key, so on a personal, BYO or operator host (where the
+/// session and the identity share one operating system) the label says
+/// whether the agents there can act with the executor's identity. It is
+/// **informational only**: no placement rule reads it, and nothing is
+/// refused because of it (owner decision, 2026-10-26).
+///
+/// The executor reports it in its `Hello`, as the non-canonical feature
+/// [`session_root::FEATURE`] that the enrollment daemon appends after its
+/// probes and the manifest merge (so a manifest cannot rewrite it). Carrying
+/// it in the feature inventory keeps the wire backward compatible in both
+/// directions and gets it persisted with the rest of the inventory
+/// (`executor_features`), which is what the executor listing reads. An
+/// executor that predates the label advertises no such feature and is read
+/// as [`session_root::SessionRootAccess::Unknown`]
+/// ([`session_root::SessionRootReport::from_features`]).
+pub mod session_root {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope};
+
+    /// The feature name the label travels under.
+    pub const FEATURE: &str = "session.root_access";
+    /// The version of [`FEATURE`]'s attribute schema.
+    pub const VERSION: &str = "1.0.0";
+    /// The attribute carrying [`SessionRootAccess`].
+    pub const ACCESS_ATTRIBUTE: &str = "access";
+    /// The attribute naming the session account the probe examined.
+    pub const ACCOUNT_ATTRIBUTE: &str = "account";
+    /// The attribute naming how the account gains root (`sudo`, `doas`,
+    /// `uid0`, `administrators`).
+    pub const VIA_ATTRIBUTE: &str = "via";
+    /// The attribute carrying the probe's one-line explanation.
+    pub const DETAIL_ATTRIBUTE: &str = "detail";
+
+    /// Can the session account become root (or Administrator) without a
+    /// credential it does not hold?
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+    pub enum SessionRootAccess {
+        /// It can: passwordless `sudo` or `doas` to root for any command,
+        /// uid 0, or membership of the local Administrators group.
+        Yes,
+        /// The probe ran and found no such path: `sudo`/`doas` absent, not
+        /// permitted, or asking for a password.
+        No,
+        /// Not known: the executor predates the label, the session account
+        /// is decided per request, or the probe could not answer (a narrower
+        /// passwordless rule, a probe it may not run). Any value a later
+        /// version adds also reads as unknown here.
+        #[default]
+        #[serde(other)]
+        Unknown,
+    }
+
+    impl SessionRootAccess {
+        /// The wire spelling (`yes`, `no`, `unknown`).
+        pub fn as_str(self) -> &'static str {
+            match self {
+                SessionRootAccess::Yes => "yes",
+                SessionRootAccess::No => "no",
+                SessionRootAccess::Unknown => "unknown",
+            }
+        }
+
+        fn parse(value: &str) -> Self {
+            match value {
+                "yes" => SessionRootAccess::Yes,
+                "no" => SessionRootAccess::No,
+                _ => SessionRootAccess::Unknown,
+            }
+        }
+    }
+
+    /// What an executor reports about its session account's root access.
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+    pub struct SessionRootReport {
+        /// The verdict.
+        #[serde(default)]
+        pub access: SessionRootAccess,
+        /// The session account the probe examined, when one was resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub account: Option<String>,
+        /// How the account gains root, when it can (`sudo`, `doas`, `uid0`,
+        /// `administrators`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub via: Option<String>,
+        /// The probe's one-line explanation of its verdict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
+    }
+
+    impl SessionRootReport {
+        /// An unknown verdict, explained.
+        pub fn unknown(account: Option<String>, detail: impl Into<String>) -> Self {
+            Self {
+                access: SessionRootAccess::Unknown,
+                account,
+                via: None,
+                detail: Some(detail.into()),
+            }
+        }
+
+        /// The [`FEATURE`] descriptor an executor advertises in its `Hello`.
+        /// Always `Available` and system-wide: the feature carries a fact,
+        /// not a capability, so its health never varies.
+        pub fn to_feature(&self) -> FeatureDescriptor {
+            let mut attributes = BTreeMap::from([(
+                ACCESS_ATTRIBUTE.to_string(),
+                serde_json::Value::String(self.access.as_str().to_string()),
+            )]);
+            for (key, value) in [
+                (ACCOUNT_ATTRIBUTE, &self.account),
+                (VIA_ATTRIBUTE, &self.via),
+                (DETAIL_ATTRIBUTE, &self.detail),
+            ] {
+                if let Some(value) = value {
+                    attributes.insert(key.to_string(), serde_json::Value::String(value.clone()));
+                }
+            }
+            FeatureDescriptor {
+                name: FeatureName(FEATURE.to_string()),
+                version: VERSION.to_string(),
+                attributes,
+                scope: FeatureScope::SystemWide,
+                health: FeatureHealth::Available,
+            }
+        }
+
+        /// The report an executor's advertised `features` carry: the
+        /// [`FEATURE`] entry's attributes, or [`SessionRootAccess::Unknown`]
+        /// when it advertises none (an executor that predates the label).
+        pub fn from_features(features: &[FeatureDescriptor]) -> Self {
+            let Some(feature) = features.iter().find(|f| f.name.as_str() == FEATURE) else {
+                return Self::default();
+            };
+            let text = |key: &str| {
+                feature
+                    .attributes
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            Self {
+                access: text(ACCESS_ATTRIBUTE)
+                    .map(|value| SessionRootAccess::parse(&value))
+                    .unwrap_or_default(),
+                account: text(ACCOUNT_ATTRIBUTE),
+                via: text(VIA_ATTRIBUTE),
+                detail: text(DETAIL_ATTRIBUTE),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The report survives the feature encoding, and an executor that
+        /// advertises nothing (it predates the label) reads as unknown.
+        #[test]
+        fn the_report_round_trips_through_the_feature_and_absence_is_unknown() {
+            let report = SessionRootReport {
+                access: SessionRootAccess::Yes,
+                account: Some("agent".to_string()),
+                via: Some("sudo".to_string()),
+                detail: Some("(ALL) NOPASSWD: ALL".to_string()),
+            };
+            let feature = report.to_feature();
+            assert_eq!(feature.name.as_str(), FEATURE);
+            assert!(FeatureName::new(FEATURE).is_ok(), "a valid feature name");
+            assert_eq!(SessionRootReport::from_features(&[feature]), report);
+            assert_eq!(
+                SessionRootReport::from_features(&[]).access,
+                SessionRootAccess::Unknown
+            );
+        }
+
+        /// A value a later version adds reads as unknown rather than failing
+        /// the whole message: the label is informational.
+        #[test]
+        fn an_unrecognised_verdict_reads_as_unknown() {
+            let parsed: SessionRootAccess =
+                serde_json::from_str("\"via_a_future_mechanism\"").expect("tolerated");
+            assert_eq!(parsed, SessionRootAccess::Unknown);
+            let mut feature = SessionRootReport::default().to_feature();
+            feature.attributes.insert(
+                ACCESS_ATTRIBUTE.to_string(),
+                serde_json::Value::String("maybe".to_string()),
+            );
+            assert_eq!(
+                SessionRootReport::from_features(&[feature]).access,
+                SessionRootAccess::Unknown
+            );
+        }
     }
 }

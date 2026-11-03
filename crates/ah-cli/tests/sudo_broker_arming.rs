@@ -15,8 +15,9 @@
 //! `ah-sudo-broker` binary and a fake `sudo` injected via `AH_SUDO_REAL_SUDO`
 //! so no privilege is required.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 
 use ah_cli::agent::network::DomainSettings;
@@ -58,11 +59,7 @@ done
 [[ $# -eq 0 ]] && exit 0
 exec "$@"
 "#;
-    {
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-    }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ah_test_process_tree::write_executable(&path, script).unwrap();
     path
 }
 
@@ -81,7 +78,9 @@ fn clear_sudo_env() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_flags_arm_broker_and_set_env() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_sudo_env();
 

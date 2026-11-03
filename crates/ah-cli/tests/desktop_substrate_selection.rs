@@ -1,15 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! GA3 `test_ah_desktop_substrate_defaults_to_native`: the desktop substrate
-//! selection of `ah desktop` (specs/Computer-Use/GuiAssert-Substrate.md §
-//! "Configuration and selection").
+//! GA3 / GA5a `e2e_linux_desktop_substrate_default_is_guiassert`: the desktop
+//! substrate selection of `ah desktop` (specs/Computer-Use/GuiAssert-Substrate.md
+//! § "Configuration and selection").
 //!
-//! * With neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`, no `guiassert`
-//!   process is spawned, and `--substrate native` wins over the variable.
+//! * With neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`, the platform
+//!   default runs: GuiAssert on Linux (the spy sees `guiassert` spawned and the
+//!   fixture's tree comes back, not the native mock session's), native on
+//!   macOS and Windows (no `guiassert` process at all).
+//! * `--substrate native` and `AH_DESKTOP_SUBSTRATE=native` select native
+//!   over the Linux default and spawn no `guiassert`; the flag wins over the
+//!   variable both ways.
 //! * An unknown value is a usage error, on the flag and on the variable.
-//! * `guiassert` selected with the binary missing is a capability error, not a
-//!   native fallback; a verb that is not routed yet is refused.
+//! * GuiAssert selected (explicitly, or by the Linux default) with the binary
+//!   missing is a capability error naming the fix, `--substrate native`
+//!   among it, not a native fallback; a verb that is not routed yet is
+//!   refused.
 //! * Positive control: with `guiassert` selected the same verb really runs
 //!   through GuiAssert, so "no process was spawned" above is not vacuous.
 //!
@@ -53,12 +60,11 @@ impl Env {
         let target = fixture
             .map(|f| format!("exec '{}' \"$@\"", f.display()))
             .unwrap_or_else(|| "exit 97".to_string());
-        fs::write(
+        ah_test_process_tree::write_executable(
             &spy,
             format!("#!/bin/sh\ntouch '{}'\n{target}\n", marker.display()),
         )
         .expect("write spy");
-        fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).expect("chmod spy");
         let log_path = std::env::temp_dir().join(format!("ah-test-{test}.log"));
         let log = fs::File::create(&log_path).expect("log");
         Self {
@@ -129,13 +135,22 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// Run a native verb and return its output. On Linux: a mock desktop session
-/// and its tree. On macOS: `ocr`, whose native path refuses there.
+/// and its tree. On macOS: `ocr`, whose native path refuses there. The mock
+/// session itself is started and killed with the native substrate selected
+/// (it is Agent Harbor's own native fixture); only the verb runs with
+/// `extra` and `substrate_env`.
 fn native_verb(env: &mut Env, label: &str, extra: &[&str], substrate_env: Option<&str>) -> Output {
     #[cfg(target_os = "linux")]
     {
         let new = env.run(&format!("{label}: session new"), {
             let mut c = env.ah();
-            c.args(["desktop", "session", "new", "--idle-timeout", "0"]);
+            c.env("AH_DESKTOP_SUBSTRATE", "native").args([
+                "desktop",
+                "session",
+                "new",
+                "--idle-timeout",
+                "0",
+            ]);
             c
         });
         assert!(
@@ -151,7 +166,8 @@ fn native_verb(env: &mut Env, label: &str, extra: &[&str], substrate_env: Option
         cmd.args(["desktop", "tree", "--session", &session, "--json"]).args(extra);
         let tree = env.run(&format!("{label}: tree"), cmd);
         let mut kill = env.ah();
-        kill.args(["desktop", "session", "kill", &session]);
+        kill.env("AH_DESKTOP_SUBSTRATE", "native")
+            .args(["desktop", "session", "kill", &session]);
         env.run(&format!("{label}: session kill"), kill);
         tree
     }
@@ -193,20 +209,59 @@ fn assert_native_answered(output: &Output) {
 }
 
 #[test]
-fn test_ah_desktop_substrate_defaults_to_native() {
-    let test = "test_ah_desktop_substrate_defaults_to_native";
+fn e2e_linux_desktop_substrate_default_is_guiassert() {
+    let test = "e2e_linux_desktop_substrate_default_is_guiassert";
     let fixture = locate_fixture();
     if fixture.is_none() && std::env::var("AH_REQUIRE_GUIASSERT_FIXTURE").as_deref() == Ok("1") {
         panic!("AH_REQUIRE_GUIASSERT_FIXTURE=1 but GuiAssert `guiassert-fixture` was not found");
     }
     let mut env = Env::new(test, fixture.as_deref());
 
-    // 1. Neither flag nor variable: native, and GuiAssert is never spawned.
-    let output = native_verb(&mut env, "default", &[], None);
-    assert_native_answered(&output);
-    assert!(!env.spawned(), "the default must not spawn guiassert");
+    // 1. Neither flag nor variable: the platform default.
+    #[cfg(target_os = "linux")]
+    if fixture.is_some() {
+        // Linux: GuiAssert. The tree is the fixture's, not the native mock
+        // session's, and the spy saw guiassert run.
+        let mut cmd = env.ah();
+        cmd.args(["desktop", "tree", "--json"]);
+        let output = env.run("default (Linux: guiassert)", cmd);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains("Fixture Form"), "{stdout}");
+        assert!(!stdout.contains("Mock Desktop Session"), "{stdout}");
+        assert!(env.spawned(), "the Linux default runs guiassert");
+        let mut cmd = env.ah();
+        cmd.args(["desktop", "doctor", "--json"]);
+        let output = env.run("default doctor", cmd);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("doctor JSON");
+        assert_eq!(report["substrate"], "guiassert", "{report}");
+        fs::remove_file(&env.marker).expect("reset the spy marker");
+    } else {
+        ci_skip_tracker::record_skipped_test(
+            test,
+            "Linux default half skipped: guiassert-fixture not found",
+        );
+        eprintln!("SKIP {test} (Linux default): guiassert-fixture not found");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS and Windows keep native until GS12 / GS14.
+        let output = native_verb(&mut env, "default", &[], None);
+        assert_native_answered(&output);
+        assert!(!env.spawned(), "the default must not spawn guiassert here");
+    }
 
-    // 2. `--substrate native` wins over AH_DESKTOP_SUBSTRATE=guiassert.
+    // 2. Native selected over the default, by the variable and by the flag
+    //    (which also wins over AH_DESKTOP_SUBSTRATE=guiassert): the native
+    //    provider answers and GuiAssert is never spawned.
+    let output = native_verb(&mut env, "variable native", &[], Some("native"));
+    assert_native_answered(&output);
+    assert!(
+        !env.spawned(),
+        "AH_DESKTOP_SUBSTRATE=native must not spawn guiassert"
+    );
     let output = native_verb(
         &mut env,
         "flag wins",
@@ -218,6 +273,13 @@ fn test_ah_desktop_substrate_defaults_to_native() {
         !env.spawned(),
         "--substrate native must not spawn guiassert"
     );
+    let mut cmd = env.ah();
+    cmd.env("AH_DESKTOP_SUBSTRATE", "native").args(["desktop", "doctor", "--json"]);
+    let output = env.run("native doctor", cmd);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
+    assert_eq!(report["substrate"], "native", "{report}");
+    assert!(!env.spawned(), "the native doctor must not spawn guiassert");
 
     // 3. Unknown values are usage errors, not a default.
     let mut cmd = env.ah();
@@ -260,10 +322,48 @@ fn test_ah_desktop_substrate_defaults_to_native() {
         !text(&output.stdout).contains("Mock Desktop Session"),
         "no native fallback"
     );
+    assert!(
+        stderr.contains("--substrate native") && stderr.contains("AH_GUIASSERT_BIN"),
+        "the error names the fix: {stderr}"
+    );
+    // On Linux the same holds for the default selection, on both transports
+    // (the MCP server and scripts use serve): the default failing is never a
+    // silent native fallback.
+    #[cfg(target_os = "linux")]
+    for transport in ["cli", "serve"] {
+        let mut cmd = env.ah();
+        cmd.env("AH_GUIASSERT_BIN", env.tmp.path().join("no-such-guiassert"))
+            .env("AH_GUIASSERT_TRANSPORT", transport)
+            .args(["desktop", "tree", "--json"]);
+        let output = env.run(&format!("missing binary, default, {transport}"), cmd);
+        assert!(
+            !output.status.success(),
+            "{transport}: a missing guiassert must fail"
+        );
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("is missing or not executable")
+                && stderr.contains("--substrate native")
+                && stderr.contains("AH_GUIASSERT_BIN"),
+            "{transport}: {stderr}"
+        );
+        assert!(
+            !text(&output.stdout).contains("Mock Desktop Session"),
+            "{transport}: no native fallback"
+        );
+    }
 
-    // 5. A verb not routed through GuiAssert yet is refused, not run natively.
+    // 5. A verb not routed through GuiAssert is refused, not run natively
+    //    (`session restart-appium` restarts the native session's Appium
+    //    server, which a GuiAssert session does not have).
     let mut cmd = env.ah();
-    cmd.args(["desktop", "session", "list", "--substrate", "guiassert"]);
+    cmd.args([
+        "desktop",
+        "session",
+        "restart-appium",
+        "--substrate",
+        "guiassert",
+    ]);
     let output = env.run("unrouted verb", cmd);
     assert!(!output.status.success());
     assert!(

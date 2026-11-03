@@ -64,6 +64,18 @@ Does the agent support custom hooks or commands to be executed during its work (
 
 Please note that by custom hooks, we are not referring just to MCP tools, but specifically to the ability to configure certain commands to be executed after every agent step, so we can implement our [Agent Time Travel feature](../Agent-Time-Travel.md).
 
+### Path-triggered instruction rules
+
+Does the harness allow enforcing a rule such as "read file X every time a file Y, or a file in directory Z, is entered"? Describe the mechanism (rule syntax, hooks, skills, or something else) and what it can and cannot force the agent to do. A note added to the prompt is not the same as a gate that runs before the tool.
+
+### Shorthand instructions and slash commands
+
+Does the harness allow shorthand instructions: slash commands, expanded terms, or similar? Describe how an operator defines one and what invocation does (insert text, load text into context, or run a real command). Say whether arguments are substituted into the body or only appended.
+
+### Modifying the built-in tool list
+
+Does the harness allow the list of built-in tools to be modified? Cover allowlists, denylists, and feature flags. Say whether MCP servers are part of that list or a separate one, and whether a permission rule removes a tool or only gates a call.
+
 ### How to skip the initial onboarding screens on first launch of the agent?
 
 Detail the specific configuration, environment variables, or file setup needed to bypass initial setup screens, license agreements, or authentication prompts that would interfere with automated testing and integration.
@@ -134,6 +146,31 @@ token_lifetime: null # "1y" | "7-90d" | "configurable" | null
 subscription_backed: false # does the headless token draw the subscription entitlement?
 multi_executor: per-executor # shareable | per-executor
 ```
+
+### Credential switching
+
+**Required.** How a running session of this agent can be switched to another
+account, measured — never assumed — with the agent's vanilla configuration by
+`scripts/probe_agent_credential_switch.py`
+([Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)),
+for **every pinned version** (`just probe-agent-credential-switch-versions <agent> pinned`;
+the merge gate `just check-agent-credential-switch-coverage` fails without it)
+and, for the default version, every other method
+(`just probe-agent-credential-switch-methods <agent>`). Generate the tables with
+`just probe-agent-credential-switch-render <agent>` and record:
+
+- the native login file(s) the probe rewrites and how the agent reaches the
+  probe (`HTTPS_PROXY` + CA trust, or the base-URL setting it needs instead);
+- per **version range**, method by method (native file with the retryable
+  status, with `401`, the next turn; second-session login; programmatic login;
+  the agent's own UI): does the retry use the new account, after how many
+  attempts, what else changes (headers, refresh grants, revocations, a lost
+  turn), and whether a browser or device-code step was needed;
+- the probe configuration and date of each range's records;
+- the strategy [Credential-Switching.md § Decision rules](Credential-Switching.md#decision-rules)
+  selects for each range, and, where it is proxy-side substitution, the records
+  that rule the other methods out;
+- what still needs a real test account.
 
 ### Agent Harbor Output Options Mapping
 

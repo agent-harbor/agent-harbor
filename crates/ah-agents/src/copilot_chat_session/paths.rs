@@ -331,6 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn source_kinds_follow_vscodes_layout() {
         let cases = [
             (
@@ -377,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn one_copy_per_session_prefers_the_log_and_the_windows_own_store() {
         let dir = tempfile::tempdir().expect("tempdir");
         let user = dir.path().join("Code/User");
@@ -408,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_workspace_folder_comes_from_workspace_json() {
         let dir = tempfile::tempdir().expect("tempdir");
         let window = dir.path().join("User/workspaceStorage/w1");
@@ -448,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn store_dirs_list_each_windows_session_and_editing_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();

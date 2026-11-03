@@ -93,6 +93,39 @@ env:
 
 jobs:
   # --------------------------------------------------------------------------
+  # Release-ref ancestry (DBISO-M1, specs/Local-State-Channels.md § Build
+  # channels and § Release refs)
+  #
+  # A release build is a `release`-channel build: AH_BUILD_CHANNEL=release
+  # gives it the release state roots. So before any build job runs, check,
+  # with full history, that the commit is an ancestor of a branch listed in
+  # release-refs.toml and that the checkout is clean. Every build job needs
+  # this job, and only those jobs set AH_BUILD_CHANNEL, in their job-level
+  # `env:`. Pinned by tests/release_channel_ancestry_contract.py.
+  #
+  # Cargo builds (`just build-*`) read AH_BUILD_CHANNEL directly. Nix builds
+  # are hermetic and do not see it: a Nix output is `release` only if its
+  # derivation sets the channel itself (`packages.<system>.ah-release`).
+  # --------------------------------------------------------------------------
+  release-ref-check:
+    name: Check release ref ancestry
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Full history and every branch: ancestry is computed against the
+      # remote-tracking release refs (refs/remotes/origin/<ref>). No
+      # submodules: the check needs neither them nor their token.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release ref ancestry and a clean checkout
+        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
+
+  # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
   #
   # M18: Two package variants are built:
@@ -111,6 +144,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
+    needs: release-ref-check
     # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
     # guests that also match [self-hosted, linux, x64] start with an empty Nix
     # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
@@ -132,6 +166,9 @@ jobs:
     # 4h22m there, against 22 minutes on a 24-core workstation.
     timeout-minutes: 1080
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
       # Electron build below runs) lives in an internal org submodule the default
@@ -407,6 +444,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -418,6 +456,9 @@ jobs:
     # to the array in the same change that gives agent-harbor an ARM pool.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -513,6 +554,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
+    needs: release-ref-check
     # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
@@ -528,6 +570,9 @@ jobs:
     # as build-linux, with no output for its last 4.5 h.
     timeout-minutes: 720
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
@@ -579,6 +624,7 @@ jobs:
 
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -590,6 +636,9 @@ jobs:
     # to the array in the same change that gives agent-harbor an ARM pool.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -700,6 +749,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
+    needs: release-ref-check
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
@@ -709,6 +759,9 @@ jobs:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The WebUI build runs `yarn install`, which needs the internal `platform`
       # submodule workspace; mint a CI Token Provider app token so checkout can
@@ -779,6 +832,7 @@ jobs:
 
   build-docker-arm64:
     name: Build Docker image (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -793,6 +847,9 @@ jobs:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -916,8 +973,12 @@ jobs:
   # --------------------------------------------------------------------------
   build-macos:
     name: Build macOS app
+    needs: release-ref-check
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # Self-hosted macOS runner: a previous build leaves read-only Nix outputs
       # (e.g. nix-out/sandbox-tools/bin/*) in the persistent workspace that
@@ -1259,7 +1320,11 @@ jobs:
           # FSKit ExtensionKit .appex needs its OWN entitlements, applied via a
           # scoped --entitlements-xml-file keyed on the bundle-relative path;
           # rcodesign signs nested bundles inside-out automatically (TN2206), so a
-          # single invocation signs the extension then the app.
+          # single invocation signs the extension then the app. The Background
+          # Process bundle (afterPack.cjs) is re-signed here too, and rcodesign
+          # does not carry entitlements into nested bundles, so it gets its own
+          # (audio input for hold-to-talk) the same way; without them the
+          # hardened runtime denies it the microphone.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1295,7 +1360,26 @@ jobs:
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
+              --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               "$APP"
+
+      # Fail the release when the signed app lacks the Background Process
+      # (tray, global shortcuts, hold-to-talk) or its audio-input entitlement.
+      # Every earlier step degrades silently on such a defect: electron-builder
+      # drops a missing extraResources source, afterPack.cjs skips an unstaged
+      # ah-background, and a re-sign without the scoped entitlements above still
+      # signs. The script checks the bundle, its Info.plist bundle id, the
+      # ah-background executable, the signed entitlements and
+      # codesign --verify --deep --strict (specs/Packaging.md, "Entitlements").
+      - name: Check Background Process bundle (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
       # also bundled inside the Electron .app above, but we provide a separate
@@ -1371,6 +1455,12 @@ jobs:
           sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
+              "$DMG_FILENAME"
+
+      # The same check on what users download: the app inside the signed DMG.
+      - name: Check Background Process bundle (DMG)
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "$DMG_FILENAME"
 
       # Submit the DMG to Apple's notary service and wait for approval.
@@ -1494,6 +1584,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (see ci.yml's Windows jobs, which use the
     # same labels). Not `eph-win-x64-release`: since the capability-pools
     # cutover that name is only a second alias on the same pool, so it
@@ -1511,6 +1602,7 @@ jobs:
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
@@ -1531,22 +1623,27 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1677,6 +1774,7 @@ jobs:
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -1692,6 +1790,7 @@ jobs:
     # have taken up to ~230 min. The slow setup steps carry their own limits
     # below. Revisit with a job-level limit once a successful run exists.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
@@ -1711,22 +1810,27 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -2169,6 +2273,7 @@ jobs:
   # --------------------------------------------------------------------------
   generate-install-script:
     name: Generate install script
+    needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
 

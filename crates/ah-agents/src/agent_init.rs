@@ -851,6 +851,7 @@ except BaseException:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_claude_and_cursor_use_command_allowlist() {
         assert!(agent_uses_command_allowlist(Path::new("claude-agent-acp")));
         assert!(agent_uses_command_allowlist(Path::new(
@@ -871,6 +872,7 @@ except BaseException:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_claude_uses_the_claude_bash_hook() {
         assert!(agent_uses_claude_bash_hook(Path::new("claude-agent-acp")));
         // qwen is allowlist-class but does NOT get the Claude-specific Bash hook.
@@ -879,6 +881,7 @@ except BaseException:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_agents_self_exec() {
         assert!(agent_self_execs_commands(Path::new("codex-acp")));
         assert!(agent_self_execs_commands(Path::new(
@@ -890,6 +893,7 @@ except BaseException:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn delegating_agents_do_not_self_exec() {
         assert!(!agent_self_execs_commands(Path::new("claude-agent-acp")));
         assert!(!agent_self_execs_commands(Path::new(
@@ -909,6 +913,7 @@ mod agent_capabilities_tests {
     /// as its own client capabilities" (recorded 2026-10-11, closed by EP10):
     /// the shared builder's default sends only client capabilities.
     #[test]
+    #[serial_test::parallel(env)]
     fn default_client_capabilities_carry_no_agent_capabilities() {
         let capabilities = AgentInitConfig::new().client_capabilities;
         for agent_key in ["loadSession", "promptCapabilities", "mcpCapabilities"] {
@@ -929,6 +934,7 @@ mod agent_capabilities_tests {
     /// claude-code-acp 0.52.0 and codex-acp 0.13.0 returned on 2026-10-11
     /// (trimmed to `agentCapabilities`).
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_capabilities_are_read_from_real_initialize_responses() {
         let goose = json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {
             "loadSession": true,
@@ -972,6 +978,7 @@ mod agent_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_or_failed_capabilities_take_protocol_defaults() {
         assert_eq!(
             AcpAgentCapabilities::from_initialize_response(
@@ -1000,16 +1007,16 @@ mod agent_launch_command_tests {
     /// `/usr/bin/env` stands between the shim and the agent; one that is not
     /// to load it (or is handed an empty value) starts as given.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_env_shebang_acp_agent_that_loads_the_shim_starts_through_its_interpreter() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
         let interpreter = bin.join("ah-test-node");
         std::fs::copy(std::env::current_exe().expect("exe"), &interpreter).expect("copy");
         let script = dir.path().join("acp-agent");
-        std::fs::write(&script, "#!/usr/bin/env ah-test-node\n").expect("write");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&script, "#!/usr/bin/env ah-test-node\n")
+            .expect("write");
         let command = AcpLaunchCommand {
             binary: script.clone(),
             args: vec!["--acp".to_string()],

@@ -756,6 +756,16 @@ impl ProcessManager {
                                     e
                                 ));
                             }
+                            // An address admitted for one service is
+                            // narrowed to its ports (fail closed).
+                            if let Err(e) = self.setup_egress_port_restriction_firewall() {
+                                abort_sandbox_setup(format_args!(
+                                    "Failed to narrow admitted egress addresses to their \
+                                     allowed ports: {} — aborting session rather than \
+                                     exposing every service of those hosts",
+                                    e
+                                ));
+                            }
                         }
                     }
 
@@ -1160,9 +1170,17 @@ mod tests {
                 k: 0x7fff_0000,
             },
         ];
+        let protected_config = ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig {
+            config_dirs: vec![PathBuf::from("/home/u/.config/agent-harbor")],
+            config_files: vec![PathBuf::from("/ah/config.toml")],
+            daemon_step_up_factors: Some(PathBuf::from(
+                "/home/u/.local/share/agent-harbor/step-up-factors.json",
+            )),
+        };
         let prepared = PreparedLaunch {
             hosts_file: Some("127.0.0.1 example.org\n".into()),
             syscall_filter: Some(program.clone()),
+            protected_config: protected_config.clone(),
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1195,6 +1213,7 @@ mod tests {
             decoded.prepared.hosts_file.as_deref(),
             Some("127.0.0.1 example.org\n")
         );
+        assert_eq!(decoded.prepared.protected_config, protected_config);
         let decoded_program = decoded.prepared.syscall_filter.expect("filter");
         let fields = |p: &[libc::sock_filter]| {
             p.iter().map(|i| (i.code, i.jt, i.jf, i.k)).collect::<Vec<_>>()

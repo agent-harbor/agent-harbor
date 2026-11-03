@@ -1,18 +1,32 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Writing single keys into a configuration file.
+//! Writing configuration files (`specs/Configuration.md`, "Writing
+//! configuration files").
 //!
-//! Shared by `ah config set`, the resident-mode commands and the background
-//! process (`ah-background`), which records the always-on voice toggle from
-//! its tray menu.
+//! Every Agent Harbor writer of a configuration file goes through this module:
+//! `ah config set` / `--delete`, `ah servers add/remove`, onboarding, the TUI
+//! Settings dialog, `ah server remote-tasks`, the always-on voice toggle of the
+//! background process, `ah extensions` and the Extras store, and the workspace
+//! file import. A write is a **patch** of the current file:
+//!
+//! - it is applied to the file's [`toml_edit`] document model, so comments,
+//!   key order and formatting of everything the patch does not touch survive
+//!   ([`parse_config_document`], [`set_dotted_item`], [`remove_dotted_item`]);
+//! - it is published through the compare-and-swap commit ([`commit_patch_cas`],
+//!   [`edit_config_cas`]), so a change another writer made between the read and
+//!   the publish is never lost: the patch is re-applied on top of it.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-/// Persist one dotted key into a TOML config file, leaving every other key
-/// alone.
+/// The `toml_edit` this module's document API is written against, so callers
+/// build their patches with the same version.
+pub use toml_edit;
+
+/// Persist one dotted key into a TOML config file, leaving every other key,
+/// comment and formatting alone.
 ///
 /// Typed rather than string-only, because a boolean key written as the string
 /// `"true"` reads back as a non-boolean and every consumer that pointer-reads it
@@ -20,39 +34,26 @@ use anyhow::Result;
 /// nothing. `ah server remote-tasks` writes `daemon.accept-remote-tasks` through
 /// here for exactly that reason.
 ///
-/// The write is atomic (temp file in the same directory, then rename), so an
-/// interrupted run cannot leave the user with a truncated config. Replacing a
-/// file by rename replaces its metadata too, so an existing file's mode is
-/// carried onto the replacement: an operator who tightened `config.toml` to
-/// `0600` must not have `ah config set` silently widen it back to the umask
-/// default.
+/// This is [`write_config_key_cas`] with the default [`CasOptions`]: the write is
+/// atomic (temp file in the same directory, then a swap or rename), so an
+/// interrupted run cannot leave the user with a truncated config; an existing
+/// file's mode is carried onto the replacement (an operator who tightened
+/// `config.toml` to `0600` must not have it widened back to the umask default);
+/// and a concurrent change to the file is kept, not overwritten.
 pub fn write_config_key(path: &Path, key: &str, value: toml::Value) -> Result<()> {
-    let base = if path.exists() {
-        std::fs::read_to_string(path)
-            .map_err(|err| anyhow::anyhow!("failed to read config '{}': {err}", path.display()))?
-    } else {
-        String::new()
-    };
-    let rendered = apply_dotted_patch(&base, key, &value, path)?;
-    write_text_atomically(path, &rendered)
+    write_config_key_cas(path, key, value, &CasOptions::default()).map(|_| ())
 }
 
 /// Apply one dotted key/value onto the TOML text `base`, preserving the rest of
-/// the document, and render the result.
+/// the document (comments and formatting included), and render the result.
 ///
 /// This is the **patch** in the compare-and-swap sense: it is a pure function
 /// of the current file contents, so it can be re-applied onto a new base after
 /// a conflict and keep both the concurrent writer's change and this one.
 fn apply_dotted_patch(base: &str, key: &str, value: &toml::Value, path: &Path) -> Result<String> {
-    let mut document = if base.trim().is_empty() {
-        toml::Value::Table(Default::default())
-    } else {
-        base.parse::<toml::Value>()
-            .map_err(|err| anyhow::anyhow!("failed to parse config '{}': {err}", path.display()))?
-    };
-    insert_toml_dotted(&mut document, key, value.clone())?;
-    toml::to_string_pretty(&document)
-        .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))
+    let mut document = parse_config_document(base, path)?;
+    set_dotted_item(&mut document, key, value)?;
+    Ok(document.to_string())
 }
 
 /// Persist one dotted key through the full compare-and-swap commit described in
@@ -475,6 +476,285 @@ pub fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> 
 }
 
 // ---------------------------------------------------------------------------
+// Format-preserving patches (Configuration.md: "Compare-and-swap: never
+// overwrite a concurrent change" — "a key-level edit that preserves formatting
+// and comments")
+// ---------------------------------------------------------------------------
+
+/// Parse the configuration text `base` (the contents of `path`) as a
+/// format-preserving [`toml_edit::Document`]. Empty or whitespace-only text is
+/// an empty document.
+///
+/// A parse error names the file and the byte offset only: a TOML error renders
+/// the offending source line, and a configuration value is as likely as not a
+/// secret (an inline `api_key`), so the source text never reaches the message.
+pub fn parse_config_document(base: &str, path: &Path) -> Result<toml_edit::Document> {
+    if base.trim().is_empty() {
+        // Keep the whitespace an operator left in an otherwise empty file.
+        return Ok(toml_edit::Document::new());
+    }
+    base.parse::<toml_edit::Document>().map_err(|err| {
+        let location =
+            err.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
+        anyhow::anyhow!(
+            "failed to parse config '{}'{location}: invalid TOML",
+            path.display()
+        )
+    })
+}
+
+/// Split a dotted configuration key into its segments, refusing an empty one.
+fn dotted_segments(dotted: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        anyhow::bail!("configuration key '{}' is invalid", dotted);
+    }
+    Ok(parts)
+}
+
+/// A new intermediate table: implicit, so creating `a.b.c` does not emit empty
+/// `[a]` and `[a.b]` headers above `[a.b]`'s first key.
+fn implicit_table() -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table.set_implicit(true);
+    table
+}
+
+/// Convert a [`toml::Value`] into a [`toml_edit::Value`] (an inline form: tables
+/// become inline tables). Datetimes go through their RFC 3339 text, which both
+/// crates parse identically.
+fn edit_value(value: &toml::Value) -> Result<toml_edit::Value> {
+    Ok(match value {
+        toml::Value::String(text) => text.as_str().into(),
+        toml::Value::Integer(number) => (*number).into(),
+        toml::Value::Float(number) => (*number).into(),
+        toml::Value::Boolean(flag) => (*flag).into(),
+        toml::Value::Datetime(datetime) => datetime
+            .to_string()
+            .parse::<toml_edit::Datetime>()
+            .map_err(|err| anyhow::anyhow!("invalid datetime '{datetime}': {err}"))?
+            .into(),
+        toml::Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                array.push(edit_value(item)?);
+            }
+            toml_edit::Value::Array(array)
+        }
+        toml::Value::Table(table) => {
+            let mut inline = toml_edit::InlineTable::new();
+            for (key, item) in table {
+                inline.insert(key, edit_value(item)?);
+            }
+            toml_edit::Value::InlineTable(inline)
+        }
+    })
+}
+
+/// Convert a [`toml::Value`] into the [`toml_edit::Item`] that holds it: a table
+/// becomes a standard `[table]` (unless it must live inside an inline table),
+/// anything else a value.
+fn edit_item(value: &toml::Value, inline: bool) -> Result<toml_edit::Item> {
+    match value {
+        toml::Value::Table(table) if !inline => {
+            let mut out = toml_edit::Table::new();
+            for (key, item) in table {
+                out.insert(key, edit_item(item, false)?);
+            }
+            Ok(toml_edit::Item::Table(out))
+        }
+        other => Ok(toml_edit::Item::Value(edit_value(other)?)),
+    }
+}
+
+/// Whether `item` is an inline table (its children must be values).
+fn is_inline_table(item: &toml_edit::Item) -> bool {
+    matches!(
+        item,
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(_))
+    )
+}
+
+/// Replace `existing` by `replacement`, keeping `existing`'s decoration (the
+/// whitespace and a trailing `# comment` on a value, the comment lines above a
+/// table header) so the line reads as the operator left it.
+fn replace_preserving_decor(existing: &mut toml_edit::Item, mut replacement: toml_edit::Item) {
+    match (&*existing, &mut replacement) {
+        (toml_edit::Item::Value(old), toml_edit::Item::Value(new)) => {
+            *new.decor_mut() = old.decor().clone();
+        }
+        (toml_edit::Item::Table(old), toml_edit::Item::Table(new)) => {
+            *new.decor_mut() = old.decor().clone();
+            if let Some(position) = old.position() {
+                new.set_position(position);
+            }
+        }
+        _ => {}
+    }
+    *existing = replacement;
+}
+
+/// Set the key at `segments` in `document` to `value`, creating the tables on
+/// the way, and leaving every other item, comment and blank line as it was.
+///
+/// The key's own comment lines and trailing comment are kept when it already
+/// exists. A non-table in the way (`a = 1` when setting `a.b`) is replaced by a
+/// table, as [`insert_toml_dotted`] does.
+pub fn set_item_at(
+    document: &mut toml_edit::Document,
+    segments: &[&str],
+    value: &toml::Value,
+) -> Result<()> {
+    let Some((last, parents)) = segments.split_last() else {
+        anyhow::bail!("an empty configuration key cannot be set");
+    };
+    let invalid = || anyhow::anyhow!("configuration key '{}' is invalid", segments.join("."));
+    // Invariant: `current` is table-like (the root always is, and every step
+    // below makes the child one before descending into it).
+    let mut current: &mut toml_edit::Item = document.as_item_mut();
+    for part in parents {
+        // Children of an inline table must be inline too.
+        let inline = is_inline_table(current);
+        let table = current.as_table_like_mut().ok_or_else(invalid)?;
+        let needs_table = table.get(part).is_none_or(|item| item.as_table_like().is_none());
+        if needs_table {
+            let child = if inline {
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(Default::default()))
+            } else {
+                toml_edit::Item::Table(implicit_table())
+            };
+            match table.get_mut(part) {
+                Some(existing) => *existing = child,
+                None => {
+                    table.insert(part, child);
+                }
+            }
+        }
+        current = table.get_mut(part).ok_or_else(invalid)?;
+    }
+    let inline = is_inline_table(current);
+    let item = edit_item(value, inline)?;
+    let table = current.as_table_like_mut().ok_or_else(invalid)?;
+    match table.get_mut(last) {
+        Some(existing) => replace_preserving_decor(existing, item),
+        None => {
+            table.insert(last, item);
+        }
+    }
+    Ok(())
+}
+
+/// [`set_item_at`] for a dotted key (`daemon.accept-remote-tasks`).
+pub fn set_dotted_item(
+    document: &mut toml_edit::Document,
+    dotted: &str,
+    value: &toml::Value,
+) -> Result<()> {
+    set_item_at(document, &dotted_segments(dotted)?, value)
+}
+
+/// Remove the dotted key `dotted` from `document`, the inverse of
+/// [`set_dotted_item`]. Returns whether an item was removed; a missing key (or a
+/// non-table on the way) is `Ok(false)`, an empty segment is an error. Every
+/// other item and comment is left as it was.
+pub fn remove_dotted_item(document: &mut toml_edit::Document, dotted: &str) -> Result<bool> {
+    let parts = dotted_segments(dotted)?;
+    let (last, parents) = parts.split_last().expect("split yields at least one segment");
+    let mut current: &mut toml_edit::Item = document.as_item_mut();
+    for part in parents {
+        let Some(table) = current.as_table_like_mut() else {
+            return Ok(false);
+        };
+        let Some(next) = table.get_mut(part) else {
+            return Ok(false);
+        };
+        current = next;
+    }
+    let Some(table) = current.as_table_like_mut() else {
+        return Ok(false);
+    };
+    Ok(table.remove(last).is_some())
+}
+
+/// Commit an edit of the configuration file at `path` through the
+/// compare-and-swap commit ([`commit_patch_cas`]), on its format-preserving
+/// document model.
+///
+/// `edit` receives the parsed current file and changes it in place; it is
+/// re-run on the new contents after a conflict, so it must be a function of the
+/// document it is given (record anything it computes for the caller in a
+/// `Cell`, overwritten on every run). An error from `edit` aborts the write and
+/// leaves the file untouched.
+pub fn edit_config_cas(
+    path: &Path,
+    edit: &dyn Fn(&mut toml_edit::Document) -> Result<()>,
+    options: &CasOptions,
+) -> Result<CasReport> {
+    let patch = |base: &str| -> Result<String> {
+        let mut document = parse_config_document(base, path)?;
+        edit(&mut document)?;
+        Ok(document.to_string())
+    };
+    commit_patch_cas(path, &patch, options)
+}
+
+/// Remove the dotted key `key` from the configuration file at `path` through
+/// the compare-and-swap commit, preserving the rest of the file. A missing file
+/// or a key the file does not set is an error naming both, and nothing is
+/// written.
+pub fn remove_config_key_cas(path: &Path, key: &str, options: &CasOptions) -> Result<CasReport> {
+    if !path.exists() {
+        anyhow::bail!("configuration file '{}' does not exist", path.display());
+    }
+    let edit = |document: &mut toml_edit::Document| -> Result<()> {
+        if !remove_dotted_item(document, key)? {
+            anyhow::bail!(
+                "configuration key '{}' not found in {}",
+                key,
+                path.display()
+            );
+        }
+        Ok(())
+    };
+    edit_config_cas(path, &edit, options)
+}
+
+/// Test seams of the compare-and-swap commit. Not part of the API.
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_PUBLISH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `body` with `hook` armed: the first compare-and-swap commit on this
+    /// thread calls it once, with the destination path, after its patched
+    /// content is staged and before it is published. A test uses it to play a
+    /// writer outside AH editing the file inside the race window, and so prove
+    /// that a given writer goes through the compare-and-swap commit and keeps
+    /// that edit.
+    pub fn with_external_edit_before_publish<R>(
+        hook: impl FnOnce(&Path) + 'static,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let result = body();
+        BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
+        result
+    }
+
+    pub(super) fn fire(path: &Path) {
+        if let Some(hook) = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take()) {
+            hook(path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Compare-and-swap commit (Configuration.md: "Writing configuration files")
 // ---------------------------------------------------------------------------
 
@@ -491,6 +771,9 @@ pub enum CommitMethod {
     /// the filesystem rejects the atomic swap (and exercisable directly through
     /// [`CasOptions::disable_atomic_swap`]).
     CheckThenRename,
+    /// The patch left the existing file exactly as it was, so nothing was
+    /// written (its mtime, inode and any editor's view of it stay as they were).
+    Unchanged,
 }
 
 /// Knobs for [`commit_patch_cas`] / [`write_config_key_cas`].
@@ -878,7 +1161,17 @@ pub fn commit_patch_cas(
         let base_text = String::from_utf8(base_bytes)
             .map_err(|_| anyhow::anyhow!("config '{}' is not valid UTF-8", resolved.display()))?;
         let rendered = patch(&base_text)?;
+        // A `private` write still has to narrow the file's mode, so it publishes
+        // even an unchanged document.
+        if base_fp.exists && rendered == base_text && !options.atomic.private {
+            return Ok(CasReport {
+                method: CommitMethod::Unchanged,
+                conflicts,
+                target: prepared.target,
+            });
+        }
         let temp = write_temp_beside(parent, resolved, &rendered, &options.atomic)?;
+        test_hooks::fire(resolved);
 
         // The atomic swap needs an existing destination to exchange with; a
         // check-then-rename cleanly creates a missing file too.
@@ -1020,6 +1313,7 @@ mod tests {
     /// A plain (non-symlink) path keeps the historical behaviour: created when
     /// missing, replaced in place, no temp files left behind.
     #[test]
+    #[serial_test::parallel(env)]
     fn plain_path_is_created_and_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("config.toml");
@@ -1056,6 +1350,7 @@ mod tests {
     /// link, not replace the link with a regular file.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn write_through_symlink_updates_target_and_keeps_link() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source_dir = dir.path().join("dotfiles");
@@ -1087,6 +1382,7 @@ mod tests {
     /// file. Every hop stays a link; the final file is updated.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn write_through_two_level_chain_with_relative_hop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
@@ -1113,6 +1409,7 @@ mod tests {
     /// paths, and neither the link nor the target changes.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_only_target_errors_and_leaves_link_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = dir.path().join("store");
@@ -1140,6 +1437,7 @@ mod tests {
     /// temporary file) fails the same way and leaves the link alone.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_only_target_directory_errors_and_leaves_link_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = dir.path().join("store");
@@ -1168,6 +1466,7 @@ mod tests {
     /// A link into `/nix/store` is refused before anything is attempted.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_store_target_is_refused_with_actionable_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let link = dir.path().join("config.toml");
@@ -1185,6 +1484,7 @@ mod tests {
     /// only to files that do not exist yet.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn modes_are_preserved_and_narrowed_only_on_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1208,6 +1508,7 @@ mod tests {
     /// A symlink chain that loops is reported, not followed forever.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn symlink_loop_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
         let a = dir.path().join("a.toml");
@@ -1221,6 +1522,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn managed_path_detects_file_and_folded_directory_links() {
         let dir = tempfile::tempdir().expect("tempdir");
         let real = dir.path().join("real");
@@ -1246,6 +1548,7 @@ mod tests {
     /// longer matches the base and a conflict is forced exactly once.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cas_detects_concurrent_writer() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1302,6 +1605,7 @@ mod tests {
     /// to check-then-rename and records that it did.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cas_fallback_without_exchange() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1347,5 +1651,175 @@ mod tests {
             temp_files_in(dir.path()).is_empty(),
             "no temp files left behind"
         );
+    }
+
+    /// A commented file every format-preservation test patches.
+    const COMMENTED: &str = "# Agent Harbor user configuration\n\
+        # (kept in a dotfiles repository)\n\
+        \n\
+        remote-server = \"https://hub.example.test\" # the team hub\n\
+        \n\
+        # Daemon settings\n\
+        [daemon]\n\
+        # leave this on\n\
+        autostart = true\n\
+        \n\
+        [servers.dev]\n\
+        url = \"https://dev.example.test\"\n";
+
+    fn assert_commented_kept(text: &str) {
+        for line in [
+            "# Agent Harbor user configuration",
+            "# (kept in a dotfiles repository)",
+            "# the team hub",
+            "# Daemon settings",
+            "# leave this on",
+            "url = \"https://dev.example.test\"",
+        ] {
+            assert!(text.contains(line), "lost `{line}`:\n{text}");
+        }
+    }
+
+    /// Self-Hosted-Fleet M9: a patch write keeps every comment and the keys it
+    /// does not touch, and keeps the comments on the key it replaces.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_config_patch_write_preserves_comments_and_unrelated_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, COMMENTED).unwrap();
+
+        write_config_key(
+            &path,
+            "daemon.accept-remote-tasks",
+            toml::Value::Boolean(true),
+        )
+        .expect("set a new key");
+        write_config_key(&path, "daemon.autostart", toml::Value::Boolean(false))
+            .expect("replace an existing key");
+        write_config_key(
+            &path,
+            "remote-server",
+            toml::Value::String("https://other.example.test".into()),
+        )
+        .expect("replace a commented root key");
+
+        let text = read(&path);
+        assert_commented_kept(&text);
+        assert!(text.contains("autostart = false"), "{text}");
+        assert!(text.contains("accept-remote-tasks = true"), "{text}");
+        assert!(
+            text.contains("remote-server = \"https://other.example.test\" # the team hub"),
+            "the trailing comment stays on the replaced key:\n{text}"
+        );
+        let doc: toml::Value = text.parse().expect("parses");
+        assert_eq!(
+            doc["servers"]["dev"]["url"].as_str(),
+            Some("https://dev.example.test")
+        );
+
+        let report = remove_config_key_cas(&path, "daemon.autostart", &CasOptions::default())
+            .expect("remove");
+        assert_eq!(report.conflicts, 0);
+        let text = read(&path);
+        assert!(!text.contains("autostart ="), "{text}");
+        assert!(text.contains("accept-remote-tasks = true"), "{text}");
+        assert!(
+            text.contains("# the team hub") && text.contains("[servers.dev]"),
+            "{text}"
+        );
+
+        let missing = remove_config_key_cas(&path, "daemon.autostart", &CasOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("not found"), "{missing}");
+        assert!(temp_files_in(dir.path()).is_empty());
+    }
+
+    /// Every TOML value type converts into the document model and reads back
+    /// equal; new nested tables do not emit empty headers; an inline table on
+    /// the way keeps its children inline.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_config_patch_value_types_and_nesting() {
+        let mut document =
+            parse_config_document("inline = { a = 1 }\n", Path::new("c.toml")).expect("parse");
+        let table: toml::Value = toml::from_str(
+            "s = \"x\"\ni = 3\nf = 1.5\nb = true\nd = 2026-10-23T10:00:00Z\n\
+             arr = [1, 2]\nnested = { k = \"v\" }\n",
+        )
+        .unwrap();
+        for (key, value) in table.as_table().unwrap() {
+            set_dotted_item(&mut document, &format!("deep.er.{key}"), value).unwrap();
+        }
+        set_dotted_item(&mut document, "inline.b", &toml::Value::Integer(2)).unwrap();
+        set_dotted_item(&mut document, "inline.c.d", &toml::Value::Integer(4)).unwrap();
+        let text = document.to_string();
+        assert!(!text.contains("[deep]\n"), "no empty parent header: {text}");
+        let back: toml::Value = text.parse().expect("renders valid TOML");
+        assert_eq!(back["deep"]["er"], table, "{text}");
+        assert!(
+            text.contains("inline = { a = 1"),
+            "inline stays inline: {text}"
+        );
+        assert_eq!(back["inline"]["c"]["d"].as_integer(), Some(4), "{text}");
+        assert!(dotted_segments("a..b").is_err());
+        assert!(!remove_dotted_item(&mut document, "deep.nope.x").unwrap());
+        assert!(remove_dotted_item(&mut document, "deep.er.s").unwrap());
+    }
+
+    /// A parse error never quotes the file: a value may be a secret.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_config_parse_error_does_not_echo_the_source() {
+        let error = parse_config_document(
+            "api_key = \"sk-INVENTED-SECRET-0001\"\nbroken = [\n",
+            Path::new("c.toml"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("c.toml") && error.contains("invalid TOML"),
+            "{error}"
+        );
+        assert!(!error.contains("INVENTED-SECRET"), "{error}");
+    }
+
+    /// The race-window seam: an external edit made between staging and publish
+    /// is detected, kept, and this writer's patch re-applied on top, with the
+    /// file's comments intact. This is the seam the per-writer tests of the CLI,
+    /// TUI and extension writers use.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_config_cas_hook_external_edit_is_kept_with_comments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, COMMENTED).unwrap();
+
+        let report = test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# added in an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || {
+                write_config_key_cas(
+                    &path,
+                    "daemon.accept-remote-tasks",
+                    toml::Value::Boolean(true),
+                    &CasOptions::default(),
+                )
+            },
+        )
+        .expect("cas write");
+        assert_eq!(report.conflicts, 1, "the external edit was caught once");
+        let text = read(&path);
+        assert_commented_kept(&text);
+        assert!(
+            text.contains("# added in an editor") && text.contains("theirs = true"),
+            "{text}"
+        );
+        assert!(text.contains("accept-remote-tasks = true"), "{text}");
+        assert!(temp_files_in(dir.path()).is_empty());
     }
 }

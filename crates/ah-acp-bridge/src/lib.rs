@@ -208,6 +208,34 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.to_account),
             bytes_to_string(&evt.reason)
         )),
+        ApiSessionEvent::PriorityChanged(evt) => agent_chunk(&format!(
+            "[priority] {} -> {} (by {})",
+            evt.from,
+            evt.to,
+            bytes_to_string(&evt.by)
+        )),
+        ApiSessionEvent::LlmTraffic(evt) => agent_chunk(&format!(
+            "[llm traffic] {} {} chunk {}/{}",
+            bytes_to_string(&evt.exchange_id),
+            bytes_to_string(&evt.part),
+            evt.chunk_index + 1,
+            evt.chunk_count
+        )),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => agent_chunk(&format!(
+            "[llm traffic cap reached] {} of {} bytes captured",
+            evt.captured_bytes, evt.max_bytes
+        )),
+        ApiSessionEvent::ProxySilence(evt) => agent_chunk(&format!(
+            "[session silence {}] {} after {} ms",
+            bytes_to_string(&evt.state),
+            bytes_to_string(&evt.class),
+            evt.silent_ms
+        )),
+        ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
+            "[silence investigation] {} {}",
+            bytes_to_string(&evt.verdict),
+            bytes_to_string(&evt.mechanism)
+        )),
     };
 
     SessionNotification {
@@ -729,6 +757,16 @@ pub fn task_event_to_notification(
                 serde_json::to_value(&api).unwrap_or_else(|_| json!({ "type": event.kind() })),
             )
         }
+        CoreSessionEvent::PriorityChanged { from, to, by, ts } => (
+            agent_chunk(&format!("[priority] {from} -> {to} (by {by})")),
+            json!({
+                "type": "priority_changed",
+                "from": from,
+                "to": to,
+                "by": by,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -1264,6 +1302,41 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "link_spans",
             "source": evt.source,
             "spanCount": evt.spans.len(),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::PriorityChanged(evt) => json!({
+            "type": "priority_changed",
+            "from": evt.from,
+            "to": evt.to,
+            "by": bytes_to_string(&evt.by),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTraffic(evt) => json!({
+            "type": "llm_traffic",
+            "exchangeId": bytes_to_string(&evt.exchange_id),
+            "part": bytes_to_string(&evt.part),
+            "chunkIndex": evt.chunk_index,
+            "chunkCount": evt.chunk_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => json!({
+            "type": "llm_traffic_cap_reached",
+            "capturedBytes": evt.captured_bytes,
+            "maxBytes": evt.max_bytes,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxySilence(evt) => json!({
+            "type": "proxy_silence",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "state": bytes_to_string(&evt.state),
+            "class": bytes_to_string(&evt.class),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::InvestigationVerdict(evt) => json!({
+            "type": "investigation_verdict",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "verdict": bytes_to_string(&evt.verdict),
+            "mechanism": bytes_to_string(&evt.mechanism),
             "timestamp": evt.timestamp,
         }),
     }

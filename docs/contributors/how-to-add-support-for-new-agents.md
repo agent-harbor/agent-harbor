@@ -24,6 +24,10 @@ enumerates — not merely when the adapter compiles. At minimum:
 - **Credentials**: Adapter-layer `credential_paths()` / `get_user_api_key()` work;
   tier-1 agents also support `ah credentials add/import/reauth` and AH-managed home
   projection (see [section 13](#13-full-credentials-management-tier-1-agents)).
+- **Credential switching**: every pinned version is measured by the
+  credential-switch probe, and the spec has a `Credential switching`
+  section with the results per version range and the selected strategy
+  (see [section 13.2](#132-credential-switching-measurement-required)).
 - **Session pipeline**: Session file watcher, output matcher (if Native TUI),
   session writer + `SessionForker::register_writer`, and `message_detector` wiring.
 - **Question automation & capability model** (see [section 9.5](#95-agent-question-automation--capability-model)):
@@ -744,11 +748,42 @@ Tier-1 agents also integrate with the `ah credentials` subsystem.
   - `ah credentials import <agent> [name]` from native credential files
   - `ah credentials reauth <agent>-work --method web`
 - AH-managed home projection: stored account → synthetic `~/.<agent>/` before launch
-- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)
-- Probe harness: `just probe-agent-credential-reload <agent>`
+- Measure credential switching (required, [section 13.2](#132-credential-switching-measurement-required))
 
 See [Credentials-Management.md](../../specs/Credentials-Management.md) and
 [Credentials-Integration-Guide.md](../../specs/Credentials-Integration-Guide.md).
+
+### 13.2 Credential-switching measurement (required)
+
+How the fleet switches a running session of the agent to another account
+depends on what the agent does when its native login is replaced mid-session
+([Credential-Switching.md](../../specs/3rd-Party-Agents/Credential-Switching.md),
+ACS-AREQ1). That is measured, never assumed, with the agent's vanilla
+configuration
+([Credential-Switching-Measurement.md](../../specs/3rd-Party-Agents/Credential-Switching-Measurement.md)):
+
+1. Add an agent profile to `scripts/probe_agent_credential_switch.py`: the
+   native login writer (the exact format the agent's own login writes), the
+   hosts it reaches, the answers its protocol needs (or a
+   `test_server_type`), its headless command, its TUI command, first-run
+   dialogs and ready pattern, and, where they exist, its second-session login,
+   programmatic login and UI login automation. Add the agent to `NIX_AGENTS`
+   so the coverage gate covers its pinned versions. Extend
+   `scripts/test_probe_agent_credential_switch.py` for anything new in the
+   classification.
+2. Measure every pinned version: `just probe-agent-credential-switch-versions
+<agent> pinned`, and the other methods for the default version:
+   `just probe-agent-credential-switch-methods <agent>`. Commit
+   `agent-credential-switching/<agent>.jsonl`.
+3. Write the agent spec's `Credential switching` section from
+   `just probe-agent-credential-switch-render <agent>`: results per version
+   range and method, the probe configuration and date, and the strategy the
+   decision rules select per range; add the agent's row to
+   [Credential-Switching.md § Selected strategy](../../specs/3rd-Party-Agents/Credential-Switching.md#selected-strategy).
+4. `just check-agent-credential-switch-coverage` passes.
+
+Never run the probe against a real login: it builds its own temporary home and
+fake accounts and runs the agent without network access.
 
 ---
 
@@ -840,6 +875,16 @@ hex-per-platform shape like claude-code/cursor, or `<agent>-sources` when each
 platform also needs a target triple like codex). Fetch checksums with
 `nix-prefetch-url <url> | nix-hash --to-base16` (or let the update script compute
 them).
+
+**Credential switching on every version change.** A version added to the
+window needs its credential-switch measurement before it merges:
+`just check-agent-credential-switch-coverage` (a prek hook on
+`nix/agent-versions.nix` and a merge gate in
+`.github/workflows/agent-version-matrix.yml`) names each pinned version without
+records, and `just probe-agent-credential-switch-versions <agent> <versions>`
+measures them ([section 13.2](#132-credential-switching-measurement-required)).
+If the new records change a version range's results, update the agent spec's
+`Credential switching` section in the same change.
 
 **Tests.** Add a case to `scripts/test_discover_agent_versions.py` (a cache
 fixture + a pinned `--now`) proving the new build is proposed and out-of-window

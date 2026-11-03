@@ -8,10 +8,13 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Tears down every process an integration test started (its process groups, the trees below them and every process carrying its environment marker) on success, failure, panic and termination signals."
+description = "Tears down every process an integration test started (its process groups, the trees below them and every process carrying its environment marker) on success, failure, panic and termination signals, and writes the stand-in executables tests run without the ETXTBSY race."
 # Test support only: a dev-dependency of the crates whose tests use it, never
 # linked into a shipped binary.
 publish = false
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 # Unix only: on other targets the crate is empty (see `src/lib.rs`), so a
 # cross-platform test crate can depend on it unconditionally.

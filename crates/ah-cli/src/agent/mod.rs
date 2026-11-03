@@ -13,7 +13,9 @@ pub mod command;
 pub mod command_dispatch_worker;
 pub mod crash_recovery;
 pub mod credential_selection;
+pub mod data_source_grant;
 pub mod devcontainer_session_launcher;
+pub mod endpoint_access;
 pub mod enroll;
 pub mod evidence;
 pub mod extras_entitlement;
@@ -23,6 +25,13 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
+/// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
+/// signal forwarding, exit status and the adopted row's settlement.
+pub(crate) mod launch_wait;
+/// The Git worktree a launch prepares for itself, removed on every exit of
+/// the launch (`ah agent start` and `ah sandbox` arm the same guard).
+pub(crate) mod launch_worktree;
+pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
@@ -37,6 +46,7 @@ pub mod network;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
+pub mod prompt_assembly;
 pub mod reconciler;
 pub mod remote_llm_proxy;
 pub mod repo_llm_policy;
@@ -46,6 +56,9 @@ pub mod request_sudo;
 pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
+/// `ah agent silence-verdict`: how an investigating agent session ends
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+pub mod silence_verdict;
 pub mod start;
 pub mod static_hybrid;
 pub mod static_supervise;

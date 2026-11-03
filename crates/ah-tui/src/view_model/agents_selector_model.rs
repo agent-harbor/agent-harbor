@@ -2130,7 +2130,57 @@ impl ViewModel {
                 let task_id_for_sessions = task_id.clone();
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
+                // Self-Hosted-Fleet M14: a Fleet choice naming a connected
+                // server is created on that server by the daemon
+                // (`LaunchTask`), with no local workspace or multiplexer
+                // pane: the session runs on the fleet.
+                let launches_on_fleet =
+                    params.fleet().and_then(ah_core::fleet_target::FleetTarget::parse).is_some();
+
                 tokio::spawn(async move {
+                    if launches_on_fleet {
+                        let launch_result = task_manager_for_events.launch_task(params).await;
+                        match &launch_result {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                ..
+                            } => {
+                                debug!("Task launched on the fleet: {:?}", session_ids);
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.set_arena_session_ids(session_ids);
+                                    for sid in session_ids {
+                                        task_card.process_task_event_for_session(
+                                            sid,
+                                            SessionEvent::Status {
+                                                status: TaskState::Running,
+                                                ts: chrono::Utc::now(),
+                                            },
+                                            &settings_for_events,
+                                        );
+                                    }
+                                }
+                                let _ = ui_tx.send(Msg::TaskSessionsUpdated {
+                                    task_id: task_id_for_sessions.clone(),
+                                    session_ids: session_ids.clone(),
+                                });
+                            }
+                            ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                                tracing::warn!(%error, "the fleet launch failed");
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.process_task_event_for_session(
+                                        &task_id_for_sessions,
+                                        SessionEvent::Status {
+                                            status: TaskState::Failed,
+                                            ts: chrono::Utc::now(),
+                                        },
+                                        &settings_for_events,
+                                    );
+                                }
+                            }
+                        }
+                        broadcast_dirty_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
                     // M13d (N4d): drive the daemon's `PrepareWorkspace`
                     // RPC ahead of the launcher so the daemon owns the
                     // workspace contract. The returned `cleanup_token`
@@ -4105,6 +4155,8 @@ pub enum MouseAction {
     ArenaKeepLeft(usize),
     ArenaKeepRight(usize),
     OpenSettings,
+    /// The "Limits" header button: open the account limits page (AL43).
+    OpenAccountLimits,
     EditFilter(FilterControl),
     Footer(FooterAction),
     AutocompleteSelect(usize),
@@ -4717,6 +4769,11 @@ pub struct ViewModel {
     /// from the broadcast channel would not trigger a redraw until the next
     /// user interaction.
     broadcast_events_dirty: Arc<AtomicBool>,
+    /// The launch options' Fleet choices (Self-Hosted-Fleet M14,
+    /// `ah_core::fleet_target`): `default` (this machine), then each
+    /// connected server of the daemon and each of its executors. Read from the
+    /// task manager when the dashboard loads.
+    pub fleet_choices: Vec<String>,
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
@@ -4729,6 +4786,18 @@ pub struct ViewModel {
     /// dashboard header action or the SessionViewer
     /// `OpenAnalyticsForSession` deep-link, and dismissed with `Esc`.
     pub analytics_screen: Option<crate::view_model::AnalyticsViewModel>,
+
+    /// Where the account limits page reads (milestone AL43): set by the
+    /// dashboard's caller when the device has a limits source (`ah tui`
+    /// always has one: the hub, or the local copy with no hub configured).
+    /// `None` shows no "Limits" button and leaves `keys:open-account-limits`
+    /// unbound.
+    pub account_limits_source: Option<crate::account_limits::page::AccountLimitsSource>,
+
+    /// The account limits page, when open: rendered full-screen over the
+    /// dashboard by `crate::view::render`, closed with
+    /// `keys:dismiss-overlay`.
+    pub account_limits_page: Option<crate::account_limits::AccountLimitsPage>,
 }
 
 impl ViewModel {
@@ -4792,6 +4861,72 @@ impl ViewModel {
             }
             _ => true, // swallow other keys while the screen is captured
         }
+    }
+
+    // ---------------------------------------------------------------
+    // Account limits page (milestone AL43; `specs/Account-Limits-Dashboard.md`
+    // § "TUI limits page"): the "Limits" header button and
+    // `keys:open-account-limits` open it, `keys:dismiss-overlay` closes it.
+    // ---------------------------------------------------------------
+
+    /// Give the dashboard its account limits source, which shows the
+    /// "Limits" header button and binds `keys:open-account-limits`.
+    pub fn set_account_limits_source(
+        &mut self,
+        source: crate::account_limits::page::AccountLimitsSource,
+    ) {
+        self.account_limits_source = Some(source);
+        self.needs_redraw = true;
+    }
+
+    /// Whether the dashboard can open the limits page (it has a source).
+    pub fn account_limits_available(&self) -> bool {
+        self.account_limits_source.is_some()
+    }
+
+    /// Open the limits page full-screen over the dashboard; it starts
+    /// reading at once. `false` when the dashboard has no source.
+    pub fn open_account_limits(&mut self) -> bool {
+        let Some(source) = self.account_limits_source.as_ref() else {
+            return false;
+        };
+        self.account_limits_page = Some(source.open());
+        self.exit_confirmation_armed = false;
+        self.needs_redraw = true;
+        self.needs_full_clear = true;
+        true
+    }
+
+    /// Close the limits page (its feed stops) and return to the task feed.
+    pub fn close_account_limits(&mut self) {
+        if self.account_limits_page.take().is_some() {
+            self.needs_redraw = true;
+            self.needs_full_clear = true;
+        }
+    }
+
+    /// Whether the limits page is open.
+    pub fn account_limits_open(&self) -> bool {
+        self.account_limits_page.is_some()
+    }
+
+    /// Handle `key` while the limits page is open: the page captures every
+    /// key, and `keys:dismiss-overlay` closes it. `false` when it is closed.
+    pub fn handle_account_limits_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(page) = self.account_limits_page.as_mut() else {
+            return false;
+        };
+        match page.handle_key(key, &self.settings) {
+            crate::account_limits::page::PageKey::Close => self.close_account_limits(),
+            crate::account_limits::page::PageKey::Handled => self.needs_redraw = true,
+        }
+        true
+    }
+
+    /// Apply what the open page's feed sent and follow the clock (the
+    /// dashboard's tick calls it). `true` when the page must be redrawn.
+    pub fn pump_account_limits(&mut self) -> bool {
+        self.account_limits_page.as_mut().is_some_and(|page| page.pump())
     }
 
     /// Consume a [`crate::view_model::session_viewer_model::SessionViewerNavIntent`]
@@ -5324,10 +5459,13 @@ impl ViewModel {
             needs_full_clear: false,
             task_events_dirty: false,
             broadcast_events_dirty: Arc::new(AtomicBool::new(false)),
+            fleet_choices: vec![ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string()],
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
             analytics_screen: None,
+            account_limits_source: None,
+            account_limits_page: None,
         };
 
         for card in &mut viewmodel.draft_cards {
@@ -5572,8 +5710,10 @@ impl ViewModel {
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
+                // AL43: the limits page's feed and its one-second clock.
+                let account_limits_changed = self.pump_account_limits();
 
-                if had_activity_changes || autocomplete_changed {
+                if had_activity_changes || autocomplete_changed || account_limits_changed {
                     self.needs_redraw = true;
                 }
             }
@@ -6312,11 +6452,19 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 27 is "Fleet"
+                                    // Index 27 is "Fleet": this machine, or a
+                                    // connected server (and one of its
+                                    // executors) the daemon creates the task
+                                    // on (Self-Hosted-Fleet M14).
                                     27 => {
+                                        let options = self.fleet_choices.clone();
+                                        let selected_index = options
+                                            .iter()
+                                            .position(|choice| *choice == view_model.config.fleet)
+                                            .unwrap_or(0);
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
-                                            options: vec!["default".to_string()], // TODO: add actual fleet options
-                                            selected_index: 0,
+                                            options,
+                                            selected_index,
                                             option_index: view_model.selected_option_index,
                                         });
                                         self.exit_confirmation_armed = false;
@@ -6768,6 +6916,17 @@ impl ViewModel {
 
         trace!("handle_key_event: received key event: {:?}", key);
 
+        // AL43: the open limits page captures every key; `keys:open-account-limits`
+        // opens it from any focus (its default, F7, types nothing in a draft).
+        if self.handle_account_limits_key(&key) {
+            return true;
+        }
+        if self.account_limits_available()
+            && self.settings.keymap().matches(KeyboardOperation::OpenAccountLimits, &key)
+        {
+            return self.open_account_limits();
+        }
+
         // NOTE: Ctrl+J → Shift+Enter normalization is handled centrally by
         // InputState::preprocess_key_event() in the dashboard event loop,
         // so `key` already has the correct code/modifiers by the time it arrives here.
@@ -7037,6 +7196,13 @@ impl ViewModel {
 
                                     settings_state.has_unsaved_changes = false;
 
+                                    // Values a pin kept out of the file: keep the
+                                    // dialog open on its notice naming each pin.
+                                    if !settings_state.unsaved_pinned.is_empty() {
+                                        self.needs_redraw = true;
+                                        return true;
+                                    }
+
                                     // Close modal and restore focus to draft description
                                     self.close_modal(false);
                                     if !self.draft_cards.is_empty() {
@@ -7130,6 +7296,13 @@ impl ViewModel {
                         }
 
                         settings_state.has_unsaved_changes = false;
+
+                        // Values a pin kept out of the file: keep the dialog
+                        // open on its notice naming each pin.
+                        if !settings_state.unsaved_pinned.is_empty() {
+                            self.needs_redraw = true;
+                            return true;
+                        }
 
                         // Close modal and restore focus to draft description
                         self.close_modal(false);
@@ -10328,6 +10501,9 @@ impl ViewModel {
                 self.open_modal(ModalState::Settings);
                 self.needs_redraw = true;
             }
+            MouseAction::OpenAccountLimits => {
+                self.open_account_limits();
+            }
             MouseAction::OpenTaskInfo(task_index) => {
                 // Ensure focus reflects the clicked task, then open the
                 // read-only Task Info modal for that card. The open helper
@@ -10594,11 +10770,14 @@ impl ViewModel {
                 }
             }
             MouseAction::SettingsSave => {
-                if let Some(settings_dialog) = &self.settings_dialog {
+                if let Some(settings_dialog) = self.settings_dialog.as_mut() {
                     // TODO: Actually save the settings
                     let _result = settings_dialog.save_to_scope(&self.settings);
-                    // Close the settings dialog
-                    let _ = self.handle_dismiss_overlay();
+                    // Close the settings dialog, unless a pin kept values out of
+                    // the file: then it stays open on its notice naming each pin.
+                    if settings_dialog.unsaved_pinned.is_empty() {
+                        let _ = self.handle_dismiss_overlay();
+                    }
                 }
             }
             MouseAction::SettingsCancel => {
@@ -11625,6 +11804,14 @@ impl ViewModel {
 
     /// Load initial tasks from the TaskManager
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
+        // Self-Hosted-Fleet M14: the Fleet choices the launch options offer.
+        let mut fleet_choices = self.task_manager.fleet_target_choices().await;
+        if fleet_choices.first().map(String::as_str)
+            != Some(ah_core::fleet_target::LOCAL_FLEET_CHOICE)
+        {
+            fleet_choices.insert(0, ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string());
+        }
+        self.fleet_choices = fleet_choices;
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
         // Get set of known repository IDs from catalog for missing repo detection
@@ -11657,7 +11844,7 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            // Resolve native configuration before the shared policy at launch.
+                            // "default": the agent chooses its own model (specs/Model-Selection.md).
                             model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),

@@ -147,6 +147,8 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -166,8 +168,14 @@ async fn test_executor_refuses_a_session_whose_extensions_do_not_resolve() {
     let db = Arc::new(Database::open_in_memory().await.expect("database"));
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    // The task adds the second provider; the request is stored with the session.
+    let mut request = task_request(&workspace);
+    request.extras = Some(ExtrasRequest {
+        with: vec![ExtrasWithEntry::name("fb-practice")],
+        ..ExtrasRequest::default()
+    });
     let session_id = store
-        .create_session(&task_request(&workspace))
+        .create_session(&request)
         .await
         .expect("create the session")
         .pop()
@@ -196,13 +204,6 @@ async fn test_executor_refuses_a_session_whose_extensions_do_not_resolve() {
         )
         .await
         .expect("write the org fragment");
-    ah_rest_server::extras_consume::register_task_extras(
-        &session_id,
-        ExtrasRequest {
-            with: vec![ExtrasWithEntry::name("fb-practice")],
-            ..ExtrasRequest::default()
-        },
-    );
 
     let outcome = executor.start_task(&session_id).await;
     log.record(format!("start_task -> {outcome:?}"));

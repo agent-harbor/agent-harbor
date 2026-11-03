@@ -1,0 +1,46 @@
+#+TITLE: =ah agent start --server= accepts =--home-isolation= and =--fs-snapshots= and silently drops them, while it refuses the sandbox flags it cannot forward
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 3109fc94b (agents)
+  :area: crates/ah-cli/src/agent/start.rs (build_direct_remote_task_request)
+  :END:
+
+* Observed
+
+  For a remote launch (=--server= / =--api-base-url=),
+  =build_direct_remote_task_request= refuses the sandbox options it cannot
+  encode ("remote agent start (--api-base-url) cannot forward the requested
+  sandbox …"). The request it builds carries the workspace path, the
+  working-copy mode, the model, =non_interactive= and the executor label.
+  =--home-isolation= and =--fs-snapshots= are parsed and never read on this
+  path: =ah agent start --server lab --executor <id> --home-isolation host
+  --fs-snapshots disable …= produces the same request as the same command
+  without them, and nothing says so. A caller who asked for the host's own
+  HOME (as =ai --ah-lite= launches do) cannot tell whether it got it.
+
+* Expected
+
+  Self-Hosted-Fleet.md (SHF M14): the launchers' flags apply to a fleet
+  launch, and an isolation request that cannot be honoured is refused
+  ("explicit isolation is still refused"). The code already follows that
+  rule for the sandbox flags. Not specified for =--home-isolation= /
+  =--fs-snapshots=. Proposed: forward both in the task request (the executor
+  has both settings for a local launch). Until then, refuse an explicit
+  non-default value with the same kind of message the sandbox flags get,
+  never ignore it.
+
+* Evidence
+
+  Code reading of =start.rs= at =3109fc94b=: the remote request builder
+  does not refer to =home_isolation= or =fs_snapshots=. Found while
+  building a fleet launch that passes =--home-isolation host --working-copy
+  in-place --fs-snapshots disable= (dotfiles =bin/fleet-campaign launch
+  --via-hub=). The effect on an executor was not measured separately.
+
+* Related
+
+  issues/2026-11-02-a-session-placed-on-an-executor-always-runs-the-agent-non-interactively.org
+  (another launch setting a placed session does not get).

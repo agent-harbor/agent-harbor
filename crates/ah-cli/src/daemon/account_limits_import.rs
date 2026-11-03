@@ -63,6 +63,12 @@ pub fn daemon_credentials_config() -> Result<ah_credentials::CredentialsConfig> 
 /// account limits credential facts of its registry (milestone AL6,
 /// `ah_rest_server::account_limits_facts`).
 pub fn daemon_device_id() -> Result<String> {
+    // Milestone AL16: a test that runs two daemons on one host gives each its
+    // own device id; only a `test-support` build reads the override
+    // (`ah_account_limits::sync_test_support`).
+    if let Some(device_id) = ah_account_limits::sync_test_support::device_id_override() {
+        return Ok(device_id);
+    }
     let config = crate::config::load_config(None, None, None)
         .context("load configuration for the account limits device id")?;
     crate::servers_proxy::this_device_id(&config).context("resolve this device's identity")

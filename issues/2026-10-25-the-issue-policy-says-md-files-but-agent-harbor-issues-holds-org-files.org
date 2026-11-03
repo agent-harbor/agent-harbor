@@ -1,0 +1,68 @@
+#+TITLE: The issue policy says issues are .md files but agent-harbor/issues holds org files
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 05fb94fad18, by listing issues/ and reading the policy; metacraft-dev-guidelines was read, not edited
+  :area: issues/ (file format and location), metacraft-dev-guidelines/policies/recording-issues.md
+  :END:
+
+* Observed
+
+  =metacraft-dev-guidelines/policies/recording-issues.md= (adopted 2026-09-20)
+  names one format: "=issues/YYYY-MM-DD-<kebab-case-slug>.md=", with a Markdown
+  skeleton (a title heading, a status table, and the sections Observed,
+  Expected, Evidence, Suggested direction, Related). A count of
+  =agent-harbor/issues= on 2026-10-25, before this file was added, shows 258
+  files: 246 =.org= and 12 =.md=.
+  The =.org= files use an org skeleton (=#+TITLE:=, a =* Issue= property
+  drawer, =* Observed=, =* Expected=) that is not the policy's.
+
+  The policy also sends an issue in a code repository to the issues folder of
+  the governing pm repository, and accepts an in-repo =issues/= directory only
+  as a deviation declared in that pm repository's register. This repository's
+  =issues/= is in-repo. Whether a deviation register declares it was not
+  checked (inferred, not measured: the register was not read for this issue).
+
+* Expected
+
+  =metacraft-dev-guidelines/policies/recording-issues.md= § "One file per issue"
+  is the stated rule, so either the files follow it or the rule describes them.
+  The org format is not an accident: =ah-lib/specs/Issue-Files.md= § "The
+  Format Family: Org Files" and =specs/Agentic-Issue-Tracking.md= specify
+  =.org= issue files and an =ah lint issues/= rule set, and the tracking spec
+  records that =issues/= was migrated to =.org= ("migrated at =3b69f3f651=").
+  The policy and those two specs contradict each other, and an agent that
+  follows the policy files a =.md= file the repository's own linter does not
+  expect.
+
+* Evidence
+
+  - =ls issues | grep -c '\.org$'= gives 246 and =ls issues/*.md | wc -l= gives
+    12 (the =.md= files date from 2026-10-01 to 2026-10-08).
+  - =ah-lib/specs/Issue-Files.md= and =specs/Agentic-Issue-Tracking.md= (the
+    status table row "Issues as =.org= files").
+
+* Suggested direction
+
+  Not specified. Proposed, two options with a trade-off each:
+
+  1. Amend the policy: say that a repository may declare =.org= as its issue
+     format (naming =Issue-Files.md= as the skeleton) and describe the =.md=
+     skeleton as the default. Cost: the policy gains a second format that tools
+     reading it must handle.
+  2. Keep the policy and document an agent-harbor exception in the governing
+     deviation register (and in =specs/Agentic-Issue-Tracking.md=), including
+     the in-repo location. Cost: the exception is invisible to a reader of the
+     policy alone, which is how this mismatch arose.
+
+  Converting the 246 files to =.md= is the third option and is not proposed: it
+  discards a format with a linter. The policy lives in another repository and
+  this issue does not edit it.
+
+* Related
+
+  - The 2026-10-25 account-limits issues in this directory are filed in =.org=
+    for the same reason.
+  - =specs/Agentic-Issue-Tracking.md=, =ah-lib/specs/Issue-Files.md=.

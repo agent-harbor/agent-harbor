@@ -28,11 +28,11 @@
 //! and asserts it decrypts to **byte-identical** plaintext — a genuine
 //! end-to-end credential sync across two devices, no stubs or `#[ignore]`.
 //!
-//! The `add` test (`e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed`)
+//! The `add` test (`e2e_added_or_minted_rotating_logins_stay_on_their_device`)
 //! replaces only the agent's login with a fake `grok` script
 //! (`common/fake_grok_login.rs`, selected with `AH_GROK_BINARY`), because the
 //! real `grok login` is an interactive browser OAuth flow against xAI. The
-//! seal, the warning and the push through the mock relay are the real code.
+//! store, the warning and the push through the mock relay are the real code.
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
@@ -289,8 +289,11 @@ fn append_log(path: &std::path::Path, text: &str) {
 
 /// Mint claude/codex/gemini credentials on device A through the deterministic
 /// `--from-stdin`/`--from-file` paths, push, and pull them on device B: the
-/// accounts must appear in B's registry (`ah credentials list`) with the exact
-/// credential bytes, so `ah agent start --account` can resolve them there.
+/// shareable accounts (the Claude setup token, the Google login) must appear in
+/// B's registry (`ah credentials list`) with the exact credential bytes, so `ah
+/// agent start --account` can resolve them there. The minted Codex login
+/// rotates its refresh token, so it is never sealed, pushed or materialized
+/// (decision Q59; this test expected it on B before).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_minted_accounts_materialize_on_a_second_device() {
     let log = bridge_test_log();
@@ -381,19 +384,25 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
         ),
     );
 
-    // Minting registered the accounts on A and sealed them into A's vault.
+    // Minting registered the accounts on A and sealed the shareable ones into
+    // A's vault. The Codex login rotates its refresh token, so it stays on A
+    // only (decision Q59; before it, `mint` sealed it for every device).
     let claude_id = ah_vault::object_id("fleet", "claude");
-    for id in [
-        &claude_id,
-        &ah_vault::object_id("chatgpt", "codex"),
-        &ah_vault::object_id("google", "gemini"),
-    ] {
+    for id in [&claude_id, &ah_vault::object_id("google", "gemini")] {
         assert!(
             ah_vault::Vault::open(&creds_a).read_sealed_object(id).expect("read").is_some(),
             "mint must seal {id}; log: {}",
             log.display()
         );
     }
+    assert!(
+        ah_vault::Vault::open(&creds_a)
+            .read_sealed_object(&ah_vault::object_id("chatgpt", "codex"))
+            .expect("read")
+            .is_none(),
+        "mint must not seal the rotating Codex login; log: {}",
+        log.display()
+    );
 
     // --- Device A: push --------------------------------------------------------
     let out = check(
@@ -405,9 +414,9 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert_eq!(
-        report["pushed"].as_array().map(Vec::len),
-        Some(3),
-        "all three minted objects are pushed: {out}"
+        credentials_pushed(&report, &mock, dev_a.path()).len(),
+        2,
+        "the two shareable minted objects are pushed, the rotating one is not: {out}"
     );
 
     // --- Device B: same vault UMK, pull -----------------------------------------
@@ -434,8 +443,8 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
     materialized.sort();
     assert_eq!(
         materialized,
-        vec!["chatgpt/codex", "fleet/claude", "google/gemini"],
-        "pull must add every minted account to B's registry: {out}"
+        vec!["fleet/claude", "google/gemini"],
+        "pull must add every shareable minted account to B's registry: {out}"
     );
 
     // --- Device B: the accounts are listed and hold the exact credentials -------
@@ -461,7 +470,10 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
         read_key("fleet/claude.json")["CLAUDE_CODE_OAUTH_TOKEN"],
         "sk-ant-oat01-E2E-BRIDGE-TOKEN-0123456789"
     );
-    assert_eq!(read_key("chatgpt/codex.json"), codex_auth);
+    assert!(
+        !creds_b.join("keys/chatgpt/codex.json").exists(),
+        "the rotating Codex login never reaches B"
+    );
     assert_eq!(
         read_key("google/gemini.json")["oauth_creds.json"],
         gemini_oauth
@@ -607,6 +619,55 @@ fn write_grok_login(ah_home: &std::path::Path) {
     .expect("write grok auth.json");
 }
 
+/// The objects of a `push --json` report that carry a credential, sorted.
+///
+/// Since the vault is the account registry (VAR-AREQ1,
+/// `specs/Vault-Account-Credentials.md`), a push also uploads, beside the
+/// credentials, the registry's own entries of each account this device
+/// holds: the held entry of a single-holder login (`acct_…` with no
+/// credential), its credential entry (`cred_…`) and its status object
+/// (`credstatus_…`). This opens each of them on the relay with the vault key,
+/// checks that it carries no secret, and leaves it out.
+fn credentials_pushed(
+    report: &Value,
+    mock: &MockVaultRelay,
+    ah_home: &std::path::Path,
+) -> Vec<String> {
+    let mut vault = ah_vault::Vault::open(ah_home.join("credentials"));
+    vault.unlock(PASSPHRASE).expect("unlock to open the pushed objects");
+    let stored = mock.stored_objects();
+    pushed_ids(report)
+        .into_iter()
+        .filter(|id| {
+            let (_, ciphertext) = stored.get(id).expect("a pushed object is on the relay");
+            let object = match ah_vault_sync_client::objectkind::decode(ciphertext).expect("decode")
+            {
+                ah_vault_sync_client::WireObject::Personal(object) => object,
+                ah_vault_sync_client::WireObject::Shared(_) => return true,
+            };
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            let registry_entry = id.starts_with("cred_")
+                || id.starts_with("credstatus_")
+                || (plaintext["tombstone"] == true && plaintext["credential"].is_null());
+            if registry_entry {
+                assert!(
+                    plaintext.get("secret").is_none_or(Value::is_null)
+                        && (if id.starts_with("acct_") {
+                            plaintext["credential"].is_null()
+                        } else {
+                            plaintext["format"] == "ah-account-credential/v1"
+                                || plaintext["format"] == "ah-credential-status/v1"
+                        }),
+                    "{id} is an account registry entry and carries no secret: {plaintext}"
+                );
+            }
+            !registry_entry
+        })
+        .collect()
+}
+
 /// The object ids a `push --json` report lists under `pushed`, sorted.
 fn pushed_ids(report: &Value) -> Vec<String> {
     let mut pushed: Vec<String> = report["pushed"]
@@ -622,11 +683,14 @@ fn pushed_ids(report: &Value) -> Vec<String> {
 /// `ah credentials import` of an OAuth login whose provider rotates refresh
 /// tokens (Codex's ChatGPT login, `grok login`) records it as a rotating
 /// credential and does not seal it, even when the device has a vault. A plain
-/// `push` therefore leaves it on the device, and `push --include-rotating`
-/// uploads it. Two machines refreshing one such token can invalidate it
-/// (refresh-token reuse detection), so syncing it must be an explicit choice.
+/// `push` therefore leaves it on the device. Two machines refreshing one such
+/// token invalidate it (refresh-token reuse detection), so it is never sealed
+/// for every device: `push --include-rotating` hands it over to the LLM proxy
+/// host only, and with no proxy registered (this relay has none) it refuses it
+/// with `rotating_login_has_no_custodian` and uploads nothing (decision Q50;
+/// before, it sealed both logins under the UMK for every device).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
+async fn e2e_imported_rotating_logins_never_fan_out_without_a_custodian() {
     let log = bridge_test_log();
     let mock = start_mock().await;
     let dev = tempdir().expect("tempdir");
@@ -714,8 +778,8 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert_eq!(
-        report["pushed"].as_array().map(Vec::len),
-        Some(0),
+        credentials_pushed(&report, &mock, dev.path()),
+        Vec::<String>::new(),
         "rotating imports must not be uploaded without --include-rotating: {out}"
     );
     let skipped = report["registry"]["skipped"].to_string();
@@ -726,7 +790,8 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         );
     }
 
-    // An explicit --include-rotating uploads both.
+    // --include-rotating with no LLM proxy host to hand them over to refuses
+    // both (the policy working: the push itself succeeds) and uploads nothing.
     let (out, _) = check(
         "push --include-rotating",
         run_ah_isolated_logins(
@@ -742,13 +807,35 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let mut expected = vec![codex_id.clone(), grok_id.clone()];
-    expected.sort();
-    assert_eq!(
-        pushed_ids(&report),
-        expected,
-        "--include-rotating uploads both: {out}"
+    assert!(
+        credentials_pushed(&report, &mock, dev.path()).is_empty(),
+        "--include-rotating must never seal a rotating login for every device: {out}"
     );
+    let refused = report["registry"]["refused"].to_string();
+    for label in ["codex-login/codex", "grok-login/grok"] {
+        assert!(
+            refused.contains(&format!("{label}: rotating_login_has_no_custodian")),
+            "{label} must be refused for want of a custodian: {out}"
+        );
+    }
+    // Nothing but each login's held entry (the vault account registry's
+    // record of it, with no secret) was sealed.
+    let mut vault = ah_vault::Vault::open(&creds);
+    vault.unlock(PASSPHRASE).expect("unlock vault");
+    for id in [&codex_id, &grok_id] {
+        let sealed = vault.read_sealed_object(id).expect("read");
+        let held_entry_only = sealed.is_none_or(|object| {
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            plaintext["tombstone"] == true && plaintext["credential"].is_null()
+        });
+        assert!(
+            held_entry_only,
+            "nothing was sealed ({id}); log: {}",
+            log.display()
+        );
+    }
 
     mock.stop().await;
     let _ = std::fs::remove_file(&log);
@@ -853,7 +940,7 @@ async fn e2e_imported_google_logins_push_without_include_rotating() {
     let mut expected = vec![agy_id.clone(), gemini_id.clone()];
     expected.sort();
     assert_eq!(
-        pushed_ids(&report),
+        credentials_pushed(&report, &mock, dev.path()),
         expected,
         "a plain push uploads both Google logins: {out}"
     );
@@ -876,22 +963,27 @@ async fn e2e_imported_google_logins_push_without_include_rotating() {
 #[path = "common/fake_grok_login.rs"]
 mod fake_grok_login;
 
-/// `ah credentials add grok` of a `grok login` (a rotating OAuth login) on a
-/// vault-enrolled device seals it at once: running a fresh login for Agent
-/// Harbor there is the specified opt-in into sync, unlike `import`. Because the
-/// following plain `push` uploads it without a word (its object is unchanged),
-/// `add` must record it as `rotating-token` and print the concurrent-use
-/// warning itself, and the uploaded envelope must carry that kind so a
-/// receiving device treats it as executor-scoped
-/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+/// `ah credentials add grok` (a `grok login`, rotating) and `ah credentials
+/// mint --provider codex` (a ChatGPT login, rotating) on a vault-enrolled
+/// device that is not the LLM proxy host keep both logins on that device:
+/// neither is sealed for every device, a plain `push` uploads neither, and a
+/// second device of the vault pulls no copy, while a Claude setup token
+/// minted beside them syncs as before. `add` still records the rotating kind
+/// and prints the concurrent-use warning with a note that the login stayed
+/// local. `push --include-rotating` with no proxy host of the vault refuses
+/// both (decisions Q50, Q59; before Q59 `add` and `mint` sealed the logins at
+/// once and the next plain `push` gave every device a copy, G15).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed() {
+async fn e2e_added_or_minted_rotating_logins_stay_on_their_device() {
     let log = bridge_test_log();
     let mock = start_mock().await;
     let dev = tempdir().expect("tempdir");
+    let dev_b = tempdir().expect("tempdir B");
     let creds = credentials_dir(dev.path());
+    let creds_b = credentials_dir(dev_b.path());
     write_session(dev.path(), &mock.base_url);
+    write_session(dev_b.path(), &mock.base_url);
     let fake_grok = fake_grok_login::write_fake_grok_login(&dev.path().join("fake-bin"));
     let grok_env = [(fake_grok_login::GROK_BINARY_ENV, fake_grok.as_os_str())];
 
@@ -925,25 +1017,75 @@ async fn e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("add json");
     assert_eq!(report["credential_kind"], "rotating-token", "{out}");
-    assert_eq!(report["vault_object"], grok_id.as_str(), "{out}");
     assert!(
-        err.contains("grok-login/grok is a rotating OAuth credential"),
-        "add must warn that the sealed login rotates; log: {}",
+        report["vault_object"].is_null(),
+        "add must not seal a rotating login: {out}"
+    );
+    assert!(
+        err.contains("grok-login/grok is a rotating OAuth credential")
+            && err.contains("Stored on this device only"),
+        "add must say the rotating login stays on this device; log: {}",
         log.display()
     );
 
-    // The sealed envelope carries the kind, so a pulling device sees it too.
-    let mut vault = ah_vault::Vault::open(&creds);
-    vault.unlock(PASSPHRASE).expect("unlock vault");
-    let envelope: Value =
-        serde_json::from_slice(&vault.open_object(&grok_id).expect("open sealed add"))
-            .expect("envelope json");
-    assert_eq!(
-        envelope["account"]["credential_kind"], "rotating-token",
-        "the sealed envelope must record the rotating kind"
+    // A Codex ChatGPT login minted from a file, and a Claude setup token.
+    let codex_home = dev.path().join("codex-mint");
+    std::fs::create_dir_all(&codex_home).expect("mkdir codex mint");
+    let codex_auth = json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {"access_token": "fixture-minted-codex-access",
+                   "refresh_token": "fixture-minted-codex-refresh", "account_id": "fixture-acct"},
+        "last_refresh": "2026-10-10T10:00:00Z"
+    });
+    std::fs::write(codex_home.join("auth.json"), codex_auth.to_string()).expect("write auth");
+    let (_, err) = check(
+        "mint codex",
+        run_ah_isolated_logins(
+            dev.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "codex",
+                "--account",
+                "chatgpt",
+                "--from-file",
+                codex_home.to_str().expect("utf8"),
+            ],
+        ),
     );
+    assert!(
+        err.contains("Stored on this device only"),
+        "mint must say the rotating login stays on this device; log: {}",
+        log.display()
+    );
+    check(
+        "mint claude",
+        run_ah_with_stdin(
+            dev.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "claude",
+                "--account",
+                "fleet",
+                "--from-stdin",
+            ],
+            "sk-ant-oat01-FIXTURE-SHAREABLE-TOKEN-0123456789\n",
+        ),
+    );
+    let codex_id = ah_vault::object_id("chatgpt", "codex");
+    let claude_id = ah_vault::object_id("fleet", "claude");
+    for id in [&grok_id, &codex_id] {
+        assert!(
+            ah_vault::Vault::open(&creds).read_sealed_object(id).expect("read").is_none(),
+            "a rotating login must not be sealed ({id}); log: {}",
+            log.display()
+        );
+    }
 
-    // A plain push uploads it: `add` opted it in.
+    // A plain push uploads the setup token only.
     let (out, _) = check(
         "push",
         run_ah_isolated_logins(
@@ -952,17 +1094,77 @@ async fn e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let pushed: Vec<&str> = report["pushed"]
-        .as_array()
-        .expect("pushed")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
     assert_eq!(
-        pushed,
-        vec![grok_id.as_str()],
-        "a plain push uploads the added rotating login: {out}"
+        credentials_pushed(&report, &mock, dev.path()),
+        vec![claude_id.clone()],
+        "a plain push uploads no rotating login: {out}"
     );
+    // Everything on the relay is what this push uploaded, so of credentials
+    // it holds the setup token only.
+    let stored: Vec<String> = mock.stored_objects().keys().cloned().collect();
+    assert_eq!(
+        stored,
+        pushed_ids(&report),
+        "the relay holds what the push uploaded"
+    );
+    assert_eq!(
+        credentials_pushed(&report, &mock, dev.path()),
+        vec![claude_id.clone()],
+        "the relay holds the setup token only"
+    );
+
+    // --include-rotating with no LLM proxy host of the vault refuses both.
+    let (out, _) = check(
+        "push --include-rotating",
+        run_ah_isolated_logins(
+            dev.path(),
+            &[
+                "credentials",
+                "--json",
+                "push",
+                "--server",
+                &mock.base_url,
+                "--include-rotating",
+            ],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    let refused = report["registry"]["refused"].to_string();
+    for label in ["grok-login/grok", "chatgpt/codex"] {
+        assert!(
+            refused.contains(&format!("{label}: rotating_login_has_no_custodian")),
+            "{label} must be refused for want of a custodian: {out}"
+        );
+    }
+    let on_relay = json!({ "pushed": mock.stored_objects().keys().cloned().collect::<Vec<_>>() });
+    assert_eq!(
+        credentials_pushed(&on_relay, &mock, dev.path()),
+        vec![claude_id.clone()],
+        "--include-rotating uploaded nothing more: {out}"
+    );
+
+    // Device B of the same vault pulls the setup token and no rotating login.
+    std::fs::create_dir_all(creds_b.join("vault")).expect("mkdir B vault");
+    std::fs::copy(
+        creds.join("vault").join("umk.json"),
+        creds_b.join("vault").join("umk.json"),
+    )
+    .expect("share wrapped UMK");
+    let (out, _) = check(
+        "pull B",
+        run_ah_isolated_logins(
+            dev_b.path(),
+            &["credentials", "--json", "pull", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("pull json");
+    assert_eq!(
+        report["registry"]["materialized"],
+        json!(["fleet/claude"]),
+        "{out}"
+    );
+    assert!(!creds_b.join("keys/grok-login").exists(), "{out}");
+    assert!(!creds_b.join("keys/chatgpt").exists(), "{out}");
 
     mock.stop().await;
     let _ = std::fs::remove_file(&log);
@@ -1064,15 +1266,10 @@ async fn e2e_minted_long_lived_claude_token_syncs_without_include_rotating() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let pushed: Vec<&str> = report["pushed"]
-        .as_array()
-        .expect("pushed")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let pushed = credentials_pushed(&report, &mock, dev.path());
     assert_eq!(
         pushed,
-        vec![claude_id.as_str()],
+        vec![claude_id.clone()],
         "a plain push must upload the minted long-lived token, and not the rotating import: {out}"
     );
 

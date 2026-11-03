@@ -61,26 +61,55 @@
 //! SQLite; SQLx's PostgreSQL advisory lock, `sqlx::migrate::Migrate::lock`),
 //! and detect-and-recreate legacy databases *before* the runner sees them —
 //! the runner only refuses them.
+//!
+//! # The embedded-set digest
+//!
+//! [`embedded_set`] defines the SHA-384 digest of a migration root that every
+//! consumer compiles in from its `build.rs` (`specs/Database-Promotion-Gates.md`
+//! § Rules, rule 4), and [`build_script`] is that `build.rs`'s implementation.
+//! Both are available without the default `runner` feature, so a build script
+//! can depend on this crate without compiling SQLx a second time.
+//!
+//! # Features
+//!
+//! * `runner` (default): everything that talks to a database, and therefore
+//!   SQLx. Without it only [`normalize_sql`], [`checksum`], [`embedded_set`]
+//!   and [`build_script`] remain.
 
+pub mod build_script;
+#[cfg(feature = "runner")]
 mod config;
+pub mod embedded_set;
+#[cfg(feature = "runner")]
 mod error;
+#[cfg(feature = "runner")]
 mod legacy;
 mod normalize;
+#[cfg(feature = "runner")]
 mod plan;
+#[cfg(feature = "runner")]
 mod runner;
 
+#[cfg(feature = "runner")]
 pub use config::{
     DEFAULT_LEGACY_TRACKING_TABLES, DEFAULT_TRACKING_TABLE, LegacyEvidence, MigrationConfig,
     RawChecksumTransition, SQLX_MIGRATIONS_TABLE, SchemaGeneration, SchemaMarkers,
     TransitionPolicy,
 };
+#[cfg(feature = "runner")]
+pub use embedded_set::verify_embedded_set;
+pub use embedded_set::{EmbeddedMigrationSet, MigrationSetListing};
+#[cfg(feature = "runner")]
 pub use error::{Error, Result};
+#[cfg(feature = "runner")]
 pub use legacy::{
     PostgresDatabaseIdentity, SQLITE_SIBLING_SUFFIXES, delete_legacy_sqlite_database,
     recreate_legacy_postgres_database,
 };
 pub use normalize::{CHECKSUM_LEN, checksum, checksum_hex, normalize_sql};
+#[cfg(feature = "runner")]
 pub use plan::{AppliedMigration, ChecksumUpgrade, MigrationPlan, plan_migrations};
+#[cfg(feature = "runner")]
 pub use runner::{
     BoxFuture, postgres_schema_generation, postgres_schema_markers, run_postgres_migrations,
     run_sqlite_migrations, sqlite_schema_generation, sqlite_schema_markers,

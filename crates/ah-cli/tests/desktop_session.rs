@@ -8,6 +8,9 @@
 // otherwise its shared imports and helpers are unused on macOS.
 #![cfg(target_os = "linux")]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,6 +31,13 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// These are the native desktop-session tests (Agent Harbor's own sway
+/// bootstrap, its `mock` backend, Appium endpoints): they select the native
+/// substrate explicitly, because GuiAssert is the Linux default (GA5a) and
+/// refuses the `mock` backend. The GuiAssert session tests are
+/// `desktop_guiassert_routing.rs`.
+const NATIVE: (&str, &str) = ("AH_DESKTOP_SUBSTRATE", "native");
 
 struct TestEnv {
     _tmp: TempDir,
@@ -74,6 +84,7 @@ impl TestEnv {
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DESKTOP_SESSION_BACKEND", "mock")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION");
         cmd
     }
@@ -84,6 +95,7 @@ impl TestEnv {
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env_remove("AH_DESKTOP_SESSION_BACKEND")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION");
         cmd
     }
@@ -154,6 +166,7 @@ impl TestEnv {
             .env("AH_BIN", &self.ah_bin)
             .env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
             .env("AH_DESKTOP_SESSION_BACKEND", "mock")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -286,8 +299,10 @@ impl Drop for TestEnv {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_attach_handoff() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_attach_handoff");
 
     let first = env.output(
@@ -336,8 +351,10 @@ fn e2e_desktop_session_attach_handoff() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_idle_reaped_at_default() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_idle_reaped_at_default");
 
     let mut cmd = env.command();
@@ -374,8 +391,10 @@ fn e2e_desktop_session_idle_reaped_at_default() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_agent_owned_not_reaped() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_agent_owned_not_reaped");
 
     let mut child = env.command();
@@ -413,8 +432,10 @@ fn e2e_desktop_session_agent_owned_not_reaped() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_ancestor_walk_resolves() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_ancestor_walk_resolves");
 
     let other = env.output(
@@ -468,8 +489,10 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group");
 
     let shell_script = env._tmp.path().join("detached-shell.sh");
@@ -518,8 +541,10 @@ fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -615,8 +640,10 @@ fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes");
     let fake_bin = env._tmp.path().join("fake-managed-stack");
     let metadata_dir = env._tmp.path().join("metadata");
@@ -803,8 +830,10 @@ fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_registration_timeout_terminates_process_group");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -886,8 +915,10 @@ fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_json_timeout_exits_nonzero() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_json_timeout_exits_nonzero");
     let (session_id, mut session_host) = env.register_mock_desktop_session("launch-timeout");
 
@@ -926,8 +957,10 @@ fn e2e_desktop_launch_json_timeout_exits_nonzero() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_find_scopes_friendly_running_app_without_launching_it() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_find_scopes_friendly_running_app_without_launching_it");
     let (endpoint, server) = spawn_running_app_webdriver_server();
     let (session_id, mut session_host) =
@@ -1031,8 +1064,10 @@ fn e2e_desktop_find_scopes_friendly_running_app_without_launching_it() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_real_session_spawns_with_session_metadata_env");
     let (endpoint, server) = spawn_tree_webdriver_server("Chromium");
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -1263,8 +1298,10 @@ fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running");
     let (endpoint, server) = spawn_empty_tree_webdriver_server();
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -1405,8 +1442,10 @@ fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_uses_sway_exec_for_managed_session");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1622,8 +1661,10 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1722,8 +1763,10 @@ fn e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1797,8 +1840,10 @@ fn e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_terminates_timed_out_atspi_queries");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1897,8 +1942,10 @@ fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new(
         "e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices",
     );
@@ -2099,8 +2146,10 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_uses_virtual_pointer_for_managed_session");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2189,8 +2238,10 @@ fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_element_click_uses_geometry_then_virtual_pointer");
     let element_path = "/desktop_frame/application/frame/panel/panel/button[0]";
     let expected_xpath = "/desktop_frame/application/frame/panel/panel/button[1]".to_string();
@@ -2308,8 +2359,10 @@ fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_propagates_virtual_pointer_failure() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_propagates_virtual_pointer_failure");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2409,8 +2462,10 @@ fn e2e_desktop_click_propagates_virtual_pointer_failure() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_bounds_virtual_pointer_timeout");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2500,8 +2555,10 @@ fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_preserves_modifiers_with_virtual_pointer");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2591,8 +2648,10 @@ fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded");
     let (endpoint, server) = spawn_cleanup_stalling_webdriver_server();
 
@@ -2660,8 +2719,10 @@ fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_scroll_and_drag_use_virtual_pointer");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -2839,8 +2900,10 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -3104,34 +3167,28 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let capture_log = env._tmp.path().join("capture-tools.log");
 
     let grim = fake_bin.join("grim");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &grim,
         "#!/bin/sh\nset -eu\nprintf 'grim:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nexit 9\n",
     )
     .expect("fake grim");
-    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
-    grim_perms.set_mode(0o755);
-    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
 
     let ffmpeg = fake_bin.join("ffmpeg");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &ffmpeg,
         "#!/bin/sh\nset -eu\nprintf 'ffmpeg:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nif [ -z \"$out\" ]; then exit 66; fi\nmkdir -p \"$(dirname \"$out\")\"\nprintf 'fake png data' > \"$out\"\n",
     )
     .expect("fake ffmpeg");
-    let mut ffmpeg_perms = fs::metadata(&ffmpeg).expect("ffmpeg metadata").permissions();
-    ffmpeg_perms.set_mode(0o755);
-    fs::set_permissions(&ffmpeg, ffmpeg_perms).expect("ffmpeg permissions");
 
     let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
     unsafe {
@@ -3239,24 +3296,21 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_uses_session_metadata_environment() {
-    use std::os::unix::fs::PermissionsExt;
-
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_screenshot_uses_session_metadata_environment");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let capture_log = env._tmp.path().join("capture-env.log");
 
     let grim = fake_bin.join("grim");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &grim,
         "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\nxdg=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${XDG_SESSION_TYPE-unset}\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'fake png data' > \"$out\"\n",
     )
     .expect("fake grim");
-    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
-    grim_perms.set_mode(0o755);
-    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
 
     let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
     unsafe {
@@ -3386,8 +3440,10 @@ fn e2e_desktop_screenshot_uses_session_metadata_environment() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -3754,8 +3810,10 @@ fn png_size_and_variety(bytes: &[u8]) -> ((u32, u32), bool) {
 /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
 /// @spec specs/Design-First-Product-Development.md
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn test_a_capture_pass_records_screens_with_their_navigation() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("test_a_capture_pass_records_screens_with_their_navigation");
     require_capture_tools(&env);
     let session = RealSession::start(&env, "capture-pass");
@@ -3906,8 +3964,10 @@ fn test_a_capture_pass_records_screens_with_their_navigation() {
 /// @tag computer-use
 /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn test_capture_fails_loudly_rather_than_returning_blank_images() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("test_capture_fails_loudly_rather_than_returning_blank_images");
     require_capture_tools(&env);
     let plan_path = env._tmp.path().join("desktop-plan.json");
@@ -4061,16 +4121,8 @@ fn test_capture_fails_loudly_rather_than_returning_blank_images() {
 
 #[cfg(target_os = "linux")]
 fn write_executable(path: &Path, contents: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::write(path, contents)
+    ah_test_process_tree::write_executable(path, contents)
         .unwrap_or_else(|err| panic!("write fake executable {} failed: {err}", path.display()));
-    let mut permissions = fs::metadata(path)
-        .unwrap_or_else(|err| panic!("metadata for {} failed: {err}", path.display()))
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)
-        .unwrap_or_else(|err| panic!("chmod fake executable {} failed: {err}", path.display()));
 }
 
 #[cfg(target_os = "linux")]

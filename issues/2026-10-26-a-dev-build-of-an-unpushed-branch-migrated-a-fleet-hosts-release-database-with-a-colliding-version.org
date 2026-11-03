@@ -1,0 +1,309 @@
+#+TITLE: A dev build of an unpushed branch migrated a fleet host's release database with a version that agents uses for another migration, and the fleet pin registers no session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: a fleet CI host: its fleet pin (an =ah-release= build of an =agents= commit, revision not recorded) and an =ah= built from the unpushed branch =enabled-practices= (tree not inspectable); code read on agents @ bd53ba150
+  :area: crates/ah-domain-types/src/workspace.rs (=get_worktree_suffix=, =ah_state_base_dir=), crates/ah-local-db/src/connection.rs (=Database::default_daemon_path=), scripts/hooks/check-migrations-append-only.py, crates/ah-local-db/migrations (=20261025000100_*=)
+  :END:
+
+* Observed
+
+  Reported by the operator on 2026-10-26; this record is from that report, not
+  re-measured, and the host's database was not opened for it.
+
+  On a fleet CI host, an =ah= built from =enabled-practices=, a development
+  branch that has never been pushed, opened that host's release daemon
+  database, =~/.local/share/agent-harbor/daemon.sqlite=, and applied its
+  migration =20261025000100_session_prompt_snapshots= to it.
+
+  The host's fleet pin is an =agents= build. On =origin/agents= the version
+  =20261025000100= belongs to a different migration,
+  =20261025000100_imported_sessions_recording_generation=, in both roots of
+  the store:
+
+  #+begin_src text
+  crates/ah-local-db/migrations/20261025000100_imported_sessions_recording_generation.{up,down}.sql
+  crates/ah-local-db/migrations/postgres/20261025000100_imported_sessions_recording_generation.{up,down}.sql
+  #+end_src
+
+  It landed in =71f0a1e34= (2026-10-25). No release tag contains it, so the
+  pin is an untagged =agents= commit.
+
+  Since then every =ah= launch on the host prints a warning that the session
+  database could not be opened and registers no session. The operator did not
+  quote the warning. The 2026-10-12 incident's =detached-run.log= shows the
+  same path ("could not open the session database …, so this run registers
+  no session"). Here the runner's reason would be a modified migration, not a
+  missing one: the database records version =20261025000100= with the
+  checksum of =session_prompt_snapshots=, and the pin embeds the same version
+  with the checksum of =imported_sessions_recording_generation=. That is
+  inferred from the two trees; the message text itself was not captured.
+
+  This happened again after the 2026-10-24 lockout. After that lockout the
+  operator had moved the host's databases aside. The release build therefore
+  created fresh databases, and the =enabled-practices= build then migrated
+  the fresh daemon database. Whether =state.db= was also touched is not
+  reported.
+
+  The operator's instruction: the host's database is not to be changed. It
+  stays as found until the fix described below lands.
+
+* Expected
+
+  Specified as a target, not yet built. The operator cites this incident as
+  evidence for two areqs:
+
+  - DBISO-AREQ2 ([[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md § DBISO-AREQ2]]):
+    no build uses another channel's state by default, whatever the working
+    directory. A dev build would have used its own root and never opened the
+    release =daemon.sqlite=.
+  - DBISO-AREQ10 ([[file:../specs/Local-State-Isolation.md][§ DBISO-AREQ10]]):
+    no migration ordering accident reaches a released build. Here the accident
+    was two migrations on two branches with the same version.
+
+  If such a store is reached anyway, DBISO-AREQ5 and DBISO-AREQ6 require it to
+  be refused loudly, naming store, path and version, and never written.
+
+* Mechanism
+
+  Two faults combined. Either one alone would have done no harm.
+
+  1. *A dev build resolved the default state root.* This is cause 1 of the
+     2026-10-24 root-cause investigation. Today the only thing that keeps a
+     dev build off the default root is the worktree suffix
+     (=get_worktree_suffix=). It applies only when =AH_DEV_MODE=1= and the
+     working directory is inside a git worktree
+     ([[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Build channels]]).
+     A dev build launched outside a worktree, or without =AH_DEV_MODE=, falls
+     through to the release paths. CI jobs and agent launches are such
+     contexts. The working directory and environment of the
+     =enabled-practices= run were not reported. Either one satisfies the
+     condition.
+  2. *A version collision between an unpushed branch and agents.*
+     =enabled-practices= numbered its migration =20261025000100=. =agents=
+     independently used the same number for another migration. Neither tree
+     has a duplicate version on its own. A database that one of them migrated
+     has, for the other, a modified row at that version, and the migration
+     runner (=crates/ah-db-migrations=, which keeps SQLx's checksum
+     contract) refuses such a database.
+
+  The exact =enabled-practices= tree cannot be inspected because the branch
+  is not on =origin= (=git ls-remote origin= lists no such ref). Its
+  migration's file name and version come from the operator's report. Its
+  contents, its other migrations and the commit the build came from are
+  unknown.
+
+* Why the interim gates did not catch it
+
+  The DBISO-M5 gates are in the tree. None of them can see this shape
+  ([[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Gates by branch]]):
+
+  - The commit hook (=migrations-append-only=) checks one tree. It looks for
+    duplicate versions inside that tree and for changes to the freeze set,
+    which is =origin/dev= (tip =2db5ad456=, 2026-10-15). Neither migration is
+    in the freeze set, and neither tree holds both files.
+  - The =--release-tags= check runs only in the =pre-push= stage, only for
+    pushes to a release ref, and only warns. =enabled-practices= was never
+    pushed anywhere. The check compares against release tags, and the pin is
+    untagged, so it would not have seen the pin either.
+  - The range check (=migration-promotion-gate=) runs only on pull requests
+    into =dev= and =stable=. Neither branch has gone through one.
+
+  This is expected. The spec gives local state isolation (DBISO-AREQ2), not
+  the gates, the job of protecting a release database from unreleased
+  migrations. The gates protect released builds from each other. A dev build
+  of any branch may carry any migration (DBISO-AREQ13), so no repository
+  check can rule out a collision with a branch that never leaves one machine.
+
+* Which DBISO milestones fix it
+
+  From [[file:../milestones/2026-10-24-Local-State-Isolation.milestones.org][the DBISO milestone plan]]:
+
+  - *DBISO-M2* (one state-root resolver): the worktree suffix no longer
+    selects state directories. A dev build resolves the dev root keyed by its
+    checkout id, whatever the working directory and =AH_DEV_MODE=. The
+    =enabled-practices= build would have migrated its own =daemon.sqlite=
+    and left the release one alone. This alone prevents the incident.
+  - *DBISO-M3* (classification): if a build does reach a store of the current
+    genesis whose row at V has another checksum, the store is classified
+    =unrecognized=. It is never migrated or written, and every command prints
+    the refusal banner naming the store, its path, the =modified= version
+    and both migration names.
+    That replaces today's per-launch warning that reaches no one, which is
+    the gap recorded in
+    =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=.
+  - *DBISO-M4* and *DBISO-M6* (=ah db repair=): the explicit repair keeps the
+    original byte-identical in quarantine and imports every row the build can
+    read. It is the remedy for a post-flatten recurrence.
+  - *DBISO-M10* (the flatten): the new genesis retires =20260921000001=. Any
+    database whose genesis row is at that version is classified =retired=,
+    whatever its later rows. This host's database is one of them. It is
+    reset at the same path, the original goes into quarantine, and its
+    session rows are imported
+    ([[file:../specs/Local-State-Recovery.md][Local-State-Recovery.md § The lineage reset]]).
+
+  Messages clarified with this record: the =modified:= line of the refusal
+  banner
+  ([[file:../specs/Local-State-Messages.md][Local-State-Messages.md § Refusal banner]])
+  named only the version. For a same-number collision, the decisive fact is
+  that the recorded row and the embedded file are two different migrations.
+  The tracking table keeps each row's =description= (its =CREATE TABLE= in
+  =crates/ah-db-migrations/src/runner.rs=), so both names are known. The
+  banner's =modified= line now names both, the classification evidence
+  ([[file:../specs/Local-State-Classes.md][Local-State-Classes.md § Classes]])
+  carries them, and the DBISO-M3 verification entry added for this issue
+  checks them. This is a wording clarification within DBISO-AREQ6, not a new
+  requirement.
+
+* Recovery for this host
+
+  - *Until the fix lands:* no manual change, per the operator. The database
+    stays as it is, and launches keep registering no session.
+  - *Once DBISO-M3, DBISO-M4 and DBISO-M10 are on =agents=* (one push,
+    [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Rollout order]]
+    step 4): the first run of a post-flatten =ah-release= pin resets the
+    host's =daemon.sqlite=. The original, with its =-wal= and =-shm=, goes
+    into quarantine byte-identical, and its session rows are imported. The
+    =session_prompt_snapshots= table is not in the release schema. The reset
+    notice reports it as a table not in this schema and does not import it.
+    The databases the operator moved aside after the 2026-10-24 lockout are
+    imported with =ah db import=, their =-wal= included. These are the
+    affected-host process steps of DBISO-M10, and the host is counted there
+    without its name.
+
+* Update 2026-10-31 (two hosts repaired on request)
+
+  - The lockout came back on two fleet CI hosts when the fleet moved to the
+    pin =4ee2688b= on 2026-10-30. One of them is this record's host. On both,
+    the daemon degraded. Every interactive =ai --ah-lite= launch aborted with
+    status 134 ("Failed to create local task manager",
+    =crates/ah-tui/src/record.rs=). Non-interactive =-p= launches still
+    worked. Three stores had the shape described above: one migration
+    recorded under a version that a later merge of =origin/agents= into the
+    authoring branch gave to another migration. Each recorded checksum is
+    the full SHA-384 of the pinned migration it names below:
+    - host A, =state.db=, version =20261021000001=: the row is
+      =20261021000300_policy_decision_detail=; the pin has
+      =login_mailbox_channel_state= there. The old number is from
+      =sensitive-data-sources= at =2289962945=, renumbered in its merge
+      =54f594868b=.
+    - host B (this record's), =daemon.sqlite=, version =20261025000100=:
+      the row is =20261027000100_session_prompt_snapshots=; the pin has
+      =imported_sessions_recording_generation= there. The old number is from
+      =enabled-practices=: the name is in =e899860154=, and =0fbdb257c3=
+      renumbers it.
+    - host B, =state.db=, version =20261014000001=: the row is
+      =20261023000200_session_priority=; the pin has =workspace_feed=
+      there. No pushed commit has this name (the branch's first commit,
+      =7f6b51a82d=, numbers it =20261017000001=). It was applied on
+      2026-10-15 from an unpushed tree.
+  - The launch abort comes from the CLI's =state.db=, which
+    =LocalTaskManager= opens through =Database::default_path=. It does not
+    come from =daemon.sqlite=. On host A, =daemon.sqlite= already matched the
+    pin. Only its =state.db=, last written on 2026-10-21, was stale.
+  - No fleet pin had any of the old forms. The 16 fleet pins from
+    =77b3d292e= (2026-10-20) to =4ee2688b= agree on the normalized checksum
+    of every migration file they share. No first-parent =agents= commit has
+    any of the old file names. Mechanism 1 above, a dev build at the release
+    root, is the only way these rows got into the stores. The gates did what
+    their specification says (§ Why the interim gates did not catch it).
+  - Repair. The fleet manager asked for it on 2026-10-31, which replaces the
+    "no manual change" instruction above. =ah db repair= does not exist yet
+    (DBISO-M4 and DBISO-M6 are planned), and a repair landed on =agents=
+    could not run with the pinned build. Each store was therefore repaired
+    by hand. No AH process held the store, and its =.migrate.lock= was held
+    throughout. The steps were:
+    1. Copy the main file, =-wal= and =-shm= beside the store as
+       =<name>.bak-renumber-<UTC timestamp>=.
+    2. Check that the misplaced row's checksum equals the pinned file's.
+    3. In one transaction, apply that pinned file's own =.down.sql= and
+       delete the row.
+    4. On its next open, the pinned build applied every pending migration
+       in version order.
+
+    Undoing the migration lost nothing: each object it dropped was empty
+    (=policy_decision_log=, =sessions= and =session_prompt_snapshots= held
+    no rows). The repair was rehearsed on copies first. After the same
+    forward migration, each repaired copy had exactly the catalog of a fresh
+    database built from the pinned files.
+  - Result. All four stores on the two hosts are at 55 migrations, head
+    =20261030000200=, and match the pin. On both hosts the daemon starts,
+    =ah health --check-agent-credentials=skip= passes, and an interactive
+    launch reaches the agent's prompt.
+  - For the affected-host steps of DBISO-M10: the repaired stores are
+    ordinary stores of the retiring genesis and are reset like any other.
+    The as-found files stay beside them for =ah db import=. In those copies
+    the main file and the =-wal= are byte-identical to the originals; the
+    =-shm= is only the WAL index.
+  - The record stays open. DBISO-M2 is still planned, so a dev build at the
+    release root can do this again.
+
+* Review 2026-10-31 (the repair and the reproduction)
+
+  - The reasoning above holds against the code: =LocalTaskManager= opens
+    =state.db= (=Database::open_default= → =Database::default_path=), and a
+    =-p= launch records headless and never creates it
+    (=crates/ah-tui/src/record.rs=, =args.headless=), which is why =-p=
+    launches passed. Each recorded checksum is the SHA-384 of the
+    migration's /normalized/ SQL (=ah_db_migrations::checksum=), not of its
+    file's bytes; that is the checksum the pins agree on.
+  - A precondition of repair step 4 that the record does not state: the
+    runner refuses a pending migration numbered below the highest applied
+    one ("is back-dated", =crates/ah-db-migrations/src/plan.rs=, present in
+    the pin =4ee2688b=). Deleting the misplaced row at V and letting the pin
+    apply V works only when no row above V was applied. It held on these
+    stores (the result above), but the procedure is not safe to repeat on a
+    store without checking it first: with a row above V left in place, the
+    pin refuses the repaired store as back-dated.
+  - The fix that makes a refusal visible is DBISO-M3 (the refusal banner),
+    not DBISO-M2: M2 keeps a dev build off the release root, but a store of
+    this shape reached by any other route (an override, a copied file) is
+    still met with today's messages.
+  - Reproduction, and the regression test for DBISO-AREQ6:
+    =crates/ah-cli/tests/modified_migration_launch.rs=. It builds both
+    stores with the build's own migrator in a scratch =AH_HOME=, rewrites
+    the row at =20261025000100= into this record's shape (another
+    migration's name and checksum), and launches =ah claude= with a
+    stand-in =claude= (=--no-sandbox --no-monitoring=), interactively in a
+    PTY and with =-p=. On the 2026-10-31 =agents= tree:
+    - =state.db= collided, interactive: the panic of the incident,
+      =record.rs:10742= "Failed to create local task manager", wrapping
+      "migration 20261025000100 was previously applied but has been
+      modified" (exit 101 in a test build; a release build aborts, 134);
+    - =state.db= collided, =-p=: the agent runs and nothing is said;
+    - =daemon.sqlite= collided, interactive: the agent runs unregistered,
+      with one line naming the path and the runner's error but not the
+      store, the migrations or the fix (and prefixed =ah review:= on an
+      =ah claude= launch).
+    None of them is what DBISO-AREQ6 and Local-State-Messages.md § Refusal
+    banner require (store, path, =modified= version with both migration
+    names, =ah db repair --store …=, no panic). Each case is therefore
+    checked in as a *known failure*: it passes while it fails the spec in
+    exactly the way recorded here, and fails as an UNEXPECTED PASS once
+    DBISO lands, when its =known_failure= wrapper is removed and it becomes
+    the regression test. An intact-root control proves the harness.
+
+* Related
+
+  - =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=:
+    the first instance, also a dev build at the default root. That one had a
+    =missing= row, this one a =modified= row.
+  - =issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org=:
+    a version applied from a tree that was never pushed. That case is the
+    same migration under two versions. This one is two migrations under one
+    version.
+  - =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=:
+    what an unopenable daemon database costs a launch. It also records the
+    2026-10-24 lockout that this incident repeats.
+  - [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]]
+    (DBISO-AREQ2, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ10, DBISO-AREQ17),
+    [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]],
+    [[file:../specs/Local-State-Classes.md][Local-State-Classes.md § Classes]],
+    [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]].
+  - [[file:../milestones/2026-10-24-Local-State-Isolation.milestones.org][2026-10-24-Local-State-Isolation.milestones.org]]:
+    verification entries =same_version_collision_classifies_as_unrecognized=
+    (DBISO-M3), =e2e_dev_and_release_builds_share_a_machine= (DBISO-M9) and
+    =pre_flatten_store_with_colliding_version_is_reset_not_refused=
+    (DBISO-M10).

@@ -28,7 +28,6 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -259,10 +258,7 @@ done
         email = EMAIL_PROFILE,
         conv = CONVERSATION_ID,
     );
-    std::fs::write(&host, script).expect("write fake automation host");
-    let mut perms = std::fs::metadata(&host).expect("host metadata").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&host, perms).expect("chmod fake automation host");
+    ah_test_process_tree::write_executable(&host, script).expect("write fake automation host");
     host
 }
 

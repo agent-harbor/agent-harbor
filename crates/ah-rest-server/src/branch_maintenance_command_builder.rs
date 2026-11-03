@@ -541,6 +541,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_invokes_safe_argv_and_cwd_for_local_vm() -> Result<()> {
         let log_path = test_log_path("command_builder_invokes_safe_argv_and_cwd_for_local_vm")?;
         append_log(&log_path, "starting argv/cwd test\n")?;
@@ -601,6 +602,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_accepts_file_url_for_local_checkout() -> Result<()> {
         let log_path = test_log_path("command_builder_accepts_file_url_for_local_checkout")?;
         append_log(&log_path, "starting file URL local checkout test\n")?;
@@ -648,6 +650,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_passes_configured_database_url_to_child() -> Result<()> {
         let log_path = test_log_path("command_builder_passes_configured_database_url_to_child")?;
         append_log(&log_path, "starting database env test\n")?;
@@ -680,6 +683,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_unshareable_in_memory_database() -> Result<()> {
         let log_path =
             test_log_path("command_builder_fails_closed_for_unshareable_in_memory_database")?;
@@ -713,6 +717,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_remote_repo_without_invoking_command() -> Result<()> {
         let log_path =
             test_log_path("command_builder_fails_closed_for_remote_repo_without_invoking_command")?;
@@ -744,6 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_unsupported_environment_artifact_kind() -> Result<()>
     {
         let log_path = test_log_path(
@@ -779,6 +785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_nonzero_command() -> Result<()> {
         let log_path = test_log_path("command_builder_fails_closed_for_nonzero_command")?;
         append_log(&log_path, "starting nonzero command failure test\n")?;
@@ -808,6 +815,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_malformed_json() -> Result<()> {
         let log_path = test_log_path("command_builder_fails_closed_for_malformed_json")?;
         append_log(&log_path, "starting malformed JSON failure test\n")?;
@@ -836,6 +844,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_builder_fails_closed_for_missing_artifact_metadata() -> Result<()> {
         let log_path = test_log_path("command_builder_fails_closed_for_missing_artifact_metadata")?;
         append_log(&log_path, "starting missing metadata failure test\n")?;

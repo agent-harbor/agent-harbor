@@ -1,0 +1,216 @@
+#+TITLE: A stopped session reads =stopped= to =ah agent monitor=, =running= to =ah session report=, and is absent from =ah session list=: the report store is finalized only by the launch's own settlement, never by the stop or sweep paths that write =stopped=, and the list drops its paging facts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-28
+  :observed_in: a live session (037aaa9d-901b-4e63-9efc-acfca89723a2, an =ah claude --detach= one-shot launch of 2026-10-27) on the operator's shared development host, observed through the three commands on 2026-10-28; read-only evidence from the operator's =~/.local/share/agent-harbor/session-reports/= and =agent-harbor.log=; the operator's =daemon.sqlite= and =recordings/= are masked in the investigating sandbox, so the row itself and the list rank could not be read. Code read on fix/ah-subagent-ux @ 8166d37a9d6.
+  :area: crates/ah-cli/src/session_report.rs (=run=, =reports_dir=, =SessionReport::next_action=), crates/ah-cli/src/detach.rs (=DetachedChildSettlement::settle=, =publish_terminal_state=, =operator_stopped=), crates/ah-rest-server/src/executor.rs (=stop_task=, =signal_detached_session_owner=), crates/ah-server/src/recorder.rs (=mark_stale_recordings_stopped=), crates/ah-rest-server/src/handlers/sessions.rs (=list_sessions=, =session_list_prefix_limit=, =session_list_page_window=), crates/ah-cli/src/session_cmd.rs (=SessionCommands::List=), specs/Agent-Notification-Channel.md, specs/Agent-Session-Supervision.md, specs/CLI/session.md
+  :END:
+
+* Observed
+
+  One session, three answers:
+
+  - =ah agent monitor --session 037aaa9d= resolved the row, logged =status=stopped=
+    and closed the stream. Correct.
+  - =ah session report 037aaa9d= printed the verdict =claude … running= and
+    =next: nothing yet — this is still running; `ah agent monitor` reports the
+    finish, or run `ah session report …` again later=.
+  - =ah session list= did not print the id at all.
+
+  A reader following the advertised interface — the monitor says the session
+  ended, the one retrieval command the notification channel names says it is
+  still running, the triage list has never heard of it — cannot tell which view
+  is wrong, and the =next:= line sends them back to the monitor that already
+  answered.
+
+  What the store holds now (read 2026-10-28 18:50 local):
+  =session-reports/037aaa9d-….json= has ="state": "finished", "outcome":
+  "cancelled"=, =assembledAt 2026-10-27T23:21:56Z=. The launcher log shows the
+  agent process exiting at =23:21:48Z= and =published session.finished= at
+  =23:21:57Z= (=agent-harbor.log= lines 5081, 5094). So in this instance the
+  =running= reading was taken in the window between the row being written
+  =stopped= and the detached child's own settlement rewriting the report; the
+  window is short here, and unbounded in the cases below.
+
+* Root cause
+
+** 1. =ah session report= answers from a file that only the launch's own process finalizes
+
+   =ah session report= reads nothing but the caller-side store:
+   =session_report::run= (=session_report.rs:1305-1313=) loads
+   =<reports_dir>/<id>.json= (=reports_dir=, =:802-808=; =load_report=,
+   =:889-903=) and renders it. It never consults =sessions.status=. The verdict
+   word and the =next:= line come from =ReportState= alone
+   (=verdict=, =:479-483=; =next_action=, =:610-616=).
+
+   For a direct agent launch the file is written =Running= by the launcher at
+   spawn (=detach.rs:1007-1018= via =start_report=, =session_report.rs:905-963=)
+   and flipped to =Finished= in exactly one place: the detached child's own
+   settlement — =DetachedChildSettlement::settle= (=detach.rs:1219-1244=) →
+   =publish_terminal_state= (=:1268-1340=) → =finish_detached_report=
+   (=:1494-1587=). Nothing on the daemon side writes the report store: the only
+   references in =ah-rest-server= / =ah-server= are readers
+   (=handlers/sessions.rs:4462=, =local_report=).
+
+   Every path that writes =stopped= to the row bypasses that settlement:
+
+   - =ah session stop= → =stop_session= (=handlers/sessions.rs:8786-8805=) →
+     =Executor::stop_task= (=executor.rs:7370-7419=) writes =Stopping=
+     (=:7378-7379=) and then =Stopped= (=:7399-7404=) to the row **before** the
+     launch has settled, and only then signals the detached owner's process
+     group with =SIGTERM= and a 10 s grace, escalating to =SIGKILL=
+     (=signal_detached_session_owner=, =:7484-7508=). The row is terminal at
+     once; the report becomes terminal only if and when the signalled child
+     gets back to =run_detachable= (=detach.rs:716-728=) and runs =settle=.
+     =publish_terminal_state= even anticipates this ordering — it reads the row
+     to keep the operator's =stopped= (=operator_stopped=, =:967-979=) — but
+     from the wrong side: it fixes what the *child* writes, not what the reader
+     sees while the child has not written yet.
+   - A child that is =SIGKILL='d after the grace, that leaves through the
+     unsandboxed =std::process::exit= path (issue
+     =2026-10-14-a-detached-no-record-launch-never-settles-its-session=), or
+     whose host dies, never runs =settle=: the file stays =running= forever
+     against a row that says =stopped=.
+   - The daemon's startup sweep marks stale non-terminal recordings =stopped=
+     (=recorder.rs:745-774=, =mark_stale_recordings_stopped=; seen on this host
+     today: =daemon.log= "marked stale non-terminal recording sessions as
+     stopped on daemon startup marked=6" at 05:44Z and =marked=3= at 16:26Z).
+     It writes a status event and syncs the recordings index; it never touches
+     =session-reports/=. Every session it marks keeps a =running= report for
+     good. =run_sessions.rs:755-758= names both writers as "the status
+     =ah session stop= and the daemon's startup sweep write for the same fact"
+     — and neither reaches the report.
+
+   A side effect of the two sources: when the child *does* settle, the three
+   views still use three words for one fact. =TerminalOutcome= has no
+   =stopped= (=agent_session_producers.rs:168-175=) and folds =stopped= into
+   =Cancelled= (=from_status=, =:219-225=), so the row reads =stopped=, the
+   monitor prints =stopped=, and the report reads =cancelled=.
+
+** 2. =ah session list= pages the session out and says nothing about it
+
+   The default list is the newest 50 rows by =started_at=
+   (=session_cmd.rs:34,310-313=; =session_list_prefix_limit=,
+   =handlers/sessions.rs:4120-4143=; =session_list_page_window=, =:4145-4175=;
+   =sort_sessions_newest_first=, =models.rs:605-609=). No filter excludes a
+   =stopped= row — =apply_session_filters= (=models.rs=) only acts on filters the
+   caller passed — so the omission is positional: on this host the session is
+   the 20th-newest of 220 detached runs by directory time alone, and foreground
+   recorded launches, review runs and legacy recordings
+   (=append_legacy_recording_sessions=, =:4244-4290=) sort ahead of it too.
+
+   The REST response carries =nextPage= and =total= (=SessionListResponse=,
+   =ah-rest-api-contract/src/types.rs:3501-3506=; =specs/REST-Service/API.md:566=),
+   but the CLI's text mode prints one row per item and drops both
+   (=session_cmd.rs:1057-1068=). A reader of =ah session list= therefore cannot
+   distinguish "this id is on page 2" from "this id does not exist", which is
+   the reading the observation reports. (The row and its rank could not be
+   verified from the investigating sandbox: the operator's =daemon.sqlite= and
+   =recordings/= resolve to a null device there.)
+
+** 3. =ah agent monitor= reads the row, which is the spec's source of truth
+
+   =resolve_target= (=agent/monitor.rs:1010-1032=) resolves the row and the
+   stream ends on =lifecycle_of_status= (=agent_session_records.rs:172-190=),
+   which lists =stopped= as terminal, in agreement with
+   =SessionStatus::is_terminal= (=types.rs:335-345=). This is the view the
+   other two should agree with.
+
+* Expected
+
+  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]]
+    § "What a run's terminal state is derived from, and what the report
+    states" (lines 639-640): "The exit status, the published =session.finished=
+    and the stored report are three views of one run and must agree." A row
+    that says =stopped= with a report that says =running= is exactly the
+    disagreement this forbids.
+  - [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]]
+    § 2.1 (lines 182-185): =sessions.status= is "the column every =ah session=
+    command and every monitor reads". =ah session report= is an =ah session=
+    command that reads something else and does not reconcile with the column.
+  - [[file:../specs/CLI/session.md][CLI/session.md]] § =ah session report=
+    (lines 416-426): "The single advertised report for a finished run or
+    session … stored beside the daemon database … it answers from the moment a
+    run starts." The command is advertised as *the* answer, so an answer that
+    is stale against the row for an unbounded time is wrong in the one place a
+    reader is told to look; and its =next:= line names =ah agent monitor= as
+    the thing that "reports the finish" when the monitor has already reported
+    it.
+  - [[file:../specs/Sub-Session-Reporting.md][Sub-Session-Reporting.md]]
+    § "How the result reaches the parent" (lines 205-207): =ah session list=
+    exists for "triage without opening every report". A list that silently
+    pages a session out, with the REST paging facts the API conventions require
+    (=API.md:566=) discarded by the CLI, does not support that triage —
+    [[file:../specs/CLI/session.md][CLI/session.md]] lines 137-140 document the
+    50-row bound, not that the bound is invisible.
+
+* Evidence
+
+  - Report store is the only source of =ah session report=:
+    =session_report.rs:1305-1313= (=run=), =:802-808= (=reports_dir=),
+    =:473-476= (=is_running=), =:479-483= (=verdict=), =:610-616=
+    (=next_action=, the quoted =next:= line).
+  - Only the launch's own process finalizes it: =detach.rs:716-728=
+    (=run_detachable=), =:1219-1244= (=settle=), =:1268-1340=
+    (=publish_terminal_state=), =:967-979= (=operator_stopped=); daemon-side
+    grep for =session_report|session-reports|reports_dir= in =ah-rest-server=
+    and =ah-server= finds only the reader at =handlers/sessions.rs:4462=.
+  - Stop writes the row first and signals after: =executor.rs:7370-7419=
+    (=stop_task=), =:7484-7508= (=SIGTERM=, 10 s grace, =SIGKILL=);
+    =handlers/sessions.rs:8786-8805= (=stop_session=).
+  - Sweep writes =stopped= with no report: =recorder.rs:745-774=;
+    =daemon.log= 2026-10-28T05:44:56Z =marked=6=, 16:26:32Z =marked=3=.
+  - Vocabulary split: =agent_session_producers.rs:168-175, 219-225=.
+  - This session: =session-reports/037aaa9d-….json= (=finished= /
+    =cancelled=, =assembledAt 2026-10-27T23:21:56Z=, =elapsedSeconds 10959=);
+    =agent-harbor.log= 5081 ("Process exited code=Some(0)", 23:21:48Z), 5094
+    ("published session.finished", 23:21:57Z).
+  - List window and dropped paging facts: =session_cmd.rs:34, 310-313,
+    1057-1068=; =handlers/sessions.rs:3963-4086, 4120-4143, 4145-4175=;
+    =models.rs:605-609=; =types.rs:3501-3506=.
+  - Monitor: =agent/monitor.rs:1010-1032=; =agent_session_records.rs:172-190=;
+    =types.rs:335-345=.
+
+* Suggested direction
+
+  1. Make the row the authority the report checks against. =session_report::run=
+     should read =sessions.status= beside the file (it already sits next to the
+     daemon database) and, when the row is terminal while the file is
+     =running=, render the row's state instead of "still running" — e.g.
+     =claude <id> stopped (the launch has not settled its report; …)= — and a
+     =next:= that does not point back at the monitor. The same helper serves
+     =ah session show='s report-derived lines.
+  2. Finalize the report where =stopped= is written. =stop_task= and the startup
+     sweep both know the session id and run beside the store; either should
+     write a =Finished= / =cancelled= report with an Agent Harbor annotation
+     ("stopped by operator" / "marked stopped at daemon startup; the launch did
+     not settle") when the file is still =running= after the grace, so a child
+     that never settles leaves no permanent =running=. The child's own later
+     settlement, if it comes, already merges earlier annotations
+     (=detach.rs:1494-1515=).
+  3. Say one word. Either give =TerminalOutcome= a =Stopped= variant or render
+     =cancelled= as "stopped by operator" when the row says =stopped=, so the
+     monitor, the row and the report agree on the word as well as the fact.
+  4. Print the paging facts. =ah session list= text mode should end with the
+     =total= and =nextPage= the response carries (e.g. =50 of 312 sessions;
+     --page 2 for older=), so an absent id reads as "not on this page" rather
+     than "not a session".
+  5. Regression test: stop a detached launch, kill its child before it settles
+     (or run the sweep against a =running= file), then assert that
+     =ah session report= and =ah session show= render the row's terminal state
+     and that =ah session list --json= and text agree on the paging facts.
+
+* Related
+
+  - [[file:2026-10-14-a-detached-no-record-launch-never-settles-its-session.org][2026-10-14 a detached =--no-record= launch never settles its session]]
+    — one of the exit paths that leaves the report =running=; this issue is
+    about what the readers do when that happens, under any cause.
+  - [[file:2026-10-25-a-session-cache-refresh-can-overwrite-a-newer-status-or-revive-a-deleted-session.org][2026-10-25 a session cache refresh can overwrite a newer status]]
+    — a different two-sources-of-truth window on the row itself.
+  - [[file:2026-10-27-ah-session-report-presents-a-truncated-final-message-conclusion-as-complete.org][2026-10-27 =ah session report= presents a truncated conclusion as complete]]
+    — the same command, same investigation stream, a fidelity defect in what it
+    renders once it does settle.
+  - [[file:2026-10-17-stopping-a-hosted-agent-session-never-stops-its-agent-on-the-executor.org][2026-10-17 stopping a hosted agent session never stops its agent]]
+    — the hosted analogue of the stop path.

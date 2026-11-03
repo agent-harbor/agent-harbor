@@ -31,6 +31,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_domain_types::BuildIdentity;
 use ah_ipc::{BoxedIpcStream, ReadinessChannel, ReadinessError, ReadinessWaiter};
 use anyhow::{Context, Result, anyhow, bail};
 use fs2::FileExt;
@@ -359,6 +360,22 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             return connect_with_retry(&opts.control_sock_path, deadline).await;
         }
         Ok(Some(pf)) => {
+            if let Some(mismatch) =
+                describe_build_identity_mismatch(pf.build.as_ref(), &BuildIdentity::current())
+            {
+                // DBISO-M1 records the difference only: both channels still
+                // share the release endpoints, and the existing payload
+                // version policy below decides what happens to the daemon.
+                // Refusing it is DBISO-M2's, together with separate paths.
+                // A daemon without an identity predates DBISO-M1; its old
+                // payload version already gets it replaced, so that case is
+                // only worth a debug line.
+                if pf.build.is_some() {
+                    warn!(pid = pf.pid, path = %opts.pid_file_path.display(), "{mismatch}");
+                } else {
+                    debug!(pid = pf.pid, path = %opts.pid_file_path.display(), "{mismatch}");
+                }
+            }
             let running = instance_running || is_pid_alive(pf.pid);
             if opts.expected_version.as_deref().is_some_and(|expected_version| {
                 !payload_version_matches(&pf.version, expected_version, opts.version_match)
@@ -598,6 +615,26 @@ enum ReadinessOutcome {
     TimedOut(Duration),
 }
 
+/// The daemon handshake's build comparison
+/// ([Local-State-Channels.md § Runtime endpoints and the handshake](../../../specs/Local-State-Channels.md#runtime-endpoints-and-the-handshake)):
+/// `None` when the daemon that wrote the PID file has the client's channel
+/// and checkout id, else a message naming both. A daemon whose PID file
+/// carries no identity predates the channels and is reported as such.
+pub fn describe_build_identity_mismatch(
+    daemon: Option<&BuildIdentity>,
+    client: &BuildIdentity,
+) -> Option<String> {
+    match daemon {
+        Some(daemon) if daemon == client => None,
+        Some(daemon) => Some(format!(
+            "daemon build ({daemon}) differs from this client's ({client})"
+        )),
+        None => Some(format!(
+            "daemon reports no build channel (it predates build channels); this client is {client}"
+        )),
+    }
+}
+
 fn payload_version_matches(
     pid_file_version: &str,
     expected_version: &str,
@@ -706,10 +743,6 @@ pub fn daemon_spawn_lock_path(pid_file: &Path) -> PathBuf {
 /// binds, a PID file it writes — can learn about that daemon without talking
 /// to it: from the daemon's instance lock, the clients' spawn lock and the PID
 /// file. See [`observe_daemon_start`].
-// `Running` carries the parsed PID file, whose paths make it large enough on
-// Windows (wider `PathBuf`s) for clippy's `large_enum_variant` to fail
-// `-D warnings` there only; the value is short-lived and not stored in bulk.
-#[cfg_attr(windows, allow(clippy::large_enum_variant))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonStartState {
     /// A daemon is running for the PID file: it holds the instance lock (from
@@ -717,7 +750,9 @@ pub enum DaemonStartState {
     /// file's process is alive. `published` is its PID file once it has
     /// written one; a daemon writes it only after binding its sockets.
     Running {
-        published: Option<crate::pidfile::DaemonPidFile>,
+        /// Boxed: the parsed PID file is far larger than the other variants
+        /// (clippy `large_enum_variant`).
+        published: Option<Box<crate::pidfile::DaemonPidFile>>,
     },
     /// No daemon runs, but a client holds the spawn lock: it is starting one,
     /// or backing off between respawns of one that died during
@@ -745,7 +780,9 @@ pub fn observe_daemon_start(pid_file: &Path) -> DaemonStartState {
             && !is_zombie(published.pid)
     });
     if daemon_instance_running(pid_file) || pid_running {
-        return DaemonStartState::Running { published };
+        return DaemonStartState::Running {
+            published: published.map(Box::new),
+        };
     }
     let spawn_lock = daemon_spawn_lock_path(pid_file);
     match lock_is_held(&spawn_lock) {
@@ -995,12 +1032,13 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
+            build: None,
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
             observe_daemon_start(&pid_file),
             DaemonStartState::Running {
-                published: Some(published.clone())
+                published: Some(Box::new(published.clone()))
             }
         );
 
@@ -1157,6 +1195,49 @@ mod tests {
         );
     }
 
+    /// DBISO-M1: the handshake compares the daemon's recorded build identity
+    /// with the client's and names both when they differ.
+    #[test]
+    fn build_identity_mismatch_names_both_builds() {
+        use ah_domain_types::BuildChannel;
+        let dev = |id: &str| BuildIdentity {
+            channel: BuildChannel::Dev,
+            checkout_id: Some(id.to_string()),
+        };
+        let release = BuildIdentity {
+            channel: BuildChannel::Release,
+            checkout_id: None,
+        };
+
+        assert_eq!(
+            describe_build_identity_mismatch(Some(&release), &release),
+            None
+        );
+        assert_eq!(
+            describe_build_identity_mismatch(Some(&dev("0123456789ab")), &dev("0123456789ab")),
+            None
+        );
+
+        let channel = describe_build_identity_mismatch(Some(&release), &dev("0123456789ab"))
+            .expect("channels differ");
+        assert!(channel.contains("channel release"), "{channel}");
+        assert!(
+            channel.contains("channel dev, checkout 0123456789ab"),
+            "{channel}"
+        );
+
+        let checkout =
+            describe_build_identity_mismatch(Some(&dev("aaaaaaaaaaaa")), &dev("bbbbbbbbbbbb"))
+                .expect("checkouts differ");
+        assert!(
+            checkout.contains("aaaaaaaaaaaa") && checkout.contains("bbbbbbbbbbbb"),
+            "{checkout}"
+        );
+
+        let legacy = describe_build_identity_mismatch(None, &release).expect("no identity");
+        assert!(legacy.contains("predates"), "{legacy}");
+    }
+
     /// The diagnostic never masks the failure it is annotating: an absent,
     /// empty or unreadable log yields a message, not an error.
     #[test]
@@ -1239,6 +1320,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1309,6 +1391,7 @@ mod tests {
                             fleet: None,
                             acp_sock: None,
                             task_manager_sock: None,
+                            build: None,
                         },
                     )?;
                     Ok(())
@@ -1376,6 +1459,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1467,6 +1551,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1505,6 +1590,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 Ok(())
@@ -1551,6 +1637,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1589,6 +1676,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 Ok(())
@@ -1637,6 +1725,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1677,6 +1766,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 Ok(())
@@ -1730,6 +1820,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1768,6 +1859,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 Ok(())
@@ -1821,6 +1913,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .unwrap();
@@ -1859,6 +1952,7 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 Ok(())

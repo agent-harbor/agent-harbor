@@ -258,6 +258,8 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -1577,4 +1579,84 @@ fn assert_driver_result(result: &Value, expected_driver: &str, task_id: &str) {
     );
     assert!(result["notification"]["delivered"].is_boolean());
     assert_eq!(result["persisted"]["stateJson"]["driver"], expected_driver);
+}
+
+/// A task bounded by a tool allow-list (`allowedTools`) cannot spawn work that
+/// escapes it: a sub-session inherits the list (and the session reports it),
+/// a sub-session agent whose launcher cannot enforce it is refused, and an
+/// ask, which fans out to agents the list does not bound, is refused.
+#[tokio::test]
+async fn test_sdk_work_spawned_by_an_allow_listed_task_stays_under_its_list() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("sub-session-inherits-allowed-tools");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let tools = vec!["Read".to_string(), "Grep".to_string()];
+    let mut request = sample_task_request(&workspace, "a task bounded by an allow-list");
+    request.allowed_tools = Some(tools.clone());
+    let task = client.create_task(&request).await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let parent_session_id = task.session_ids.first().expect("parent session id").clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "a sub-session of a bounded task",
+            "agent": { "type": "claude", "version": "latest", "settings": { "model": "sonnet" } },
+            "parentSessionIds": [parent_session_id.clone()]
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    let session: Value = http
+        .get(server.api_url(&format!("/sessions/{session_id}")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    log.record(serde_json::to_string_pretty(&session)?);
+    assert_eq!(
+        session["allowedTools"],
+        json!(tools),
+        "the sub-session inherits the list"
+    );
+
+    let refused = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "a codex sub-session of a bounded task",
+            "agent": { "type": "codex", "version": "latest", "settings": { "model": "gpt-5.5" } },
+            "parentSessionIds": [parent_session_id.clone()]
+        })),
+    )
+    .await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = refused.text().await?;
+    assert!(body.contains("tool allow-list"), "{body}");
+
+    let ask = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url("/ask"),
+        &token,
+        Some(json!({ "prompt": "what is the capital of France?" })),
+    )
+    .await?;
+    assert_eq!(ask.status(), StatusCode::BAD_REQUEST);
+    let body = ask.text().await?;
+    assert!(body.contains("tool allow-list"), "{body}");
+    Ok(())
 }

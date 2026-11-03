@@ -779,6 +779,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
+                                                          [--scope account-limits:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -809,8 +810,15 @@ DESCRIPTION
                   and issue none of their own while it is valid
                   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
-                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
-                  Fails when no proxy has registered.
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names,
+                  the store it serves and the logins it holds, and (the
+                  custodian's health, decisions Q75 and Q86 of
+                  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75))
+                  whether the custodian's unattended sync runs (`sync:` ok,
+                  stale, failing or never) and the state of the limit view
+                  the proxy reads (`limits:` fresh, or stale
+                  `limit_view_stale` or missing `limit_view_missing`, whose
+                  load is not counted). Fails when no proxy has registered.
   tokens list     The tokens visible to you, never their values (an owner or
                   operator sees every token of the organization).
   tokens revoke   Revoke a token by id.
@@ -823,6 +831,13 @@ DESCRIPTION
                   Mint the proxy's service token (`ahps_...`) for
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
+                  --scope (repeatable) grants more than introspection and
+                  registration; the one scope is `account-limits:write`, with
+                  which the proxy reports the limit windows of the responses
+                  it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
+                  without it the server refuses them (403) and the proxy
+                  logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -841,6 +856,10 @@ EXAMPLES
   # On an operator's machine: mint the proxy's service token, then copy the
   # file to the proxy host (it must stay mode 0600 there).
   ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
+
+  # The same, for a proxy that reports account limits to the server.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --output proxy-1.token
 
   # On a device: issue its proxy token into the store launches read.
   ah servers proxy --server home register
@@ -1137,6 +1156,10 @@ DESCRIPTION
 ARGS
   <BUNDLE>                 The bundle path the notification's `follow_up` names
                            (`<evidence dir>/<YYYY-MM-DD>/<diagnosis id>.json`).
+                           The evidence directory (default `.ah/diagnostics` in
+                           the session's working tree) ignores itself in Git
+                           (Agent-Anti-Halting.md § "The conclusion, and what
+                           reaches the agent's queue").
 
 OUTPUT
   The labelled rendering; with `--json`, the bundle itself.
@@ -1783,6 +1806,19 @@ OPTIONS
   --allow-containers <yes|no>   Permit nested containers (default: yes)
   --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents
+  --allowed-tools <JSON>        Run the agent CLI with exactly these tools: a JSON array
+                                 of the CLI's own tool names and permission rules, e.g.
+                                 '["Read","Edit(./report/**)"]'. The agent's permission
+                                 prompts are then NOT bypassed and a call outside the
+                                 list is refused without asking; `[]` allows no tool.
+                                 Only an agent whose launcher enforces it accepts it
+                                 (today `claude`); any other agent refuses to start. The
+                                 REST server passes a task's `allowedTools` here
+                                 ([REST-Service/API.md](../REST-Service/API.md),
+                                 "Per-task tool allow-list").
+  --read-only-workspace         Bind the workspace read-only in the Linux sandbox
+                                 (needs --sandbox); --mount-rw paths outside it stay
+                                 writable. Refused without the Linux sandbox.
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)
@@ -1791,6 +1827,11 @@ OPTIONS
   --output-dir <PATH>           Directory for recordings and artifacts
   --follow                      Monitor execution and emit notifications on completion
   --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
+  --priority <urgent|high|normal|low>
+                                 Priority of the session this launch creates.
+                                 Precedence: --priority > AH_PRIORITY >
+                                 [inbox] default-priority > normal. See
+                                 [Inbox-Prioritization.md](../Inbox-Prioritization.md).
   --server <NAME|URL>           Start the session on this server (a [servers.<name>]
                                  catalog name or a URL) instead of this machine
   --attach                      After the server created the session, attach to it:
@@ -2235,6 +2276,115 @@ For detailed agent-specific MCP configuration patterns and troubleshooting, see:
 - Provides clear error messages for configuration conflicts
 - Graceful cleanup of workspaces and sandbox resources
 
+#### Signals and exit status
+
+What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
+`SIGHUP`, `SIGINT`), and what it exits with.
+
+- **Plain launch.** On Unix the launch replaces itself with the agent
+  (`exec`), so the agent is the process its caller started. It receives every
+  signal sent to that process or its process group, and its exit status is the
+  launch's.
+- **Launch with an adopted session row.** A launch that registered its own
+  session row (an unrecorded launch under `ah agent record` that reports to
+  the local daemon, with no row yet; see
+  [Inbox-Prioritization.md](../Inbox-Prioritization.md#lifecycle)) must
+  outlive its agent to settle that row. It spawns the agent and waits for it
+  instead, and keeps what a caller observes under `exec`:
+  - **Stop signals are handled from before the row is written.** A stop
+    signal that arrives before the agent is spawned (while the agent's
+    `--version` is probed, say) settles the row `stopped` and ends the launch
+    by that signal. There is no agent to forward it to. If the registration
+    fails, the handling still ends the launch by such a signal, as the
+    default action would have. A launch that re-runs itself (the `--sandbox`
+    relaunch, a branch-view re-run, below) takes the handling over first,
+    whether or not the row was registered, so that the re-run's own handling
+    stops the scope or tears down the view before the launch ends.
+  - **A signal inherited as ignored stays ignored.** A signal the launch was
+    started with ignored (`nohup`'s `SIGHUP`) is not handled, and the agent
+    inherits it ignored.
+  - **Each stop signal reaches the agent exactly once.** The launch forwards a
+    signal it receives unless the agent received it too. The agent receives
+    by itself a signal the terminal generates (Ctrl-C, sent to the foreground
+    process group the agent shares; a hangup unless the launch leads its
+    session), and a stop the recorder's command supervisor sends to every
+    process of the recorded tree. On Linux the supervisor marks those
+    (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
+    has no queued signals, so there the supervisor names itself to its
+    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
+    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
+    variable when it installs its handling and removes it before the agent
+    starts: it never reaches the agent, the agent's tools, or a launch the
+    agent makes. Anything else is forwarded, including `kill <launch pid>`.
+    The rule is the one every forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
+    process-group kill sent with `kill(2)` from outside the group has the
+    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
+    agent receives it twice. On macOS, where the origin of a terminal's signal
+    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
+    `SIGHUP` are forwarded.
+  - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
+    session and forwards the terminal's hangup, it also sends the agent the
+    `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
+    to handle it. Darwin sends no such `SIGCONT`.
+  - **The launch does not die by these signals while the agent runs.** After
+    `SIGTERM` or `SIGHUP` it settles the row `stopped` when the agent exits or
+    1 s after the signal, whichever comes first, because whoever sent it may
+    follow up with `SIGKILL` (the recorder's supervisor gives its tree 2 s).
+    It kills an agent that is still running 10 s after the signal. After
+    `SIGINT` the run is `stopped` only if the agent then exits
+    unsuccessfully. An agent that treats Ctrl-C as "cancel the turn" and
+    later succeeds ends `completed`. An operator's `stopped`, `stopping` or
+    `cancelled`, written while the launch runs (`ah session stop`), is kept
+    with its end time.
+  - **The launch ends as its agent did.** It exits with the agent's exit
+    code, or dies by the signal that killed the agent (reset to its default
+    action, unblocked and raised), whichever signal the launch received, so a
+    parent sees a signal death as under `exec`. That includes a signal whose
+    default action dumps core (`SIGSEGV`, `SIGABRT`, `SIGQUIT`, …). The launch
+    dumps no core of its own: just before it raises such a signal it lowers
+    its own soft `RLIMIT_CORE` to 1 byte (0 when the hard limit is 0). On
+    Linux a limit of exactly 1 makes the kernel skip a piped `core_pattern`
+    handler (a crash reporter), which a limit of 0 does not, and no core
+    file is that small. On macOS any limit below the process's size
+    prevents the dump. The agent's own core dump, made when the agent died,
+    is unaffected; the parent sees the signal without the core flag. Under
+    `ah agent record` the command supervisor reports a signal death as
+    `128 + N`, and the recorder reports a non-zero code as
+    `Process exited with non-zero status: N` and exits 1 itself.
+  - **The agent dies with the launch.** On Linux the agent is spawned with
+    `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
+    exited, so killing the launch outright (`SIGKILL`) kills the agent, as
+    under `exec`. macOS has no parent-death signal: there the agent outlives
+    a launch killed outright, until the recorder's supervisor retires the
+    tree.
+  - `SIGKILL` of the launch cannot be handled. The row then stays `running`
+    until the next daemon's startup sweep reads it as `stopped`.
+  - **A launch that re-runs itself** finds, in the re-run, the row already
+    written, so the re-run does not adopt it. The launch that registered the
+    row settles it from how the re-run ended and then ends as the re-run did
+    (by the rule above). The run is `stopped` when a stop signal reached the
+    launch before the re-run ended, unless it was a `SIGINT` and the re-run
+    then succeeded. Otherwise it is `completed` for exit 0 and `failed` for
+    any other end, including a re-run that died by a signal of its own.
+    There are two such launches:
+    - **A `--sandbox` launch on Linux** relaunches itself into a user-owned
+      systemd scope and waits for the relaunch. On a stop signal it stops
+      the whole scope with that signal (then `SIGKILL` after 250 ms) and
+      ends by it. Inside the scope the sandbox does not forward signals by
+      this rule: a tree-wide stop reaches the sandboxed agent from the
+      supervisor and again from the scope stop.
+    - **A launch in a path-preserving branch view** (a `cow-overlay` ZFS or
+      Btrfs clone: the launch's own isolated working copy, `--branch`, or a
+      branch it inherited) re-runs itself inside the view. A stop signal it
+      receives while the re-run runs is forwarded to the re-run and counts
+      as a stop although the agent then exits with a code of its own (an
+      agent that traps `SIGTERM`). One received before the re-run started
+      means the re-run is not started at all.
+  - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
+    Seatbelt profile, leaves the row to the startup sweep
+    (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+
 **Examples:**
 
 ```bash
@@ -2587,7 +2737,6 @@ OPTIONS
   --rows <N>                 Terminal rows (attempts to resize; default: current size)
   --cols <N>                 Terminal columns (attempts to resize; default: current size)
   --brotli-q <0-11>          Brotli compression quality (default: 4)
-  --gutter <left|right|none> Position of snapshot indicator gutter (default: left)
   --headless                 Run without live viewer UI
   --env <KEY=VALUE>          Environment variable to set (repeatable)
   --task-manager-socket <PATH> Path to task manager socket for event streaming/coordination
@@ -2596,6 +2745,14 @@ ARGUMENTS
   COMMAND                    Command to execute and record
   ARGS                       Arguments for the command
 ```
+
+The live viewer gives the recorded command's terminal its whole width and
+draws nothing beside it. `--gutter <left|right|none>` and `--line-numbers`,
+which placed a column of snapshot indicators there, are retired: they are
+still accepted, so existing launch lines keep parsing, and are ignored, and
+the help no longer lists them. A moment is reached by navigating to it, which
+shows the agent's screen as it was then
+([`ah-agent-record.md`](../ah-agent-record.md) §3, §6.0.1).
 
 `record export` and `record import` are compatibility subcommands recognized
 before launching the historical `record <COMMAND>` path. A command literally
@@ -2987,14 +3144,21 @@ The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable
 ah agent fs snapshot [OPTIONS]
 
 DESCRIPTION
-  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC.
+  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC. This is the command agent snapshot hooks run; it takes a snapshot only when snapshots were opted into.
 
 OPTIONS
   --recorder-socket <PATH>    IPC socket path for recorder notification (optional)
+  --fs-snapshots <PROVIDER>   (global) Take a snapshot with this provider;
+                              `disable` takes none
+  --label <LABEL>             User-visible snapshot label (optional)
+  --activity <awaiting-input|resumed>
+                              Only notify the recorder of a turn boundary;
+                              never snapshots
 ```
 
 Behavior:
 
+- **Opt-in**: Continuous snapshots are off by default. The command takes a snapshot only when its own `--fs-snapshots` names a value other than `disable`; otherwise when the launch's `AH_CONTINUOUS_SNAPSHOTS` is `on` (`off` takes nothing, whatever else is set); otherwise when a sandbox context, a branch's `AH_SNAPSHOT_PROVIDER` or the `fs-snapshots` configuration key names a provider. Otherwise it takes nothing, says why on stderr, and exits 0 ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in))
 - **Repository Selection**: Uses standard [Repository Selection](../CLI-Repository-Selection.md) logic
 - **Provider Selection**: Applies [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm
 - **Snapshot Creation**: Creates filesystem snapshot using the selected provider
@@ -3008,8 +3172,8 @@ Implementation notes:
 Examples:
 
 ```bash
-# Create a snapshot with default settings
-ah agent fs snapshot
+# Create a snapshot with an explicitly named provider
+ah agent fs snapshot --fs-snapshots git
 
 # Create snapshot for recorder coordination during agent recording
 ah agent fs snapshot --recorder-socket /tmp/recorder.sock

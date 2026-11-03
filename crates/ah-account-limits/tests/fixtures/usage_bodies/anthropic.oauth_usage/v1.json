@@ -1,0 +1,23 @@
+{
+  "five_hour": {"utilization": 42.0, "resets_at": "2026-10-24T15:00:00.000000+00:00"},
+  "seven_day": {"utilization": 81.5, "resets_at": "2026-10-30T09:00:00Z"},
+  "seven_day_oauth_apps": null,
+  "seven_day_opus": {"utilization": 12.0, "resets_at": "2026-10-30T09:00:00Z"},
+  "seven_day_sonnet": {"utilization": 64.0, "resets_at": "2026-10-30T09:00:00Z"},
+  "extra_usage": {
+    "is_enabled": true,
+    "monthly_limit": 5000,
+    "used_credits": 1250,
+    "utilization": 25.0,
+    "currency": "USD",
+    "disabled_reason": null
+  },
+  "limits": [
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 7.0,
+     "resets_at": "2026-10-30T09:00:00Z", "severity": "normal", "is_active": false,
+     "scope": {"model": {"display_name": "Fixture Model"}}},
+    {"kind": "session", "group": "session", "percent": 42.0,
+     "resets_at": null, "severity": "normal", "is_active": true, "scope": null}
+  ],
+  "invented_identifier": "fixture-org-al24-0001"
+}

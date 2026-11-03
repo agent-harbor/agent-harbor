@@ -413,33 +413,13 @@ pub async fn launch(
         };
 
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
-    let scope = BootstrapTokenScope {
-        // A per-session cloud VM belongs to the fleet, not to a person: there
-        // is no owner binding to carry (Fleet Connect M1 §2.4.5).
-        owner_user_id: None,
-        vm_id: req.vm_name.clone(),
-        org_id: org_id.clone(),
-        // OT5: cloud-VM launch is org-scoped enrollment (team NULL ⇒ org-enrolled).
-        team_id: None,
-        project_id: project_id.clone(),
-        feature_set_hint: vec![],
-        expires_at: None,
-    };
-    let minted = match service.token_issuer.mint(scope) {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mint_failed",
-                format!("mint bootstrap token: {e}"),
-            );
-        }
-    };
-    let session_id = launch_session_id(&req.vm_name, &minted.jti);
-    // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
-    //     stages the share + boots the VM).
-    let spec = VmLaunchSpec {
+    // The session id is derived from the token's `jti`, and the token names
+    // the session, so the `jti` is chosen first.
+    let jti = uuid::Uuid::new_v4().to_string();
+    let session_id = launch_session_id(&req.vm_name, &jti);
+    // The launch, still without its token: the launcher sees everything it
+    // records a lease from, and the token is filled in once minted.
+    let mut spec = VmLaunchSpec {
         vm_orchestrator: req.vm_orchestrator.clone(),
         vm_name: req.vm_name.clone(),
         allow_kvm: req.allow_kvm,
@@ -448,8 +428,8 @@ pub async fn launch(
         cpus: req.cpus,
         memory_mb: req.memory_mb,
         disk_gb: req.disk_gb,
-        bootstrap_jwt: minted.token.clone(),
-        bootstrap_jti: minted.jti.clone(),
+        bootstrap_jwt: String::new(),
+        bootstrap_jti: jti.clone(),
         server_url: req.server_url.clone(),
         fleet_url: req.fleet_url.clone(),
         server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
@@ -457,6 +437,55 @@ pub async fn launch(
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
     };
+    // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
+    // that keeps a `session_instance` lease commits its intent here and names
+    // it, so the token (and the `issued_svids` row its redemption writes)
+    // carries the lease the VM will run under, and the lease exists before
+    // anything that can boot a VM does (Executor-Enrollment §3.1.1).
+    let lease_id = match state.vm_session_launcher.reserve_instance_lease(&spec).await {
+        Ok(lease_id) => lease_id,
+        Err(detail) => {
+            warn!(error = %detail, vm_id = %req.vm_name, "recording the instance lease intent failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lease_intent_failed",
+                format!("record the session's instance lease: {detail}"),
+            );
+        }
+    };
+    let scope = vm_session_bootstrap_scope(
+        &req.vm_name,
+        &org_id,
+        project_id.clone(),
+        &session_id,
+        lease_id.clone(),
+    );
+    let minted = match service.token_issuer.mint_with_jti(scope, jti) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
+            // Nothing was booted under the reserved lease; give it back so it
+            // does not wait for the reconciler.
+            if lease_id.is_some() {
+                if let Err(cleanup) = state.vm_session_launcher.teardown(&spec).await {
+                    warn!(
+                        vm_id = %req.vm_name,
+                        error = %cleanup,
+                        "releasing the reserved instance lease after a mint failure failed"
+                    );
+                }
+            }
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mint_failed",
+                format!("mint bootstrap token: {e}"),
+            );
+        }
+    };
+    // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
+    //     stages the share + boots the VM).
+    spec.bootstrap_jwt = minted.token.clone();
+    debug_assert_eq!(spec.bootstrap_jti, minted.jti);
     // Lifecycle: register the spec before any await that can expose this
     // session to concurrent stop/delete handlers. Those handlers first gate on
     // the session row and then consult the active-launch map; inserting the
@@ -561,6 +590,9 @@ pub async fn launch(
                     "VmSessionLauncher::teardown after mid-launch cancellation failed"
                 );
             }
+            // The concurrent teardown revoked the session's identity before
+            // the VM could have enrolled; revoke whatever it enrolled since.
+            revoke_session_identity(&state, &org_id, &session_id, "launch failure").await;
         } else if let Err(cleanup_err) =
             teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
         {
@@ -618,6 +650,9 @@ pub async fn launch(
                 "VmSessionLauncher::teardown after mid-launch cancellation failed"
             );
         }
+        // As above: the VM may have enrolled after the concurrent teardown
+        // revoked the session's identity.
+        revoke_session_identity(&state, &org_id, &session_id, "mid-launch cancellation").await;
         record_vm_session_state(
             &state,
             &req,
@@ -1019,7 +1054,44 @@ async fn teardown_claimed_vm_session_launch(
     // gone, binding-checked parent cleanup prevents this child from deleting a
     // route that has already been rebound.
     forget_executor_session_route(state, session_id, &spec.vm_name, reason).await;
+    revoke_session_identity(state, &spec.org_id, session_id, reason).await;
     Ok(true)
+}
+
+/// Revoke the session-scoped SVIDs of the session `session_id` of `org_id`
+/// once its VM is gone (Executor-Enrollment §3.1.1: a per-session VM's
+/// identity lives no longer than its session). A failure is logged and
+/// leaves the identity to expire: renewal refuses it once the session is
+/// terminal, so it cannot outlive its certificate.
+async fn revoke_session_identity(state: &AppState, org_id: &str, session_id: &str, reason: &str) {
+    let Some(service) = state.enrollment_service.as_ref() else {
+        return;
+    };
+    let revoked = async {
+        let mut tx = service.db.begin_tenant_tx(org_id).await?;
+        let revoked = ah_local_db::IssuedSvidStore::revoke_by_session_on(
+            &mut tx,
+            org_id,
+            session_id,
+            Utc::now().timestamp(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<u64, ah_local_db::Error>(revoked)
+    }
+    .await;
+    match revoked {
+        Ok(revoked) => debug!(
+            session_id,
+            reason, revoked, "revoked the torn-down VM session's identity"
+        ),
+        Err(error) => warn!(
+            session_id,
+            reason,
+            error = %error,
+            "could not revoke the torn-down VM session's identity; it expires unrenewed"
+        ),
+    }
 }
 
 async fn await_lifecycle_task(
@@ -1429,7 +1501,49 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
     }
 }
 
-fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
+/// The bootstrap scope a per-session VM's token is minted with, by
+/// `/vm-sessions/launch` and by the in-process LR2 path
+/// (`ah_cli::agent::vm_provisioning::stage_for_vm`).
+///
+/// The VM is a session instance: it runs the one session `session_id` and
+/// holds its own SVID inside it, so the identity is **session-scoped**
+/// (Executor-Enrollment §3.1.1): never a placement candidate, delivered
+/// nothing but that session's work, renewed only while the session is live,
+/// and revoked at teardown. It belongs to no person (Fleet Connect M1
+/// §2.4.5) and to no team (OT5).
+///
+/// `lease_id` is the session's `session_instance` lease
+/// (Durable-Execution-State-and-HA §2) when the launcher records one: its
+/// intent is committed before this token is minted
+/// ([`crate::vm_session_launcher::VmSessionLauncher::reserve_instance_lease`]),
+/// so the token, and the `issued_svids` row its redemption writes, name a
+/// lease that already exists. `None` for a launcher that keeps no lease.
+pub fn vm_session_bootstrap_scope(
+    vm_name: &str,
+    org_id: &str,
+    project_id: Option<String>,
+    session_id: &str,
+    lease_id: Option<String>,
+) -> BootstrapTokenScope {
+    BootstrapTokenScope {
+        owner_user_id: None,
+        vm_id: vm_name.to_string(),
+        org_id: org_id.to_string(),
+        team_id: None,
+        project_id,
+        session: Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id,
+        }),
+        feature_set_hint: vec![],
+        expires_at: None,
+    }
+}
+
+/// The session id of a per-session VM launch: derived from the VM name and
+/// the bootstrap token's `jti`, so it is unique per launch even when a VM
+/// name is reused, and known before the token (which names it) is minted.
+pub fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
     let mut vm_component = String::with_capacity(vm_name.len());
     for ch in vm_name.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
@@ -1599,6 +1713,8 @@ async fn record_vm_session_state(
                     .filter_map(|message| vm_session_log_event(message, timestamp)),
             );
             let session = InternalSession {
+                extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session: Session {
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),
@@ -1635,11 +1751,15 @@ async fn record_vm_session_state(
                         .and_then(|selection| selection.fallback_reason.clone()),
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
+                    priority: Default::default(),
+                    allowed_tools: None,
                 },
                 logs: Vec::new(),
                 events,
@@ -2300,6 +2420,7 @@ fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
         mount_path: req.cwd.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
         host: Some(req.vm_name.clone()),
         devcontainer_details: None,
+        bound_clone: None,
     }
 }
 
@@ -3454,6 +3575,7 @@ mod tests {
     /// and answered with `in-VM ExecuteAgent dispatch lost executor before
     /// completion: lost` — discarding confirmed, finished security work.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_survives_heartbeat_lapse_past_lost_threshold() {
         let log = create_test_log("execute-agent-survives-heartbeat-lapse-past-lost-threshold");
         let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
@@ -3541,6 +3663,7 @@ mod tests {
     /// tokio picks an arm at random, so this fails with probability
     /// `1 - 2^-ROUNDS`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_prefers_a_delivered_result_over_terminal_presence() {
         let log = create_test_log(
             "execute-agent-guard-prefers-a-delivered-result-over-terminal-presence",
@@ -3577,6 +3700,7 @@ mod tests {
     /// `Executor-Enrollment.md §6.7.1` has already rescheduled the executor's
     /// sessions and revoked its SVIDs, and which `transition()` never leaves.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_only_at_reaped_not_at_lost() {
         let log = create_test_log("execute-agent-guard-terminates-only-at-reaped-not-at-lost");
         let cfg = crate::executor_presence::PresenceConfig::tight_for_tests();
@@ -3640,6 +3764,7 @@ mod tests {
     /// the bound that keeps an ungracefully-killed guest from parking the
     /// request behind the channel's 6 h QUIC idle timeout.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_when_the_presence_row_disappears() {
         let log =
             create_test_log("execute-agent-guard-terminates-when-the-presence-row-disappears");
@@ -3762,6 +3887,7 @@ mod tests {
     /// the RPC future's own failure is what bounds this case, so relaxing the
     /// presence watchdog did not turn a dead executor into a hang.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_surfaces_a_closed_connection_as_a_transport_error() {
         let log = create_test_log(
             "execute-agent-guard-surfaces-a-closed-connection-as-a-transport-error",
@@ -3856,6 +3982,7 @@ mod tests {
     /// have no bound short of those six hours. Here the executor reconnects on
     /// a second, real QUIC connection and the dispatch on the first one ends.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_when_the_executor_reconnects_on_a_new_connection() {
         let log = create_test_log(
             "execute-agent-guard-terminates-when-the-executor-reconnects-on-a-new-connection",
@@ -4041,6 +4168,7 @@ mod tests {
     /// result over the new connection instead of answering
     /// `lost executor before completion: disconnected`.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_delivers_the_buffered_result_after_a_midrun_reconnect() {
         let log = create_test_log("execute-agent-reattach-delivers-the-buffered-result");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4195,6 +4323,7 @@ mod tests {
     /// the dispatched binding, holds the row table so the poll stops again, and
     /// runs the epilogue there.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_disconnect_epilogue_reads_as_a_superseded_connection_never_a_forgotten_executor() {
         let log = create_test_log("disconnect-epilogue-reads-as-superseded");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4264,6 +4393,7 @@ mod tests {
     /// is rebound, the dispatch ends with a clear error once the reattach window
     /// has genuinely expired.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_gives_up_after_the_reattach_window_without_hanging() {
         let log = create_test_log("execute-agent-reattach-gives-up-after-the-reattach-window");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4371,6 +4501,7 @@ mod tests {
     /// (a re-issued or stolen SVID, or §6.7.1's duplicate-identity case) and must
     /// never be handed the buffered result — the fetch must not even be sent.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_refuses_a_reconnect_authorized_for_a_different_tenant() {
         let log = create_test_log("execute-agent-reattach-refuses-a-different-tenant");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4584,6 +4715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_session_agent_choice_accepts_grok() {
         let mut req = sample_request(Some("run Grok in the VM"));
         req.agent = "grok".to_string();
@@ -4598,6 +4730,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_provider_validation_matches_production_local_vm_routes() {
         let log = create_test_log("starting-point-provider-production-local-vm-routes");
         for provider in ["tart", "tart-macos", "tart-linux-arm"] {
@@ -4641,6 +4774,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_session_creation_preserves_selected_team_and_task_scope() {
         let log = create_test_log("vm-session-selected-team-and-task-scope");
         let _failure_log = FailureLog(log.clone());
@@ -4819,6 +4953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_forgets_executor_route() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4860,6 +4995,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_executor_session_routes_installs_parent_session_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4908,6 +5044,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_live_route_registration_invalidates_stale_parent_bundle() {
         let log = create_test_log("live-route-invalidates-stale-durable-parent");
         let _failure_log = FailureLog(log.clone());
@@ -4976,6 +5113,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_forgets_parent_executor_route_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5045,6 +5183,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_captures_before_stop_or_delete_cleanup() {
         let log = create_test_log("teardown-active-captures-before-stop-delete");
         let _failure_log = FailureLog(log.clone());
@@ -5155,6 +5294,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn single_user_stop_capture_uses_default_tenant_storage_scope() {
         let log = create_test_log("single-user-stop-capture-default-tenant");
         let _failure_log = FailureLog(log.clone());
@@ -5264,6 +5404,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_teardown_failure_restores_spec_and_live_route_for_retry() {
         let log = create_test_log("teardown-failure-restores-live-binding");
         let _failure_log = FailureLog(log.clone());
@@ -5352,6 +5493,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_cancelled_teardown_continues_and_redundant_teardown_waits() {
         let log = create_test_log("cancelled-teardown-continues");
         let _failure_log = FailureLog(log.clone());
@@ -5461,6 +5603,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn timed_out_terminal_inspection_still_tears_down_runtime() {
         let log = create_test_log("timed-out-terminal-inspection-teardown");
         let _failure_log = FailureLog(log.clone());
@@ -5557,6 +5700,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_vm_session_cleanup_removes_parent_route_after_capture_boundary() {
         let log = create_test_log("terminal-cleanup-request-parent-fallback");
         let _failure_log = FailureLog(log.clone());
@@ -5641,6 +5785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_rebound_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5718,6 +5863,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_same_executor_rebound_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5806,6 +5952,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_rebound_canonical_route() {
         let log = create_test_log("teardown-preserves-rebound-canonical-route");
         let _failure_log = FailureLog(log.clone());
@@ -5894,6 +6041,7 @@ mod tests {
     /// AgentHarborFS state if the host happens to hold a stale local mirror under
     /// the same parent id.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redundant_teardown_after_spec_drained_preserves_new_owner_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5977,6 +6125,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn route_only_teardown_forgets_self_binding_but_preserves_rebound_child() {
         let log = create_test_log("route-only-teardown-binding-check");
         let _failure_log = FailureLog(log.clone());
@@ -6046,6 +6195,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_launch_params_preserve_vm_session_prompt() {
         let mut request = sample_request(Some("full review prompt"));
         request.task_label = Some("ah review security reviewer".to_string());
@@ -6065,6 +6215,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_task_prompt_uses_task_label_without_changing_execution_prompt() {
         let mut request = sample_request(Some("full review prompt with generated context"));
         request.task_label = Some(" ah review security reviewer ".to_string());
@@ -6088,6 +6239,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_preserves_acp_stdio_command() {
         let mut request = sample_request(Some("review focus"));
         request.agent = "acp".to_string();
@@ -6112,6 +6264,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parent_session_ids_preserve_remote_executor_parent_link() {
         let mut request = sample_request(Some("review focus"));
         request.parent_session_id = Some(" parent-session ".to_string());
@@ -6126,6 +6279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn executor_route_session_ids_trim_and_dedupe_parent_alias() {
         let log = create_test_log("executor-route-id-bounds");
         let _failure_log = FailureLog(log.clone());
@@ -6171,6 +6325,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_labels_prefer_host_owner_url_over_guest_callback_url() {
         let mut request = sample_request(Some("review focus"));
         request.server_url = "http://10.0.2.2:3001".to_string();
@@ -6185,6 +6340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_preserves_requested_snapshot_provider() {
         let req = sample_request(Some("review focus"));
 
@@ -6206,6 +6362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_defaults_to_bootstrap_token_lifetime() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = None;
@@ -6217,6 +6374,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_preserves_shorter_explicit_override() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = Some(42);
@@ -6228,6 +6386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_caps_explicit_override_at_bootstrap_token_expiry() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = Some(600_000);
@@ -6239,6 +6398,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_without_timeout_waits_for_late_registration() {
         let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -6261,6 +6421,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_with_explicit_timeout_still_fails_when_absent() {
         let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -6283,6 +6444,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_stops_when_active_launch_is_cancelled() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())

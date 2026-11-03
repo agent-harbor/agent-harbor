@@ -535,8 +535,20 @@ fn glibc_version() -> (u32, u32) {
 
 impl Drop for Bench {
     fn drop(&mut self) {
-        self.session.stop();
-        self.decoy.stop();
+        // A server that will not stop is a failure of the server; Drop cannot
+        // fail the test, so it is written to the log and the console.
+        for (name, result) in [
+            ("session", self.session.stop()),
+            ("decoy", self.decoy.stop()),
+        ] {
+            if let Err(error) = result {
+                self.log.line(&format!("the {name} server did not stop: {error}"));
+                eprintln!(
+                    "the {name} server did not stop: {error} (log: {})",
+                    self.log.path.display()
+                );
+            }
+        }
     }
 }
 
@@ -1071,7 +1083,7 @@ fn a_moved_veto_library_refuses_the_next_exec() {
         shell_quote(&path_word(&moved)),
         bench.child_line(row)
     );
-    let control = format!("{}", bench.child_line(row));
+    let control = bench.child_line(row);
     bench.refused_row(row, &script, &control, "is gone");
 }
 

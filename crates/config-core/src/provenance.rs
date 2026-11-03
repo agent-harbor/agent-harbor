@@ -208,6 +208,39 @@ mod scope_tier_tests {
     use super::*;
     use ah_config_types::policy_floor::ConfigScopeTier as Tier;
 
+    /// SDS7: `ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS`
+    /// names exactly the repository and workspace scopes, which may only
+    /// narrow a data-source key. Exhaustive over [`Scope`] by a `match`, so a
+    /// new scope must decide whether it is one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn t_the_repository_and_workspace_tags_are_exactly_those_scopes() {
+        use ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS as TAGS;
+        for scope in Scope::ALL.iter().copied() {
+            let repository_or_workspace = match scope {
+                Scope::WorkspaceFile
+                | Scope::DbWorkspace
+                | Scope::Repo
+                | Scope::DbRepo
+                | Scope::RepoUser => true,
+                Scope::BuiltIn
+                | Scope::System
+                | Scope::DbOrg
+                | Scope::DbTeam
+                | Scope::User
+                | Scope::Env
+                | Scope::CliConfig
+                | Scope::Flags => false,
+            };
+            assert_eq!(
+                TAGS.contains(&scope.policy_tag()),
+                repository_or_workspace,
+                "{scope:?}"
+            );
+        }
+        assert_eq!(TAGS.len(), 5);
+    }
+
     /// **The whole `Scope` -> `ConfigScopeTier` mapping, swept, against an
     /// independently transcribed expectation.**
     ///
@@ -225,6 +258,7 @@ mod scope_tier_tests {
     /// §"Configuration Layers and Precedence" and from each variant's own doc
     /// comment, not derived from `trust_tier`.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
         let expected: &[(Scope, Tier)] = &[
             // Shipped with Agent Harbor: the built-in defaults layer.
@@ -332,6 +366,10 @@ pub struct Provenance {
     /// with a differing value. Consumed by `ah config --explain-security` (and
     /// `--explain`) so a would-be override discarded by a pin is visible and
     /// auditable (requested vs effective).
+    ///
+    /// Keyed by the **leaf** that was dropped: a pin on a table (`enforced =
+    /// ["plugin-host"]`) records each value it masked under that table at the
+    /// value's own dotted path, so `--explain` of that key finds it.
     pub dropped: BTreeMap<String, Vec<(Scope, J)>>,
     /// The trust tier of each layer that was **loaded**, keyed by its scope.
     ///
@@ -341,6 +379,11 @@ pub struct Provenance {
     /// one workspace-file layer, so one entry per scope is one entry per layer.
     /// Read it through [`Provenance::trust_tier`].
     pub layer_tiers: BTreeMap<Scope, ah_config_types::policy_floor::ConfigScopeTier>,
+    /// Pins an **untrusted** layer (`repo`, `repo-user`) declared that the
+    /// engine did not apply, in resolution order. See [`PinRefusal`] for the
+    /// two reasons and `specs/Configuration.md` §"Non-overridable pins
+    /// (generalized)" for the rule.
+    pub refused_pins: Vec<RefusedPin>,
 }
 
 impl Provenance {
@@ -363,6 +406,170 @@ impl Provenance {
     pub fn policy_scope_ref(&self, scope: Scope) -> ah_config_types::policy_floor::ScopeRef {
         ah_config_types::policy_floor::ScopeRef::new(scope.policy_tag(), self.trust_tier(scope))
     }
+}
+
+/// Why the engine did not apply a pin an untrusted layer declared.
+///
+/// Only the untrusted tier ([`Scope::trust_tier`] `Untrusted`: a repository's
+/// `.agents/config.toml` and `.agents/config.user.toml`) is restricted. A
+/// configured or invoking-user layer may pin any dotted path, including one it
+/// leaves unset — a system or user file pinning `agent-session-user` at its
+/// default is the documented answer to a hostile repository naming an account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinRefusal {
+    /// The layer sets no value at or beneath the pinned path. A layer may pin
+    /// only keys it sets; a repository pinning a key it leaves unset would mask
+    /// that key out of every higher layer — the database repository layer,
+    /// the environment, `--config` and flags — and so veto their values
+    /// without stating one of its own.
+    SetsNothing,
+    /// The pinned value is, contains, or lies within a security-critical key
+    /// (`ah_config_types::policy_floor::SecurityCriticalKey`). Untrusted scopes
+    /// may only narrow those keys, and the monotonic floor decides that from
+    /// every scope's request; a pin would mask a stricter request from a
+    /// higher layer before the floor could see it.
+    SecurityCritical,
+}
+
+/// One pin an untrusted layer declared that the engine did not apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefusedPin {
+    /// The refused dotted path: the declared entry for
+    /// [`PinRefusal::SetsNothing`], the set leaf for
+    /// [`PinRefusal::SecurityCritical`].
+    pub key: String,
+    /// The untrusted scope that declared it.
+    pub scope: Scope,
+    /// Why it was not applied.
+    pub reason: PinRefusal,
+}
+
+impl PinRefusal {
+    /// A short, value-free explanation for `--explain`.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            PinRefusal::SetsNothing => {
+                "the layer sets no value there, and an untrusted layer may pin only keys it sets"
+            }
+            PinRefusal::SecurityCritical => {
+                "it is a security-critical key, which an untrusted layer may narrow but not pin"
+            }
+        }
+    }
+}
+
+/// Whether the dotted path `pin` names `key` itself or a table containing it.
+pub fn path_covers(pin: &str, key: &str) -> bool {
+    key.strip_prefix(pin)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+impl Provenance {
+    /// The pin that binds `key`: a pin on `key` itself or on a table that
+    /// contains it, as `(pinned path, pinning scope)`. When several apply, the
+    /// most foundational scope is the one that bound it (masking runs
+    /// foundation-upward); ties go to the shorter path.
+    pub fn pin_covering(&self, key: &str) -> Option<(&str, Scope)> {
+        self.pinned_by
+            .iter()
+            .filter(|(pin, _)| path_covers(pin, key))
+            .min_by_key(|(pin, scope)| (**scope, pin.len()))
+            .map(|(pin, scope)| (pin.as_str(), *scope))
+    }
+
+    /// The pin that makes a write of `key` into the `target` scope ineffective,
+    /// as `(pinned path, pinning scope)`: a pin bound by a scope **below**
+    /// `target` (masking runs foundation-upward, so only such a pin masks the
+    /// target's value out of the merge) on `key` itself, on a table containing
+    /// it, or on a key inside it (writing or deleting a table rewrites what is
+    /// pinned beneath it). A pin bound by `target` itself or by a scope above it
+    /// does not mask a `target` value, so it is not returned. When several
+    /// apply, the most foundational scope wins; ties go to the shorter path.
+    ///
+    /// The write surfaces (`ah config set`, `ah config <key> --delete`, the
+    /// `ah server remote-tasks` toggle) refuse with this pin rather than report
+    /// success for a value the merge would discard (`specs/Configuration.md`
+    /// §"Admin-enforced values").
+    pub fn pin_refusing_write(&self, key: &str, target: Scope) -> Option<(&str, Scope)> {
+        self.pinned_by
+            .iter()
+            .filter(|(pin, scope)| {
+                **scope < target && (path_covers(pin, key) || path_covers(key, pin))
+            })
+            .min_by_key(|(pin, scope)| (**scope, pin.len()))
+            .map(|(pin, scope)| (pin.as_str(), *scope))
+    }
+
+    /// [`Provenance::pin_refusing_write`] as the refusal every configuration
+    /// writer reports: `Err` names the key, the target scope, the pinning scope
+    /// and the pinned path, and never a value.
+    ///
+    /// `ah config set|delete`, `ah server remote-tasks`, `ah onboard`, the REST
+    /// onboarding endpoint, `ah servers add|remove`, `ah extensions
+    /// add|remove|enable|disable`, the background process's always-on switch
+    /// and the TUI settings dialog all check a write
+    /// here before making it (`specs/Configuration.md` §"Admin-enforced
+    /// values"), so no writer reports success for a value the merge discards.
+    pub fn refuse_pinned_write(
+        &self,
+        verb: &'static str,
+        key: &str,
+        target: Scope,
+    ) -> Result<(), PinnedWrite> {
+        match self.pin_refusing_write(key, target) {
+            Some((pinned, pin_scope)) => Err(PinnedWrite {
+                verb,
+                key: key.to_owned(),
+                target,
+                pinned: pinned.to_owned(),
+                pin_scope,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The refused pins that concern `key`: declared on `key` itself or on a
+    /// table containing it.
+    pub fn refused_pins_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a RefusedPin> {
+        self.refused_pins.iter().filter(move |refused| path_covers(&refused.key, key))
+    }
+}
+
+/// A configuration write refused because a pin bound below the target scope
+/// covers the written path ([`Provenance::refuse_pinned_write`]).
+///
+/// The message names the key, the target scope, the pinning scope and the
+/// pinned path — never a value, which may be a secret.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "Cannot {verb} '{key}' in {} scope: it is enforced by the {} scope's pin on '{pinned}', \
+     which a {} value cannot override",
+    .target.policy_tag(),
+    .pin_scope.policy_tag(),
+    .target.policy_tag()
+)]
+pub struct PinnedWrite {
+    /// What the writer was doing (`set`, `delete`, `change`, …).
+    pub verb: &'static str,
+    /// The dotted key the writer meant to write, as the loader reads it.
+    pub key: String,
+    /// The scope the write was for.
+    pub target: Scope,
+    /// The pinned dotted path that covers `key`.
+    pub pinned: String,
+    /// The scope that bound the pin.
+    pub pin_scope: Scope,
+}
+
+/// The dotted key a value written at `file_key` in a configuration **file** is
+/// read as.
+///
+/// The loader hoists every key of a file's `[general]` table to the root
+/// (`loader::flatten_general_section`), so `general.multiplexer` in a file is
+/// the key `multiplexer` — and a pin on `multiplexer` binds it. A writer that
+/// writes under `[general]` checks the pin of the key this returns.
+pub fn loaded_key(file_key: &str) -> &str {
+    file_key.strip_prefix("general.").unwrap_or(file_key)
 }
 
 /// Record provenance changes between two JSON configurations

@@ -7,7 +7,16 @@ pub mod actions;
 pub mod appium_manager;
 pub mod browser_profile;
 pub mod capture;
+// SDS15: `ah desktop snapshot`, `detect-changes`, `detect-windows`.
+pub mod capture_blocks;
+// SDS15 native snapshot readers, verified on neither platform yet (the
+// `native-desktop-snapshot` feature is off by default).
+#[cfg(all(target_os = "macos", feature = "native-desktop-snapshot"))]
+pub mod capture_native_macos;
+#[cfg(all(target_os = "windows", feature = "native-desktop-snapshot"))]
+pub mod capture_native_windows;
 pub mod convenience;
+pub mod daemon_input;
 pub mod doctor;
 pub mod elements;
 pub mod lifecycle;
@@ -46,6 +55,9 @@ pub mod session_remote_view;
 pub mod session_supervisor;
 pub mod speech;
 pub mod substrate;
+pub mod substrate_pacing;
+pub mod substrate_runner;
+pub mod substrate_session;
 pub mod tree;
 pub mod wayvnc_provider;
 pub mod webdriver;
@@ -55,9 +67,10 @@ use clap::{Args, Subcommand};
 
 #[derive(Args, Clone, Debug)]
 pub struct DesktopArgs {
-    /// Desktop substrate for this command: `native` (the default) or
-    /// `guiassert` (GuiAssert's `guiassert` CLI / `guiassert serve`, see
-    /// specs/Computer-Use/GuiAssert-Substrate.md). Overrides
+    /// Desktop substrate for this command: `guiassert` (GuiAssert's
+    /// `guiassert` CLI / `guiassert serve`, see
+    /// specs/Computer-Use/GuiAssert-Substrate.md; the default on Linux) or
+    /// `native` (the default on macOS and Windows). Overrides
     /// `AH_DESKTOP_SUBSTRATE`.
     #[arg(long, global = true, value_enum)]
     pub substrate: Option<substrate::DesktopSubstrate>,
@@ -124,6 +137,14 @@ pub enum DesktopCommands {
     LoginSession(login_session_cmd::LoginSessionArgs),
     /// Run OCR on a screenshot of the desktop or a region
     Ocr(ocr::OcrArgs),
+    /// Accessibility snapshot of the focused window (text, roles, bounds,
+    /// application, title, browser URL), with secure fields, private
+    /// windows, protected surfaces and the configured deny lists excluded
+    Snapshot(capture_blocks::SnapshotArgs),
+    /// Mark which of a sequence of PNG frames are new visual states (SSIM)
+    DetectChanges(capture_blocks::DetectChangesArgs),
+    /// Find windows in an image, or in the redacted display, from pixels alone
+    DetectWindows(capture_blocks::DetectWindowsArgs),
     /// Start speech capture (launch Orca with custom speech-dispatcher output module)
     SrStart(speech::SrStartArgs),
     /// Stop speech capture
@@ -144,6 +165,11 @@ pub enum DesktopCommands {
     ProfileLogin(browser_profile::ProfileLoginArgs),
     /// Run as an MCP stdio server for desktop automation tools
     McpServer(mcp_server::McpServerArgs),
+    /// Revoke every desktop capability and refuse desktop input until
+    /// `ah desktop resume` (the kill switch of DMI-AREQ1)
+    StopAll(daemon_input::KillSwitchArgs),
+    /// Re-enable desktop input after `ah desktop stop-all`
+    Resume(daemon_input::KillSwitchArgs),
     /// Hidden lifecycle host process used by `session new`.
     #[command(name = "internal-session-host", hide = true)]
     InternalSessionHost(session::InternalSessionHostArgs),

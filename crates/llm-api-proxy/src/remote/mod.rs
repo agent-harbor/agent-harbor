@@ -7,18 +7,32 @@
 //!
 //! - [`ca`]: the proxy's name-constrained CA — generation, fingerprinting,
 //!   inspection and the check a device runs before trusting a fetched CA.
+//!   Also holds a second, narrowly-scoped CA's generation and checks
+//!   (decision Q113, `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+//!   selection).
 //! - [`state`]: the CA state directory (`ca.pem`, `ca-key.pem`, `ca.json`),
 //!   generated once and replaced by rotation.
 //! - [`auth`]: device-token authentication ([`auth::DeviceTokenVerifier`]).
 //! - [`auth_host`]: the proxy's own answers on the token endpoint hosts of
 //!   held logins (placeholder refreshes, issuer discovery, refusals).
-//! - [`capture`]: capture sessions — the device's account selection and the
+//! - [`capture`]: capture sessions — their bound account, policy and the
 //!   per-session request logs.
+//! - [`health`]: account health, when `401`s mark an account unhealthy
+//!   (decision Q95).
+//! - [`selection`]: proxy-side account selection, the limit book and the
+//!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
+//! - [`path_policy`]: the requests of an injected host that may carry the
+//!   proxy's credential (the per-host allowlists, decision Q42).
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`observability`]: the admin surface's status document and Prometheus
+//!   exposition (`crate::admin` decides who may read them).
 //! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
 //!   (`raw-tls-mitm-launch --remote-proxy`).
+//! - [`shim_link`]: the credential shim's link from the device relay to the
+//!   proxy's switch coordinator
+//!   (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
@@ -29,29 +43,46 @@ pub mod auth;
 pub mod auth_host;
 pub mod ca;
 pub mod capture;
+pub mod credential_pipe;
 pub mod custody;
+pub mod health;
 pub mod injection;
+pub mod observability;
+pub mod path_policy;
 pub mod relay;
+pub mod relay_dial;
+pub mod relay_log;
+pub mod selection;
 pub mod server;
 pub mod server_verifier;
+pub mod shim_link;
 pub mod state;
+pub(crate) mod switch_coordinator;
+pub mod transient;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
     TokenRejection, TokenVerdict, VerifierError,
 };
 pub use capture::{
-    CaptureSession, CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits,
-    CaptureSessionRecord, CaptureSessionRequest, CaptureSessions, WELL_KNOWN_CAPTURE_SESSIONS,
+    AccountEventLine, Binding, CaptureSession, CaptureSessionError, CaptureSessionIssued,
+    CaptureSessionLimits, CaptureSessionRecord, CaptureSessionRequest, CaptureSessions,
+    WELL_KNOWN_CAPTURE_SESSIONS,
 };
 pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
+pub use health::AccountHealthMonitor;
 pub use injection::{
-    AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
-    RegistryCredentialSource, UpstreamCredential, UpstreamCredentialSource,
+    AccountSelection, CredentialAudience, HELD_CREDENTIAL_MISSING, InjectionError,
+    ROTATING_CREDENTIAL_UNSUPPORTED, RegistryCredentialSource, SelectedCredential,
+    SelectionRequest, UpstreamCredential, UpstreamCredentialSource,
 };
+pub use selection::{LimitBook, SelectionReason, SelectionSettings};
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
 pub use server_verifier::{
     CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
     ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,
 };
-pub use state::{CaCustody, CaMetadata, CaStateDir, KeyLocation, ProxyCa};
+pub use state::{
+    CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
+    ProxyCa,
+};

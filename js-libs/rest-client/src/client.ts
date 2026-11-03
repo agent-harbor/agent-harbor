@@ -89,6 +89,8 @@ import type {
   DraftTask,
   DraftUpdate,
   ExecutorSummaryResponse,
+  FleetExecutorsResponse,
+  FleetServersResponse,
   ExecutorUsageData,
   ExtraInfo,
   ExtrasListResponse,
@@ -186,6 +188,9 @@ import type {
   LoginSurfaceResponse,
   LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
+  LoginProvidersResponse,
+  CreateAccountRequest,
+  CreateAccountResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
   ListSuggestionsResponse,
@@ -309,10 +314,16 @@ import type {
   LeaderboardFilters,
   LeaderboardResponse,
   UserPreferences,
+  AccountLimitHistory,
+  AccountLimitHistoryQuery,
   AccountLimits,
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshResult,
 } from './types.js';
 
 /**
@@ -1727,6 +1738,27 @@ export class ApiClient {
   }
 
   /**
+   * One window's stored history (`GET /api/v1/account-limits/{account_id}/history`,
+   * AL18): the newest `limit` rows of the range, oldest first, and whether
+   * older rows were left out (`truncated`).
+   */
+  async getAccountLimitHistory(
+    accountId: string,
+    query: AccountLimitHistoryQuery,
+  ): Promise<AccountLimitHistory> {
+    const params = new URLSearchParams();
+    params.set('window_kind', query.window_kind);
+    if (query.scope !== undefined) params.set('scope', query.scope);
+    if (query.since_ms !== undefined) params.set('since_ms', String(query.since_ms));
+    if (query.until_ms !== undefined) params.set('until_ms', String(query.until_ms));
+    if (query.before_observation_id !== undefined) {
+      params.set('before_observation_id', query.before_observation_id);
+    }
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}/history?${params}`);
+  }
+
+  /**
    * URL of the account limits event stream, for the
    * `@agent-harbor/sse-client` package outside the browser. `changed_since`
    * is not sent: it narrows the list only.
@@ -1740,8 +1772,11 @@ export class ApiClient {
   /**
    * Subscribes to the account limits stream with the browser's EventSource
    * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
-   * `window_updated` and `credentials_updated`. The WebUI authenticates with
-   * its session cookie, which EventSource sends.
+   * `window_updated` and `credentials_updated`, the refresh and sync events,
+   * and from a daemon that relays the hub (AL39, AL40; the WebUI applies them
+   * from AL41) `device_status_updated`, `view` (where the data now comes from;
+   * a fresh `snapshot` follows it) and `refresh_pushed`. The WebUI
+   * authenticates with its session cookie, which EventSource sends.
    *
    * @returns EventSource instance (call .close() to unsubscribe)
    */
@@ -1769,12 +1804,59 @@ export class ApiClient {
     listen('snapshot');
     listen('window_updated');
     listen('credentials_updated');
+    listen('refresh_started');
+    listen('refresh_finished');
+    listen('refresh_recorded');
+    listen('sync_status');
+    listen('device_status_updated');
+    listen('view');
+    listen('refresh_pushed');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
       }
     };
     return eventSource;
+  }
+
+  /**
+   * Asks the daemon for a manual refresh (AL11): of one account
+   * (`POST /api/v1/account-limits/{account_id}/refresh`), or of every account
+   * (`POST /api/v1/account-limits/refresh`) when `accountId` is omitted. It
+   * resolves when the refresh is accepted (`202`, its progress arrives as
+   * `refresh_started` and `refresh_finished` events) or refused (`409`, with
+   * the reason and when it ends); other failures throw `ApiClientError`.
+   *
+   * It sends `X-AH-Requested-With: webui`, which the daemon requires before
+   * the WebUI's session cookie may authenticate a refresh
+   * (`specs/Account-Limits-Dashboard.md` § Open Questions 1, Option A).
+   */
+  async refreshAccountLimits(
+    accountId?: string,
+    request: AccountLimitsRefreshRequest = {},
+  ): Promise<AccountLimitsRefreshResult> {
+    const endpoint =
+      accountId === undefined
+        ? '/account-limits/refresh'
+        : `/account-limits/${encodeURIComponent(accountId)}/refresh`;
+    const response = await this.fetchResponse(
+      endpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+        headers: { 'X-AH-Requested-With': 'webui' },
+      },
+      true,
+    );
+    if (response.status === 409) {
+      const refused = JSON.parse(await response.text()) as AccountLimitsRefreshRefused;
+      return { status: 'refused', refused };
+    }
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+    const accepted = JSON.parse(await response.text()) as AccountLimitsRefreshAccepted;
+    return { status: 'accepted', accepted };
   }
 
   // ===========================================================================
@@ -2936,6 +3018,23 @@ export class ApiClient {
    */
   async getExecutorSummary(): Promise<ExecutorSummaryResponse> {
     return this.request('/executors/summary');
+  }
+
+  /**
+   * Lists the local daemon's connected servers (Self-Hosted-Fleet M14): the
+   * fleet targets a new task may name. Empty on a server connected to no
+   * other.
+   */
+  async listFleetServers(): Promise<FleetServersResponse> {
+    return this.request('/fleet/servers');
+  }
+
+  /**
+   * Lists the executors of the connected server `name`, read by the local
+   * daemon over its connection (Self-Hosted-Fleet M14).
+   */
+  async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
+    return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
   }
 
   /**
@@ -5798,6 +5897,18 @@ export class ApiClient {
   }
 
   /**
+   * Lists every provider an account can be added for, in display order.
+   *
+   * Backed by `GET /api/v1/login-capabilities` (specs/Account-Onboarding.md
+   * OB6), so the Add-account picker is data rather than a hard-coded list.
+   *
+   * @returns The providers with their preferred onboarding method
+   */
+  async getLoginProviders(): Promise<LoginProvidersResponse> {
+    return this.request(`/login-capabilities`);
+  }
+
+  /**
    * Fetches the per-provider login capabilities that drive the Add-account
    * consent step (benefit headline + hard-credential grant options).
    *
@@ -5810,6 +5921,25 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Adds an account with a key-shaped onboarding method: the server checks the
+   * key with the provider and stores it only if accepted.
+   *
+   * Backed by `POST /api/v1/accounts` (specs/Account-Onboarding.md OB5). The
+   * response never contains a submitted field; refusals answer 400 (a missing
+   * or unknown field), 409 (label taken), 422 (key refused) or 503 (provider
+   * unreachable), each naming the dashboard to act on.
+   *
+   * @param request - The provider, method, label and fields
+   * @returns What was stored and how the key was checked
+   */
+  async createAccount(request: CreateAccountRequest): Promise<CreateAccountResponse> {
+    return this.request(`/accounts`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

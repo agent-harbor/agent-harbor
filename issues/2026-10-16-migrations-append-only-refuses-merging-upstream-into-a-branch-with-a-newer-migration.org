@@ -35,3 +35,45 @@
   no parent (for example, check against =MERGE_HEAD= as well as =HEAD= when =MERGE_HEAD=
   exists). Until then, such a merge is committed with =SKIP=migrations-append-only=, and its
   body records the =--diff-range= check that passed.
+
+  Grounding: =docs/Database-Migrations.md= (Rules 2 and 3) applies the forward-only and
+  no-back-dating rules to a /new/ migration, one "appended after every existing one". A
+  migration already committed on the other parent is an existing migration, not a new one.
+  The same document says the hook refuses a commit that "adds a file whose version is not
+  above every existing one in its directory", and it documents =SKIP=migrations-append-only=
+  only for a deliberate schema reset. A routine merge is not a schema reset, so the current
+  workaround is not one the document sanctions. Not otherwise specified for merges.
+
+* Recurrence
+
+** 2026-10-24: inbox-prioritization merge of origin/agents 19a13bf3ec9
+
+   The branch =inbox-prioritization= carries M0's =20261023000200_session_priority=, for
+   SQLite and PostgreSQL. Merging =origin/agents= 19a13bf3ec9 into it brings in SDS7's
+   =20261022000200_session_governing_data_sources=. The pre-commit run of
+   =migrations-append-only= in the =nix develop= shell refused all four of agents' files
+   (=scripts/hooks/check-migrations-append-only.py=, =diff_endpoints= returns =HEAD= and
+   =staged_name_status= diffs =--cached= against it, so =MERGE_HEAD= is never consulted):
+
+   #+begin_example
+   added    crates/ah-local-db/migrations/20261022000200_session_governing_data_sources.up.sql
+     (version 20261022000200 is not above the highest existing version 20261023000200;
+      migrations are forward-only)
+   #+end_example
+
+   =--diff-range origin/agents..<merge>= exits 0, and =--diff-range HEAD..<merge>= reproduces
+   the refusal. The merge was committed as 38cf2f0d73e with =SKIP=migrations-append-only=, and
+   its body records the range check. The defect hits every branch that adds a migration and
+   later takes upstream, so it recurs on each catch-up merge until the hook understands merges.
+
+** 2026-10-27: enabled-practices merge of origin/agents b3cfddca538
+
+   The branch =enabled-practices= carried EP2's =20261023000100_session_prompt_snapshots=,
+   which clashed with agents' =20261023000100_llm_proxy_service_token_scopes= (same version).
+   The merge renumbers EP2's migration, which has not landed, to
+   =20261025000100_session_prompt_snapshots= (SQLite and PostgreSQL, statements unchanged),
+   as =docs/Database-Migrations.md= rule 6 permits before landing. The pre-commit run of
+   =migrations-append-only= refused agents' =20261022000200= and =20261023000100= files as
+   back-dated against the first parent, and the rename as a deletion of an existing file.
+   =--diff-range origin/agents..<merge>= exits 0. The merge was committed with
+   =SKIP=migrations-append-only=, and its body records the range check.

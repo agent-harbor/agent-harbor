@@ -1,0 +1,133 @@
+{
+  "definition": {
+    "body": {
+      "id": "main",
+      "kind": "sequence",
+      "steps": [
+        {
+          "action": "forge.open-pr",
+          "id": "open",
+          "input": {
+            "ticket": {
+              "op": "ref",
+              "path": "input.ticket"
+            }
+          },
+          "kind": "action",
+          "outputSchema": {
+            "properties": {
+              "number": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "branches": [
+            {
+              "id": "deadline",
+              "kind": "wait",
+              "timeoutSeconds": 86400,
+              "until": {
+                "at": {
+                  "op": "ref",
+                  "path": "input.due"
+                },
+                "on": "deadline"
+              }
+            },
+            {
+              "id": "merged",
+              "kind": "wait",
+              "until": {
+                "correlation": {
+                  "op": "ref",
+                  "path": "open.number"
+                },
+                "event": "forge.pr.merged",
+                "on": "event"
+              }
+            },
+            {
+              "id": "opened",
+              "kind": "wait",
+              "until": {
+                "node": "open",
+                "on": "operation"
+              }
+            }
+          ],
+          "id": "watch",
+          "join": {
+            "mode": "all"
+          },
+          "kind": "parallel"
+        },
+        {
+          "branches": [
+            {
+              "id": "approve",
+              "kind": "wait",
+              "timeoutSeconds": 3600,
+              "until": {
+                "on": "humanResponse",
+                "question": "Ship \"it\"?\nReply yes/no."
+              }
+            },
+            {
+              "extension": "acme.noop",
+              "id": "bare",
+              "kind": "extension",
+              "version": "2"
+            }
+          ],
+          "id": "either",
+          "join": {
+            "mode": "any"
+          },
+          "kind": "parallel"
+        },
+        {
+          "extension": "acme.rich",
+          "id": "rich",
+          "kind": "extension",
+          "payload": {
+            "Z": [
+              true,
+              false
+            ],
+            "a": null,
+            "nested": {
+              "a": {},
+              "b": []
+            },
+            "é": "x",
+            "｡": 1,
+            "😀": 2
+          },
+          "version": "1.0.0"
+        }
+      ]
+    },
+    "id": "waits",
+    "inputSchema": {
+      "properties": {
+        "due": {
+          "type": "string"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  "description": "Every wait condition with its timeout, join defaults (onFailed: fail), an extension with no payload (null) and one with a payload whose keys sort by code point: 'Z' < 'a' < 'é' < U+FF61 < U+1F600 (UTF-16 order would put the astral key before U+FF61).",
+  "expect": {
+    "canonical": "{\"body\":{\"id\":\"main\",\"kind\":\"sequence\",\"steps\":[{\"action\":\"forge.open-pr\",\"id\":\"open\",\"input\":{\"ticket\":{\"op\":\"ref\",\"path\":\"input.ticket\"}},\"kind\":\"action\",\"outputSchema\":{\"properties\":{\"number\":{\"type\":\"integer\"}},\"type\":\"object\"}},{\"branches\":[{\"id\":\"deadline\",\"kind\":\"wait\",\"timeoutSeconds\":86400,\"until\":{\"at\":{\"op\":\"ref\",\"path\":\"input.due\"},\"on\":\"deadline\"}},{\"id\":\"merged\",\"kind\":\"wait\",\"until\":{\"correlation\":{\"op\":\"ref\",\"path\":\"open.number\"},\"event\":\"forge.pr.merged\",\"on\":\"event\"}},{\"id\":\"opened\",\"kind\":\"wait\",\"until\":{\"node\":\"open\",\"on\":\"operation\"}}],\"id\":\"watch\",\"join\":{\"mode\":\"all\",\"onFailed\":\"fail\"},\"kind\":\"parallel\"},{\"branches\":[{\"id\":\"approve\",\"kind\":\"wait\",\"timeoutSeconds\":3600,\"until\":{\"on\":\"humanResponse\",\"question\":\"Ship \\\"it\\\"?\\nReply yes/no.\"}},{\"extension\":\"acme.noop\",\"id\":\"bare\",\"kind\":\"extension\",\"payload\":null,\"version\":\"2\"}],\"id\":\"either\",\"join\":{\"mode\":\"any\"},\"kind\":\"parallel\"},{\"extension\":\"acme.rich\",\"id\":\"rich\",\"kind\":\"extension\",\"payload\":{\"Z\":[true,false],\"a\":null,\"nested\":{\"a\":{},\"b\":[]},\"é\":\"x\",\"｡\":1,\"😀\":2},\"version\":\"1.0.0\"}]},\"id\":\"waits\",\"inputSchema\":{\"properties\":{\"due\":{\"type\":\"string\"},\"ticket\":{\"type\":\"string\"}},\"type\":\"object\"},\"policies\":{\"resources\":{}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:140a11c95f646f2e7bc4b315c60f9fece97405a6bf8a635e658a029303346f37"
+  }
+}

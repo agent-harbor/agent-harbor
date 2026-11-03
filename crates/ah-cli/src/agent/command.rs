@@ -820,9 +820,9 @@ impl MessageArgs {
     pub async fn run(&self) -> Result<()> {
         let ctx = SessionContext::from_env()?;
         let parent_socket = crate::supervisor_notify::endpoint_from_env().filter(|_| {
-            std::env::var("AH_SUPERVISOR_SESSION_ID").ok().is_none_or(|parent| {
-                self.recipient.strip_prefix("id:").unwrap_or(&self.recipient) == parent
-            })
+            std::env::var(crate::session_progress::ENV_PARENT_SESSION_ID).ok().is_none_or(
+                |parent| self.recipient.strip_prefix("id:").unwrap_or(&self.recipient) == parent,
+            )
         });
         let outcome = if let Some(socket) = parent_socket {
             crate::supervisor_message::send(&socket, self, &ctx).await?
@@ -1087,6 +1087,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn switch_os_parses_os_and_executor() {
         use clap::Parser;
         #[derive(Parser, Debug)]
@@ -1130,6 +1131,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn message_parses_recipient_and_flags() {
         use clap::Parser;
         #[derive(Parser, Debug)]
@@ -1155,6 +1157,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn message_builds_correlated_request_from_flags() {
         let ctx = SessionContext {
             session_id: "impl-session".to_string(),
@@ -1200,6 +1203,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn switch_os_requests_the_handoff_with_the_acked_high_water_mark() {
         let ctx = switch_os_ctx();
         let args = SwitchOsArgs {
@@ -1237,6 +1241,7 @@ mod tests {
     /// request may be sent, because the server would otherwise confirm a
     /// migration whose history it does not hold.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_failed_flush_sends_no_handoff_request() {
         let ctx = switch_os_ctx();
         let args = SwitchOsArgs {

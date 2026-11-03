@@ -735,13 +735,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_sleeping_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(path, "#!/bin/sh\nprintf fake-osascript-started\nsleep 5\n")
-            .expect("write fake osascript");
-        let mut permissions = std::fs::metadata(path).expect("stat fake osascript").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod fake osascript");
+        // Written in a forked child, so no descriptor open for writing can be
+        // inherited by a process another test thread spawns, which would make
+        // its exec fail with ETXTBSY ("Text file busy").
+        ah_test_process_tree::write_executable(
+            path,
+            "#!/bin/sh\nprintf fake-osascript-started\nsleep 5\n",
+        )
+        .expect("write fake osascript");
     }
 
     /// Close any iTerm2 windows left over from previous test runs.
@@ -960,6 +961,7 @@ end extractUUID
 
     /// Verifies that id() returns "iterm2" for the multiplexer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_id() {
         let mux = ITerm2Multiplexer::default();
         assert_eq!(mux.id(), "iterm2");
@@ -967,6 +969,7 @@ end extractUUID
 
     /// Verifies that next_window_id() generates unique window IDs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_next_window_id() {
         let mux = ITerm2Multiplexer::default();
         let id1 = mux.next_window_id();
@@ -978,6 +981,7 @@ end extractUUID
 
     /// Verifies that next_pane_id() generates unique pane IDs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_next_pane_id() {
         let mux = ITerm2Multiplexer::default();
         let id1 = mux.next_pane_id();
@@ -990,6 +994,7 @@ end extractUUID
     /// Verifies AppleScript newline-delimited window id output is parsed
     /// without preserving blank lines or whitespace.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_window_ids_from_applescript_output() {
         let parsed = parse_window_ids(" window-1\n\nwindow-3 \r\n");
         assert_eq!(parsed, vec!["window-1".to_string(), "window-3".to_string()]);
@@ -998,6 +1003,7 @@ end extractUUID
     /// Verifies the iTerm2 AppleScript adapter terminates a stuck osascript
     /// process before nextest has to kill the test process.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn test_run_applescript_times_out_hung_osascript_process() {
         let log_path = unique_test_log_path("hung-osascript-timeout");
@@ -1047,6 +1053,7 @@ end extractUUID
 
     /// Verifies that version() returns a valid version string when iTerm2 is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when iTerm2 is available
         // This is a simple sanity check that the function works
@@ -1067,6 +1074,7 @@ end extractUUID
 
     /// Verifies that ITerm2Multiplexer can be created successfully on macOS.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_iterm2_multiplexer_creation() {
         guard_iterm2_test_environment!();
@@ -1085,6 +1093,7 @@ end extractUUID
 
     /// Verifies that is_available() correctly reports iTerm2 availability.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_iterm2_availability() {
         guard_iterm2_test_environment!();
@@ -1099,6 +1108,7 @@ end extractUUID
 
     /// Verifies window creation with a custom title and working directory.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_open_window_with_title_and_cwd() {
         init_test_tracing();
@@ -1134,6 +1144,7 @@ end extractUUID
 
     /// Verifies that a window can be opened with focus enabled.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_open_window_focus() {
         init_test_tracing();
@@ -1169,6 +1180,7 @@ end extractUUID
 
     /// Verifies horizontal and vertical pane splitting functionality.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_split_pane() {
         init_test_tracing();
@@ -1230,6 +1242,7 @@ end extractUUID
 
     /// Verifies pane splitting with an initial command execution.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
         guard_iterm2_test_environment!();
@@ -1270,6 +1283,7 @@ end extractUUID
 
     /// Verifies command execution and text sending to panes.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
         guard_iterm2_test_environment!();
@@ -1309,6 +1323,7 @@ end extractUUID
 
     /// Verifies window and pane focus switching operations.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
         guard_iterm2_test_environment!();
@@ -1356,6 +1371,7 @@ end extractUUID
 
     /// Verifies window listing with optional title filtering.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_list_windows_filtering() {
         guard_iterm2_test_environment!();
@@ -1424,6 +1440,7 @@ end extractUUID
 
     /// Verifies retrieval of the currently focused window.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_current_window() {
         guard_iterm2_test_environment!();
@@ -1460,6 +1477,7 @@ end extractUUID
 
     /// Verifies that current_pane() returns expected type without panicking.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_current_pane() {
         // Test that current_pane() returns the expected type
         // On systems with iTerm2 available, it should return Some(pane_id) or None
@@ -1478,6 +1496,7 @@ end extractUUID
 
     /// Verifies graceful error handling for operations on invalid panes.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
         guard_iterm2_test_environment!();
@@ -1525,6 +1544,7 @@ end extractUUID
 
     /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
         guard_iterm2_test_environment!();
@@ -1600,6 +1620,7 @@ end extractUUID
 
     /// Verifies listing of panes within a window.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_list_panes() {
         guard_iterm2_test_environment!();
@@ -1629,6 +1650,7 @@ end extractUUID
 
     /// Verifies basic AppleScript command execution.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_run_applescript_basic() {
         guard_iterm2_test_environment!();
@@ -1647,6 +1669,7 @@ end extractUUID
 
     /// Verifies retrieval of the total window count.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_get_window_count() {
         guard_iterm2_test_environment!();

@@ -9,8 +9,11 @@
 #   - Linux/macOS: Tools provided by the Nix devshell
 #   - Windows: Tools provided by the Reprobuild dev environment
 #
-# Installation:
-#   prek install --install-hooks
+# Installation (the dev shell does this on entry):
+#   just reinstall-pre-commit-hooks
+# which runs scripts/install-git-hooks.sh: `prek install`, then each hook is
+# wrapped so that, run outside the dev shell, it re-enters it first. A bare
+# `prek install` works too, but its hooks then need the dev shell's PATH.
 #
 # Usage:
 #   prek run              # Run on staged files
@@ -28,6 +31,10 @@
 minimum_pre_commit_version: '3.0.0'
 
 default_stages: [pre-commit]
+
+# `prek install` installs both: the pre-push stage carries the release-tag
+# warning of migrations-release-tags (specs/Database-Promotion-Gates.md).
+default_install_hook_types: [pre-commit, pre-push]
 
 # Vendored third-party sources keep their upstream formatting and licensing.
 exclude: ^vendor/
@@ -171,35 +178,150 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
-      - id: migrations-append-only
-        name: database migrations are append-only (comment edits excepted)
-        # Refuses a commit that deletes or renames an existing file under a
-        # database migration root (crates/ah-local-db/migrations,
-        # crates/ah-notification-routing/migrations), adds one whose version
-        # is not above every existing one, or edits one beyond its comments
-        # and whitespace. The migration runner validates the recorded
-        # checksum of every applied migration's NORMALIZED SQL on each open,
-        # so a changed statement makes every already-migrated database
-        # unopenable while a reworded comment does not; schema changes are
-        # shipped as a NEW, higher-numbered migration instead. See
-        # docs/Database-Migrations.md and the pin test in
-        # crates/ah-local-db/tests/migration_policy.rs.
-        entry: python3 scripts/hooks/check-migrations-append-only.py
+      - id: webui-deps-fingerprint
+        name: the WebUI dependency fingerprint matches its pin
+        # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
+        # the flake's consumers -- when a WebUI dependency input (package.json,
+        # yarn.lock, .yarnrc.yml, any workspace member's package.json) moves
+        # without a repin. Only CI's `lint` job evaluated that, after the push:
+        # bd442f4bee reached `agents` with a new electron-app devDependency, no
+        # lockfile entry and no repin, and broke the Nix build of every pin
+        # cut from it. This recomputes the fingerprint without Nix (a dozen
+        # file reads) from the working tree, at commit time, and names
+        # `just repin-webui-deps`. The push is gated by `webui-deps-pin`
+        # below, which has Nix evaluate the commit actually pushed.
+        entry: python3 scripts/hooks/check-webui-deps-fingerprint.py
         language: system
-        # `always_run`: pre-commit's changed-file list excludes deletions, and
-        # deleting a migration is exactly what must be caught. The hook is one
-        # `git diff --cached` call, so running it on every commit is cheap.
+        # `always_run`: the platform package.json it hashes moves with a
+        # gitlink change, which the changed-file list does not surface.
         always_run: true
+        pass_filenames: false
+        stages: [pre-commit, manual]
+
+      - id: webui-deps-pin
+        name: the WebUI dependency fingerprint is repinned
+        # nix/webui-csr.nix asserts its pinned fingerprint against a hash of
+        # every input of the fixed-output Yarn cache, but only when something
+        # builds the WebUI: a manifest or lock change pushed without a repin
+        # broke `nix build .#ah` downstream three times (11ee00dc7/be07ff4a2,
+        # 4179bbe584, bd442f4bee). Evaluating the fingerprint takes seconds
+        # and builds nothing; the failure names `just repin-webui-deps`.
+        # `webui-deps-fingerprint` above says the same at commit time without
+        # Nix; this is the authoritative check, on the pushed commit.
+        entry: python3 scripts/hooks/check-webui-deps-pin.py
+        language: system
+        # `always_run`: the platform input moves through flake.lock and the
+        # gitlink, and a merge brings in manifest changes from the other
+        # parent; a changed-file filter would miss either.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: verify-webui-deps-pin-guard
+        name: verify the WebUI dependency-pin gate
+        entry: python3 -m unittest scripts.test_check_webui_deps_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
+        pass_filenames: false
+
+      - id: webui-csr-deps-contract
+        name: the WebUI dependency oracle agrees with nix/webui-csr.nix
+        # The oracle hard-codes both pins; a repin that moves only the Nix
+        # side turns `lint` red (4179bbe584). Pure Python, no Nix.
+        entry: python3 tests/webui_csr_deps_contract.py
+        language: system
+        files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: tpwi-ledger-citations
+        name: TPWI ledger citations resolve to their parts
+        # M14 residual 10 split the campaign ledger into an index plus six
+        # parts. Platform's own `tpwi_m28_ledger_parts.rs` gates the citations
+        # under `platform/crates/`, driven from the sources it walks -- it
+        # cannot gate this repository's, because a source-driven parent walk is
+        # 5 329 files / 155 MB against platform's 349 / 12.1 MB, and the
+        # list-driven alternative is the transcribed-list anti-pattern the same
+        # unit's method forbids.
+        #
+        # A hook over the files prek SELECTS has neither cost. It gates a
+        # citation when its file is touched rather than continuously, which is
+        # the right shape: a reference breaks when someone edits it or when the
+        # ledger moves, and the ledger moving touches the parts.
+        #
+        # The needle is a PART filename, so the ~40 references to the SPEC
+        # document (`Third-Party-Web-Integration.md`, which the split did not
+        # touch) are excluded by shape rather than by a filter list. A quoted
+        # phrase is checked against the cited milestone's OWN extent, because a
+        # phrase found in a neighbouring milestone is a citation that resolves
+        # to the wrong place while looking correct.
+        entry: python3 scripts/hooks/check-ledger-citations.py
+        language: system
+        files: \.(rs|ts|tsx|toml|org|md)$
+        types: [file]
+
+      - id: migrations-append-only
+        name: migrations in the freeze set are frozen (comment edits excepted)
+        # The commit gate of specs/Database-Promotion-Gates.md § Gates by
+        # branch. Static checks only, no network: file naming and up/down
+        # pairing, no duplicate version in the staged tree, both backends
+        # paired, and every migration file of the LOCALLY KNOWN freeze set
+        # (`origin/dev` as last fetched) unchanged in normalized SQL unless the
+        # change is a registered flatten. A migration the commit adds below the
+        # freeze set's maximum is only warned about. Outside the freeze set
+        # (feature branches, `agents`) migrations may be rewritten freely. The
+        # runner validates the recorded checksum of every applied migration's
+        # NORMALIZED SQL on each open, so a reworded comment is always allowed.
+        # See docs/Database-Migrations.md and the pin test in
+        # crates/ah-local-db/tests/migration_policy.rs. `SKIP` is honoured
+        # here; the promotion gate (migration-promotion-gate.yml) runs the
+        # same script's range check directly and never reads it.
+        entry: python3 scripts/hooks/check-migrations-append-only.py
+        language: system
+        # `always_run`: pre-commit's changed-file list excludes deletions, and
+        # deleting a migration is exactly what must be caught. The hook reads
+        # the index and one local ref, so running it on every commit is cheap.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, manual]
+
+      - id: migrations-release-tags
+        name: warn when a push rewrites release-tagged migrations
+        # The release-tag check of specs/Database-Promotion-Gates.md
+        # § Release refs outside the dev gates. For a push to a ref listed in
+        # release-refs.toml it fetches the remote's `v*` tags (into
+        # refs/ah-migration-hooks/, never over local tags) and reports each
+        # migration of a tag of the current lineage that the pushed commit
+        # renumbers, edits beyond comments or deletes, and each added one below
+        # a tag's newest version, unless the push is a registered flatten.
+        # prek hands the hook git's pre-push values (the remote's current value
+        # of the ref included) as PRE_COMMIT_* variables. It WARNS and always
+        # exits 0, so `verbose` is what makes the warning visible.
+        entry: python3 scripts/hooks/check-migrations-append-only.py --pre-push
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
+
       - id: verify-migrations-append-only-guard
-        name: verify the append-only migrations guard
+        name: verify the migration gates
         entry: python3 -m unittest scripts.test_check_migrations_append_only
         language: system
         # The corpus is the cross-implementation agreement proof with the Rust
         # normalizer, so a corpus change re-runs the Python half here.
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        files: ^(?:\.pre-commit-config\.yaml|release-refs\.toml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        pass_filenames: false
+
+      - id: verify-git-hook-install
+        name: verify the installed hooks enter the dev shell
+        # scripts/install-git-hooks.sh wraps prek's shims so a commit or push
+        # made outside the dev shell runs its `language: system` hooks inside
+        # it. The installer is wired into the dev shell (nix/devshell.nix) and
+        # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
+        entry: python3 -m unittest scripts.test_install_git_hooks
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -285,6 +407,22 @@ repos:
         files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
         pass_filenames: false
 
+      - id: verify-macos-background-process-check
+        name: verify the macOS Background Process release check
+        # release.yml runs scripts/check-macos-background-process.py after the
+        # final re-sign and on the DMG; it is what turns a build without the
+        # Background Process (or without its audio-input entitlement) into a
+        # failed release. Its tests run on real ad-hoc-signed fixture bundles
+        # on macOS (layout tests only elsewhere) and also pin the release.yml
+        # steps that call it, so either side changing alone is caught here.
+        # The staging test runs stage-darwin-cli-binaries.sh (and the
+        # fix-macos-nix-refs.sh / macos-binary-utils.sh it uses) on compiled
+        # binaries, so an ah-background left pointing into /nix/store fails too.
+        entry: python3 -m unittest scripts/test_check_macos_background_process.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
@@ -327,6 +465,30 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
         pass_filenames: false
 
+      - id: verify-credential-switch-probe
+        name: verify the credential-switch probe's classification and coverage gate
+        # The probe's verdicts (switched / kept the old login / no retry) are
+        # what the agent specs' credential-switching sections and the shim's
+        # per-agent strategy rest on; a regression in telling a retry from a
+        # parallel title request silently changes them.
+        entry: python3 -m unittest scripts/test_probe_agent_credential_switch.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:probe_agent_credential_switch|test_probe_agent_credential_switch)\.py)$
+        pass_filenames: false
+
+      - id: credential-switch-coverage
+        name: every pinned agent version has its credential-switch measurement
+        # A pinned-version change (nix/agent-versions.nix) must come with the
+        # probe's measurements of the new versions
+        # (`just probe-agent-credential-switch-versions <agent> <ver>`;
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md), and the
+        # strategy table (agent-credential-switching/strategy.toml) must cover
+        # every pinned and recorded version with the rows the records select.
+        entry: python3 scripts/probe_agent_credential_switch.py check-coverage
+        language: system
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.(?:jsonl|toml)|scripts/probe_agent_credential_switch\.py)$
+        pass_filenames: false
+
       - id: verify-platform-runner
         name: verify platform tests require PostgreSQL
         entry: just test-platform-runner
@@ -350,8 +512,10 @@ repos:
         name: clippy
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
@@ -394,8 +558,10 @@ repos:
         name: commitlint
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping commitlint in nix build." >&2
             exit 0
           fi
@@ -581,7 +747,7 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
         types: [file]
 
       - id: spdx-addlicense-apache
@@ -591,9 +757,14 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          # Public integration surface (REST client SDK, public-repo CI/config, docs
-          # site harness code) is published under Apache-2.0 so third parties can build
-          # against it. Markdown-only areas are covered by a directory LICENSE, not
+          # Public integration surface (REST client SDK, the TPWI embed SDK and its
+          # protocol package, public-repo CI/config, docs site harness code) is
+          # published under Apache-2.0 so third parties can build
+          # against it. `js-libs/embed*` belong here because they run on, or are
+          # imported by, a third party page: AGPL-3.0 §13 would reach a site that
+          # merely links them, which is the opposite of what an integration surface
+          # is for. See LICENSING.md for the per-package register.
+          # Markdown-only areas are covered by a directory LICENSE, not
           # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
           # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
           # intentionally absent from the file pattern below.
@@ -609,8 +780,59 @@ repos:
           fi
           ' --
         language: system
-        files: ^(public-repo/|js-libs/rest-client/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
         exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/)
+        types: [file]
+
+      - id: spdx-apache-surface-is-not-reciprocal
+        name: SPDX headers — no reciprocal licence on the Apache-2.0 surface
+        # `addlicense` ADDS a header to a file that has none; it never CORRECTS
+        # one that is wrong. Measured 2026-10-29 with addlicense 1.2.0: a
+        # headerless file gains `Apache-2.0`, and a file already carrying
+        # `AGPL-3.0-only` is left untouched. So the stamper above cannot see a
+        # MISLICENSED file, only an unlicensed one — and the two hooks together
+        # leave a hole exactly where the surfaces meet, because the AGPL stamper
+        # EXCLUDES this surface while the Apache stamper accepts any header it
+        # finds. `js-libs/embed` and `js-libs/embed-protocol` sat in that hole:
+        # 36 files carried AGPL-3.0-only on the public integration surface and
+        # both stampers passed them. This hook is the half addlicense cannot do.
+        #
+        # Bash rather than python3, deliberately: `check-added-large-files` and
+        # `tpwi-ledger-citations` are already unrunnable on a host without
+        # python3, and a licence gate should not acquire the same dependency.
+        entry: |
+          bash -c '
+          set -uo pipefail
+          bad=()
+          for f in "$@"; do
+            # The FIRST SPDX identifier in the file is the file`s own licence.
+            id=$(grep -m1 -oE "SPDX-License-Identifier: [A-Za-z0-9.+-]+" "$f" 2>/dev/null | sed "s/.*: //")
+            [ -z "$id" ] && continue          # addlicense owns the absent case
+            [ "$id" = "Apache-2.0" ] && continue
+            bad+=("$f ($id)")
+          done
+          if [ ${#bad[@]} -gt 0 ]; then
+            echo
+            echo "These files are on the Apache-2.0 integration surface but declare"
+            echo "a different licence. A reciprocal licence here reaches the third"
+            echo "party that merely links the package, which is what the surface"
+            echo "exists to avoid (see LICENSING.md):"
+            printf "  %s\n" "${bad[@]}"
+            exit 1
+          fi
+          ' --
+        language: system
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        # `ah-lib/tests/` is RECORDED DEBT, NOT PERMISSION. On this hook's first
+        # run (2026-10-29) it found 12 files there declaring AGPL-3.0-only while
+        # `ah-lib/LICENSE` is Apache-2.0 and `scripts/sync-to-public-repo.sh`
+        # copies the whole directory into the published repository — the same
+        # drift this hook exists to stop, found independently. They are excluded
+        # rather than relicensed because changing the licence of 12 files is a
+        # decision, not a lint fix; it is filed, and `ah-lib/`'s non-test files
+        # were measured clean, so the exclusion is as narrow as the debt.
+        # Removing this line is the fix; widening it is not.
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/)
         types: [file]
 
       # ========================================================================
@@ -734,8 +956,10 @@ repos:
         name: webui type-check
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping webui-type-check in nix build." >&2
             exit 0
           fi

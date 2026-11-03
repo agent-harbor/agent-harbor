@@ -38,7 +38,14 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # owns the reviewed per-workflow breakdown of these calls.
 # 59 since TPWI M28 unit 4 added sdk-release.yml, whose one `measure` job needs
 # the devshell to run `just sdk-release` (yarn + cargo).
-EXPECTED_SETUP_CALLS = 59
+# 60 since the migration dev-promotion gate added migration-promotion-gate.yml,
+# whose one job needs the devshell for the range check. Reviewed as the sibling
+# contract requires: it passes only `attic-token` (the PULL-only
+# ATTIC_PULL_TOKEN), `trusted-public-keys` and `substituters` -- plus
+# `devshell`, which is not an attic input and which 17 reviewed calls already
+# pass -- neither `attic-cache` nor `attic-endpoint`, and no retired Cachix
+# marker.
+EXPECTED_SETUP_CALLS = 60
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -60,10 +67,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "57ce57d40ceccb72386c7b1e42c24924777a1003"
+EXPECTED_PLATFORM_REV = "158415fc3ab1f02a43853f67945efe67075ebf79"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1792765832,
-    "narHash": "sha256-YgMR5lWzGVoj9BQ8Uz8MxzQe54fYC95lmION7pWZBQg=",
+    "lastModified": 1793570504,
+    "narHash": "sha256-09JZ2inwwuREjcHPqPS4UFlp3lb5FNv+/DFpZLAtVVE=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

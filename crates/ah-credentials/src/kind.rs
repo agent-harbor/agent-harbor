@@ -130,6 +130,9 @@ impl RefreshTokenSemantics {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
             | AgentSoftware::Amp
+            // Muse (Meta login): refresh rotation is not yet ruled out
+            // (specs/3rd-Party-Agents/Muse.md Q4, settled in its campaign's M10).
+            | AgentSoftware::Muse
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
@@ -302,9 +305,9 @@ impl CredentialKind {
     ///
     /// This check deliberately does not consult [`RefreshTokenSemantics::of`]:
     /// single-holder ownership is defined only for Codex ChatGPT and `grok
-    /// login` logins, and the only reusable login the proxy serves is agy's
-    /// Google login, which it recognises before this check
-    /// ([`crate::google_login::GoogleLogin::of`], decision Q32); every other
+    /// login` logins, and the only reusable logins the proxy serves are agy's
+    /// and Gemini CLI's Google logins, which it recognises before this check
+    /// ([`crate::google_login::GoogleLogin::of`], decisions Q32 and Q48); every other
     /// login that carries a refresh token stays refused, reusable or not.
     /// Sync decisions use [`CredentialKind::refresh_token_rotates`] instead.
     pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {

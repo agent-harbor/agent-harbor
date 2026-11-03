@@ -774,7 +774,7 @@ pub struct AcpAgentSession {
     pending_model_requests: PendingModelRequests,
     turn_failure: Arc<Mutex<Option<String>>>,
     initial_model: Option<String>,
-    initial_model_is_policy: bool,
+    initial_model_is_pinned: bool,
     selected_model: Option<String>,
     model_config_id: Option<String>,
 
@@ -892,7 +892,7 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
-            initial_model_is_policy: false,
+            initial_model_is_pinned: false,
             selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
@@ -969,7 +969,7 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
-            initial_model_is_policy: false,
+            initial_model_is_pinned: false,
             selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
@@ -1013,17 +1013,19 @@ impl AcpAgentSession {
         self.initial_model = model;
     }
 
-    /// A policy fallback may defer to bridges without model-selection support;
-    /// explicit requests must always be acknowledged or rejected visibly.
-    pub fn set_initial_model_is_policy(&mut self, is_policy: bool) {
-        self.initial_model_is_policy = is_policy;
+    /// Mark the initial model as one Agent Harbor pinned itself (the
+    /// remote-proxy OpenCode exception of `specs/Model-Selection.md`), not one
+    /// the user requested. A bridge without model selection then keeps its own
+    /// choice; a requested model must always be acknowledged or rejected visibly.
+    pub fn set_initial_model_is_pinned(&mut self, is_pinned: bool) {
+        self.initial_model_is_pinned = is_pinned;
     }
 
     async fn configure_initial_model(&mut self) -> Result<()> {
         if let Some(model) = self.initial_model.clone() {
             if let Err(error) = self.set_model(&model).await {
                 let message = format!("{error:#}");
-                if self.initial_model_is_policy && message.contains("-32601") {
+                if self.initial_model_is_pinned && message.contains("-32601") {
                     warn!(%message, "ACP bridge has no model selection method; retaining native selection");
                     self.initial_model = None;
                     self.emit_selected_model().await;
@@ -4140,6 +4142,7 @@ mod tests {
 
     /// Verifies default session config has expected protocol version and PTY size.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_default() {
         let config = AcpSessionConfig::default();
         assert_eq!(config.protocol_version, 1);
@@ -4151,6 +4154,7 @@ mod tests {
     /// rewritten follower command. Preserve the session-level grace setting so
     /// that follower still has time to attach and replay the recorder backlog.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_socket_grace_period_reaches_terminal_executor() {
         let log_path = unique_acp_test_log("session-socket-grace-period");
         let expected = Duration::from_millis(2_750);
@@ -4188,6 +4192,7 @@ mod tests {
     /// the actual (unwrapped) exec — otherwise cursor's command never routes to the
     /// remote command-exec service and the marker leaks locally (RA-Cursor).
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_request_permission_backtick_title_is_allowlisted_unwrapped() {
         use std::sync::{Arc, Mutex};
         let list: ah_command_trace_server::SharedAllowlist =
@@ -4233,6 +4238,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonrpc_error_summary_includes_message_and_data() {
         let value = json!({
             "jsonrpc": "2.0",
@@ -4261,6 +4267,7 @@ mod tests {
     /// `Internal error: <result>` — and Codex's
     /// (`codex-rs/protocol/src/error.rs`, `UsageLimitReachedError`).
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_error_retryability_uses_structured_codes() {
         let error = |code: i64, message: &str, data: Option<Value>| {
             let mut error = json!({"code": code, "message": message});
@@ -4392,6 +4399,7 @@ mod tests {
     /// A failed turn's reason names the usage limit, and its reset time when
     /// the provider gives one, without the JSON-RPC wrapping around it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_usage_limit_failure_names_the_limit_and_its_reset() {
         let value = json!({
             "jsonrpc": "2.0",
@@ -4415,6 +4423,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn headless_auth_selection_requires_known_method_and_matching_credential() {
         let log_path = unique_acp_test_log("acp-headless-auth-selection");
         let methods = json!([
@@ -4469,6 +4478,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn production_handshake_budget_covers_supported_real_agent_watchdog() {
         const SUPPORTED_REAL_AGENT_WATCHDOG: Duration = Duration::from_secs(120);
         const SCHEDULING_HEADROOM: Duration = Duration::from_secs(60);
@@ -4482,6 +4492,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn standalone_handshake_stages_time_out_without_hanging() {
         struct Case {
             name: &'static str,
@@ -4615,6 +4626,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn headless_authentication_error_fails_before_session_creation() {
         let log_path = unique_acp_test_log("acp-headless-auth-fail-fast");
         let script = r#"
@@ -4676,6 +4688,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn interactive_auth_required_error_explains_headless_remediation() {
         let log_path = unique_acp_test_log("acp-interactive-auth-required-diagnostic");
         let script = r#"
@@ -4734,6 +4747,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn authentication_preserves_notifications_received_before_its_response() {
         let log_path = unique_acp_test_log("acp-auth-pending-notification");
         let script = r#"
@@ -4789,6 +4803,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn run_until_ended_does_not_lose_fast_agent_notification() {
         let log_path = unique_acp_test_log("acp-fast-agent-end-notification");
         let script = r#"
@@ -4851,6 +4866,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn auto_answered_permission_is_not_emitted_as_turn_complete() {
         let log_path = unique_acp_test_log("acp-auto-answered-permission-lifecycle");
         let mut child = Command::new("cat")
@@ -4958,6 +4974,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unanswerable_permission_preserves_waiting_state_and_paused_event() {
         let log_path = unique_acp_test_log("acp-unanswerable-permission-lifecycle");
         let mut child = Command::new("cat")
@@ -5065,6 +5082,7 @@ done
     /// exact shape qwen's ACP bridge feeds to `onConfirm(outcome, { answers })`.
     /// Verified first-hand against qwen-code 0.14.5 `--acp`.
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_question_permission_answer_selects_first_option_with_answers_map() {
         let req = json!({
             "jsonrpc": "2.0",
@@ -5107,6 +5125,7 @@ done
     /// treated as a qwen question: the helper returns `None` so the caller falls
     /// through to the normal allow-option path (regression guard).
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_question_permission_answer_ignores_plain_approval_gate() {
         let req = json!({
             "jsonrpc": "2.0",
@@ -5135,6 +5154,7 @@ done
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_remote_bash_hook_rewrites_bash_command_to_passthrough() {
         // The hook is a Node script run through `#!/usr/bin/env node`, as
         // Claude Code runs it; the dev shell puts `node` on PATH.
@@ -5160,15 +5180,19 @@ done
         })
         .to_string();
 
-        let mut child = StdCommand::new(&hook)
-            .env("AH_CMDTRACE_AH_PATH", "/opt/ah bin/ah")
-            .env("AH_CMDTRACE_SESSION_SOCKET", "/tmp/session sock")
-            .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn hook");
+        // The hook was just written by the code under test, so a child another
+        // test thread forked meanwhile may briefly hold it open (ETXTBSY).
+        let mut child = ah_test_process_tree::retry_while_text_file_busy(|| {
+            StdCommand::new(&hook)
+                .env("AH_CMDTRACE_AH_PATH", "/opt/ah bin/ah")
+                .env("AH_CMDTRACE_SESSION_SOCKET", "/tmp/session sock")
+                .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        })
+        .expect("spawn hook");
         {
             use std::io::Write as _;
             child
@@ -5206,6 +5230,7 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn start_fails_when_session_new_returns_error() {
         let log_path = unique_acp_test_log("acp-session-new-error-notifies");
         let script = r#"
@@ -5270,6 +5295,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_text_file_write_creates_nested_workspace_parents() {
         let temp_dir = tempfile::TempDir::new().expect("temp dir");
         let workspace_dir = Some(temp_dir.path().to_path_buf());
@@ -5291,6 +5317,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_text_file_write_preserves_absolute_paths() {
         let temp_dir = tempfile::TempDir::new().expect("temp dir");
         let absolute_path = temp_dir.path().join("nested/absolute-output.json");
@@ -5310,6 +5337,7 @@ done
 
     /// Verifies session creation initializes with correct ID and state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_creation() {
         let config = AcpSessionConfig::default();
         let session = AcpAgentSession::new("test-session".to_string(), config);
@@ -5392,6 +5420,7 @@ done
 
     /// Verifies emitted events are buffered in the session.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_event_buffering() {
         let config = AcpSessionConfig::default();
         let session = AcpAgentSession::new("test-session".to_string(), config).unwrap();
@@ -5412,6 +5441,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_stop_reason_tool_use_maps_to_running() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5426,6 +5456,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_stop_reason_cancelled_maps_to_cancelled() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5444,6 +5475,7 @@ done
     /// transitions on reprompt. `Paused` correctly represents "agent finished its turn
     /// but the session is still alive and can accept new prompts".
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_stop_reason_end_turn_maps_to_paused_not_completed() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5459,6 +5491,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn failed_one_turn_process_termination_does_not_mask_exit_status() {
         let log_path = unique_acp_test_log("acp-failed-one-turn-termination");
         let terminated = AtomicBool::new(false);
@@ -5493,6 +5526,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn running_output_processor_observes_late_lifecycle_policy_update() {
         let log_path = unique_acp_test_log("acp-late-lifecycle-policy-update");
         let mut session = AcpAgentSession::new(
@@ -5530,6 +5564,7 @@ done
     /// prompt until the owning client explicitly stops the session.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn end_turn_keeps_live_agent_transport_available_for_follow_up() {
         let log_path = unique_acp_test_log("acp-end-turn-follow-up-transport");
         let mut child = Command::new("cat")
@@ -5639,6 +5674,7 @@ done
 
     /// Same regression test for max_tokens — also idle-repromptable.
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_stop_reason_max_tokens_maps_to_paused() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5653,6 +5689,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_response_without_stop_reason_defaults_to_paused() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5667,6 +5704,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_response_with_null_error_defaults_to_paused() {
         let response = json!({
             "jsonrpc": "2.0",
@@ -5682,6 +5720,7 @@ done
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pending_prompt_response_status_is_consumed_once() {
         let pending = Arc::new(Mutex::new(HashSet::new()));
         pending.lock().await.insert("42".to_string());
@@ -5702,6 +5741,7 @@ done
     /// A deterministic ACP peer replaces only the paid provider; real process
     /// pipes, initialization, model response correlation and event routing run.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_model_handshake_and_failed_turn_preserve_provider_error() {
         let log = unique_acp_test_log("acp-model-handshake-provider-error");
         let script = r#"
@@ -5771,10 +5811,13 @@ for line in sys.stdin:
     }
 
     /// The deterministic peer models a bridge without optional model methods;
-    /// real process pipes and the startup request/response handshake run.
+    /// real process pipes and the startup request/response handshake run. A
+    /// requested model that cannot be selected must fail visibly, never be
+    /// replaced silently by the agent's own choice.
     #[tokio::test]
-    async fn unsupported_policy_model_retains_native_but_explicit_selection_fails() {
-        let log = unique_acp_test_log("unsupported-policy-model");
+    #[serial_test::parallel(env)]
+    async fn unsupported_model_selection_fails_visibly() {
+        let log = unique_acp_test_log("unsupported-model-selection");
         let script = r#"
 import json, sys
 for line in sys.stdin:
@@ -5788,30 +5831,41 @@ for line in sys.stdin:
         reply['error'] = {'code': -32601, 'message': 'Method not found'}
     print(json.dumps(reply), flush=True)
 "#;
-        for is_policy in [true, false] {
-            let config = AcpSessionConfig {
-                agent_command: AcpLaunchCommand {
-                    binary: "python3".into(),
-                    args: vec!["-u".into(), "-c".into(), script.into()],
-                },
-                ..Default::default()
-            };
-            let mut session =
-                AcpAgentSession::new(format!("unsupported-{is_policy}"), config).unwrap();
-            session.set_initial_model(Some("requested-choice".into()));
-            session.set_initial_model_is_policy(is_policy);
-            let result = session.start().await;
-            append_test_log(&log, format!("is_policy={is_policy}, result={result:?}"));
-            assert_eq!(result.is_ok(), is_policy, "{}", log.display());
-            if is_policy {
-                assert_eq!(session.selected_model(), Some("native-choice"));
-            }
-            session.stop().await.unwrap();
-        }
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("unsupported-model".to_string(), config).unwrap();
+        session.set_initial_model(Some("requested-choice".into()));
+        let result = session.start().await;
+        append_test_log(&log, format!("result={result:?}"));
+        assert!(result.is_err(), "{}", log.display());
+        session.stop().await.unwrap();
+
+        // A model Agent Harbor pinned itself defers to the bridge's own choice.
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("unsupported-pinned".to_string(), config).unwrap();
+        session.set_initial_model(Some("pinned-choice".into()));
+        session.set_initial_model_is_pinned(true);
+        let result = session.start().await;
+        append_test_log(&log, format!("pinned result={result:?}"));
+        assert!(result.is_ok(), "{}", log.display());
+        assert_eq!(session.selected_model(), Some("native-choice"));
+        session.stop().await.unwrap();
     }
 
     /// The peer replaces the paid provider only; real ACP pipes and lifecycle run.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn retryable_turn_error_allows_a_successful_reprompt() {
         let log = unique_acp_test_log("retryable-turn-reprompt");
         let script = r#"
@@ -5902,6 +5956,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shared_prompt_registers_request_session_mapping() {
         let mut child = Command::new("sleep")
             .arg("30")
@@ -5937,6 +5992,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_response_without_stop_reason_emits_completed_status_event() {
         let session_id = "session-events";
         let entry = UnifiedSessionEntry::builder(session_id)
@@ -6022,6 +6078,7 @@ for line in sys.stdin:
     /// `stopReason: "tool_use"` inside the content block and map it to
     /// `Running`, preventing the card from transitioning to idle.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_response_with_nested_tool_use_stop_reason_still_emits_completed() {
         let session_id = "session-nested-sr";
         let entry = UnifiedSessionEntry::builder(session_id)
@@ -6209,6 +6266,7 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dispatch_test_socket_dir_fits_unix_socket_path_budget() {
         use std::os::unix::ffi::OsStrExt;
 
@@ -6262,6 +6320,7 @@ for line in sys.stdin:
     /// terminal/release replies with an empty-object result `{}` (ACP
     /// `ReleaseTerminalResponse`) and frees the terminal from the executor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn terminal_release_replies_empty_and_frees_state() {
         let session_id = "disp-release";
         let entry = dispatch_test_entry(session_id);
@@ -6307,6 +6366,7 @@ for line in sys.stdin:
     /// early success would lie to it. The protocol peer is an actual `cat`
     /// process (not a vendor agent) and is torn down explicitly at the end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_terminal_release_replies_empty_only_after_physical_retirement() {
         let session_id = "disp-release-retirement";
         let entry = dispatch_test_entry(session_id);
@@ -6374,6 +6434,7 @@ for line in sys.stdin:
     /// depends on no timing window. Confirmation is then allowed, and the SAME
     /// terminal must be released through ACP with `{}`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_terminal_release_does_not_reply_success_when_retirement_is_unconfirmed() {
         let session_id = "disp-release-unconfirmed";
         let entry = dispatch_test_entry(session_id);
@@ -6449,6 +6510,7 @@ for line in sys.stdin:
     /// terminal/kill replies with `{}` and kills-but-keeps: the terminal stays
     /// in the executor so a later wait/output can still read its exit status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn terminal_kill_replies_empty_and_keeps_terminal() {
         let log_path = unique_acp_test_log("terminal-kill-completion");
         let _log_guard = AcpRegressionLog::new(log_path.clone());
@@ -6586,6 +6648,7 @@ for line in sys.stdin:
     /// `{ exitCode, signal }` result (ACP `WaitForTerminalExitResponse` with
     /// `#[serde(flatten)]`) — NOT nested under `exitStatus`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn terminal_wait_for_exit_replies_flattened_exit_status() {
         let session_id = "disp-wait";
         let entry = dispatch_test_entry(session_id);
@@ -6645,6 +6708,7 @@ for line in sys.stdin:
     /// An unknown REQUEST method (has an `id`) gets a JSON-RPC -32601
     /// method-not-found error so a delegating agent never hangs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn unknown_request_method_gets_method_not_found_error() {
         let session_id = "disp-unknown-req";
         let entry = dispatch_test_entry(session_id);
@@ -6675,6 +6739,7 @@ for line in sys.stdin:
     /// An unknown NOTIFICATION (no `id`) must produce NO reply — the
     /// method-not-found fallback must never fire for notifications.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn unknown_notification_gets_no_reply() {
         let session_id = "disp-unknown-notif";
         let entry = dispatch_test_entry(session_id);
@@ -6708,6 +6773,7 @@ for line in sys.stdin:
     /// @tag ah-agents ssh-remote-sessions m12 acp terminal
     /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
     async fn terminal_create_output_wait_release_round_trips_without_hanging() {
         let session_id = "disp-roundtrip";
         let entry = dispatch_test_entry(session_id);

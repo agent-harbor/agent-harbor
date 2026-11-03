@@ -123,6 +123,12 @@ and listener binding, and an API key read from a file.
 - `--server-token-key <P>` holds the token-signing key. Bootstrap tokens are
   signed with a key derived from it; on an API-key server without
   `AH_JWT_SECRET`, so are the sessions of the §3.1 exchange.
+  A hub started with neither `AH_JWT_SECRET` nor `--server-token-key` has no
+  session signing key. The §3.1 exchange then answers with the error code
+  `session_signing_unavailable` (HTTP 503) for every caller, device keys
+  included. A
+  deployment that serves API-key sessions therefore passes the flag; the NixOS
+  fleet-hub module is the place to set it declaratively.
 - An executor learns that its hub went away in one of two ways, and then
   reconnects with its existing SVID:
   - On SIGTERM or SIGINT the hub closes every fleet connection with a QUIC
@@ -244,7 +250,11 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    id and organization from the connection's verified certificate, never from
    the message, and issues a token only when the hub's durable placement row
    (`hosted_executor_assignments`) places that session on that executor;
-   every refusal is answered identically and audited on the hub.
+   every refusal is answered identically and audited on the hub. A dedicated
+   hosted gateway's login holds no grant on that relation: it asks the
+   SECURITY DEFINER predicate `executor_session_placement_is_live()`, which
+   also requires the placement to be live (`assigned` or `running`)
+   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 2. The token is an HS256 JWT (`scope = recording_upload`, the session id, the
    executor id, the organization, a one-hour expiry), signed with a key
    derived (HMAC-SHA256, domain-separated) from the hub's session signing
@@ -263,14 +273,31 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    scheme of its own. A single-user hub accepts the scheme on exactly the two
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
-   issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept the
-   scheme.
+   issued to. One more route admits it, for a continuation the hub placed on
+   the executor to resume an archived session (Fleet-Session-Archive.md §5,
+   "Executor targeting"): `GET /api/v1/sessions/{id}/recording?format=ahr`
+   of the one session that continuation continues (`continues_from`), while
+   the continuation is still placed on that executor and its run has not
+   ended. Any other route, any
+   other session, or a session placed elsewhere since, is refused. The hosted
+   platform does not accept this scope (the `session_import` scope below is
+   accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's
    upload, so a hub that cannot issue tokens costs one round trip, not the
    shutdown flush's deadline.
+
+The same token has a second scope, `session_import`, for importing the
+executor's native agent sessions as recorded sessions
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"). The executor asks for it with `IssueSessionImportToken`
+(no fields); it names no session and carries the SVID's `owner_user_id`. Single-user
+and multi-tenant servers accept it on `POST /api/v1/sessions/import` and on
+the recording routes of the sessions that executor imported, and nowhere
+else. `ah session import --upload`, which runs as the user, obtains it from
+the enrollment daemon over its control socket (`{"verb": "import-token"}`),
+which asks over the enrollment's live connection.
 
 So the credential can append to and finalize the recordings of sessions
 placed on that executor and nothing else, it lives at most an hour, and no
@@ -370,12 +397,38 @@ entry, and no vault on the host. It:
 
 1. generates this host's device keypair and posts an enrollment request (public
    keys, name, fingerprint, self-signature: no secret) to the server's **blind
-   enrollment relay**;
+   enrollment relay**, and saves the request and keypair on this host (below);
 2. prints the request's **fingerprint** (`XXXX:XXXX:XXXX:XXXX` and a word
    phrase) and waits, up to `--wait` (default 900 s), for an approval;
 3. receives the **grant**, verifies it, joins the vault, protects it with a
    passphrase of **this device's own** (`--passphrase`, `AH_VAULT_PASSPHRASE`
    or a prompt), leaves it unlocked, and pulls (`--no-pull` skips the pull).
+
+**The approval does not have to happen while `enroll` waits.** The passphrase is
+asked for before the request is posted, and the request is saved in
+`vault/pending-enrollment.json` under the credentials directory (owner-only
+file, owner-only directory): the request as posted, the server it was posted
+to, the `--vault-fingerprint` pin it was given, and the device keypair, whose
+private half is wrapped under a Root Unlock Key derived from that passphrase
+(Argon2id with a Secret Key and salt of its own), the protection a joined
+device's keypair has in `this-device.json`. When `--wait` runs out, or the
+command is interrupted, the request stays on the relay and on the host; the
+timeout says so and nothing is withdrawn. A later `ah credentials device enroll`
+on the host finds the saved request and resumes it instead of posting another:
+
+- it needs the same passphrase (another one opens nothing and drops nothing; the
+  message names the file to delete to start over) and the same server (another
+  `--server` is refused with the one to use); the request keeps the name it was
+  posted with, and a grant must match the saved pin as well as any given now;
+- it asks the relay for the request: **approved**, it joins with the saved
+  keypair at once; **still pending**, it prints the fingerprint again and waits
+  up to `--wait`, keeping everything when that runs out again; **gone** (the
+  relay keeps a request for one hour, and its owner can remove it with
+  `DELETE /api/v1/vault/enrollments/{id}`), it deletes the saved request, joins nothing, and says to run `enroll`
+  again to post a new one. A relay that cannot be reached keeps everything.
+
+Joining removes the relay entry and the saved request. A grant from a vault
+other than the pinned one removes both, as before.
 
 The approval is the operator's act on a device that already holds the vault:
 `ah credentials device pending` lists the waiting requests with their
@@ -490,8 +543,25 @@ server never holds it:
 
 What this does not protect against: a hub that is also malicious can place its
 own session with a copied envelope within the ten minutes and make the agent
-print its environment. The hub is the user's own server (§ 1); the guarantee is
-that no storage, log or relay on the way holds the credential in the clear.
+print its environment. The envelope is bound to the executor's vault device
+(only it can open it, and it refuses one addressed to another device) and to the
+per-launch context the launching device chose, but not to the session id: the
+server assigns that after the envelope is sealed, so the executor has nothing
+the launching device vouched for to compare it with, and a redelivery of the
+same placed command (the durable queue, a reattach) must still open. A replay
+within the lifetime is therefore an accepted limit, not a defect; the
+lifetime is checked against the executor's clock, so clock skew between the
+launching device and the executor shortens or lengthens it by the skew. The hub
+is the user's own server (§ 1); the guarantee is that no storage, log or relay
+on the way holds the credential in the clear.
+
+Withholding `AH_VAULT_PASSPHRASE` from the agent rests on the agent running
+under a different OS account from the daemon ([Executor-Enrollment.md
+§2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as): the
+daemon's own account is never the session's): a process of the
+same account could read the daemon's environment through `/proc`. Every spawn
+backend of the recorder withholds the variables, the PTY backends and the
+Windows piped backend alike.
 
 ### 3.7 Configuration on every OS
 
@@ -529,6 +599,68 @@ workstation:
 The hub's own WebUI (every `ah server` serves it) remains available for
 browsers without a local daemon, behind a browser sign-in (§3.9).
 
+As implemented (M13): the daemon's connection to the hub authenticates with the
+catalog entry's `ah login` session (renewed through the refresh grant) or, without
+one, its API key (`api_key_file`), through the same resolution as `--server`
+(§3.5). Its index of the hub's sessions carries each session's origin — the
+catalog name and the enrolled executor it runs on — from the hub's lifecycle
+feed, and follows status changes as the hub records them. `ah session attach`,
+`stop`, `prompt`, `diff`, `timeline` and `view` of a fleet session need no
+`--server`: the daemon routes them to the hub, and for an attach opens the hub's
+terminal WebSocket itself and hands the CLI the terminal over its control socket
+([Remote-Mode.md §3.2, §3.5](Remote-Mode.md#35-transparent-cli-brokering)).
+
+As implemented (M14): launching on the fleet.
+
+- **The local daemon creates the task on the hub.** Its REST API (the one the
+  local WebUI talks to) lists the connected servers
+  (`GET /api/v1/fleet/servers`) and each one's executors
+  (`GET /api/v1/fleet/servers/{name}/executors`, the server's own
+  `GET /api/v1/executors` read over the daemon's pooled connection). A task
+  whose labels name a connected server (`agentHarbor.server`) is created on
+  that server over the same connection, with the catalog entry's credential,
+  before anything is admitted or prepared locally; the label is removed, the
+  executor label (`agentHarbor.executorId`) and `requires` are kept, and the
+  server places the task (§3.4). The response lists each session's origin
+  (`origins`: server and executor). A server with no connections refuses such
+  a task (`400`) instead of running it itself. The TUI's launch options
+  **Fleet** choice (`default`, `<server>`, `<server>/<executor>`, offered from
+  the daemon's `GetFleetTargets`) is carried by `LaunchTask`, which the daemon
+  creates on the server the same way.
+- **The local WebUI new-task form** (Advanced Launch Options) offers _Run on_
+  (this machine or a connected server), _Executor_ (the server's choice or one
+  of its executors) and _Required features_; a session launched there is
+  reported with its server and executor. Listing fleet sessions in the local
+  session list is M15.
+- **Per-agent launchers and `ah session new`** take `--server <NAME|URL>` with
+  `--executor` / `--requires` (the shared `CommonAgentFlags`), resolved by
+  `server_access::resolve_server_access` exactly as `ah agent start --server`:
+  the launch is one REST call to the server, with nothing recorded, detached or
+  provisioned locally.
+- **The executor summary** of any server with BYO executors enabled counts its
+  live enrolled executors (gateway leases), by the OS their `os.*` feature
+  advertises, as the inventory lists them.
+- **A task without a repository** (no `repo.url`, no `workspacePath`, no
+  starting point) runs in a scratch workspace created for it:
+  `<root>/<task id>` on a server that runs it itself, `<root>/<session id>` on
+  the enrolled executor it is placed on (as the session's account, under its
+  data directory, when the session drops privileges). The root is
+  `AH_SCRATCH_WORKSPACES_DIR`, else `AH_HOME/scratch-workspaces`, else
+  `<data dir>/agent-harbor/scratch-workspaces`; the directory is owner-only and
+  kept after the session.
+- **Hosted-only WebUI routes** (the admin plane, the tenant portal's hosted
+  pages) render a "not available on this server" page outside a hosted
+  deployment.
+- **The enrollment daemon serves the terminal attach.** Its fleet connection
+  carries pull-RPC frames (length-prefixed JSON) and, now, the hub's bare-JSON
+  `AttachSessionTerminal` stream; the first four bytes tell them apart (a JSON
+  object's read as a length exceeds the 8 MiB frame limit). The attach stream
+  is served by the code `ah agent enroll` executors use, and a placed session's
+  recorder listens where it looks (`AH_SOCKET_DIR`, else
+  `$XDG_RUNTIME_DIR/agent-harbor`, `<session id>.sock`). The hub routes the
+  terminal WebSocket of a placed session to the executor its placement names,
+  so `ah session attach` (plain, `--split`, `--running`) reaches it.
+
 Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
 work requested for an enrolled executor runs on the hub because the
 enrolled-executor placement is hosted-only (`handlers/tasks.rs`); the executor
@@ -546,6 +678,111 @@ API-key OSS hub accepts only an `Authorization` header, and the login page is
 platform-only. An OSS sign-in exchanges the API key for a session cookie (with
 CSRF), honoured by the tenant middleware in single-user mode; the terminal
 WebSocket and event stream then authenticate through the cookie.
+
+**Sign-in methods of the OSS single-user hub (PWL).** The hub's WebUI offers
+three sign-in methods. They all end in the same cookie session with CSRF; the
+session carries no more authority than the one the API key already grants.
+
+- **API key (kept).** The §3.9 exchange above. A deployment with
+  `auth_mode = "api_key"` keeps working unchanged, and the API key stays the
+  break-glass credential: the operator can always sign in with it, even after a
+  password or passkey is lost.
+- **Password.** One operator password for the single-user hub, set with
+  `ah server set-password` (or on first sign-in, once). The hub stores only a
+  memory-hard hash (Argon2id, per-password random salt, parameters recorded with
+  the hash so they can be raised later). The plaintext is never written to disk,
+  logged, or echoed, and the hash is not reversible into a usable credential.
+  Failed attempts are rate-limited per client address with a growing delay.
+- **Passkey (WebAuthn).** Registration and assertion use the hub's origin as the
+  relying party. The hub stores each credential's public key, credential id and
+  signature counter; it never stores a private key or a secret that a passkey
+  could be replayed with. A counter that goes backwards disables that credential
+  and is reported to the operator.
+
+**Secure-context constraint.** A browser runs WebAuthn only in a secure context:
+HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP on the home LAN,
+so a passkey cannot be registered or used there. Passkey sign-in therefore
+requires the WebUI to be reached over HTTPS (a TLS terminator in front of the hub,
+or a certificate the browser trusts) with the relying-party identifier set to that
+host name. Until such an origin exists, the password and the API key are the only
+methods, and the WebUI says so instead of offering a passkey it cannot use.
+
+**Scope.** The methods above sign a browser in to the hub. They do not unlock the
+credential vault (Platform-Login-and-Credential-Sync.md), and they are not the
+platform's user identity (Platform-Commercial.md). Nothing in this section puts a
+password or passkey into an executor, a daemon or the sync protocol.
+
+**Open questions.**
+
+- **OQ-PWL1 (operator):** the TLS origin for the hub's WebUI for passkeys (a
+  reverse proxy with a trusted certificate, or the hub's own TLS). Without one,
+  passkeys stay unavailable on the home LAN.
+- **OQ-PWL2 (operator):** whether a password is required alongside a passkey, or
+  either one alone signs in.
+
+### 3.10 Server address resolution and fallback
+
+A `[servers.<name>]` entry names one hub by one URL, so a hub reached over
+mDNS (`<host>.local`) or a single address has no way to fall back when that
+address is unreachable. This section gives an entry an ordered list of
+addresses for the same hub.
+
+**Names.** A fleet host is named by its static `<host>.home.arpa` name
+(RFC 8375; the home-LAN zone is generated from the infrastructure inventory).
+`<host>.local` is not used as a primary name.
+
+**Entry shape.** `url` stays the primary address. `fallback_urls` is an optional
+ordered list of further addresses, tried after it. Both are read from the same
+`[servers.<name>]` table.
+
+**Validation at load.** Every address of an entry must share its `url`'s
+scheme, port and path. A difference is a configuration error. Mixed `http` and
+`https` would let a device's hub key be sent in plain text to another host name,
+so mixing is refused by default; a per-entry opt-in would be needed, and no opt-in
+is specified here. The addresses of one entry are one hub under several names.
+
+**Identity.** An entry's identity is the set of origins of its addresses. A
+request made through the entry is confined to that set, not to a single URL.
+The UI and logs show the catalog name, never an address.
+
+**Order and attempts.** Addresses are tried in order: `url`, then each
+`fallback_urls` entry. One attempt is bounded by the smaller of the caller's
+remaining deadline and a per-address cap (default 1000 ms). The deadline is the
+binding limit; the cap only shortens a single attempt. Only transport failures
+(connection refused, connect timeout, TLS failure) move to the next address.
+Any HTTP response is returned to the caller as is, with one exception:
+`421 Misdirected Request` may move to the next address, because the hub's proxy
+may route by host name. A `401` or `403` is a refusal, never an outage, and is
+never retried through another address.
+
+**Typed outcome.** Exhausting the deadline and every address refusing are two
+different errors. A caller maps them to different fallback reasons, so the
+resolver returns `DeadlineExhausted` and `AllAddressesRefused` as distinct
+values.
+
+**Stickiness and re-probe.** The first address that answers is used for later
+requests. When it fails at the transport level, the order restarts at `url`.
+While a fallback is in use, `url` is re-probed once the re-probe interval has
+passed (default 60 s, [OQ-SF1](#oq-sf1)): the next request tries `url` first. If
+`url` answers, it is used again. If not, the fallback keeps serving and the
+failed probe is not counted as a failure of the entry.
+
+**Streams.** The deadline covers connection establishment only, up to the first
+response headers of a stream. Once the stream is open, the resolver never closes
+it because the budget ran out; liveness is decided by the consumer's own silence
+rule. A reconnect starts the address order again under a fresh deadline.
+
+**Per-host policy.** Only `m1-mini` is configured to use a NetBird address for the
+proxy and the home hub, because it travels off the home network. Its entry lists
+`<host>.home.arpa` first and the NetBird address second. Every other host lists
+`<host>.home.arpa` and its LAN address only, and carries no NetBird address.
+
+**Open questions.**
+
+- <a id="oq-sf1"></a>**OQ-SF1 (operator):** the re-probe interval, default 60 s.
+  Proposed on 2026-11-03 for the operator to confirm.
+- **OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
+  budget of the account-limits reader.
 
 ## 4. Platform split
 

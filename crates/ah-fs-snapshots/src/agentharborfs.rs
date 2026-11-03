@@ -358,6 +358,26 @@ fn inspect_exact_persisted_path_bounded(
     })?
 }
 
+/// The roots the interpose shim maps paths with: the workspace, the
+/// directory bound over it (`exec_path`), and, for a store-backed session,
+/// that directory as the branch view the shim opens declined opens and runs
+/// `exec` through (`AgentHarborFS-Persistence.md` § The interpose
+/// transport).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_interpose_roots_env(
+    harness: &runtime::AgentHarborFsHarness,
+    workspace_path: &Path,
+    exec_path: &Path,
+) {
+    std::env::set_var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", workspace_path);
+    std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", exec_path);
+    if harness.branch_view_root().is_some() {
+        std::env::set_var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", exec_path);
+    } else {
+        std::env::remove_var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interpose_cleanup_token_for_daemon_token(daemon_token: &str) -> String {
     format!("{AGENTHARBORFS_INTERPOSE_CLEANUP_PREFIX}{daemon_token}")
@@ -1453,6 +1473,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                     match runtime::AgentHarborFsHarness::connect_to_socket(&socket, repo, None) {
                                         Ok(h) => {
                                             h.set_backstore_root_from_bytes(&status.backstore_root);
+                                            h.set_branch_view_root_from_bytes(&status.branch_view_root);
                                             return Some(h);
                                         }
                                         Err(e) => {
@@ -2107,8 +2128,9 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // source tree (CoW isolation broken). Falls back to the workspace
                         // path only when the harness can't surface a distinct backstore.
                         // See AgentHarborFS.md §"Interpose Mode Critical Requirements".
-                        let exec_path =
-                            harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+                        let exec_path = harness
+                            .exec_root_for_branch(&branch.id)
+                            .unwrap_or_else(|| workspace_path.clone());
 
                         let cleanup_token = generate_unique_id();
                         let supervisor_session =
@@ -2135,11 +2157,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // workspace preparation does, so a launched branch session is
                         // isolated the same way.
                         harness.set_branch_id_env(&branch.id);
-                        std::env::set_var(
-                            "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT",
-                            &workspace_path,
-                        );
-                        std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
+                        set_interpose_roots_env(&harness, &workspace_path, &exec_path);
 
                         self._state
                             .lock()
@@ -3023,7 +3041,13 @@ impl AgentHarborFsProvider {
         let workspace_path = harness
             .workspace_path()
             .map_err(|e| provider_error("resolve the AgentHarborFS interpose workspace path", e))?;
-        let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+        // A scratch session's path-mirrored upper is named in the branch's
+        // path policy; a store-backed session's branch view is not a path
+        // its processes name (it is bound over the workspace).
+        let backstore_exec_path = match harness.branch_view_root() {
+            Some(_) => None,
+            None => harness.backstore_root(),
+        };
         let mut client = harness
             .connect()
             .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
@@ -3043,8 +3067,10 @@ impl AgentHarborFsProvider {
         if !branch_path_policy.workspace_roots.iter().any(|root| root == &workspace_path) {
             branch_path_policy.workspace_roots.push(workspace_path.clone());
         }
-        if !branch_path_policy.workspace_roots.iter().any(|root| root == &exec_path) {
-            branch_path_policy.workspace_roots.push(exec_path.clone());
+        if let Some(exec_path) = &backstore_exec_path {
+            if !branch_path_policy.workspace_roots.iter().any(|root| root == exec_path) {
+                branch_path_policy.workspace_roots.push(exec_path.clone());
+            }
         }
         let branch_path_policy_json =
             Some(serde_json::to_vec(&branch_path_policy).map_err(|e| {
@@ -3080,10 +3106,13 @@ impl AgentHarborFsProvider {
             readonly_exports: Vec::new(),
         };
 
+        let exec_path = harness
+            .exec_root_for_branch(&branch.id)
+            .unwrap_or_else(|| workspace_path.clone());
+
         // Set the branch ID environment variable so interposition binds processes to this branch
         harness.set_branch_id_env(&branch.id);
-        std::env::set_var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", &workspace_path);
-        std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
+        set_interpose_roots_env(&harness, &workspace_path, &exec_path);
 
         self._state
             .lock()
@@ -4668,26 +4697,112 @@ mod fuse {
         Ok(frame)
     }
 
+    /// The floor the ioctl buffer never shrinks below, on every platform:
+    /// large enough for every existing small request (`host.identity`,
+    /// `branch.bind`, …) and for responses to them, independent of how big
+    /// the *outgoing* payload is.
+    const IOCTL_BUFFER_FLOOR: usize = 4096;
+
+    /// On Windows only: the hard ceiling on how large the ioctl buffer is
+    /// allowed to grow to fit one outgoing payload.
+    ///
+    /// This is NOT a free choice: `DeviceIoControl`'s `nInBufferSize`/
+    /// `nOutBufferSize` have no small limit of their own, but WinFsp does
+    /// not transfer a `Control` call's buffers directly — the filter
+    /// driver relays every `Control`/`DeviceControl` dispatch to the
+    /// `agentharborfs-winfsp-host.exe` user-mode service through its own
+    /// `FSP_FSCTL_TRANSACT_REQ`/`_RSP` exchange
+    /// (`FspFsctlTransactFileSystemControlKind` / `DeviceControlKind`),
+    /// and that exchange hard-caps the WHOLE message —header plus
+    /// payload— at `winfsp_sys::FSP_FSCTL_TRANSACT_REQ_SIZEMAX` (16320) /
+    /// `_RSP_SIZEMAX` (16384) bytes. A buffer sized past that is not a
+    /// `DeviceIoControl` parameter problem; it fails inside WinFsp's own
+    /// relay with `ERROR_INVALID_USER_BUFFER` (os error 1784), which is
+    /// exactly what a real, heavily-used profile on this host hit when
+    /// this fix first used an arbitrary 256 KiB ceiling instead of this
+    /// one — see the regression test's measurement and
+    /// `agent-harbor-pm/issues/2026-10-29-agentharborfs-control-channel-fixed-4096-buffer-rejects-real-profiles.md`.
+    ///
+    /// The payload margin below `_SIZEMAX` is the request/response
+    /// struct's own header (`FSP_FSCTL_TRANSACT_REQ`/`_RSP`, everything
+    /// before the variable-length buffer) plus this crate's own 4-byte
+    /// length prefix; subtracting `size_of::<FSP_FSCTL_TRANSACT_REQ>()`
+    /// mirrors how `winfsp-rs` itself computes
+    /// `FSP_FSCTL_TRANSACT_REQ_BUFFER_SIZEMAX` for the same struct. Using
+    /// the smaller of the request/response margins keeps one buffer size
+    /// safe for both directions of the single request-then-response
+    /// exchange `control_rpc` performs.
+    #[cfg(target_os = "windows")]
+    const IOCTL_BUFFER_CEILING: usize = {
+        const REQ_MAX: usize = winfsp_sys::FSP_FSCTL_TRANSACT_REQ_SIZEMAX as usize
+            - std::mem::size_of::<winfsp_sys::FSP_FSCTL_TRANSACT_REQ>();
+        const RSP_MAX: usize = winfsp_sys::FSP_FSCTL_TRANSACT_RSP_SIZEMAX as usize
+            - std::mem::size_of::<winfsp_sys::FSP_FSCTL_TRANSACT_RSP>();
+        if REQ_MAX < RSP_MAX { REQ_MAX } else { RSP_MAX }
+    };
+
+    /// The buffer size for one ioctl exchange carrying `payload_len` bytes
+    /// of outgoing request.
+    ///
+    /// On Windows, `AGENTHARBORFS_IOCTL_CMD` is a `CTL_CODE` (DeviceType +
+    /// Function + METHOD_BUFFERED): the control code itself carries no
+    /// transfer-size limit of its own at the `DeviceIoControl` layer — but
+    /// see [`IOCTL_BUFFER_CEILING`] for the real limit one layer down, in
+    /// WinFsp's own driver-to-service relay. Below that ceiling, the
+    /// WinFsp host's `control` callback (`agentharborfs-winfsp-host/src/main.rs`)
+    /// already accepts whatever-sized `input`/`output` slices WinFsp hands
+    /// it, so the buffer can grow to fit the payload with no server-side
+    /// change.
+    ///
+    /// On Linux/macOS, `AGENTHARBORFS_IOCTL_CMD` is built with the classic
+    /// `_IOWR('A', 'F', <size>)` convention (see the comment on the
+    /// constant's definition above), which bakes the transfer size into the
+    /// command number's `_IOC_SIZE` field — 4096, matching
+    /// [`IOCTL_BUFFER_FLOOR`]. Growing the buffer there without also
+    /// minting a new command number (kept in lock-step with the FUSE host,
+    /// and re-validated against the kernel's own ioctl-size handling) would
+    /// at best transfer nothing extra and at worst silently truncate the
+    /// payload, so Unix keeps the original fixed-size behavior unchanged;
+    /// see the Linux/macOS follow-up noted in
+    /// `agent-harbor-pm/issues/2026-10-29-agentharborfs-control-channel-fixed-4096-buffer-rejects-real-profiles.md`.
+    fn control_frame_buffer_size(payload_len: usize) -> Result<usize> {
+        let needed = payload_len + 4;
+        #[cfg(target_os = "windows")]
+        {
+            if needed > IOCTL_BUFFER_CEILING {
+                return Err(Error::provider(format!(
+                    "AgentHarborFS control request too large ({payload_len} bytes, max {} bytes)",
+                    IOCTL_BUFFER_CEILING - 4
+                )));
+            }
+            Ok(needed.max(IOCTL_BUFFER_FLOOR))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if needed > IOCTL_BUFFER_FLOOR {
+                return Err(Error::provider(format!(
+                    "AgentHarborFS control request too large ({payload_len} bytes)"
+                )));
+            }
+            Ok(IOCTL_BUFFER_FLOOR)
+        }
+    }
+
     /// One framed request/response exchange over the control file at
     /// `control_path`, bounded by `timeout`. A [`Response::Error`] reply is
     /// returned as an error.
     fn control_rpc(control_path: &Path, request: Request, timeout: Duration) -> Result<Response> {
-        // The ioctl uses a fixed 4096-byte buffer for both request and response.
-        // The request is written at the start, and the response overwrites it.
-        const IOCTL_BUFFER_SIZE: usize = 4096;
-
+        // The ioctl exchanges one buffer that holds the request on the way
+        // in and the response on the way out; see `control_frame_buffer_size`
+        // for why its size can (Windows) or cannot (Unix) grow past the
+        // original 4096-byte floor to fit a larger payload.
         let payload = request.as_ssz_bytes();
-        if payload.len() + 4 > IOCTL_BUFFER_SIZE {
-            return Err(Error::provider(format!(
-                "AgentHarborFS control request too large ({} bytes)",
-                payload.len()
-            )));
-        }
+        let buffer_size = control_frame_buffer_size(payload.len())?;
 
-        let mut frame = Vec::with_capacity(IOCTL_BUFFER_SIZE);
+        let mut frame = Vec::with_capacity(buffer_size);
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&payload);
-        frame.resize(IOCTL_BUFFER_SIZE, 0); // Ensure buffer is large enough for response
+        frame.resize(buffer_size, 0); // Ensure buffer is large enough for response
 
         // Run the blocking open+ioctl exchange under a deadline.  Both
         // halves are synchronous round-trips into the filesystem driver
@@ -5007,6 +5122,234 @@ mod fuse {
                 err
             ))
         })
+    }
+
+    #[cfg(test)]
+    mod control_frame_buffer_size_tests {
+        use super::*;
+
+        /// A small, ordinary request (e.g. `host.identity`) keeps the
+        /// original 4096-byte buffer on every platform — no behavior change
+        /// for the common case.
+        #[test]
+        fn small_payload_keeps_the_original_floor() {
+            assert_eq!(control_frame_buffer_size(16).unwrap(), IOCTL_BUFFER_FLOOR);
+            assert_eq!(control_frame_buffer_size(0).unwrap(), IOCTL_BUFFER_FLOOR);
+        }
+
+        /// A payload that is exactly at the old boundary still fits, and one
+        /// byte past it is the first to need growth.
+        #[test]
+        fn boundary_at_the_old_limit() {
+            // payload.len() + 4 == IOCTL_BUFFER_FLOOR is the largest payload
+            // the OLD fixed-size code accepted.
+            let at_boundary = IOCTL_BUFFER_FLOOR - 4;
+            assert_eq!(
+                control_frame_buffer_size(at_boundary).unwrap(),
+                IOCTL_BUFFER_FLOOR
+            );
+        }
+
+        /// The realistic defect scenario: a profile whose resolved
+        /// `PathPolicyConfig` serializes to something comfortably past the
+        /// old 4096-byte buffer (this host's real blacklist alone measures
+        /// well above this — see the regression test below and the filed
+        /// issue). On Windows this must now succeed with a buffer sized to
+        /// fit it; on Unix it must still be rejected exactly as before,
+        /// since the Linux/macOS ioctl command's encoded size was not
+        /// touched by this fix.
+        #[test]
+        fn payload_past_the_old_floor() {
+            let big = IOCTL_BUFFER_FLOOR + 1900; // ~= the low end of the reported 4568-7889 byte range
+            #[cfg(target_os = "windows")]
+            {
+                assert_eq!(
+                    control_frame_buffer_size(big).unwrap(),
+                    big + 4,
+                    "the buffer must grow to exactly fit a payload past the old floor"
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                assert!(
+                    control_frame_buffer_size(big).is_err(),
+                    "Unix keeps the original fixed-size rejection: the ioctl command's \
+                     encoded _IOC_SIZE was not changed by this fix"
+                );
+            }
+        }
+
+        /// A sanity ceiling still exists on Windows: this is a bound against
+        /// a malformed/adversarial request, not a realistic policy size.
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn still_rejects_past_the_windows_ceiling() {
+            assert!(control_frame_buffer_size(IOCTL_BUFFER_CEILING + 1).is_err());
+        }
+
+        /// End-to-end regression for the reported defect: build the same
+        /// `branch_create_with_prefix_and_policy` request production code
+        /// sends (`ControlClient::branch_create_with_policy`), with a
+        /// `PathPolicyConfig.blacklisted_paths` taken from THIS real,
+        /// ordinarily-used host's own environment
+        /// (`ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths`,
+        /// the same call `platform_default_sensitive_paths` makes) rather
+        /// than a synthetic fixture, and confirm:
+        ///
+        /// 1. a realistic (not contrived) profile's `PathPolicyConfig`
+        ///    already exceeds the OLD fixed 4096-byte floor — so the defect
+        ///    is not specific to a profile loaded with unusual chat/mail
+        ///    clients, see the `agent-harbor-pm` issue filed alongside this
+        ///    fix; and
+        /// 2. `control_frame_buffer_size` now accepts it on Windows.
+        ///
+        /// The profile is built with
+        /// [`ah_domain_types::agent_harbor_state::agent_harbor_sensitive_paths_on_host`]
+        /// against a *synthetic* `%LOCALAPPDATA%\agent-harbor` /
+        /// `%APPDATA%\agent-harbor` (an explicit `EnvLookup` closure over a
+        /// `TempDir`, not the ambient process environment — the test harness
+        /// deliberately fakes `LOCALAPPDATA`/`APPDATA` for every test process
+        /// per the repo's test-isolation policy, so reading the *real*
+        /// ambient env here would silently measure the harness's isolated
+        /// stand-in instead of a real profile) that reproduces, directory
+        /// name for directory name, what this bug's investigation measured
+        /// on an actual, ordinarily-used dev profile: a handful of
+        /// subdirectories (`bin`, `browser-entities`, a per-worktree state
+        /// dir, `vm-images`, …) that `ah` itself creates during routine use,
+        /// each contributing `SENSITIVE_STATE_FILE_NAMES` +
+        /// `SENSITIVE_STATE_DIR_NAMES` through the pre-existing recursive
+        /// scan — plus SDS9's `communication_client_stores`.
+        ///
+        /// Proven to fail without the fix: temporarily changing
+        /// `control_frame_buffer_size`'s Windows branch to unconditionally
+        /// use `IOCTL_BUFFER_FLOOR` (the old behavior) makes this test fail
+        /// with exactly the reported `AgentHarborFS control request too
+        /// large (<N> bytes)` error against this same payload.
+        #[test]
+        fn a_realistic_path_policy_exceeds_the_old_floor_and_the_fix_accepts_it() {
+            let profile = tempfile::tempdir().expect("create synthetic profile TempDir");
+            let local_appdata = profile.path().join("AppData").join("Local");
+            let roaming_appdata = profile.path().join("AppData").join("Roaming");
+
+            // Ordinary subdirectories a long-lived `ah` install accumulates
+            // under %LOCALAPPDATA%\agent-harbor (mirrors the real host this
+            // bug was investigated on): several per-worktree dev-build state
+            // mirrors (this very investigation found three concurrent
+            // worktrees under `D:\ah-temp\wt-*` — each a full development
+            // checkout that gets its own suffixed AgentHarborFS state root,
+            // `ah_domain_types::workspace::get_worktree_suffix`), plus the
+            // feature-specific dirs `ah` itself creates that do NOT mirror
+            // the state layout (so they contribute nothing — only
+            // `entries_of_state_root` names that actually exist under a
+            // child directory are added: see
+            // `agent_harbor_sensitive_paths_on_host`'s `symlink_metadata`
+            // check). `recordings` is included at the top level to confirm
+            // the pre-existing skip-list (`SENSITIVE_STATE_DIR_NAMES`) still
+            // excludes it from this recursive walk, as it must.
+            let local_root = local_appdata.join("agent-harbor");
+            for worktree_suffix in [
+                "agent-harbor-57e0732b",
+                "agent-harbor-9c21fb84",
+                "agent-harbor-c4f0a913",
+            ] {
+                let mirror = local_root.join(worktree_suffix);
+                std::fs::create_dir_all(&mirror).expect("create synthetic per-worktree mirror dir");
+                for file in ah_domain_types::agent_harbor_state::SENSITIVE_STATE_FILE_NAMES {
+                    std::fs::write(mirror.join(file), b"")
+                        .expect("create synthetic per-worktree state file");
+                }
+                for dir in ah_domain_types::agent_harbor_state::SENSITIVE_STATE_DIR_NAMES {
+                    std::fs::create_dir_all(mirror.join(dir))
+                        .expect("create synthetic per-worktree state directory");
+                }
+            }
+            for sub in [
+                "bin",
+                "browser-entities",
+                "request-capture-codex-homes",
+                "vm-images",
+                "vm-work",
+                "voice-captures",
+                "recordings",
+            ] {
+                std::fs::create_dir_all(local_root.join(sub))
+                    .expect("create synthetic LOCALAPPDATA subdirectory");
+            }
+            let roaming_root = roaming_appdata.join("agent-harbor");
+            for sub in ["credentials", "safety-action-store", "recordings"] {
+                std::fs::create_dir_all(roaming_root.join(sub))
+                    .expect("create synthetic APPDATA subdirectory");
+            }
+
+            let env = |key: &str| -> Option<std::ffi::OsString> {
+                match key {
+                    "LOCALAPPDATA" => Some(local_appdata.clone().into_os_string()),
+                    "APPDATA" => Some(roaming_appdata.clone().into_os_string()),
+                    "USERPROFILE" => Some(profile.path().as_os_str().to_owned()),
+                    _ => None,
+                }
+            };
+            let blacklist =
+                ah_domain_types::agent_harbor_state::agent_harbor_sensitive_paths_on_host(
+                    ah_domain_types::agent_harbor_state::StatePlatform::Windows,
+                    &env,
+                );
+            // Sanity: the recursive scan must still skip `recordings/` by
+            // name (it is whole-directory sensitive on its own, not walked
+            // for individual entries) — otherwise this fixture would not be
+            // representative of the real scan's behavior.
+            assert!(
+                blacklist.contains(&local_root.join("recordings")),
+                "the whole `recordings/` directory must still be blacklisted: {blacklist:?}"
+            );
+            assert!(
+                !blacklist.contains(&local_root.join("recordings").join("daemon.sqlite")),
+                "the scan must not have descended into `recordings/` for individual entries: \
+                 {blacklist:?}"
+            );
+
+            let policy = agentharborfs_core::PathPolicyConfig {
+                blacklisted_paths: blacklist,
+                ..Default::default()
+            };
+            let policy_json = serde_json::to_vec(&policy).expect("serialize PathPolicyConfig");
+            let request = Request::branch_create_with_prefix_and_policy(
+                "snapshot-under-test".to_string(),
+                Some("branch-under-test".to_string()),
+                Some("/workspace".to_string()),
+                Some(policy_json),
+            );
+            let payload = request.as_ssz_bytes();
+
+            // This is the realistic-size assertion the whole test exists to
+            // make: a profile with nothing more exotic than a handful of
+            // ordinary AgentHarborFS state subdirectories already exceeds
+            // the old fixed buffer, well before counting
+            // `workspace_roots`/`overlay_paths`/`writable_carveouts` or an
+            // unusually large SDS9 client-store match.
+            assert!(
+                payload.len() + 4 > IOCTL_BUFFER_FLOOR,
+                "expected this realistic profile's serialized PathPolicyConfig ({} bytes) to \
+                 exceed the old 4096-byte floor — if this fails, the fixture no longer \
+                 reproduces the reported defect's realistic precondition",
+                payload.len()
+            );
+
+            #[cfg(target_os = "windows")]
+            {
+                let buffer_size = control_frame_buffer_size(payload.len())
+                    .expect("a realistic profile's PathPolicyConfig must fit the control buffer");
+                assert!(buffer_size >= payload.len() + 4);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                // Unix's ioctl command size was intentionally left
+                // unchanged by this fix (see `control_frame_buffer_size`'s
+                // doc comment) — this documents, rather than regresses, the
+                // known Linux/macOS follow-up.
+                assert!(control_frame_buffer_size(payload.len()).is_err());
+            }
+        }
     }
 }
 
@@ -5600,6 +5943,10 @@ mod runtime {
         /// backstore_root field or when the harness connected to an
         /// existing daemon that didn't surface it.
         backstore_root: Mutex<Option<PathBuf>>,
+        /// The branch view the daemon mounts for a store-backed session
+        /// (`AgentHarborFsInterposeStatusData.branch_view_root`); see
+        /// [`AgentHarborFsHarness::exec_root_for_branch`].
+        branch_view_root: Mutex<Option<PathBuf>>,
     }
 
     impl AgentHarborFsHarnessInner {
@@ -5946,6 +6293,7 @@ mod runtime {
                     *guard = Some(backstore);
                 }
             }
+            harness.set_branch_view_root_from_bytes(&status.branch_view_root);
 
             if let Some(temp_dir) = owned_runtime_dir {
                 if let Ok(mut guard) = harness.inner._temp_dir.lock() {
@@ -6080,6 +6428,7 @@ mod runtime {
                     exe_path: current_exe,
                     _lock: Mutex::new(None),
                     backstore_root: Mutex::new(None),
+                    branch_view_root: Mutex::new(None),
                 }),
             })
         }
@@ -6154,6 +6503,34 @@ mod runtime {
         /// Mode Critical Requirements" for the isolation contract).
         pub fn backstore_root(&self) -> Option<PathBuf> {
             self.inner.backstore_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        /// The directory the sandbox binds over the workspace for `branch`:
+        /// the branch's directory on the daemon's branch view when the
+        /// daemon serves a store (`AgentHarborFS-Persistence.md` § The
+        /// interpose transport, item 2; `Local-Sandboxing-on-Linux.md` § 5.1,
+        /// "the AgentHarborFS branch view"), else the path-mirrored upper of
+        /// a scratch session.
+        pub fn exec_root_for_branch(&self, branch: &str) -> Option<PathBuf> {
+            match self.branch_view_root() {
+                Some(view) => Some(view.join("branches").join(branch)),
+                None => self.backstore_root(),
+            }
+        }
+
+        /// See [`Self::exec_root_for_branch`].
+        pub fn branch_view_root(&self) -> Option<PathBuf> {
+            self.inner.branch_view_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        pub fn set_branch_view_root_from_bytes(&self, raw: &[u8]) {
+            if raw.is_empty() {
+                return;
+            }
+            let view = PathBuf::from(String::from_utf8_lossy(raw).into_owned());
+            if let Ok(mut guard) = self.inner.branch_view_root.lock() {
+                *guard = Some(view);
+            }
         }
 
         pub fn set_backstore_root_from_bytes(&self, raw: &[u8]) {

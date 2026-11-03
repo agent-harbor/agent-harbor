@@ -102,11 +102,9 @@ fn tmux_binary_is_healthy(tmux_bin: &Path) -> bool {
 }
 
 fn tmux_binary_reports_version(tmux_bin: &Path) -> bool {
-    Command::new(tmux_bin)
-        .arg("-V")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let mut probe = Command::new(tmux_bin);
+    probe.arg("-V");
+    crate::tool_probe::probe_tool_succeeds(probe)
 }
 
 fn tmux_binary_supports_isolated_socket(tmux_bin: &Path) -> bool {
@@ -250,11 +248,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable_script(path: &Path, contents: &str) {
-        std::fs::write(path, contents).expect("write script");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path).expect("script metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("set executable bit");
+        ah_test_process_tree::write_executable(path, contents).expect("write script");
     }
 
     #[cfg(unix)]
@@ -341,6 +335,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_second_candidate_when_first_fails_new_session_health_probe() {
         let temp_root = unique_temp_dir("selects_second_candidate");
@@ -366,6 +361,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_second_candidate_when_first_reports_server_exit_on_default_socket() {
         let temp_root = unique_temp_dir("default_socket_server_exit");
@@ -394,6 +390,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn prepends_selected_tmux_directory_and_preserves_others() {
         let temp_root = unique_temp_dir("prepend_path");
@@ -422,6 +419,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn tmux_candidates_from_path_filters_missing_and_non_executable_files() {
         let temp_root = unique_temp_dir("candidate_filter");
@@ -448,6 +446,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_socket_fallback_when_default_socket_is_unhealthy_but_isolated_probe_succeeds() {
         let temp_root = unique_temp_dir("socket_fallback");

@@ -250,8 +250,21 @@
         }) agentVersions.codex
       );
 
+      # The declared floor (`claude-code-minimum`, nix/agent-versions.nix): the
+      # oldest Claude Code the current models accept. `null` when the pin is
+      # at or above it, else the message both the assertion below and the
+      # `claude-code-default-floor` check report.
+      claudeCodeDefaultBelowFloor =
+        if
+          builtins.compareVersions agentVersions.claude-code-default agentVersions.claude-code-minimum < 0
+        then
+          "claude-code-default = ${agentVersions.claude-code-default} is below claude-code-minimum = ${agentVersions.claude-code-minimum} in nix/agent-versions.nix: current models reject that Claude Code. Move the default to an in-window release at or above the floor."
+        else
+          null;
+
       claude-code-default-package =
         assert builtins.elem agentVersions.claude-code-default agentVersions.claude-code;
+        assert lib.assertMsg (claudeCodeDefaultBelowFloor == null) claudeCodeDefaultBelowFloor;
         claude-code-versions.${agentVersions.claude-code-default};
       codex-default-package =
         assert builtins.elem agentVersions.codex-default agentVersions.codex;
@@ -1219,6 +1232,12 @@
         inherit
           agentVersions
           claude-code-versions
+          claude-code-default-package
+          # The one claude-agent-acp adapter (and its alias) every package
+          # installs; nix/packages.nix reuses these rather than wrapping its own.
+          claude-code-acp-upstream
+          claude-code-acp-package
+          claude-code-acp-alias
           codex-versions
           goose-versions
           goose-default-package
@@ -1358,6 +1377,7 @@
         guiTestTools = pkgs.lib.optionals isLinux [
           pkgs.xorg.xorgserver # Xvfb for virtual display
           pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+          pkgs.xwininfo # Assert the real background-launcher window is viewable.
           pkgs.mesa # Software OpenGL (llvmpipe) — provides GLX for kitty in Xvfb
           pkgs.libglvnd # GL vendor-neutral dispatch library
           pkgs.weston # Wayland compositor for headless testing
@@ -1377,6 +1397,27 @@
           pkgs.podman
           pkgs.docker-compose
           pkgs.incus
+          # The sandbox the Linux session-boundary tests actually exec, not just
+          # a runtime we might want. `ah-cli`'s
+          # `agent::start::tests::sub_session_reporting_launch_contract` runs
+          # `Command::new("bwrap")` unconditionally under
+          # `#[cfg(target_os = "linux")]` -- no availability guard -- to prove a
+          # real private-/tmp, read-only-root boundary. Without `bwrap` on PATH
+          # that is `Os { code: 2, kind: NotFound }`, which is how the test
+          # failed on the x86_64-linux leg of run 40068765958.
+          #
+          # It was NOT reachable before: this repository ships
+          # `pkgs.bubblewrap` only into the codex wrapper's own `makeBinPath`
+          # (see the `codex` derivation above), never into the dev shell, so the
+          # test could pass only on a host that happened to have bubblewrap
+          # installed system-wide. Declaring the prerequisite keeps the
+          # filesystem-boundary assertion rather than skipping it, which is
+          # what `ci_skip_tracker::skip!` would have cost.
+          #
+          # Verified on a NixOS host: `bwrap --unshare-user --ro-bind / /
+          # --tmpfs /tmp --clearenv` runs, with 513787 user namespaces
+          # available, so no sysctl relaxation is needed for this to work.
+          pkgs.bubblewrap
         ];
 
         # Version control systems
@@ -1474,5 +1515,20 @@
       };
 
       checks.agent-version-packaging = agentVersionPackagingCheck;
+
+      # The pinned default is not below the declared floor. Evaluates without
+      # building any Claude Code, so it is cheap enough for every check run;
+      # the assertion on `claude-code-default-package` stops every consumer
+      # of the pin too, but only once something evaluates it.
+      checks.claude-code-default-floor =
+        pkgs.runCommand "claude-code-default-floor-check"
+          { message = if claudeCodeDefaultBelowFloor == null then "" else claudeCodeDefaultBelowFloor; }
+          ''
+            if [ -n "$message" ]; then
+              echo "$message" >&2
+              exit 1
+            fi
+            echo "claude-code-default ${agentVersions.claude-code-default} >= claude-code-minimum ${agentVersions.claude-code-minimum}" > "$out"
+          '';
     };
 }

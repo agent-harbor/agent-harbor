@@ -1,0 +1,96 @@
+{
+  "description": "A consumer that advertises fewer node kinds and operators refuses the rest.",
+  "context": {
+    "nodeKinds": [
+      "session",
+      "script",
+      "workflow",
+      "action",
+      "observe",
+      "sequence",
+      "condition",
+      "parallel",
+      "wait",
+      "repeatUntil",
+      "extension"
+    ],
+    "expressionOperators": [
+      "ref",
+      "literal",
+      "eq",
+      "ne",
+      "lt",
+      "le",
+      "gt",
+      "ge",
+      "and",
+      "or",
+      "not",
+      "exists"
+    ]
+  },
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "s",
+      "steps": [
+        {
+          "kind": "forEach",
+          "id": "f",
+          "items": {
+            "op": "ref",
+            "path": "input.x"
+          },
+          "as": "i",
+          "itemKey": "id",
+          "body": {
+            "kind": "extension",
+            "id": "x",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c",
+          "test": {
+            "op": "gt",
+            "left": {
+              "op": "length",
+              "arg": {
+                "op": "ref",
+                "path": "input.x"
+              }
+            },
+            "right": {
+              "op": "literal",
+              "value": 0
+            }
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "y",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unsupported_node_kind",
+        "field": "body.steps[0].kind",
+        "node": "f"
+      },
+      {
+        "code": "unsupported_operator",
+        "field": "body.steps[1].test.left.op",
+        "node": "c"
+      }
+    ]
+  }
+}

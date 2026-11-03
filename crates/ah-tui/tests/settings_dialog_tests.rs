@@ -247,12 +247,23 @@ fn test_scope_display_names() {
 }
 
 /// Sets/removes environment variables for one test and restores them on
-/// drop. nextest runs every test in its own process, so tests using it cannot
-/// race each other.
-struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+/// drop, holding [`ENV_LOCK`] from before the first change until after the
+/// last restore. nextest runs every test in its own process, but a plain
+/// `cargo test` runs this binary's tests on threads of one process: without
+/// the lock, two guards' saves and restores could interleave and leave
+/// `AH_HOME` unset for the rest of the process, so that a later save resolved
+/// past the isolated home (`tests/support/user_config_home.rs`).
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Serializes every [`EnvGuard`] of this binary.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl EnvGuard {
     fn new(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved = vars.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
         for (key, value) in vars {
             match value {
@@ -260,13 +271,13 @@ impl EnvGuard {
                 None => std::env::remove_var(key),
             }
         }
-        Self(saved)
+        Self { saved, _lock: lock }
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for (key, value) in &self.0 {
+        for (key, value) in &self.saved {
             match value {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
@@ -286,10 +297,14 @@ fn test_config_path_resolution_user() {
 
     let temp = tempdir().expect("create temp dir");
     let xdg = temp.path().join("xdg");
+    let appdata = temp.path().join("appdata");
     let _env = EnvGuard::new(&[
         ("AH_HOME", None),
         ("AH_USER_CONFIG_LOCATION", Some(std::ffi::OsStr::new("xdg"))),
         ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+        // With `AH_HOME` unset, keep the Windows default inside the test's
+        // directory as well.
+        ("APPDATA", Some(appdata.as_os_str())),
     ]);
 
     let path = ConfigurationScope::User.config_path(None);
@@ -314,11 +329,13 @@ fn test_settings_dialog_user_scope_saves_to_resolved_path() {
     let temp = tempdir().expect("create temp dir");
     let resolved = temp.path().join("dotfiles").join("agent-harbor.toml");
     let home = temp.path().join("home");
+    let appdata = temp.path().join("appdata");
     let _env = EnvGuard::new(&[
         ("AH_HOME", None),
         ("AH_USER_CONFIG_LOCATION", Some(resolved.as_os_str())),
         ("HOME", Some(home.as_os_str())),
         ("XDG_CONFIG_HOME", Some(temp.path().join("xdg").as_os_str())),
+        ("APPDATA", Some(appdata.as_os_str())),
     ]);
     std::fs::create_dir_all(resolved.parent().unwrap()).expect("mkdir dotfiles");
     std::fs::write(
@@ -2422,6 +2439,7 @@ record-sessions = true
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
+        unsaved_pinned: Vec::new(),
     };
 
     // Load from settings (which should trigger TOML loading from Project scope)
@@ -3721,4 +3739,65 @@ fn test_save_to_scope_writes_through_symlinked_config() {
         contents.contains("symlink-theme"),
         "the link target must be updated"
     );
+}
+
+/// Self-Hosted-Fleet M9: a Settings save at the Project and RepoUser scopes
+/// (not only User) is a format-preserving patch committed through the
+/// compare-and-swap writer. Comments and foreign keys survive, and an edit an
+/// editor makes inside the race window is kept and the dialog's keys
+/// re-applied on top of it.
+#[test]
+fn test_settings_dialog_save_keeps_comments_and_a_concurrent_edit() {
+    let (mut log, log_path) = common::create_test_log("save_keeps_comments_concurrent_edit");
+    let log_hint = log_path.display().to_string();
+    let settings = create_test_settings();
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    for scope in [ConfigurationScope::Project, ConfigurationScope::RepoUser] {
+        let config_path =
+            scope.config_path(Some(&project_root)).expect("config path should resolve");
+        std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+        std::fs::write(
+            &config_path,
+            "# project settings\ntop-level-foreign = \"keep-me\" # trailing\n\n\
+             [general]\n# my own key\ncustom-foreign = \"survives\"\n",
+        )
+        .expect("seed config");
+
+        let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+        state.config_scope = scope;
+        state.general.theme = "owned-theme".to_string();
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || state.save_to_scope(&settings),
+        )
+        .expect("save_to_scope should succeed");
+
+        let contents = std::fs::read_to_string(&config_path).expect("read saved config");
+        writeln!(log, "{scope:?}:\n{contents}").expect("write log");
+        for kept in [
+            "# project settings",
+            "top-level-foreign = \"keep-me\" # trailing",
+            "# my own key",
+            "custom-foreign = \"survives\"",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(
+                contents.contains(kept),
+                "{scope:?} save lost `{kept}` (log: {log_hint})"
+            );
+        }
+        let doc: toml::Value = contents.parse().expect("saved config parses");
+        assert_eq!(
+            doc.get("general").and_then(|g| g.get("theme")).and_then(|v| v.as_str()),
+            Some("owned-theme"),
+            "{scope:?}: the dialog's own key is written (log: {log_hint})"
+        );
+    }
 }

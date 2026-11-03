@@ -319,7 +319,10 @@ impl GooseAgent {
             .or_else(|| has_openai_config.then(|| "openai".to_string()))
     }
 
-    fn model(config: &AgentLaunchConfig, provider: Option<&str>) -> Option<String> {
+    /// The model Goose is told to use: a requested one, or one the user already
+    /// configured for Goose. With neither, Goose keeps the default of its
+    /// provider (specs/Model-Selection.md).
+    fn model(config: &AgentLaunchConfig) -> Option<String> {
         config
             .model
             .clone()
@@ -327,22 +330,6 @@ impl GooseAgent {
             .or_else(|| Self::config_env(config, "GOOSE_MODEL"))
             .or_else(|| Self::process_env("GOOSE_MODEL"))
             .or_else(|| Self::native_setting(config, "GOOSE_MODEL"))
-            .or_else(|| {
-                provider
-                    .filter(|name| {
-                        matches!(
-                            *name,
-                            "openai"
-                                | "anthropic"
-                                | "google"
-                                | "gemini"
-                                | "xai"
-                                | "grok"
-                                | "openrouter"
-                        )
-                    })
-                    .map(ah_domain_types::model_defaults::provider_model)
-            })
     }
 
     fn has_config_openai_env(config: &AgentLaunchConfig) -> bool {
@@ -448,20 +435,12 @@ impl AgentExecutor for GooseAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {e}"
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -509,7 +488,7 @@ impl AgentExecutor for GooseAgent {
         let has_openai_config =
             Self::has_config_openai_env(&config) || openai_endpoint.is_some() || api_key.is_some();
         let provider = Self::provider(&config, has_openai_config);
-        let model = Self::model(&config, provider.as_deref());
+        let model = Self::model(&config);
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
@@ -748,6 +727,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: Some("gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,
@@ -765,6 +745,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -803,12 +785,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_parse_version() {
         let version = GooseAgent::parse_version("goose 1.23.2").unwrap();
         assert_eq!(version.version, "1.23.2");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_splits_openai_base_url_for_goose_env() {
         let endpoint = GooseAgent::split_openai_endpoint("http://127.0.0.1:12345/v1").unwrap();
         assert_eq!(endpoint.host, "http://127.0.0.1:12345");
@@ -826,31 +810,25 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
-    fn goose_policy_model_matches_provider_and_preserves_explicit_choice() {
+    fn goose_selects_no_model_unless_one_was_requested_or_configured() {
         let _model = crate::test_support::EnvVarGuard::remove("GOOSE_MODEL");
         let _provider = crate::test_support::EnvVarGuard::remove("GOOSE_PROVIDER");
         let home = tempfile::tempdir().unwrap();
         let log = home.path().join("goose-policy.log");
         std::fs::write(&log, "provider pairing and explicit precedence").unwrap();
         let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
-        assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")),
-            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
-        );
-        assert_eq!(GooseAgent::model(&config, Some("ollama")), None);
+        assert_eq!(GooseAgent::model(&config), None);
         let config = config.env("GOOSE_PROVIDER", "anthropic");
         assert_eq!(
-            crate::native_policy_model(ah_domain_types::AgentSoftware::Goose, &config),
-            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
+            GooseAgent::model(&config),
+            None,
+            "a provider alone does not choose a model"
         );
         let config = config.env("GOOSE_MODEL", "user-model");
-        assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")).as_deref(),
-            Some("user-model")
-        );
+        assert_eq!(GooseAgent::model(&config).as_deref(), Some("user-model"));
         let config = config.model("explicit-model");
         assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")).as_deref(),
+            GooseAgent::model(&config).as_deref(),
             Some("explicit-model")
         );
     }

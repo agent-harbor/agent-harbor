@@ -212,6 +212,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::Muse {
+            if let Some(call) =
+                Self::map_muse_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -1312,6 +1319,108 @@ impl ToolProfiles {
         }
     }
 
+    /// Map a scenario tool event onto Muse Code's native tools.
+    ///
+    /// Muse 1.4.8 declares every tool inside one Responses `namespace` tool
+    /// named `muse` (`agent-requests/muse/1.4.8/tools.json`). The call emitted
+    /// here carries the bare child name (`read_file`, `bash`, …); the Responses
+    /// handler adds `namespace: "muse"` from the request's declaration
+    /// (`apply_openai_responses_tool_namespaces`). Verified against the real
+    /// binary in M2 (specs/3rd-Party-Agents/Muse.md, "Provider wire shape"):
+    /// the bare name, the bare name with `namespace: "muse"` and the dotted
+    /// `muse.<name>` all dispatch, while `muse__<name>` is an unknown tool.
+    ///
+    /// Argument names follow the declared schemas. Relative paths stay
+    /// relative: Muse resolves them from its Active Workspace Root, so no
+    /// workspace-root rewriting is needed (unlike Grok or AntiGravity).
+    fn map_muse_tool_call(
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let string = |value: &str| serde_yaml::Value::String(value.to_string());
+        let (name, args) = match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                (
+                    "read_file",
+                    HashMap::from([("path".to_string(), string(path))]),
+                )
+            }
+            "writeFile" | "write_file" | "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                (
+                    "write_file",
+                    HashMap::from([
+                        ("path".to_string(), string(path)),
+                        ("content".to_string(), string(content)),
+                    ]),
+                )
+            }
+            // Muse's edit tool names its strings `find` / `replace`.
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let find =
+                    Self::first_string_arg(scenario_args, &["old_string", "old_str", "find"])?;
+                let replace =
+                    Self::first_string_arg(scenario_args, &["new_string", "new_str", "replace"])?;
+                (
+                    "edit_file",
+                    HashMap::from([
+                        ("path".to_string(), string(path)),
+                        ("find".to_string(), string(find)),
+                        ("replace".to_string(), string(replace)),
+                    ]),
+                )
+            }
+            // `bash` requires a `description` alongside the command.
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run the command");
+                (
+                    "bash",
+                    HashMap::from([
+                        ("command".to_string(), string(command)),
+                        ("description".to_string(), string(description)),
+                    ]),
+                )
+            }
+            // Muse's content search takes `paths` and `glob` as arrays.
+            "grep" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern"])?;
+                let mut args = HashMap::from([("pattern".to_string(), string(pattern))]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path"]) {
+                    args.insert(
+                        "paths".to_string(),
+                        serde_yaml::Value::Sequence(vec![string(path)]),
+                    );
+                }
+                if let Some(include) = Self::first_string_arg(scenario_args, &["include"]) {
+                    args.insert(
+                        "glob".to_string(),
+                        serde_yaml::Value::Sequence(vec![string(include)]),
+                    );
+                }
+                ("search", args)
+            }
+            // Muse's genuine question tool, declared by `exec
+            // --user-input-auto-resolve` and by `serve` with
+            // `userInputDialogs: true`; the scenario supplies its `questions`
+            // verbatim (the M8 question automation builds them).
+            "request_user_input" => ("request_user_input", scenario_args.clone()),
+            // No native directory-listing tool exists (`search` reads file
+            // contents only); a scenario lists a directory with `runCmd`.
+            _ => return None,
+        };
+        Some(super::ToolCall {
+            id: Self::tool_call_id(scenario_call_id),
+            name: name.to_string(),
+            args,
+        })
+    }
+
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
         self.resolve_workspace_relative_path(path)
     }
@@ -2233,6 +2342,52 @@ if not path.exists():
         self.initialize_qwen_tools();
         self.initialize_opencode_tools();
         self.initialize_antigravity_tools();
+        self.initialize_muse_tools();
+    }
+
+    /// Muse Code's tool names: the children of its `muse` namespace tool.
+    ///
+    /// The main-agent set is the union of what 1.4.8 declares under
+    /// `exec`, `exec --user-input-auto-resolve` and `serve` (spec
+    /// "Provider wire shape", `agent-requests/muse/1.4.8/tools.json`).
+    /// `submit_reminder_decision` is the only tool a reminder child
+    /// (`x-tbh-agent-role: reminder:*`) declares; the scenario player answers
+    /// those requests itself (`super::muse_reminder_decision_args`).
+    fn initialize_muse_tools(&mut self) {
+        let muse_tools = [
+            "workflow",
+            "read_file",
+            "search",
+            "write_file",
+            "edit_file",
+            "read_memory",
+            "add_memory",
+            "edit_memory",
+            "work_stop",
+            "work_list",
+            "web_fetch",
+            "web_search",
+            "bash",
+            "bash_input",
+            "monitor",
+            "cron_create",
+            "cron_delete",
+            "cron_list",
+            "get_goal",
+            "create_goal",
+            "update_goal",
+            "report_progress",
+            "request_user_input",
+            "read_skill",
+            "work_status",
+            "snooze_reminder",
+            "write_todos",
+            "submit_reminder_decision",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        self.valid_tools.insert(AgentSoftware::Muse, muse_tools);
     }
 
     /// Initialize Grok Build CLI tool mappings.

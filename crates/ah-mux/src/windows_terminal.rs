@@ -34,11 +34,9 @@ impl WindowsTerminalMultiplexer {
     #[instrument]
     pub fn is_available() -> bool {
         debug!("Checking Windows Terminal availability");
-        let available = Command::new("wt")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("wt");
+        probe.arg("--version");
+        let available = crate::utils::probe_succeeds(probe);
         debug!("Windows Terminal availability: {}", available);
         available
     }
@@ -83,28 +81,26 @@ impl Multiplexer for WindowsTerminalMultiplexer {
     }
 
     fn version(&self) -> Option<String> {
-        std::process::Command::new("wt")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !stdout.is_empty() {
-                        return Some(stdout);
-                    }
-
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    if !stderr.is_empty() {
-                        return Some(stderr);
-                    }
-
-                    // Some Windows Terminal builds return success without emitting text.
-                    Some("installed".to_string())
-                } else {
-                    None
+        let mut probe = std::process::Command::new("wt");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !stdout.is_empty() {
+                    return Some(stdout);
                 }
-            })
+
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !stderr.is_empty() {
+                    return Some(stderr);
+                }
+
+                // Some Windows Terminal builds return success without emitting text.
+                Some("installed".to_string())
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(opts))]
@@ -275,6 +271,7 @@ mod tests {
     use super::*;
     /// Verifies that version() returns a valid version string when Windows Terminal is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when Windows Terminal is available
         // This is a simple sanity check that the function works

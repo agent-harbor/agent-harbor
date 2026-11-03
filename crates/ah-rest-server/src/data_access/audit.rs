@@ -14,6 +14,12 @@
 //! - [`VERB_STEP_UP`]: every step-up attempt, granted or refused, with the
 //!   method.
 //! - [`VERB_FACTOR`]: every change to the enrolled step-up factors.
+//! - [`VERB_ENDPOINT`]: every connection, statement or call through an
+//!   endpoint broker (SDS10), admitted or refused, and the rows and bytes
+//!   each exchange returned. The detail names a statement by its shape (its
+//!   literals replaced by `?`) and a digest of its text, never by its values,
+//!   and never holds a result or the endpoint's credential
+//!   ([`EndpointDetail`]).
 //!
 //! A record carries ids, counts and grant metadata, never content, a query
 //! string or a secret. The actor column is the tenant-scoped pseudonym of
@@ -31,8 +37,23 @@ pub const VERB_READ: &str = "data-source.read";
 pub const VERB_STEP_UP: &str = "data-source.step-up";
 /// A change to the enrolled step-up factors.
 pub const VERB_FACTOR: &str = "data-source.step-up-factor";
+/// A connection, statement or call through an endpoint broker, or the rows
+/// and bytes it returned (SDS10).
+pub const VERB_ENDPOINT: &str = "data-source.endpoint";
+/// A sync of a history adapter's account, started by a human (SDS9).
+pub const VERB_SYNC: &str = "data-source.sync";
+/// A revealed value copied to the clipboard (SDS27). The detail names the
+/// conversation and field and the byte count, never the secret itself.
+pub const VERB_CLIPBOARD: &str = "data-source.clipboard-copy";
 /// Every verb the data-source audit view lists.
-pub const AUDIT_VERBS: &[&str] = &[VERB_READ, VERB_STEP_UP, VERB_FACTOR];
+pub const AUDIT_VERBS: &[&str] = &[
+    VERB_READ,
+    VERB_STEP_UP,
+    VERB_FACTOR,
+    VERB_ENDPOINT,
+    VERB_SYNC,
+    VERB_CLIPBOARD,
+];
 
 /// The policy version stamped on these records: the data-access policy is
 /// configuration, not a versioned organization policy, so the stamp names the
@@ -150,4 +171,54 @@ pub async fn append(
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+/// The detail of a [`VERB_ENDPOINT`] record: the agent session and the
+/// broker's event (`ah_endpoint_broker::AuditEvent`: its kind, the source,
+/// the protocol, the operation's shape and digest, the approval, the rows
+/// and bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointDetail<'a> {
+    pub principal: AuditPrincipal,
+    #[serde(flatten)]
+    pub event: &'a ah_endpoint_broker::AuditEvent,
+}
+
+/// The detail of a [`VERB_CLIPBOARD`] record (SDS27): who copied a revealed
+/// value from which conversation and field, and how many bytes. **Never the
+/// value itself** — the audit log is not a second copy of the secret. The
+/// grant that lifted masking is named, so a copy is tied to the step-up that
+/// made the value visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardDetail {
+    pub principal: AuditPrincipal,
+    /// The conversation the value came from.
+    pub conversation: String,
+    /// Which field was copied (`message`, `source-url`, `title`, …), a label,
+    /// never the content.
+    pub field: String,
+    /// The length in bytes of the value copied; its content is never recorded.
+    pub bytes: u64,
+    /// Whether a clear-after-timeout was scheduled on this platform.
+    pub clear_scheduled: bool,
+    pub grant: Option<AuditGrant>,
+}
+
+/// The detail of a [`VERB_SYNC`] record: who started the sync of which
+/// configured account, and its outcome. The account is named by its
+/// configuration name, never by the provider account id its partition holds
+/// (the store keeps that id sealed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDetail {
+    pub principal: AuditPrincipal,
+    pub account: String,
+    pub platform: String,
+    pub source: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    pub written: u64,
 }

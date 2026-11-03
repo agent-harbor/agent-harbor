@@ -16,8 +16,15 @@ document focuses on Agent Harbor's SSH remote-session integration; see
 Qwen's production provider is **Alibaba Cloud Model Studio / DashScope** (the
 "Qwen Coding Plan" subscription), reached over an **OpenAI-compatible** endpoint:
 
-- Host: `coding.dashscope.aliyuncs.com` (and regional DashScope hosts)
-- Path prefix: `/compatible-mode/v1/{chat/completions,completions,responses}`
+- Hosts: the regional DashScope hosts (`dashscope`, `dashscope-intl`, `dashscope-us`
+  `.aliyuncs.com`) under `/compatible-mode/v1/{chat/completions,completions,responses}`,
+  and the Coding Plan hosts (`coding[-intl].dashscope.aliyuncs.com`), whose base URL in
+  Qwen Code 0.23.4 is `/v1` (`/v1/chat/completions`)
+- Without a base URL, Qwen Code 0.23.4 uses `https://dashscope.aliyuncs.com/compatible-mode/v1`;
+  Qwen OAuth was discontinued on 2026-04-15 and 0.23.4 refuses it. Through the remote LLM
+  proxy a Qwen Code account is a key and its endpoint
+  ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md),
+  decision Q54)
 
 Because it is OpenAI-compatible, tool calls arrive as OpenAI `tool_calls` (or, for
 the Responses shape, `function_call`), and — importantly — as **streaming SSE

@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m blocked 2026-10-23 on the status gate only (every deliverable met: m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry fails on 2 pre-existing tests outside FSA2m, see FSA2m "Failures that are not FSA2m's"); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
-:last_updated: 2026-10-23
-:current_milestone: FSA3
+:next_steps: FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:last_updated: 2026-10-28
+:current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on high-mem-server (HMS)                |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -82,11 +82,14 @@ Rules for every milestone:
     =home-switch= on the fleet hosts;
   - importing into a test server that the session starts itself.
 - *Needs the operator first:*
-  - restarting or upgrading the HMS hub. It runs
+  - restarting or upgrading the fleet hub. Since 2026-11-01 it runs on
+    macbook-2012 (dotfiles =b081661=: ah config entry
+    =[servers.macbook-2012]=, with =[servers.hms]= kept as a disabled alias;
+    the URL-keyed state is unchanged). Until then it ran
     =~/.local/share/agent-harbor-oss-demo/start.sh= in the window
-    =high-mem-server:ai:ah-hub@pf-coord=, owned by another manager, and it
-    serves the fleet's credentials;
-  - the first import into the HMS hub;
+    =high-mem-server:ai:ah-hub@pf-coord=. It is owned by another manager,
+    and it serves the fleet's credentials;
+  - the first import into the fleet hub;
   - importing home-pc's history.
 
   For any of these, print =FSA<ID> NEEDS-OPERATOR: <what>= and wait.
@@ -2189,11 +2192,10 @@ as milestones of their own.
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
-:status: blocked
+:status: completed
 :depends_on: FSA1
 :complexity: medium
 :requires: os.macos
-:blocked_by: the milestone status gate (ah lint --status-gate) only: every deliverable is met (2026-10-23), but `completed` needs every Verification entry passing, and `just test-rust-package-focused ah-agents` fails on 2 tests that predate FSA2m and that no FSA2m commit changed (see "Failures that are not FSA2m's"). No FSA2m work remains; the operator decides how these failures are handled
 :END:
 
 *** Deliverables
@@ -2225,7 +2227,7 @@ as milestones of their own.
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: New macOS-signature fixtures pass on m4
-  status: failing 2026-10-23 at 06669fa41 on m4; 1757 of 1759 passed, 3 skipped; the 2 failures predate FSA2m and are in tests no FSA2m commit changed (cursor::tests::test_cursor_gui_agent_metadata, pty_running_agent::tests::spawn_injects_shim_and_redirect_env; see "Failures that are not FSA2m's"); every FSA2m test passed, the five M12 tests among them
+  status: passing 2026-10-23 at 996aed25d on m4; 1763 of 1763 passed, 0 failed, 3 skipped, exit 0; the 2 earlier failures (at 06669fa41) were test bugs, fixed in e11401e1a and 996aed25d (see "The two pre-existing ah-agents failures"); every FSA2m test passed, the five M12 tests among them
 
 *** Implementation Details
 
@@ -2261,7 +2263,9 @@ The FSA2m commits on =origin/agents=, in order: =76a976e87= (claim),
 signature), =fc5daba13=, =7d4040ec5= (M6), =eb766d4c2= (docs: the
 =~/.cursor= side files and the browser cookie issue), =1a83f5b83=,
 =5ebbe39c1= (M7), =de9d1f84a= (the residual class), =50c07e7cd= (docs:
-FSA2m blocked on SSH) and =06669fa41= (M12).
+the SSH block, since cleared), =06669fa41= (M12), and the two test fixes
+that cleared the Verification run, =e11401e1a= and =996aed25d= (see "The
+two pre-existing ah-agents failures").
 
 **** How the audits ran
 
@@ -2943,28 +2947,36 @@ The Cursor IDE's =state.vscdb-wal=/=-shm= under
 =~/Library/Application Support/Cursor/User/globalStorage/= belong to the
 running IDE and are not in either list.
 
-**** Failures that are not FSA2m's
+**** The two pre-existing =ah-agents= failures
 
-Two =ah-agents= tests fail on m4 at every FSA2m commit and failed on
-=origin/agents= before the first fix (=cbeb0daf5='s message records both).
-No FSA2m commit changes either test. They are the only failures of the
-Verification run at =06669fa41= (1,757 of 1,759 passed), and they are why
-FSA2m is not =completed=: the status gate (=ah lint --status-gate=) refuses
-a =completed= milestone with a Verification entry that is not =passing=,
-and the entry records the run as it is.
+The Verification run at =06669fa41= had two failures (1,757 of 1,759
+passed). Both failed on m4 at every FSA2m commit and on =origin/agents=
+before the first fix (=cbeb0daf5='s message records both), in tests no
+FSA2m commit had changed. They kept FSA2m =blocked= on the status gate
+alone (=ah lint --status-gate= refuses =completed= with a Verification
+entry that is not =passing=). Both turned out to be test bugs, not product
+bugs, and were fixed in the test modules; production behaviour is
+unchanged. The Verification run at =996aed25d= passes (1,763 of 1,763).
 
-- =cursor::tests::test_cursor_gui_agent_metadata= asserts the installed
-  Cursor's version equals the hard-coded =3.11.19=; m4 has 3.14.7. The
-  assertion dates from =395cc135c= (2026-07-18, the Cursor GUI launcher).
-  =fc5daba13= touched =cursor.rs= only for the credential lookup's open
-  mode.
-- =pty_running_agent::tests::spawn_injects_shim_and_redirect_env= (=sh
-  agent should exit cleanly=: exit =-1=, expected 0). No FSA2m commit
-  touches =pty_running_agent.rs=.
+- =cursor::tests::test_cursor_gui_agent_metadata= (=e11401e1a=). The test
+  (from =395cc135c=) asserted a hard-coded =3.11.19=, but the Cursor GUI
+  agent reads =CFBundleShortVersionString= from the installed bundle's
+  =Info.plist= and only falls back to =3.11.19=; m4 runs Cursor 3.14.7. The
+  plist reader now takes a path, the fixture tests read a synthetic
+  =Info.plist=, and the host test checks the detected version against
+  =plutil='s reading of the installed bundle.
+- =pty_running_agent::tests::spawn_injects_shim_and_redirect_env=
+  (=996aed25d=). The test's fake shim was junk bytes. m4 has System
+  Integrity Protection disabled, so =DYLD_INSERT_LIBRARIES= reaches
+  =/bin/sh= and dyld aborted the child on the non-Mach-O file (reported as
+  exit =-1=); with SIP on, dyld strips the variable and hid the bug. The
+  test now copies an Apple-signed dylib as a loadable stand-in shim, and
+  checks the preload value wherever the variable actually reaches the
+  protected shell.
 
-Outside FSA2m as well: the browser cookie readers open browser profiles
-with the plain read-only open and can create or write =-wal=/=-shm= there.
-Recorded as
+Outside FSA2m's scope, and open: the browser cookie readers open browser
+profiles with the plain read-only open and can create or write
+=-wal=/=-shm= there. Recorded as
 =issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=
 (=eb766d4c2=); the operator decides separately whether to fix it. So is
 =nix build .#ah=, which fails at the =agents= head on the patched
@@ -3366,20 +3378,20 @@ first. These landed on =agents= with FSA2w:
 
 ** FSA3: Faithful import to AHR
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA0
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =import_native_session_file_to_ahr= / =write_timeline_to_ahr= keep
+- [x] =import_native_session_file_to_ahr= / =write_timeline_to_ahr= keep
   everything Fleet-Session-Archive.md Goal 3 lists. Today the import keeps
   only a synthesized =SessionInfo= stamped =now()=; it must keep:
   - the original timestamps on every record;
   - cwd, git branch, agent, agent version and model;
   - the parent session of a sub-agent transcript;
   - origin host, native session id, native path and =converter_version=.
-- [ ] Tool calls and tool results are kept in a form the index can read.
+- [x] Tool calls and tool results are kept in a form the index can read.
   Records the converter does not understand become raw AHR records, and so
   do the records it ignores by design (Native-Session-Migration.md R2,
   "Records not converted by design", says the import carries them; the AHR
@@ -3387,7 +3399,7 @@ first. These landed on =agents= with FSA2w:
   notifications found only in =queue-operation= records (FSA2 round E).
   Claude Code =pr-link= already converts to a =SessionInfo= with =pr_url=
   (FSA2 round E review); keep it as it is.
-- [ ] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
+- [x] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
   as their own sessions, linked to the parent through =parent_session_ids=.
   A forked Claude Code transcript names its parent in a =fork-context-ref=
   record (=parentSessionId=), which the converter ignores as
@@ -3400,50 +3412,580 @@ first. These landed on =agents= with FSA2w:
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity
   file: Justfile
-  description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR
-  status: pending
-  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail
+  description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR; and every other format the import reads (Gemini, Qwen, Copilot, Grok, Goose JSONL and sessions.db, OpenCode opencode.db and storage/, an AntiGravity trajectory store) keeps a record that maps to no event and a record of an unknown type raw, with timestamps, provenance (the OpenCode sub-agent's parent included) and the URL
+  status: passing 2026-10-23 (after merging origin/agents 9e0a0c0def, FSA2 round E, and again after merging the FSA2 closing rounds, FSA2w and the read-only sources); 15 tests run, 15 passed (the three agents, a forked Claude Code transcript with a linked PR, nine *_keeps_every_record formats, prefix stability of every JSONL format over every line prefix plus a partial line, and the CLI JSON result); frames numbered from 1, every payload decodes as SessionEvent, and the server's visit_session_events visits every frame
+  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail. Confirmed 2026-10-22: with push_session_info stamping Utc::now(), 13 of 14 tests failed (12 at "frame 1 (the session information) carries the first native record's timestamp", the prefix test at a non-prefix); dropping a record that maps to no event (the watchers' behaviour, None instead of NoSessionEvent in FrameBuilder::push_record) made 11 of 14 fail at "is carried raw once"; both reverted, the file byte-identical; not reading Claude Code's =pr-link= and =fork-context-ref= (claude_session_metadata not called) failed claude_code_fork_keeps_its_origin_and_linked_pull_request, reverted (2026-10-23)
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: Native-Session-Migration's trap and requirement tests still pass with the shared read path made crate-visible
+  status: passing 2026-10-23 (after the last merge of origin/agents); 52 tests run, 52 passed
+- test_name: just test-rust-package-focused ah-cli --test session_file_audit
+  file: Justfile
+  description: FSA1's audit tests still pass with its AHR phase converting through the import pipeline (convert_native_read)
+  status: passing 2026-10-23 (after the last merge of origin/agents); 20 tests run, 20 passed
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: The session watchers whose per-record projections the import now calls stay green
+  status: failing 2026-10-22, 2 of 1645 and none in FSA3 code (1643 passed); the 2 failures (sandbox_integration_tests test_terminal_executor_sandbox_enforcement, test_sandboxed_terminal_with_network_enabled) fail identically on a clean origin/agents worktree and are recorded in issues/2026-10-22-sandbox-integration-tests-run-whichever-ah-is-first-on-path.org
+
+*** Implementation Details
+The pipeline is a new module, =crates/ah-cli/src/session_import.rs=, split so
+that FSA1's audit and FSA6's upload can reuse it:
+- =convert_native_session= returns a =ConvertedSession= and writes nothing:
+  the frames, =ImportProvenance=, =ImportStats=, the =ConversionMode= and
+  =prefix_stable=.
+- =write_frames_to_ahr= writes the frames; =sub_agent_transcripts= finds a
+  Claude Code session's sub-agents.
+- =CONVERTER_VERSION= (1) is defined there, documented: raise it when the
+  frames for the same input change.
+- =import_native_session_file_to_ahr= keeps its signature. A =…_with= form
+  takes =ImportOptions= (agent, origin host). Both import the session and
+  its Claude sub-agents to =<output stem>.subagents/<stem>.ahr=, checking
+  every output path before writing any.
+- =write_timeline_to_ahr= and its =ObservedEventKind= payloads are gone. The
+  JSON result gains =provenance=, =mode=, =prefix_stable=, =stats=,
+  =warnings= and =sub_agents=.
+
+Frames:
+- Every frame is an =AgentEvent= whose payload is =SessionEvent= JSON,
+  numbered from 1.
+- Conversation records map to =UserInput=, =Thought= (thinking carries the
+  live recorder's =session-file:thinking= reasoning), =ToolUse= and
+  =ToolResult=. A tool result is its own frame, with the call's id and
+  tool name, so no later record rewrites an earlier frame.
+- Session information is a =Log= event at =info= level with an =ah_import=
+  object (=record: session_info=). Frame 1 holds converter_version, agent,
+  origin host, native path, native session id, and parent or cwd when the
+  path or database gives them, and what the first record states (it is
+  written with that record). Later frames carry only the fields a record
+  reveals or changes, so a branch switch is kept.
+- A native record without a mapping is a =Log= event at =debug= level whose
+  message is the record verbatim, with =ah_import= =record: native=, the
+  native type and a reason: =not_json=, =not_understood=,
+  =no_session_event= or =partially_mapped=.
+- The server's readers decode both as ordinary log events, so nothing is
+  skipped, and a URL in an unmapped record reaches FSA5's index.
+- The extra key is ignored by =SessionEvent=, the technique the server's
+  delivery bookkeeping already uses. =ah session export= reads it: session
+  information becomes =SessionInfo=, and raw records are skipped.
+- Timestamps: each record's own, in =ts_ns= and the event's =timestamp=
+  (ms). A record without one takes the latest earlier one, else 0.
+
+Every record, and prefix stability:
+- Every agent is converted record by record, and every record yields its
+  frames or a raw record.
+- A session that is one JSONL file (Claude Code, Codex, Gemini, Qwen,
+  Copilot, Grok, an AntiGravity transcript, Goose JSONL) is converted line
+  by line over the covered bytes, up to the last newline, so an unfinished
+  record is left for the next run (=ConversionMode::Lines=,
+  =prefix_stable: true=). A line's frames depend only on it and earlier
+  lines.
+- A store session (Goose =sessions.db=, OpenCode =opencode.db= and the 1.1
+  =storage/= tree, an AntiGravity trajectory =.db= / =.pb=) is converted
+  from its records, read whole in conversation order: the new
+  =ah_agents::session_watchers::store_records= reads SQLite rows column by
+  column and storage files verbatim, and AntiGravity's
+  =trajectory::read_store= renders steps (=ConversionMode::StoreRecords=,
+  =prefix_stable: false=: OpenCode and trajectory stores update records in
+  place, so FSA6 re-imports such a session in full when it changes).
+- Each record is mapped with the agent's own parser, shared with the live
+  watchers: one =CodexSessionEventParser= per conversion, one
+  =AntiGravitySessionWatcher= per conversion through the new =convert_line=
+  (its call pairing is per file since FSA2m), one =GeminiRecordReader= per conversion
+  (FSA2), the Qwen and Copilot =parse_line= (now public), the Grok and
+  Goose =parse_entry=, and the new
+  =GooseSessionWatcher::project_sqlite_block= and
+  =OpenCodeSessionWatcher::project_part= (a finished call yields its call
+  and its result, paired by =callID=).
+- Claude records are read directly, because the watcher keeps only the
+  first =tool_use= of a message and drops thinking and text next to calls.
+  Every text, thinking, =tool_use= and =tool_result= block is mapped, and a
+  record with any other block is also kept raw. Claude Code's own
+  non-conversational types (=is_claude_record_type=, from FSA2) are
+  =no_session_event=; any other type is =not_understood=.
+- Partial mappings the shared parsers are known to make are kept whole as
+  well (=partially_mapped=): a Gemini message's =thoughts=, a Goose message
+  (JSONL line or row) with a block the reader projects to nothing.
+- Copilot's parser returns nothing for every type it does not project,
+  known or not, so such a record is carried as =not_understood=.
+- The read-only sources FSA2 added (Cursor, VS Code Copilot Chat,
+  Windsurf, Zed) and pre-0.4x Gemini CLI JSON documents are converted
+  from their readers' events
+  (=ConversionMode::Watcher=, =prefix_stable: false=): their readers hand
+  on every record they do not convert as an =Unknown= event with its raw
+  record (Native-Session-Migration.md R2), which is carried raw. Merged
+  2026-10-23; their per-record reading is not FSA3's.
+- Grok's =chat_history.jsonl= has no timestamps; the session's
+  =summary.json= gives the id, cwd, model and =created_at=, which stamps
+  the records before the first one with a time of its own.
+
+Review (2026-10-22): before this, every agent but Claude Code, Codex and
+AntiGravity went through its watcher and silently lost what the watcher
+does not project: Gemini =info=/=error=/=warning= and unknown records,
+Qwen =system= records, Copilot lifecycle records, Grok =system= lines,
+Goose =<turn-context>= rows and unmodelled blocks, OpenCode =step-*= /
+=snapshot= / =patch= parts, pending calls, message rows, unparseable part
+files and (in =storage/=) every call's input; Goose and OpenCode frames had
+no timestamps at all. Each is now carried, and a synthetic fixture per
+format pins it (=*_keeps_every_record=).
+
+Sub-agents and parents:
+- A Claude transcript under =<id>/subagents/= has the file stem as its
+  native id and the records' =sessionId= (= the directory) as its parent.
+- A forked Claude transcript names its origin in =fork-context-ref=
+  (=parentSessionId=, relation =fork=), and a =pr-link= with a URL adds
+  =pr_url=, =pr_number= and =pr_repository= to the session information
+  (FSA2 round E asked for both; the records are also kept raw). Pinned by
+  =claude_code_fork_keeps_its_origin_and_linked_pull_request=.
+- A Codex rollout names its parent in =parent_thread_id= or
+  =source.subagent.thread_spawn.parent_thread_id= (=sub_agent=), or in
+  =forked_from_id= (=fork=).
+- AntiGravity has no sub-agent transcripts; =INVOKE_SUBAGENT= stays in the
+  parent as a call and its result.
+- The link is =parent_native_session_id=, since the host knows no server
+  ids. FSA4 resolves it under the same origin and agent to
+  =parent_session_ids=.
+
+Provenance sources:
+- Claude: =cwd=, =gitBranch=, =version=, =message.model= (ignoring
+  =<synthetic>=).
+- Codex: =session_meta= =id=, =cwd=, =cli_version=, =git.branch=, plus
+  =turn_context= =model= and =cwd=.
+- AntiGravity: the conversation database gives the id and cwd; its
+  transcript records no version, model or branch.
+- The origin host defaults to the host name.
+
+Integration with FSA1's audit (merged from =agents= mid-FSA3):
+- The audit's AHR phase (=convert_to_ahr= in
+  =session_file_audit/session_audit.rs=) now runs the import pipeline through
+  =session_import::convert_native_read=, on the same source: the file, or
+  the same session of a SQLite store (=NativeSessionRead::sqlite_session_id=). It compares the
+  frame count with the events read back, replacing the removed
+  =write_timeline_to_ahr=. Parse, provenance, record accounting and index
+  phases are unchanged.
+
+Shared with the server:
+- =session_event_kind_tag= moved from =ah-rest-server/src/ahr_events.rs=
+  to =ah-recorder/src/format.rs=, so the import and the server's event
+  writer tag records alike. Nothing else needed a library crate.
+
+Findings for later milestones:
+- FSA4: the registration must carry =parent_native_session_id= /
+  =parent_relation= and resolve them, and must re-import a session whose
+  conversion is not prefix-stable when it changes.
+- FSA7: =ah session export= of an AHR still maps every =Thought= to thinking
+  and does not pair a =ToolResult= with its =ToolUse=. That affects
+  recorded sessions as much as imported ones, and was left unchanged;
+  recorded in
+  =issues/2026-10-22-session-export-reads-every-thought-as-thinking-and-never-pairs-a-tool-result-with-its-call.org=.
+- Codex rollout records the shared parser rejects (unknown =type=s) and
+  =event_msg= duplicates are kept raw; FSA1's audit counts them by
+  =native_type= / =reason=.
+
+Spec amendments (Fleet-Session-Archive.md):
+- §3 Registration: new bullet "Sub-agents and forks". Why: Goal 3 needs a
+  parent link, the host knows no server ids, and the spec did not say how
+  each format names its parent.
+- §3 Native-file check: every agent is converted record by record and no
+  record is dropped; prefix stability holds for every JSONL session, and a
+  store session (=prefix_stable: false=) is re-imported in full. The covered
+  bytes of a store session are its records as =store_records= reads them,
+  and the OpenCode =storage/= tree is a store. Why: the watchers drop the
+  records they do not project (Goal 3), and stores update records in place.
+- §3 Registration, Sub-agents: OpenCode names a sub-agent's parent in
+  =parent_id= / =parentID=. Why: the conversion now reads it.
+- §3 Upload format: the session's start from a side file (Grok
+  =summary.json=) stamps records before the first timestamped one, and a
+  record a parser silently projects to nothing is =not_understood=
+  (Copilot). Why: Grok records carry no time; Copilot's parser cannot tell
+  known from unknown.
+- §3 Upload format: the frame representation (mapped events, session
+  information and raw records with =ah_import=, the timestamp rule). Why:
+  FSA0 left the representation of unmapped records to FSA3.
+- §3 =converter_version=: names =CONVERTER_VERSION= in
+  =session_import.rs=, value 1. Why: it now exists.
+- §7 Conversion: the new module and anchors. Why: the code moved.
+- Implementation Status: the FSA3 row is ✓.
+- §6 Phases, item 3: the audit's AHR phase converts with the import
+  pipeline (=convert_native_read=). §7 Conversion names the audit as its
+  user. Federated-Session-Search.md §7 item 2: AHR generation is
+  =ah session import= (=session_import.rs=), verified by
+  =session_import_fidelity.rs=. Why: =write_timeline_to_ahr=, which they
+  named, is gone.
+
+*** Key Source Files
+- crates/ah-cli/src/session_import.rs - the import pipeline: conversion, frames, provenance, CONVERTER_VERSION
+- crates/ah-cli/src/session_file_cmd.rs - import_native_session_file_to_ahr(_with), sub-agent outputs, the import-aware AHR reader
+- crates/ah-cli/src/session_cmd.rs - `ah session import` text output
+- crates/ah-cli/tests/session_import_fidelity.rs - FSA3 verification
+- crates/ah-cli/src/session_file_audit/session_audit.rs - the audit's AHR phase, now through convert_native_read
+- crates/ah-agents/src/session_watchers/agy.rs - AntiGravitySessionWatcher::convert_line
+- crates/ah-agents/src/session_watchers/store_records.rs - a store session's records (Goose, OpenCode SQLite and storage/)
+- crates/ah-agents/src/session_watchers/goose.rs - GooseSessionWatcher::project_sqlite_block, public parse_entry
+- crates/ah-agents/src/session_watchers/opencode.rs - OpenCodeSessionWatcher::project_part
+- crates/ah-recorder/src/format.rs - session_event_kind_tag, shared with the server
+- crates/ah-rest-server/src/ahr_events.rs - uses the shared tag mapping
+- specs/Fleet-Session-Archive.md - §3 and §7 amendments
 
 ** FSA4: Server: register imported sessions and upload their recordings
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA0
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] =POST /api/v1/sessions/import=, as Fleet-Session-Archive.md §3
-  specifies:
-  - it creates a session row without placement;
-  - the row has kind =imported=, the provenance fields and =VcsInfo=;
-  - it is idempotent on =(origin_node, agent, native_session_id)=;
-  - it returns =acknowledged_seq= and =converter_version=;
+- [x] =POST /api/v1/sessions/import=, as Fleet-Session-Archive.md §3
+  specifies (=handlers::session_import=):
+  - it creates a session row without placement (status =completed=, one
+    signed tenant transaction with its =task_launch_params= and
+    =imported_sessions= rows);
+  - the row has kind =imported= (the =imported_sessions= row), the
+    provenance fields and =VcsInfo= (from =task_launch_params=);
+  - it is idempotent on =(origin_node, agent, native_session_id)=, unique
+    within the tenant;
+  - it returns =acknowledged_seq= and =converter_version= (with the action,
+    the stored native length and hash, and the origin node);
   - a higher converter version or a changed prefix hash truncates the
-    recording for a full re-upload.
-- [ ] Imported sessions use the standard =recording/append= and
+    recording for a full re-upload; a lower converter version is =409=; a
+    grown, prefix-stable file appends (reopening a finalized recording);
+    sub-agent, fork and continuation links resolve in either order.
+- [x] Imported sessions use the standard =recording/append= and
   =recording/finalize= routes: no new storage, and =recordings_index= as
-  is.
-- [ ] Authentication: the API key on a single-user server, and a
-  =session_import= scope on the executor credential for multi-user and
-  hosted servers. An imported session belongs to the credential's owner;
-  tenant isolation is unchanged.
-- [ ] OSS (SQLite) and hosted (PostgreSQL) migrations.
+  is (=truncate= and =reopen= on its store, =truncate_session= on the AHR
+  writer registry).
+- [x] Authentication: the API key on a single-user server (origin node
+  derived from =device_id= as self-enrollment derives an executor id), and
+  a =session_import= scope on the executor credential
+  (=IssueSessionImportToken=) for multi-user and hosted servers. An
+  imported session belongs to the credential's owner; tenant isolation is
+  unchanged.
+- [x] OSS (SQLite) and hosted (PostgreSQL) migrations
+  (=20261024000500_imported_sessions=; request-signed in hosted mode, in
+  =REQUEST_SIGNED_TENANT_TABLES= and the real-hosted boot check).
 
 *** Verification
 - test_name: just test-rust-package-focused ah-rest-server --test session_import_api
   file: Justfile
-  description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes
-  status: pending
+  description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes (the lifecycle, converter and prefix scenarios run in both); an interrupted re-import is repeated; the session_import token reaches only its executor's imports; links resolve in either order; the store operations on PostgreSQL
+  status: passing 2026-10-25 (review residuals, at origin/agents f95182f3280); 20 tests run, 20 passed (no sub-agent projection into an imported recording; the stale-generation upload and the QUIC refusal in both modes, three lock interleavings, a live session unaffected; and, as at origin/agents 5296e9b5701: lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
+  falsifying_mutation: comparing only the prefix length in decide (dropping the hash comparison) failed prefix_mismatch_and_unstable_growth_reimport (confirmed again in review 2026-10-25, at "rewritten": action reimport expected); not removing events.ahr in complete_reimport failed 5 of 11 (both converter-bump and both prefix tests at "the recording was truncated", and the interrupted re-import); admitting any imported session for a session_import token (dropping the origin_node check in authorize_imported_session_upload) failed session_import_token_reaches_only_its_executors_imports with 200 for another executor's import; both reverted, files byte-identical (2026-10-23)
+- test_name: just test-rust-package-focused ah-rest-server --lib
+  file: Justfile
+  description: The decide table, request validation, session_import token shape and owner, the route reach of both token scopes in the tenant middleware, and the imported-session check of authorize_recording_upload
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701); 1342 tests run, 1342 passed
+- test_name: just test-rust-package-focused ah-local-db
+  file: Justfile
+  description: The migration manifest pins the new migrations, and the genesis and policy tests still pass
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701, with RecordingsIndexStore::truncate_on); 653 tests run, 653 passed
+- test_name: just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg hosted_session_import_uses_signed_request_role_transactions
+  file: Justfile
+  description: On the hosted non-owner request login under forced RLS (the recipe's ephemeral PostgreSQL, migrated by ah-migrate with the platform security layer): the import route creates, links, verifies, appends (reopening a finalized recording) and re-imports through signed tenant transactions, refuses an older converter with 409, keys sessions per tenant; the recording routes' check refuses another executor and another tenant; unsigned reads, updates and inserts of imported_sessions see or change nothing, and the request role cannot DELETE
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701)
+  falsifying_mutation: removing imported_sessions from ah-migrate's REQUEST_SIGNED_TENANT_TABLES failed it at "imported_sessions must be ENABLE+FORCE RLS" (2026-10-25, reverted, file byte-identical)
+- test_name: just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg hosted_worker_projection_skips_an_imported_parent
+  file: Justfile
+  description: On the hosted delivery worker login (no tenant transaction context, no grant on imported_sessions, which the test proves), the background store built as real_hosted builds it does not project a live child's event into an imported parent registered through the production import route: the parent's events.ahr is byte-identical and its high-water mark unchanged; the worker reads the sessions.imported marker; a live child of a live parent still projects its SubAgent event through the same store
+  status: passing 2026-10-27 (at session-archive after merging origin/agents 1eac691609c); 16/16 draft_store_request_role_pg
+  falsifying_mutation: ignoring the marker in without_imported_parents (if imported && false) failed it at "a live sub-session's event was projected into an imported recording through the worker store"; restoring the previous imported_sessions lookup (imported_session_recording_generation) failed it at the same assertion, which shows the test exercises the worker path the gap was on; both reverted, file byte-identical (2026-10-27)
+
+*** Implementation Details
+The route (=handlers::session_import::import_session=):
+- Identity first: a =session_import= token gives the origin node (its
+  executor id) and the owner (its SVID's =owner_user_id=); on a
+  single-user server any accepted credential may register instead, with the
+  origin node derived from the request's =device_id= by
+  =device_scoped_executor_id= (as self-enrollment derives an executor id)
+  and the request's user as owner. A multi-tenant server refuses every other
+  credential with =403=; a =recording_upload= token is =403= in both modes.
+- A new key writes the =sessions= row (status =completed=, no placement),
+  its =task_launch_params= row (the =VcsInfo=, empty prompt) and the
+  =imported_sessions= row in one signed tenant transaction; losing the key
+  to a concurrent registration (=ON CONFLICT DO NOTHING=) rolls back and
+  starts over against the winner (at most three attempts, then =409=).
+- An existing key goes through =decide= (the §3 table, plus
+  =prefix_stable=). =verify= and =unchanged= change nothing. =append=
+  reopens the index row, then compare-and-sets the grown values.
+  =reimport= first compare-and-sets the placeholder hash (64 zeros), then in
+  one transaction compare-and-sets the placeholder to the new values, removes
+  =events.ahr= (dropping the cached writer) and resets the index row
+  (=RecordingsIndexStore::truncate_on=). A lower =converter_version= is
+  =409= naming the stored version.
+- Links (=ImportedSessions::resolve_links=) are resolved on =created=,
+  =append= and =reimport=, in both directions, under the same origin node
+  and agent.
+
+The recording routes call =authorize_recording_upload= with the request's
+tenant: a =session_import= token passes only for an =imported_sessions= row
+of that tenant whose =origin_node= is the token's executor. The tenant
+middleware takes the token's organization as the tenant on a multi-tenant
+server and refuses an ownerless token there; the gateway
+(=access_point.rs=, =ControlMessage::IssueSessionImportToken=) refuses to
+issue one when its store is PostgreSQL.
+
+Review (2026-10-25):
+- The re-import's second half was three separate steps (truncate the file
+  and the index row, then compare-and-set from the placeholder). A
+  registration whose claim was superseded by a concurrent one (the second
+  reads the first's placeholder and claims it again) could truncate after
+  the winner had stored its values and answered, emptying a recording the
+  winner's client was uploading. The truncation now runs inside the
+  transaction whose first statement is the compare-and-set from the
+  placeholder, so only the registration that still finds the placeholder
+  truncates; the index reset commits or rolls back with the values.
+- The PostgreSQL test of =session_import_api= connects as the cluster
+  superuser, so it proved neither the request role's grants nor forced RLS.
+  =hosted_session_import_uses_signed_request_role_transactions= drives the
+  route through the hosted non-owner request login (create, sub-agent link,
+  verify, append reopening a finalized recording, re-import on a converter
+  bump, the older converter's =409=, org B's own key), the recording routes'
+  check across executors and tenants, ENABLE+FORCE RLS on
+  =imported_sessions=, unsigned reads, updates and inserts refused, and no
+  DELETE for the request role.
+- =session_import_api= ran the lifecycle, converter-bump and prefix scenarios
+  in single-user mode only; they now run in both modes (=Importer=), with an
+  interrupted re-import, a shrunk file, malformed registrations, a
+  =recording_upload= token on the import route, another executor of the same
+  organization, and a parent of another agent added.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §3 Registration: the =imported_sessions= columns,
+  the =task_launch_params= row for =VcsInfo= (not a =sessions= column), the
+  one-transaction registration with no placement, the owner column, and the
+  request and response shapes with the =400= rules. Why: =sessions= has no
+  =VcsInfo= or owner column, and the wire shape was unstated.
+- §3 The key: the =409= body names the stored version. §3 Sub-agents and
+  forks: links resolve in either order, and =continued_in_native_session_id=
+  resolves to the continuation's =continues_from=. Why: a host imports
+  sessions in no particular order, and Claude Code appends =continued-in= to
+  the old session after the new one exists.
+- §3 Native-file check: =prefix_stable=; the crash-safe =reimport= (placeholder
+  claim, then compare-and-set, truncation and index reset in one transaction,
+  so a superseded claim truncates nothing) and the =409= of a lost
+  compare-and-set. Why: a store session cannot be appended to, and the
+  truncation must not be repeated by a registration that lost the race.
+- §3 Authentication: the API-key path needs =device_id= (else =400=) and a
+  server without authentication accepts the request; a multi-tenant server
+  accepts only the token (=403= otherwise); the recording handlers admit the
+  token only for its executor's imports in the tenant; a multi-tenant server
+  is recognised by a PostgreSQL store, and the middleware also refuses an
+  ownerless token. Why: the origin node must come from somewhere on the
+  API-key path, and the gateway has no deployment mode of its own.
+- §7 Code anchors: the new store, route, wire types, token functions and
+  index operations; the FSA4 row of the status table is ✓.
+- Self-Hosted-Fleet.md (recording-upload credential): the =session_import=
+  scope, its control message and its reach. REST-Service/API.md: the route
+  under the recording endpoints. Hosted-Tenant-Isolation.md: the
+  =imported_sessions= row (request S/I/U). State-Persistence.md: the table's
+  owning spec. Why: each lists what the new table, route or scope touches.
+
+Follow-up fix (2026-10-25): a stale upload could reach a re-imported
+recording. The review found that =recording/append= did not coordinate
+with =complete_reimport=: frames of the superseded upload (or of an append
+running during the truncation) could land in the freshly truncated
+recording, or move its high-water mark. The fix:
+- A recording generation per imported session
+  (=imported_sessions.recording_generation=, migration
+  =20261025000100_imported_sessions_recording_generation= in both dialects,
+  1 at creation). =complete_reimport= raises it
+  (=ImportedSessions::advance_recording_generation=) in the transaction that
+  truncates; every registration response returns it
+  (=SessionImportResponse.recording_generation=).
+- An imported session's append and finalize carry
+  =X-AH-Recording-Generation= (=400= without it); another generation than
+  the stored one is =409= with ={error, recording_generation,
+  received_recording_generation}= and writes nothing. Live sessions neither
+  require nor read the header, and their path is unchanged.
+- Serialization: the session's events lock (the =events.ahr.lock= file
+  lock every writer takes) is held by an imported append from the
+  generation check to the high-water-mark update, by an imported finalize
+  until it is marked final, and by the re-import from before its
+  transaction to after its commit (=AhrEventWriterRegistry::lock_session=,
+  =SessionEventsGuard=; acquired on the blocking pool; always before any
+  database lock). Uploaded events of an imported append are published
+  after the lock is released.
+- A cached writer is reused only while =events.ahr= is the file it opened
+  (=ahr_events::FileIdentity=: device and inode from one =stat= on Unix,
+  =same_file::Handle= elsewhere), so a writer that another process sharing
+  the recordings directory cached reopens the new file instead of appending
+  to the unlinked one.
+- Tests: =session_import_api= gained the stale-generation scenario in both
+  modes, two deterministic interleavings (the registry's =test-support=
+  hooks hold the lock holder and report a waiter: an append in flight
+  completes before the re-import's truncation removes its frames; an append
+  waiting on a re-import is refused and leaves the new recording empty),
+  and a live-session test; =ahr_events= gained
+  =a_cached_writer_follows_a_truncation_by_another_registry=; the hosted PG
+  test checks the generation. 16/16 =session_import_api=. Falsifying
+  mutations: removing the generation check failed both stale-generation
+  tests and the racing interleaving (200 instead of 409); not taking the
+  events lock in =complete_reimport= failed both interleavings at their
+  deadline; both reverted.
+- Spec amendments: Fleet-Session-Archive.md §3 (flow diagram, response
+  shape, the writer identity rule under "The key", the generation raise and
+  lock order under =reimport=, a new "Recording generation" item, the
+  upload format) and §7 (anchors, the second migration);
+  REST-Service/API.md (the header on append and finalize, the response
+  field); Hosted-Tenant-Isolation.md (the =imported_sessions= row's uses).
+
+Review of the follow-up fix (2026-10-25):
+- An =append= registration did not supersede the earlier upload. A
+  finalize of that upload still in flight could mark the reopened
+  recording final again after the reopen; the grown values being stored
+  already, the new frames met =409 session finalized= and every later
+  registration answered =unchanged=, so they were lost. The =append=
+  registration now takes the events lock before its reopen and raises the
+  generation in the transaction that stores the grown values
+  (=store_native_state= with =AdvanceGeneration::Yes=). Test
+  =a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording=
+  (registration held inside the lock, finalize seen waiting, then refused
+  with 409 and the recording still open); the lifecycle and prefix tests
+  expect the raised generation and refuse the earlier upload's append.
+- QUIC ingest: =quic_recording_ingest::ingest_recording_stream= has no
+  production caller (the enrollment connection's uni streams are
+  heartbeats, its bidi streams control messages), so no credential reaches
+  it today. It now takes the caller's =TenantContext= and refuses a session
+  imported in that tenant before reading a frame
+  (=single_user_quic_ingest_refuses_an_imported_session=, and its
+  multi-tenant twin).
+- The cached writer's identity no longer holds a second descriptor per
+  cached session on Unix (=FileIdentity=; =same-file= is a
+  =cfg(not(unix))= dependency).
+- Spec amendments: Fleet-Session-Archive.md §3 (=append= raises the
+  generation under the events lock, and why; "Recording generation": an
+  append supersedes too, the append registration's lock span, the 409 body
+  reworded, the QUIC refusal); REST-Service/API.md (the generation rises
+  with every =append= and =reimport=).
+- 19/19 =session_import_api=. Falsifying mutations, each reverted
+  byte-identically: dropping the generation comparison in
+  =require_current_generation= failed 6 of 19 (both stale-generation tests,
+  both lifecycles, the racing re-import, the racing finalize: 200 instead
+  of 409); dropping the QUIC refusal failed both QUIC tests (2 frames
+  written); not taking the events lock in the =append= registration failed
+  the racing finalize at its deadline.
+
+Residuals of the review (2026-10-25):
+- Windows: the =cfg(not(unix))= branch of =FileIdentity= was never
+  compiled, and =same_file::Handle= kept a second handle open per cached
+  writer. It is now a =cfg(windows)= branch with no retained handle: the
+  volume serial number and 128-bit file id (=FILE_ID_INFO=, unique on ReFS
+  where the 64-bit index is not) through =GetFileInformationByHandleEx=
+  on a handle opened and closed per comparison, from the =windows-sys=
+  already in the tree; =same-file= is gone from the workspace. A Linux
+  cross check of the whole crate (=cargo clippy -p ah-rest-server --tests
+  --target x86_64-pc-windows-gnu=, rust-overlay 1.94.1 with the Windows std,
+  nixpkgs' mingw-w64 gcc and winpthreads, =detours-rs= and =libesedb-sys=
+  build scripts stubbed in scratch copies) stops before =ah-rest-server=, on
+  Windows build breaks already on =agents= in crates it depends on:
+  =ah-tui/src/session_safety.rs= (=serve_unix= and =std::os::unix= used
+  ungated) and =ah-cli/src/agent/launch_wait.rs= (=libc= ungated, =libc= is
+  a =cfg(unix)= dependency) and =use_cmd/desktop/substrate_session.rs=
+  (=desktop_session_artifacts_dir=). The =FileIdentity= code itself was
+  checked by =clippy -D warnings= in a scratch crate against the same
+  =windows-sys= 0.60.2 for =x86_64-pc-windows-gnu= and =-msvc=; it was not
+  run on Windows.
+- Sub-agent projection: the server wraps a sub-session's events in
+  =SubAgent= events and appends them to its parent's events, =events.ahr=
+  and high-water mark (=DatabaseSessionStore::push_event= and
+  =publish_session_event= through =parent_registry=, which every live
+  creation route fills from =parentSessionId=; the delivery projection
+  through the durable =parent_session_ids=). An imported sub-agent's upload
+  never reached it (imports do not register a fan-out parent), but a live
+  session created with an imported session as =parentSessionId= did:
+  =sub_agent_events_are_never_projected_into_an_imported_recording=
+  failed before the fix with the imported parent's recording changed. Every
+  projection path now skips imported parents
+  (=DatabaseSessionStore::without_imported_parents=). The test also pins
+  that the imported sub-agent leaves its imported parent byte-identical,
+  with the same high-water mark, and that a live parent still receives its
+  live sub-session's =SubAgent= event. 20/20 =session_import_api=; with
+  =recording_m3_contract=, =recording_append_m4=, =tenant_isolation=, the
+  =session_sharing_recording_*= suites, =event_fan_out_tests= and =--lib=,
+  1473/1473. Falsifying mutation: never treating a parent as imported in
+  =without_imported_parents= failed the new test at the live sub-session's
+  projection; reverted, file byte-identical.
+- Spec amendments: Fleet-Session-Archive.md §3 "Sub-agents and forks" (no
+  sub-agent's events are projected into an imported recording, and why;
+  imported sub-agents and live children of an imported parent), §3 "The
+  key" (the Windows identity, and no retained handle), §7 anchors.
+- Review of the residuals (2026-10-25): the =FileIdentity= Windows branch
+  re-checked by =clippy -D warnings= in a scratch crate for
+  =x86_64-pc-windows-gnu= and =-msvc= (and shown to be compiled there by an
+  injected type error), against the =windows-sys= 0.60.2 signatures; the
+  mutation above re-run, red at the live sub-session's projection, reverted
+  byte-identically. Known gap, recorded rather than fixed (closed
+  2026-10-27, "Hosted gap closed" below): on the hosted
+  platform the background store (worker login, no grant on the
+  request-signed =imported_sessions=) cannot see that a parent is imported,
+  so its projections are not filtered; closing it is a hosted posture
+  decision (§3 "Sub-agents and forks", and
+  =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=).
+  The three Windows build breaks are recorded in =issues/= (2026-10-25).
+
+Hosted gap closed (2026-10-27; option 2 of the issue, a marker the worker
+can already read, chosen by the FSA driver because it needs no grant
+change; the fsa-mgr operator note of 2026-10-27 directed the fix but did
+not pick an option, so this choice awaits operator confirmation):
+- =sessions.imported= (0 or 1, never =NULL=; migration
+  =20261027000200_sessions_imported_marker= in both dialects, pinned in the
+  migration manifest). =ImportedSessions::insert= sets it in the
+  registration's transaction, right after it writes the =imported_sessions=
+  row, and fails when the tenant has no session row to mark; nothing clears
+  it. The migration marks the sessions that already have an
+  =imported_sessions= row; on PostgreSQL it lifts FORCE RLS on both tables
+  for the backfill and restores it, as =20261001000001= does.
+- No grant or policy changes: the platform worker's =ah_worker_cross_org=
+  policy and table-level grant on =sessions= (=rls.sql=), which the session
+  delivery worker inherits, cover the new column, as the request role's
+  tenant floor does.
+- =DatabaseSessionStore::without_imported_parents= reads only the marker
+  (=SessionStore::is_imported=, through the store's own principal: signed
+  tenant transaction on the request store, the worker login's plain
+  transaction on the background store). The =imported_sessions= lookup is
+  no longer part of the projection, so both stores decide alike; the
+  recording routes still read =imported_sessions= for the generation. The
+  live-session path is unchanged.
+- Tests: =hosted_worker_projection_skips_an_imported_parent= (above);
+  =imported_sessions::tests= in =ah-local-db= (the insert marks, a lost key
+  race marks nothing, another tenant does not see the marker, an import
+  without a session row fails; the SQLite upgrade backfills).
+- Spec amendments: Fleet-Session-Archive.md §3 Registration (the marker,
+  who sets it, why it exists), "Sub-agents and forks" (the rule reads the
+  marker through every store; the "Known gap" item removed), §7 anchors;
+  Hosted-Tenant-Isolation.md (the =sessions= row names the marker's
+  reader). The issue file
+  =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=
+  is deleted as fixed (recording-issues.md: closing an issue is deleting
+  its file).
+
+*** Key Source Files
+- crates/ah-rest-server/src/handlers/session_import.rs - the route, =decide=, =complete_reimport=
+- crates/ah-local-db/src/imported_sessions.rs - =ImportedSessions=: insert, compare-and-set, link resolution
+- crates/ah-local-db/migrations/20261024000500_imported_sessions.up.sql - SQLite table (PostgreSQL twin under =postgres/=)
+- crates/ah-local-db/src/models.rs - =RecordingsIndexStore::truncate_on= and =reopen=
+- crates/ah-rest-server/src/ahr_events.rs - =AhrEventWriterRegistry::truncate_session=, =lock_session= / =SessionEventsGuard=, the cached writer's file identity
+- crates/ah-rest-server/src/handlers/recording.rs - =append_imported=, =require_current_generation=
+- crates/ah-rest-server/src/quic_recording_ingest.rs - =ingest_recording_stream=, which refuses imported sessions
+- crates/ah-local-db/migrations/20261025000100_imported_sessions_recording_generation.up.sql - the recording generation (PostgreSQL twin under =postgres/=)
+- crates/ah-local-db/migrations/20261027000200_sessions_imported_marker.up.sql - the =sessions.imported= marker and its backfill (PostgreSQL twin under =postgres/=)
+- crates/ah-rest-server/src/recording_upload_auth.rs - the =session_import= scope, =issue_session_import_token=, =authorize_recording_upload=
+- crates/ah-rest-server/src/middleware/tenant.rs - =resolve_recording_upload_request=: route reach and tenant of both scopes
+- crates/ah-cli/src/agent/access_point.rs - the gateway's answer to =IssueSessionImportToken=
+- crates/ah-connectivity/src/control_messages.rs - =ControlMessage::IssueSessionImportToken=
+- crates/ah-rest-api-contract/src/recording.rs - =SessionImportRequest= / =SessionImportResponse=
+- crates/ah-migrate/src/lib.rs - =REQUEST_SIGNED_TENANT_TABLES= entry
+- crates/ah-rest-server/tests/session_import_api.rs - FSA4 verification over HTTP, both modes
+- crates/ah-rest-server/tests/draft_store_request_role_pg.rs - =hosted_session_import_uses_signed_request_role_transactions=
 
 ** FSA5: Server: full-content session index and session search
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA3 FSA4
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] On finalize, for every recorded session, imported or live, index the
+- [x] On finalize, for every recorded session, imported or live, index the
   whole recording into the server's session index
   (=EncryptedChatHistoryStore= via =index_coding_session=):
   - messages;
@@ -3454,96 +3996,1649 @@ first. These landed on =agents= with FSA2w:
   Live sessions are indexed incrementally on append. This replaces the lazy
   "first 64 events of 100 sessions per request" sync, and its gaps (cwd,
   =ahr_path=) are fixed.
-- [ ] =GET /api/v1/search/sessions=: the server side of
+- [x] =GET /api/v1/search/sessions=: the server side of
   Federated-Session-Search.md §3.3, with the §5 hit schema, including
   =imported= and the origin fields.
-- [ ] =ah search --sessions [--server <name>] [--format json|table]=, and
+- [x] =ah search --sessions [--server <name>] [--format json|table]=, and
   =ah session show <id> --around <query>= for an excerpt around a match.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_search_server
   file: Justfile
-  description: Against a test server loaded through import: a PR URL that appears only in a tool result finds its session; a sentence of a PR body (passed to gh pr create in a tool call) finds the session that created it ahead of sessions that merely list PRs; a live session's text is found after an append; hits carry imported and origin fields
-  status: pending
+  description: Against a test server loaded through import: a PR URL that appears only in a tool result finds its session; a sentence of a PR body (passed to gh pr create in a tool call) finds the session that created it ahead of sessions that merely list PRs; a live session's text is found after an append; hits carry imported and origin fields; on a multi-tenant server another tenant finds nothing and cannot excerpt, and the personal chat-history routes answer 501
+  status: passing 2026-10-27 (review re-run, gpu-server-002, before and after merging origin/agents 2a8e51c3c28); 7 tests run, 7 passed, 0 skipped, postgres_session_index_operations included (on the recipe's ephemeral PostgreSQL; DATABASE_URL absent fails it): the PR URL only in a tool result (its hit imported, with origin_node, node_hostname, native_session_id, native_file_path, working_directory and matched_in tool_result), the PR body ranking (the creator first, matched in pull_request_call, both listings after it with a lower score; the same order streamed as SSE), a live session found after each of two appends (origin_node local), no double indexing (a retransmitted and an overlapping append read back from the entry before any search, which proves upload-time indexing; two finalizes; an imported session finalized twice: each marker once in the entry), the re-import (old text gone right after the re-registration, new text found after the new upload), tenant isolation on a multi-tenant server (search, excerpt, and 501 without session text from all eleven GET routes of /api/v1/chat-history/* and /api/v1/history/*, added by the review), the CLI (ah search --sessions --format json and table, ah session show --around with and without --json, show without --around, --context alone refused), and the store's index operations on PostgreSQL
+  falsifying_mutation: every turn kind in the observed tier (IndexedTurnKind::tier) failed pr_urls_and_pr_bodies_find_their_sessions_and_the_creator_ranks_first at "the creator ranks first" (a listing came first); not deleting the entry in complete_reimport failed a_reimport_resets_the_sessions_index_entry at "the old recording's text" (both by the implementation, 2026-10-27); the review dropped the org_id filter of the search's queries (candidate_ids, load_entries, recent_entries), which failed postgres_session_index_operations at "org A, creator first" (org B's session among org A's hits), while search_is_scoped_to_the_callers_tenant still passed because the route's second filter (existing_session_ids_for_team) drops another tenant's hits; all reverted, files byte-identical (2026-10-27)
+- test_name: just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg hosted_session_index_is_tenant_scoped_under_the_request_role
+  file: Justfile
+  description: On the hosted non-owner request login under forced RLS (the recipe's ephemeral PostgreSQL, migrated by ah-migrate with the platform security layer): an imported session finalized through the production recording routes is indexed, the production search route finds it for its organization and not for the other, chat_sessions and chat_blind_index are ENABLE+FORCE RLS and an unsigned request reads and inserts nothing, and a re-import deletes the entry
+  status: passing 2026-10-27 (review re-run, within the regression run below)
+- test_name: just test-rust-package-focused ah-local-db --lib session_index
+  file: Justfile
+  description: The session index's pure parts (URL extraction, tool-output truncation, tier order of the score, whitespace- and case-insensitive phrases) and, on a migrated SQLite database, another tenant's entry under the same id is never overwritten, a search names its tenant, and an append to a missing entry asks for a rebuild
+  status: passing 2026-10-27 (review re-run); 5 tests, within just test-rust-package-focused ah-local-db: 695 tests run, 695 passed
+- test_name: just test-rust-package-focused ah-local-db --test migration_policy
+  file: Justfile
+  description: The migration manifest pins 20261028000100_chat_history_session_index in both dialects, and the genesis and policy checks still pass
+  status: passing 2026-10-27 (review re-run, within the same ah-local-db run, 695/695)
+- test_name: just test-rust-package-focused ah-rest-server --lib session_index
+  file: Justfile
+  description: The renderer recognizes pull request creation from the command or the tool name, and turns an import's session-information frame into metadata, its raw records into log turns and its URLs into the URL list
+  status: passing 2026-10-27 (review re-run); 2 tests, session_index::tests (the filter also selects 2 unrelated mock_control tests)
+- test_name: just test-rust-package-focused ah-rest-server --lib --test session_import_api --test tenant_isolation --test recording_m3_contract --test recording_append_m4 --test event_fan_out_tests --test data_access_step_up --test data_source_governance --test history_delivery --test data_endpoint_auth --test draft_store_request_role_pg
+  file: Justfile
+  description: Regressions: FSA4's import and recording routes, tenant isolation, the recording contracts and fan-out, and the chat-history and history routes whose lazy sync the catch-up replaced (test_chat_history_handler_refuses_without_key among them), all on the changed server
+  status: passing 2026-10-27 (review re-run, gpu-server-002): 1524 of 1526 passed before merging origin/agents 2a8e51c3c28; the other 2 (server::tests::branch_maintenance_worker_is_owned_and_aborted_with_server, server_new_owns_and_aborts_dependency_tasks_on_drop) failed before FSA5 as well and were fixed on agents by 0c2123f41fb; after the merge both pass, with hosted_session_index_is_tenant_scoped_under_the_request_role, session_import_api and the session_index and chat-history unit tests (see Implementation Details)
+- test_name: just test-rust-package-focused ah-cli --test session_import_fidelity --test chat_history_account_key_migration_e2e --test chat_history_bundle_e2e --test history_cli_e2e --test cli_doc_flag_parity
+  file: Justfile
+  description: Regressions of the CLI's import pipeline, the chat history stores and the CLI flag documentation
+  status: passing 2026-10-27 (review re-run); 31 tests (38 with session_search_server's 7, run together: 38 passed); chat_history_account_key_migration_e2e was adapted by FSA5 (its HBR7 fixture copied blind-index rows with SELECT *, and its schema comparison subtracted the numbered migrations' objects, which now include the session index's tables): the test copies the three named columns and opens the migrated store once, as ah does
+- test_name: just test-rust-package-focused ah-cli --test session_search_server the_search_and_excerpt_are_session_history_data_endpoints_on_a_single_user_daemon the_cli_reads_the_local_daemons_session_search_with_a_ui_token
+  file: Justfile
+  description: The session search as a session-history data endpoint (the resolved review issue): on a single-user server without REST auth, an unauthenticated caller and an unverifiable ApiKey get 401 data-auth-required on the search and the excerpt; a UI token and a session token listing session-history read with a synthetic GitHub token masked in hits and excerpts; a token listing only llm-chat-history gets 403 data-source-not-granted; the excerpt is charged as one transcript (the second, over a budget of one, is 403 step-up-required); the verified audit log has each read with its charge and masked count and no content. On Linux, the real ah runs ah search --sessions and ah session show --around against a real daemon it starts in a private namespace, minting a connection-bound GUI token over the control socket, while a plain request to that daemon is refused
+  status: passing 2026-10-28 (gpu-server-002, after fast-forwarding to origin/agents 369f6c5277f): session_search_server 9 of 9 (the 7 existing and these 2), run with history_cli_e2e and chat_history_bundle_e2e, 20 of 20; review re-run 2026-10-28: 20 of 20, both new tests ran (JUnit)
+  falsifying_mutation: disabling the registration in data_endpoint_sources (if false && … on the is_session_search_route branch) failed both tests, the first at the unauthenticated refusal (no data-endpoint challenge), the second at its first ah search --sessions; reverted, data_auth.rs byte-identical (cmp), 2026-10-27
+- test_name: just test-rust-package-focused ah-rest-server --lib --test data_endpoint_auth --test data_access_step_up --test history_delivery --test data_source_governance
+  file: Justfile
+  description: The classifier's unit test the_session_search_reads_are_data_endpoints_of_the_session_history_source (both routes for GET and HEAD only, matched exactly: no other /api/v1/sessions/... path, no trailing segment, no other method), and the SDS5-SDS8 data-endpoint, step-up, governance and history suites on the changed server
+  status: passing 2026-10-28 (gpu-server-002): 1400 of 1400; a first run with fail-fast stopped at one failure the log did not keep, and the --no-fail-fast re-run passed every test. draft_store_request_role_pg calls search_sessions directly and now passes the RestCredential principal the data-auth layer inserts on a multi-tenant server; hosted_session_index_is_tenant_scoped_under_the_request_role passes (1 of 1, the recipe's PostgreSQL); review re-run 2026-10-28 with session_import_api and tenant_isolation added: 1491 of 1491 twice (--no-fail-fast), no failure reproduced; the PostgreSQL test 1 of 1
+
+*** Implementation Details
+The index (Fleet-Session-Archive.md §4) is one sealed =chat_sessions= entry
+per recorded session, live or imported, in the chat history store, under the
+session's tenant. Storage, search, ranking and excerpts are
+=crates/ah-local-db/src/chat_history/session_index.rs=; what goes into an
+entry and when it is written is =crates/ah-rest-server/src/session_index.rs=.
+
+Entries:
+- Turn 0 is the session's metadata (title, agent and version, model, cwd,
+  repository, branch, origin node and host, native id and path), turn 1 the
+  linked pull requests (the import's =pr_url=), turn 2 every URL found in any
+  string of any event (also in text truncated away), then one turn per event:
+  user and assistant messages, thinking, tool calls (name and input, an
+  object's fields one per line with strings verbatim, so a heredoc PR body
+  reads as written), tool output, logs and errors, file edits, and the native
+  records an import carried raw. Session-information frames (=ah_import=
+  =session_info=) feed the metadata, not turns.
+- Each turn's kind is kept (=index_turn_kinds=), and so is the newest
+  =event_idx= the entry holds (=index_last_event_idx=). A tool call is a
+  /pull request call/ when it runs =gh pr create=, =hub pull-request=, a =gh
+  api= POST to =…/pulls=, or is named =create_pull_request=.
+- Bounds: 32 KiB per message, thinking or tool input; tool output 3 KiB (2
+  KiB head, 1 KiB tail); logs 2 KiB; 16 MiB of turn text per entry; 4,096
+  URLs. The blind index keeps every distinct 3-gram (≤262,144) and word
+  (≤65,536), because the chat history's builder stops after 4,096 words,
+  which a recording passes in minutes.
+
+When:
+- With =ServerConfig::index_recordings_on_upload= (on in =ah server start=
+  and =ah-rest-server=, off in =ServerConfig::default()= so a test upload
+  never provisions a key in the OS store): a live append adds its written
+  frames (=index_appended_frames=; a missing entry is built whole), and
+  every finalize rebuilds the entry from =events.ahr= (=index_finalized_recording=;
+  an imported finalize under the events lock it already holds).
+- A search, an excerpt and the chat-history routes first index the tenant's
+  sessions whose entry is missing or older than the recording
+  (=chat_sessions.index_source_seq= against =recordings_index.acknowledged_seq=):
+  32 before answering, the rest in one background task per tenant
+  (=catch_up=). This replaced =sync_live_coding_sessions= and covers what no
+  upload route sees (recordings the server writes itself through
+  =push_event= and the delivery worker), single-user recordings without a
+  session row, and failed uploads' indexing.
+- An append adds only events newer than =index_last_event_idx= and writes back
+  with a compare-and-set on the content hash; a rebuild replaces the entry and
+  holds the session's events lock from reading the recording to committing.
+  =complete_reimport= deletes the entry and its tokens in the transaction that
+  truncates the recording.
+
+Tenancy and dialect:
+- Migration =20261028000100_chat_history_session_index= (both dialects):
+  =chat_history_meta=, =chat_sessions=, =chat_blind_index= created when absent
+  (SQLite: in =ensure_schema='s shape, so daemon databases keep their rows),
+  =org_id= on the two index tables (tenant zero by default) and
+  =index_source_seq=. On PostgreSQL =chat_sessions= references =sessions=
+  (cascade) and =chat_blind_index= references =chat_sessions=;
+  =sessions.org_id= is a =uuid= there, so the backlog query compares
+  =CAST(s.org_id AS TEXT)=. =ensure_schema= gained the same columns for
+  unmigrated pools; PostgreSQL opens the store without it
+  (=open_for_session_index=, salt read or created with portable SQL).
+- Hosted: both tables are request-signed (=REQUEST_SIGNED_TENANT_TABLES=,
+  =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=): S/I/U/D on =chat_sessions=, S/I/D
+  on =chat_blind_index=; every index query runs in the tenant's signed
+  transaction and names the tenant.
+- The personal chat history routes (=/chat-history/*=, =/history/*=) answer
+  =501= on a multi-tenant server (=open_store_for_state=): they serve the
+  single user's backfilled chats and could not be tenant-scoped without porting
+  the whole backfill store to PostgreSQL; a multi-tenant server's sessions are
+  searched through the tenant-scoped route.
+
+Search and excerpt:
+- =GET /api/v1/search/sessions= (=handlers::session_search=): catch-up, then
+  =search_session_index= in the tenant's transaction, then only the sessions
+  the caller may address (=existing_session_ids_for_team=, plus single-user
+  rowless recordings), as =SessionSearchHit::AgentHarbor= hits with
+  =imported=, =origin_node= (the importing executor, or =local=),
+  =node_hostname=, =native_session_id=, =native_file_path=,
+  =working_directory=, =matched_in= and =pull_requests=. =stream=true= answers
+  the FSS §3.1 stream (SSE or NDJSON) with the server as the only node.
+- Ranking: candidates hold every 3-gram of every query word; a match is a
+  phrase (whitespace-normalized, case-insensitive), all words in one turn, or
+  all words scattered; its tier is /created/ (PR call or linked PR) >
+  /authored/ (messages, thinking, tool inputs, metadata) > /observed/ (tool
+  output, logs, URLs) > scattered; score =(2 × tier + phrase + n/(n+1.2))/8=.
+- =GET /api/v1/sessions/{id}/excerpt?around== (a session route, team scope
+  applies): the matching turns with context.
+- CLI: =ah search --sessions= (=--server=, =--agent=, =--limit=, =--format
+  text|table|json=) and =ah session show <id> --around <q> [--context n]=
+  (=session_search_cmd.rs=); the CLI fills =origin_server=.
+
+Spec amendments that change what the specs stated, approved by the manager
+agent (=fsa-mgr=) on review, 2026-10-27, and pending operator confirmation
+(not operator-approved; each is reversible without a data migration):
+- *Eager indexing is a server setting* (Fleet-Session-Archive.md §4 "When":
+  =ServerConfig::index_recordings_on_upload=, on in =ah server start=
+  (=crates/ah-cli/src/daemon/runtime.rs=) and the standalone =ah-rest-server=
+  (=crates/ah-rest-server/src/main.rs=), off in =ServerConfig::default()=; a
+  server with it off still indexes every recorded session before its first
+  search). Why: the index is sealed under the history master key; with it on
+  by default, every test or embedded server that uploads a recording would
+  load (and on a host without one, provision) a key in the developer's OS
+  credential store. Upload-time indexing is proven by
+  =repeated_appends_and_finalizes_never_index_an_event_twice=, which reads the
+  entry after the appends and before any search.
+- *A multi-tenant server answers the personal chat-history routes
+  (=/api/v1/chat-history/*=, =/api/v1/history/*=) =501=* (Fleet-Session-Archive.md
+  §4 "Tenancy and dialect", Encrypted-Chat-History-Database.md §7.1; one
+  check in =open_store_for_state=, which every handler of both trees opens the
+  store through). Why: §4 asked that every chat-history query be
+  tenant-scoped. Those routes serve the single user's backfilled chats through
+  a store whose SQL is SQLite-only (=BEGIN IMMEDIATE=, =INSERT OR IGNORE=, sync
+  tables); on PostgreSQL they already failed at open. Scoping them would mean
+  porting the backfill store, which FSA5 does not need: a multi-tenant server's
+  sessions are searched through the tenant-scoped route. The refusal keeps the
+  rule's purpose (no tenant finds another's sessions); the review added its
+  proof to =search_is_scoped_to_the_callers_tenant= (all eleven GET routes of
+  both trees answer =501= with no session text).
+
+Also decided, within the spec: =ensure_schema= stays for SQLite: the
+migration creates the index tables, and =ensure_schema= is a no-op on a
+migrated database while still serving the many stores opened on unmigrated
+pools (CLI, tests).
+
+Review (2026-10-27): the tenant scoping of every index query (the store's
+queries name =org_id=, run in the tenant's signed transaction, and the
+search route keeps only the sessions =existing_session_ids_for_team= admits),
+the forced RLS and grants on PostgreSQL, the excerpt's authorization (an
+ordinary session route behind =session_team_scope_middleware=, not
+share-token aware, tenant-checked again in the handler), the migrations in
+both dialects (version 20261028000100 after =origin/agents='s newest,
+20261027000200) and the pinned manifest were checked. Found:
+- the =501= of the personal chat-history routes had no test; added (above);
+- the =ah-rest-server --lib session_index= entry claimed 4 tests; it is 2;
+- =GET /api/v1/search/sessions= and the excerpt are not registered as
+  =session-history= data endpoints, so on a loopback daemon without REST
+  authentication they take the tenant-zero fallback as every session route
+  does, without the SDS budget, masking and audit the chat-history tree has.
+  A decision for the SDS and FSA owners, recorded in
+  =issues/2026-10-27-session-search-is-not-a-data-endpoint-on-a-single-user-daemon.org=;
+  a multi-tenant server is not affected. Resolved below.
+
+Resolution of the session-search data-endpoint issue (2026-10-27, decided by
+the manager agent within SDS5's "every future source endpoint registers …"
+rule; the issue file is deleted):
+- =data_endpoint_sources= registers =GET=/=HEAD= of exactly
+  =/api/v1/search/sessions= and =/api/v1/sessions/{id}/excerpt=
+  (=is_session_search_route=, one non-empty id segment, nothing after
+  =excerpt=) as data endpoints of =session-history=, so no other
+  =/api/v1/sessions/…= route is classified. On a single-user daemon they now
+  refuse the tenant-zero fallback (=401 data-auth-required=) and admit a
+  session token listing =session-history= (else =403
+  data-source-not-granted=), a UI credential, or a REST credential when REST
+  auth is configured; the session listener admits them for session tokens.
+- The handlers charge, mask and audit through =crate::data_access= on a
+  single-user server (=begin_session_history_read=): a search one snippet per
+  hit, an excerpt one transcript; =mask_hit= masks a hit's title, snippet,
+  native path, working directory and PR URLs, =mask_excerpt= the title and
+  every turn. A multi-tenant server skips this (its tenant auth and scoping
+  are unchanged): its single =RestClient= budget ledger is shared by every
+  tenant, so charging it would let one tenant exhaust another's.
+- =ah search --sessions= and =ah session show --around= against the local
+  daemon without =--api-key=/=--bearer-token= go through =HistoryClient=
+  (=ah history='s client): the session token on the session listener inside
+  a session, else a connection-bound GUI token minted over the control
+  socket. A remote =--server= or an explicit credential keeps the REST client.
+- The session's =/events=, =/conversation= and =/recording= routes stay
+  outside (SDS "Current state" says so).
+- Falsifying mutation: disabling the registration (=if false && …= on the
+  =is_session_search_route= branch) failed both new tests:
+  =the_search_and_excerpt_are_session_history_data_endpoints_on_a_single_user_daemon=
+  at the unauthenticated refusal (a =401= from the handler's fail-closed
+  =begin_read=, but without the data-endpoint challenge, since the data-auth
+  layer no longer ran) and =the_cli_reads_the_local_daemons_session_search_with_a_ui_token=
+  at the first =ah search --sessions= (the daemon's tenant middleware refused
+  the UI token on a non-data route); reverted, file byte-identical (=cmp=).
+- Spec amendments: Sensitive-Data-Sources.md (SDS5 data-endpoint list,
+  SDS6 charging paragraph and "Other data endpoints", Current state),
+  Fleet-Session-Archive.md §4 (new "Access on a single-user server" bullet,
+  the CLI's credential) and §7 anchors, REST-Service/API.md (both routes),
+  CLI/search.md, CLI/session.md. The review made the multi-tenant sentences
+  of FSA §4, API.md and SDS6 say that a multi-tenant server neither charges,
+  masks nor audits these reads (they had named only the budget), and that it
+  refuses the local daemon's tokens there as on every data endpoint.
+
+Pre-existing failures outside FSA5: =server::tests::branch_maintenance_worker_is_owned_and_aborted_with_server=
+and =server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=
+failed on =origin/agents= without FSA5 (14 vs 13 and 12 vs 11 tasks, the
+same counts with FSA5; FSA5 adds no server task), recorded in
+=issues/2026-10-26-server-dependency-task-count-tests-miss-the-history-retention-task.org=
+and resolved on =agents= by 0c2123f41fb (the tests now compare task names),
+which the review merged; both pass after the merge.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §4 (rewritten): the entry layout (metadata, linked
+  PRs, URL list, one turn per event; turn kinds), metadata sources, bounds
+  (per kind, 16 MiB, uncapped 3-grams), when entries are written (eager
+  setting; catch-up of stale sessions before a search, 32 then background),
+  never twice (newest =event_idx=, compare-and-set; a rebuild under the events
+  lock), the re-import's deletion, tenancy and dialect (the migration, tenant
+  zero, =ensure_schema= kept for SQLite, PostgreSQL opened without it,
+  request-signed tables, the multi-tenant refusal above), the search route
+  (parameters, response, streaming, visibility, hit fields), the ranking (tiers
+  and score), the excerpt route and the CLI. Why: FSA5 built them, and the
+  decisions above changed what §4 stated.
+- Fleet-Session-Archive.md §3 Native-file check: =reimport='s transaction also
+  deletes the session's index entry. §7 Index: the new anchors. Status table:
+  FSA5 ✓. Why: the code now does it.
+- Federated-Session-Search.md: Implementation Status (hit classification ✓,
+  =ah search --sessions= for one server, import FSA3–FSA5 ✓); §3.3 item 1
+  built, with the JSON and streamed responses; §5 the hit gains =matched_in= and
+  =pull_requests=, =source_agent= is the agent's name (a string), a live
+  session's =origin_node= is =local=, =task_id= is null, the client fills
+  =origin_server=; §8.1 which options are built. Why: the wire type exists now,
+  and ranking needs to say where a hit matched.
+- Encrypted-Chat-History-Database.md: the coding-session bullet (✓, FSA5),
+  §3.3 the new columns and migration, §7.1 the lazy sync replaced and the
+  multi-tenant refusal. Why: the schema and the routes changed.
+- REST-Service/API.md: =GET /api/v1/search/sessions= and =GET
+  /api/v1/sessions/{id}/excerpt=. Hosted-Tenant-Isolation.md: =chat_sessions=
+  (S/I/U/D) and =chat_blind_index= (S/I/D), class R. CLI/search.md,
+  CLI/session.md: the built options, =--around= and =--context=. Why: each
+  lists what the new routes, tables and flags touch.
+
+*** Key Source Files
+- crates/ah-local-db/src/chat_history/session_index.rs - entries, blind-index tokens, search and ranking, excerpts, the backlog query, =open_for_session_index=
+- crates/ah-local-db/migrations/20261028000100_chat_history_session_index.up.sql - the index tables with =org_id= and =index_source_seq= (PostgreSQL twin under =postgres/=)
+- crates/ah-local-db/src/chat_history.rs - =ensure_schema='s guards for the new columns
+- crates/ah-rest-server/src/session_index.rs - what an entry holds (=IndexAccumulator=), eager indexing, =catch_up=, =index_session_full=
+- crates/ah-rest-server/src/handlers/session_search.rs - =GET /api/v1/search/sessions= and =GET /api/v1/sessions/{id}/excerpt=
+- crates/ah-rest-server/src/handlers/recording.rs - eager indexing on append and finalize
+- crates/ah-rest-server/src/handlers/session_import.rs - =complete_reimport= deletes the entry
+- crates/ah-rest-server/src/handlers/chat_history.rs - =index_recorded_sessions= (replaces the lazy sync), the multi-tenant refusal
+- crates/ah-rest-server/src/config.rs - =index_recordings_on_upload=
+- crates/ah-rest-api-contract/src/session_search.rs - =SessionSearchHit= and the response, stream and excerpt types
+- crates/ah-rest-client/src/client.rs - =search_sessions=, =session_excerpt=
+- crates/ah-cli/src/search.rs, crates/ah-cli/src/session_search_cmd.rs, crates/ah-cli/src/session_cmd.rs - =ah search --sessions=, =ah session show --around=
+- crates/ah-migrate/src/lib.rs, crates/ah-rest-server/src/dependencies.rs - the request-signed posture and its boot check
+- crates/ah-cli/tests/session_search_server.rs - FSA5 verification
+- crates/ah-rest-server/tests/draft_store_request_role_pg.rs - =hosted_session_index_is_tenant_scoped_under_the_request_role=
+- crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs - adapted: names the blind-index columns it copies, opens the migrated store once before comparing schemas
+- issues/2026-10-27-the-chat-history-blind-index-stops-at-the-first-4096-word-occurrences-of-a-conversation.org - found while building the index
+- crates/ah-rest-server/src/data_auth.rs - =is_session_search_route=: the search and excerpt are =session-history= data endpoints (the review's issue, resolved and deleted)
 
 ** FSA6: Bulk and incremental import from a host
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA4
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =ah session import --upload [--server <name>] [--all] [--since <date>]
+- [x] =ah session import --upload [--server <name>] [--all] [--since <date>]
   [--agents …] [--dry-run]= discovers the stores, imports what the server
   lacks, and keeps per-file state, so a re-run uploads only grown or
   rewritten sessions.
   - It applies the exclusions of Fleet-Session-Archive.md §3 and the
-    60-second quiet rule.
+    60-second quiet rule. §3's ledger leaves out a transcript followed
+    for an in-place resume (FSA7b), so such a session is still imported.
   - Uploads are resumable.
   - Bandwidth and IO are bounded, so it does not starve the agents running
     on the host.
-- [ ] An =[import]= config section (=upload=, =server=, =exclude=),
+- [x] An =[import]= config section (=upload=, =server=, =exclude=),
   documented in the config reference.
+- [x] Assigned by FSA0/FSA4: the enrollment daemon's =import-token= control
+  request (=IssueSessionImportToken= over the fleet connection), and the
+  recorder's =recorded-native-sessions.jsonl= ledger.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_upload
   file: Justfile
-  description: Against a test server: a first run uploads every synthetic session, a second uploads nothing, an appended transcript uploads only its new events, a mock-agent rollout and an AH-recorded session are excluded, a killed run resumes, and a Windows-style cwd round-trips
-  status: pending
+  description: Against a test server: a first run uploads every synthetic session, a second uploads nothing, an appended transcript uploads only its new events, a mock-agent rollout and an AH-recorded session are excluded, a killed run resumes, and a Windows-style cwd round-trips; also a rewritten file re-imports, the quiet rule, [import] exclude, the FSA7b in-place exception through the real recorder watcher, the stale-generation 409, --dry-run, the rate limit, and the import-token path over a real hub and enrolled executor; a tool output over the server's default 2 MiB body limit imports, round-trips and is searchable; a configured credential a multi-tenant server refuses with 403 switches the run once to the token of the enrollment connecting this host to that server, and the refusal stands without one
+  status: passing 2026-10-28, review (gpu-server-002, session-archive at 579ae6683bc plus the FSA6 changes and the review's fixes): 10 tests run, 10 passed, 0 skipped (the import-token e2e ran), the tenth being a_refused_configured_credential_falls_back_to_the_enrollments_token (a multi-tenant server refuses the stored ah login session with 403; with no enrollment of that server both sessions fail with the 403 and no token is asked for; with one, the run asks the enrollment daemon's control protocol for one token and both sessions upload, each recording equal to its conversion), the ninth being a_tool_output_over_the_default_body_limit_imports_and_is_searchable (one 3.4 MiB tool output frame uploaded alone, recording equal to the conversion, found by the session search by its first word and its last URL). Implementation round: 8 tests run, 8 passed: first run uploads every session (Claude Code, a Windows-cwd Claude Code session, Codex) with each recording equal to its conversion, a mock-agent rollout, a ledger-listed session, an [import] exclude path and a 60-second-fresh file left out, a second --all run with the server stopped uploads nothing, the fresh file uploaded once quiet; appended (only the new frames, past the ack) and rewritten (re-imported in full); killed after its first append (AH_SESSION_IMPORT_FAULT) then resumed past ack 256 with every event once; --dry-run registers and writes nothing, then reports nothing left; the rate limit's wall-time floor; a stale-generation 409 re-registers and completes; the real recorder watcher lists an installed resume and not an in-place one, and the import follows; the import-token path over a real hub and enrolled executor, keyed under the executor
+  falsifying_mutation: ignoring the per-file state (prior always None in process_job) failed a_dry_run_uploads_nothing_and_then_reports_nothing_left (would-upload 1 instead of 0); skipping both ledger checks failed a_first_run_uploads_every_session_and_a_second_uploads_nothing (created 4 instead of 3) and the_recorder_lists_installed_resumes_but_not_in_place_ones_and_the_import_follows (the installed resume uploaded); reverted, mod.rs byte-identical (sha256sum -c) (2026-10-28). Review: the append route's body limit put back to the 2 MiB default (2 * 1024 * 1024 in place of RECORDING_APPEND_MAX_BODY_BYTES in server.rs) failed a_tool_output_over_the_default_body_limit_imports_and_is_searchable (the upload refused with 413 Payload Too Large); the fallback's trigger changed from 403 to a status no server sends failed a_refused_configured_credential_falls_back_to_the_enrollments_token (the run failed with the 403); both reverted, server.rs and mod.rs byte-identical (sha256sum -c) (2026-10-28)
+
+- test_name: just test-rust-package-focused ah-cli --lib session_import_upload control_protocol session_file_audit server_access session_import
+  file: Justfile
+  description: The upload's units (token bucket arithmetic and its rate floor, the state journal's last-line-wins, torn lines, run lock, compaction and conversion markers, append batching, the 409 kinds, --since parsing, exclude patterns, the ledger agent names equal SessionFileAgent::as_str), the import-token verb's wire form and redacted Debug, and the audit's discovery with the new excluded_roots
+  status: passing 2026-10-28; 78 tests run, 78 passed
+- test_name: just test-rust-package-focused ah-agents --lib recorded_native_sessions recorder_ingest
+  file: Justfile
+  description: The ledger's round trip, torn line, owner-only mode and concurrent writers; the recorder watcher's tests with the ledger hook in place
+  status: passing 2026-10-28; 66 tests run, 66 passed
+- test_name: just test-rust-package-focused ah-config-types
+  file: Justfile
+  description: ImportConfig defaults, every key, refusals (unknown key, concurrency out of range, a non-array exclude)
+  status: passing 2026-10-28; 305 tests run, 305 passed (config-core 120/120 with the regenerated schema)
+
+Regressions run 2026-10-28 (all passing): ah-cli =session_import_fidelity= 15/15,
+=session_search_server= 9/9, =session_file_audit= 21/21, =session_migration_cli= 52/52,
+=cli_doc_flag_parity= 3/3, =cli_help_snapshots= 2/2; ah-rest-server =session_import_api=
+20/20, =recording_m3_contract= 13/13, =recording_append_m4= 3/3; ah-rest-client =--lib=
+24/24; ah-tui =session_metadata_tests= 12/12; =cargo clippy -D warnings --all-targets= on
+ah-cli, ah-agents, ah-rest-client, ah-config-types, config-core and ah-tui clean; after
+the clippy and format fixes the FSA6 suite was rerun (8/8), with =cli_doc_flag_parity= 3/3;
+=just lint-specs= exit 0 and =ah lint --check-tests= on this file clean. Review round,
+2026-10-28: ah-cli =fm1_recorder_fusion_e2e= 4/4; =native_resume_on_executor= 4/4 and
+=archived_resume_on_executor= 2/2 with =AH_TEST_REQUIRE_REAL_CLAUDE=1= and
+=AH_TEST_REQUIRE_REAL_CODEX=1= (the real =claude= and =codex=, synthetic tasks, none
+skipped); =cargo clippy -D warnings --all-targets= on ah-cli, ah-rest-server,
+ah-rest-client, ah-tui, config-core, ah-agents, ah-rest-api-contract and ah-config-types
+clean. The import's =throttle.rs= and =state.rs=, unmodified, compile with =cargo check=
+for =x86_64-pc-windows-msvc= and =x86_64-pc-windows-gnu= (windows-sys 0.60.2), so the
+=cfg(windows)= priority call is type-checked; it was not run on Windows.
+*** Implementation Details
+The command (=crates/ah-cli/src/session_import_upload/=):
+- =ah session import --upload= resolves the server (=--server=, else
+  =[import] server=, else the default enrollment's) and the credential: the
+  server's own (an =ah login= session or the =[servers.<name>]= API key, with
+  the device id), else a =session_import= token from the enrollment daemon
+  (=credentials.rs=). A =403= on the configured credential (a multi-tenant
+  server) switches the run, once, to an enrollment of the same server.
+- Discovery is the audit's (=session_file_audit::discovery::plan=, now
+  =pub(crate)=) with a new =PlanContext::excluded_roots=: the import passes
+  =$AH_HOME/agents= (the agent-home rule); the audit passes none. Jobs are
+  then filtered by =[import] exclude= (paths and globs), a canonical path in
+  an agent home, and the scope cut-off.
+- Scope: by default the sessions changed since the last run that completed
+  without an upload failure started, less two minutes; =--all= every session;
+  =--since= a date. A file named on the command line is imported alone.
+- Per session: the per-file state skips it without a request when its
+  fingerprint (length and mtime, plus the WAL for SQLite) is unchanged;
+  otherwise it is converted (=session_import::convert_planned_session=, which
+  covers every layout, including the reader-converted read-only sources), the
+  test-pollution filter runs on the covered records, and the ledger is
+  consulted (by path for a file of its own, by id for every session). Equal
+  covered bytes and hash skip the request too.
+- =engine.rs= registers and uploads (=upload_converted_session=): =verify= →
+  register with =native_prefix=; =created=/=reimport= upload every frame;
+  =append=/=unchanged= the frames past =acknowledged_seq=; then finalize at
+  the high-water mark, every request naming the generation. A stale
+  generation =409= re-registers from =verify=; a lost compare-and-set =409= is
+  retried; an older converter's =409= is final; eight registrations at most.
+  Appends carry at most 256 frames and 1 MiB.
+- State (=state.rs=): =$AH_HOME/session-import/<sha256(url)[..16]>/=, a
+  synced JSONL journal (last line per key wins, torn lines ignored,
+  compacted by a completed run), a =run.lock= refusing a concurrent writer,
+  and =converting/= markers: release builds abort on a converter panic, so a
+  session whose conversion an earlier run never finished is reported
+  =unconvertible= and skipped until it changes or =--all=. The registration's
+  stored values are recorded before the upload, so a killed run's next run is
+  answered =unchanged= and resumes past the ack.
+- Limits (=throttle.rs=): a token bucket shared by all sessions (one second's
+  capacity, debt allowed, so B bytes take at least (B - rate)/rate seconds),
+  =concurrency=, and =lower_process_priority= (Linux idle IO class + nice 10,
+  macOS =setiopolicy_np= throttle + nice 10, Windows
+  =PROCESS_MODE_BACKGROUND_BEGIN=).
+- =--dry-run= contacts no server and writes nothing (=ImportState::read_only=).
+- Report: =ah.session-import-upload.v1= (=--json=) or text; exit status
+  non-zero only when an upload failed.
+- Test seam: =AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>= aborts the
+  process after n acknowledged appends (as =AH_SESSION_AUDIT_FAULT= does for
+  the audit), so the killed-run test is deterministic.
+
+Authentication pieces:
+- =ControlRequest::ImportToken= (wire =import-token=, optional =name=) and
+  =ControlResponse::ImportToken= (=enrollment=, =remote_server=, =token= with a
+  redacting =Debug=, =expires_in_secs=) in =enroll/control_protocol.rs=; the
+  daemon answers with =recording_credentials::request_session_import_token=
+  over the enrollment's live connection (three transport attempts, refusal
+  final). The client renews through the daemon on a 401
+  (=DaemonTokenRenewal=).
+- =ah-rest-client=: =import_session=, =imported_recording_append= and
+  =imported_recording_finalize= (the =X-AH-Recording-Generation= header).
+
+The ledger:
+- =ah_agents::recorded_native_sessions=: =RecordedNativeSessionsLedger::record=
+  appends one JSON line (agent as the import's name, native id, canonical
+  path, AH session id, time) in one write under an exclusive =fs2= lock, file
+  mode 0600; =RecordedNativeSessions::load= reads it (torn lines counted, not
+  listed).
+- The watcher (=recorder_ingest.rs=) lists each discovered file it pins and
+  the resumed transcript unless =resumed_in_place=
+  (=NativeSessionWatchPlan::listing_sessions_in=); the recorder
+  (=ah-tui/src/record.rs=) attaches the ledger under its =--session-id= and
+  takes the new hidden =--follow-native-session-in-place=, which
+  =run_launch_under_record= passes when =RecordLaunch::follow_in_place= (set by
+  the FSA7b native resume executor, not by the archived resume).
+
+Configuration: =ah_config_types::import::ImportConfig= (=upload=, =server=,
+=exclude=, =concurrency= 1–16 default 2, =max-upload-bytes-per-second= default
+4 MiB/s with 0 unlimited, =low-priority= default true), in =config-core='s
+schema and its mirror; =specs/config.schema.expected.json= regenerated.
+
+Covered bytes: =ConvertedSession= now carries =covered: CoveredBytes= (the
+bytes the registration hashes; =prefix_sha256_hex=). For the read-only
+sources converted from their readers' events the covered bytes are the
+frames' payloads as JSON Lines (a Cursor =state.vscdb= holds many
+conversations, so its file bytes would re-import every conversation on any
+change).
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md Implementation Status: the FSA6 row is ✓.
+- §3 Native-file check: where the per-file state lives and how (journal, run
+  lock, fingerprint incl. WAL; OpenCode =storage/= not fingerprint-skippable;
+  the hash-equal skip; the stored values recorded before the upload). Why:
+  the spec only said "a cache"; resumability depends on the last point.
+- §3 Native-file check, read-only sources: their covered bytes are the
+  frames' payloads. Why: the spec defined covered bytes only for JSONL files
+  and store records.
+- §3 Authentication: the =import-token= response's wire shape and the
+  daemon's retry rule; server resolution order (=--server=, =[import]
+  server=, default enrollment); "configured credential" includes an =ah login=
+  session; the one-time =403= fallback to an enrollment of the same server;
+  the Milestones bullet now says built. Why: the spec named only "the
+  configured API key", which would make a hosted user's =ah login= session
+  fail every import with =403=, and gave no rule for which server.
+- §3 Exclusions: the agent-home rule also applies to a session file whose
+  canonical path lies in a home; the ledger path rule applies to files of
+  their own (a shared SQLite store is matched by id only), the agent name,
+  owner-only mode, written on every launch; the in-place launcher passes
+  =--follow-native-session-in-place=; the quiet rule counts a WAL write;
+  =[import] exclude= is paths or globs, never read. Why: implementation
+  decisions the spec left open; the store-path rule as written would exclude
+  every session of a shared store.
+- §3 new item "Bulk import": the run's steps, scope (=--all=, =--since=,
+  default cut-off), =--dry-run=, limits, the conversion markers, the report
+  and exit status, the fault-injection variable. Why: the spec named the
+  command but not its behaviour.
+- §6: the upload, not the audit, applies the "recorded by Agent Harbor"
+  rules; =--upload= is built. §7: the new anchors; the three "Not there"
+  items removed.
+- Configuration.md: new "=[import]= Section"; configuration-keys-inventory.md
+  new 4b-import. Why: the deliverable.
+- CLI/session.md: new "ah session import" section. Why: undocumented command.
+- Self-Hosted-Fleet.md (the =session_import= scope): obtained through the
+  daemon's =import-token= request. AHR-Event-Fusion.md (Native Session
+  Ownership Invariant item 4): the in-place flag and the ledger.
+  Federated-Session-Search.md status row: FSA6 ✓. Why: each names the new
+  surface.
+
+**** Review (2026-10-28)
+A strict review closed the three items the implementation left open and
+fixed four defects it found; the two judgement calls the manager accepted
+(the one-time =403= fallback to an enrollment token, the conversion
+markers) are stated in §3 "Authentication" and "Bulk import" as built (the
+second refined below).
+
+/Large frames (open item 2)./ The append route kept axum's default 2 MiB body
+limit, so one native record over about 2 MiB (a large tool output) was
+refused with =413= and the session reported =failed=, whatever the batching.
+The AHR format bounds a frame only by its =u32= length, and the chat-history
+store's 64 MiB (=MAX_UNCOMPRESSED_PAYLOAD_BYTES=) bounds index entries, not
+frames, so the route needed a bound of its own:
+- =RECORDING_APPEND_MAX_BODY_BYTES= (64 MiB, =ah-rest-api-contract=) on
+  =POST …/recording/append= (=server.rs=); the live uploader benefits too.
+- The converter bounds a frame's payload at =MAX_FRAME_PAYLOAD_BYTES=
+  (32 MiB, half the route's bound) at its one chokepoint
+  (=FrameBuilder::push_event=): a payload over it keeps its event, with its
+  longest strings cut at a character boundary and ending in a note, and
+  =ah_import.truncated= (=original_bytes=, =original_sha256=, =fields=); one
+  that sixteen cuts cannot fit becomes a marked raw record
+  (=oversized_payload=). A warning is reported. Nothing below 32 MiB in one
+  record changes, and no server can hold a frame over the old 2 MiB limit,
+  so =converter_version= stays 1.
+- The engine refuses (rather than sends) an append body over the route's
+  bound; it cannot occur after the converter's bound.
+- Tests: =a_tool_output_over_the_default_body_limit_imports_and_is_searchable=
+  (a 3.4 MiB synthetic Claude Code tool output: one frame over 3 MiB,
+  uploaded alone, recording equal to the conversion, the output byte for
+  byte, found by the session search by its first word and by the URL at its
+  very end; the test server now indexes uploads with a fixed index key), and
+  three unit tests in =session_import::frame_bound_tests= (a payload cut to
+  its bound keeps its event and marks the cut; one of many small values
+  becomes a marked raw record; a real 33 MiB Claude Code record converts to
+  bounded frames).
+
+/Real-ledger writes (open item 1)./ The real =~/.agent-harbor/= on this host
+holds no =recorded-native-sessions.jsonl=: no synthetic line was appended
+there. Three tests could have appended one: =fm1_recorder_fusion_e2e.rs='s
+=e2e_recorded_session_ahr_carries_fused_tool_events=,
+=e2e_passthrough_recorded_session_ahr_carries_fused_tool_events= (Codex,
+only =CODEX_HOME= isolated) and
+=e2e_local_claude_recording_excludes_ambient_same_workspace_session= (its
+=AH_HOME= went to the child through =--env= only, not to the recorder).
+They (and the fourth, whose watcher is off) now run the recorder with a
+temporary =AH_HOME=. Every other test that reaches the write (an audit of
+every =ah agent record= / direct-launcher / resume spawn) isolates
+=AH_HOME=, =_AH_TEST_HOME= or =HOME=. A guard keeps it so:
+=ledger_is_isolated_for_tests= (=recorded_native_sessions.rs=) — inside a
+cargo-nextest run (=NEXTEST=) the recorder writes the ledger only when
+=AH_HOME= or =_AH_TEST_HOME= names the root, like =ah-mux='s tmux socket
+guard; unit-tested.
+
+/Windows priority (open item 3)./ Type-checked as FSA4 did: a scratch crate
+including the real =throttle.rs= by path (unmodified), against
+=windows-sys= =0.60.2= (=Win32_System_Threading=, which =ah-cli='s
+=Cargo.toml= enables), passes =cargo clippy --all-targets -D warnings= for
+=x86_64-pc-windows-msvc= and =x86_64-pc-windows-gnu= (rust-overlay 1.94.1
+with the Windows std); a copy with a type error injected into the
+=SetPriorityClass= call fails there and not on Linux, so the =cfg(windows)=
+branch is compiled. Not run on Windows. The whole of =ah-cli= still cannot be
+cross-checked (the Windows build breaks FSA4 recorded).
+
+/Defects found and fixed./
+- Linux priority was per thread: =setpriority(PRIO_PROCESS, 0)= and
+  =ioprio_set(IOPRIO_WHO_PROCESS, 0)= set the calling thread only, and the
+  runtime's worker and blocking threads (where the conversion and IO run)
+  already existed, so the import ran at normal priority. Every thread
+  (=/proc/self/task=) is now lowered, twice over for threads started
+  meanwhile; =every_thread_of_the_process_is_lowered= checks a thread started
+  before and one after.
+- A run killed while it converted a session (Ctrl-C, reboot) left a marker
+  that made every later default run skip that session as =unconvertible=;
+  once such a run completed, the cut-off moved past it and it was never
+  imported without =--all=. A marker now counts the attempts on the file as
+  it is; one is retried, two are skipped.
+- A torn last journal line (a killed run) swallowed the next run's first
+  line; the next writing run now ends it first. The ledger likewise.
+- =specs/REST-Service/API.md= gained the append route's body bound and its
+  =413=.
+
+/Spec amendments (review)./
+- Fleet-Session-Archive.md §3 "Upload format": the route's 64 MiB bound and
+  the 32 MiB frame bound with the truncation rule and its marker, and why
+  =converter_version= stays 1. Why: a single large frame was refused.
+- §3 "Bulk import": a larger frame goes alone, which the bound admits; the
+  converter-dies rule retries once; Linux priority covers every thread.
+  Why: the defects above.
+- §3 "Native-file check": a torn journal line is ended by the next run.
+  §3 "Exclusions": the ledger's torn line and its test-run guard.
+  §7: the new anchors.
+- REST-Service/API.md =recording/append=: the 64 MiB body bound and =413=.
+
+*** Key Source Files
+- crates/ah-cli/src/session_import_upload/mod.rs - =ah session import --upload=: scope, exclusions, per-session flow, report
+- crates/ah-cli/src/session_import_upload/engine.rs - =upload_converted_session=: registration actions, uploads, generation 409s
+- crates/ah-cli/src/session_import_upload/state.rs - per-file state journal, run lock, conversion markers
+- crates/ah-cli/src/session_import_upload/credentials.rs - server and credential resolution, the daemon's import token
+- crates/ah-cli/src/session_import_upload/throttle.rs - rate limit and process priority
+- crates/ah-cli/src/session_import.rs - =CoveredBytes=, =convert_planned_session=, the frame bound (=MAX_FRAME_PAYLOAD_BYTES=, =bound_payload_to=)
+- crates/ah-rest-api-contract/src/recording.rs, crates/ah-rest-server/src/server.rs - =RECORDING_APPEND_MAX_BODY_BYTES= on the append route
+- crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs - the recorder under a temporary =AH_HOME=
+- crates/ah-cli/src/session_cmd.rs - the =--upload= flags of =ah session import=
+- crates/ah-cli/src/session_file_audit/discovery.rs - =PlanContext::excluded_roots=
+- crates/ah-cli/src/enroll/control_protocol.rs - the =import-token= control request
+- crates/ah-cli/src/server/recording_credentials.rs - =request_session_import_token=
+- crates/ah-agents/src/recorded_native_sessions.rs - the ledger
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - =listing_sessions_in=, the ledger lines
+- crates/ah-tui/src/record.rs - =--follow-native-session-in-place=, =listing_recorded_native_sessions=
+- crates/ah-cli/src/session_resume_archived.rs, crates/ah-cli/src/server/native_resume_executor.rs - =RecordLaunch::follow_in_place=
+- crates/ah-rest-client/src/client.rs - =import_session=, =imported_recording_append= / =_finalize=
+- crates/ah-config-types/src/import.rs - =ImportConfig=
+- crates/ah-cli/tests/session_import_upload.rs - FSA6 verification
 
 ** FSA7: Resume an archived session on any executor
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA3 FSA4
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] =ah session resume-ahr= is implemented; it is a stub today. It
+- [x] =ah session resume-ahr= is implemented (it was a stub). It
   writes a native session from an AHR through each agent's
   =AgentSessionWriter=:
   - =AhrImportCapability::native= for Claude Code and Codex;
   - =structured_context= for the others.
-- [ ] =ah session resume <server-session-id> --agent <a> [--executor <e>]=
+- [x] =ah session resume <server-session-id> --agent <a> [--executor <e>]=
   fetches the recording from the server, writes the native session on the
   target executor, and launches the agent with its resume flag under
   =ah agent record=. The continuation is a new recorded session with
   =continues_from=.
-- [ ] Agent-Session-Supervision.md's =AhrImportCapability= section is
+  Round 1 built it for the executor that runs the command
+  (=--executor local=); Round 2 for an enrolled executor (the server asks it
+  over the enrollment control channel, =PullRpcRequest::ResumeAgent=), and
+  the continuation's recording now holds its new turns as conversation
+  events. Two narrowings, in the spec: only a single-user hub with BYO
+  executors places the continuation (a hosted one answers =503=), and an
+  executor whose sessions run as another account refuses
+  (=resume_unsupported=).
+- [x] Agent-Session-Supervision.md's =AhrImportCapability= section is
   updated to what was built.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_resume_archived
   file: Justfile
   description: A synthetic Claude Code session imported into a test server is resumed with the real claude binary against the scenario mock LLM (as Native-Session-Migration's E2E does), with the full history present in the request claude builds; the same for Codex; the continuation links continues_from
-  status: pending
+  status: passing 2026-10-26 (Round 2 review rerun 2026-10-26 on origin/agents 9900ab73d plus the three FSA7 commits, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1: 9 of 9, none skipped. Round 2 rerun on origin/agents 4f6e902fe plus this change, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1, Claude Code 2.1.272 and Codex 0.154.0); 9 tests run, 9 passed, none skipped (the two new ones are the turns entry below). Round 1: the local executor only, 7 of 7 (review rerun on 399e9ec91 and 9cd42f656)
+  falsifying_mutation: every Thought read as thinking (the reader before FSA7) failed 4 of 7 (both E2E, resume_ahr_installs_native_sessions_in_their_stores_only, resume_from_the_server_without_launch_installs_only_the_session); results not paired with their calls failed 2 of 7 (the Claude Code E2E, the resume-ahr native test); resume-ahr and ah session resume --agent stubbed with a bail failed 7 of 7 (implementation round). The first two re-run by the review with the same counts; files restored from copies and the tree checked identical (2026-10-25)
+- test_name: just test-rust-package-focused ah-cli --test archived_resume_on_executor
+  file: Justfile
+  description: A test server with one enrolled test executor: ah session resume <id> --agent claude-code --executor <that executor> makes the server ask it over the enrollment control channel to download the AHR, install the native session in its store and run the resume under ah agent record; the continuation is registered with continuesFrom and its recording uploaded; an unknown or offline executor is named
+  status: passing 2026-10-26 (Round 2 review rerun 2026-10-26 on origin/agents 9900ab73d plus the three FSA7 commits, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1: 2 of 2; the refusals test now also refuses a connected executor that does not advertise sessions.resume, 409 naming it, nothing created. Round 2, origin/agents 4f6e902fe plus this change, AH_TEST_REQUIRE_REAL_CLAUDE=1, Claude Code 2.1.272 from the dev shell's PATH); 2 tests run, 2 passed. A real hub process and real enrolled executor processes (oss_hub_harness.rs); the test also refuses an executor without the agent (resume_agent_unavailable reaches the client)
+  amended: 2026-10-25, the test lives in ah-cli, not ah-rest-server: the real hub and executor processes are the ah binary, which ah-cli builds, and their harness is ah-cli's; the REST half of the contract is in ah-rest-server's session_continuation_api
+  falsifying_mutation: InVmLocalServices::resume_agent stubbed to not_implemented failed 2 of 2; file restored from a copy and checked (2026-10-25). Review (2026-10-26): resume_agent stubbed failed 2 of 2 again (not_implemented reaches the client); the hub's sessions.resume requirement removed failed the refusals test (the executor was placed and refused with resume_agent_unavailable instead of a 409); tree checked identical afterwards
+- test_name: just test-rust-package-focused ah-cli --test session_resume_archived continuation_recording_holds_the_resumed_turn
+  file: Justfile
+  description: The continuation's uploaded recording holds the resumed turn as conversation events (the new UserInput and the agent's reply as a Thought), for Claude Code and Codex, not only terminal output and session metadata
+  status: passing 2026-10-26 (Round 2 review rerun 2026-10-26 on origin/agents 9900ab73d plus the three FSA7 commits, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1: 2 of 2. Round 2, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1, Claude Code 2.1.272 and Codex 0.154.0); the filter runs the two per-agent tests, 2 passed; they also assert that none of the installed history is recorded again
+  falsifying_mutation: --follow-native-session not passed failed 2 of 2 (no user turn among the agent events); the follow started at offset 0 failed 2 of 2 (the history recorded again); files restored from copies and checked (2026-10-25). Review (2026-10-26): follow flag not passed failed 2 of 2; follow from offset 0 failed 2 of 2 (the history recorded again) and the recorder unit test a_named_resumed_transcript_is_followed_from_its_pre_spawn_length_only
+- test_name: just test-rust-package-focused ah-rest-server --test session_continuation_api
+  file: Justfile
+  description: GET /recording?format=ahr answers events.ahr byte for byte (404 naming an unknown session, 404 for no recording, 400 for another format); POST /continuations creates a terminal, unplaced session whose continuesFrom is the source and whose recording uploads through the standard routes (404 naming an unknown source, 400 for a malformed body); in multi-tenant mode neither route reaches another tenant's session
+  status: passing 2026-10-26 (Round 2 review rerun 2026-10-26 on origin/agents 9900ab73d plus the three FSA7 commits, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1, whole crate 2799 of 2800, the one failure the known live devcontainer test: 5 of 5, the credential test now also refusing a succeeded, failed or cancelled continuation. Round 2, in the whole-crate run on 4f6e902fe plus this change); 5 tests run, 5 passed: the first round's 3 and Round 2's an_executor_credential_downloads_only_the_source_its_continuation_continues and launching_a_continuation_places_nothing_it_may_not. Round 1: 3 of 3 (review rerun on 399e9ec91 and 9cd42f656)
+  falsifying_mutation: the continuation row written without continues_from failed 2 of 3 (at continuesFrom, in both modes); the format=ahr branch disabled (the JSON document answered for every format) failed 1 of 3 in the review's rerun (raw_recording_download_is_the_stored_events_ahr; the implementation round reported 3 of 3 for its variant); reverted, files restored from copies (2026-10-25). Removing either handler's own tenant check fails nothing: session_team_scope_middleware already answers 404 for another tenant's or an unknown session on every /sessions/{id}/… route, so the handler checks are a second gate. Review (2026-10-26): the download handler's continuation check removed failed an_executor_credential_downloads_only_the_source_its_continuation_continues (another session answered 200); the new ended-placement refusal removed failed it at the succeeded continuation (200)
+
+*** Implementation Details
+The flow (Fleet-Session-Archive.md §5, steps 1 to 5):
+- *Fetch.* =GET /api/v1/sessions/{id}/recording?format=ahr= serves
+  =events.ahr= verbatim (=application/vnd.ah.ahr=). It is read by
+  =AhrEventWriterRegistry::read_session_file=, under the events lock, after
+  flushing the cached writer, so the copy ends at a block boundary. A read
+  never creates the session directory. The tenant check is the new
+  =require_tenant_session_row=, which loads no events. The JSON playback
+  document stays the default.
+- *Read.* =ahr_events_to_timeline_with_coverage= in =session_file_cmd.rs=
+  is now the reader of every AHR-to-native conversion (=ah session export=
+  too). It fixes the FSA3 review's issue: a =ToolResult= completes the
+  =ToolUse= with the same =tool_execution_id=, and a =Thought= is thinking
+  only with the =session-file:thinking= reasoning. Its =AhrReadCoverage= is
+  the per-import report: agent events, covered sequence, paired and unpaired
+  results, raw native records, unmapped =SessionEvent= types, and
+  =lossless()=.
+- *Capability.* =ahr_import_capability= in =crates/ah-agents/src/ahr_import.rs=
+  gives =native= for Claude Code and Codex, =structured_context= for goose,
+  opencode, Gemini CLI, Qwen Code and Grok Build, and none for AntiGravity
+  and the read-only formats. The writers are the production ones
+  (=writer_for_agent=, the same types the forker registers).
+- *Write.*
+  - Claude Code installs through =ClaudeSessionStore= (from
+    =ah session migrate=).
+  - Codex installs through the new =CodexSessionStore=
+    (=codex_session/session_store.rs=): an atomic, owner-only, no-clobber
+    install at the forker's rollout layout, which refuses a thread that has a
+    rollout under any date.
+  - The native id is a fresh UUID. The cwd is the recording's (or =--cwd=)
+    and must exist. The version stamped is the installed agent's.
+  - A =structured_context= agent's file goes to =--output=, and nothing is
+    installed or launched.
+- *Launch.* =ah agent record --headless --agent-software <a> --out-file
+  <tmp> [--env CLAUDE_CONFIG_DIR=…|CODEX_HOME=…] -- claude [-p] --resume <id>
+  …= (=codex [exec] resume … <thread> …=) runs in the session's cwd. With
+  =--json= the agent's output goes to stderr.
+- *Register.* =POST /api/v1/sessions/{id}/continuations=
+  (=handlers/session_continuation.rs=, =SessionContinuationRequest= /
+  =Response= in =ah-rest-api-contract/src/recording.rs=) writes, after the
+  run, a =sessions= row with =continues_from= and the status of the outcome
+  (=completed= / =failed=), with no placement, and an empty-prompt
+  =task_launch_params= row, in one signed tenant transaction, after a tenant
+  check of the source.
+- *Upload.* The continuation's recording is uploaded in batches of 256 frames
+  through =recording/append=, then =finalize=. The server requires an agent
+  event's =event_idx= to equal its frame number, and a daemon-less recording
+  numbers its agent events from 0, so =encode_frames= renumbers them; this
+  was found by the first E2E run. On a registration or upload failure, the
+  local recording is kept and its path printed.
+
+Executor targeting (as Round 1 left it; Round 2 below builds another executor):
+- The local path is complete. =--executor= takes =local= only for now; any
+  other value is refused, naming the executor and saying to run the command
+  there (the CLI help, CLI/session.md and the error all say it is not built
+  yet).
+- Resuming on another executor is FSA7's own scope (the deliverable writes
+  the native session "on the target executor"), not FSA7b's. It needs a
+  server-to-executor request over the enrollment control channel
+  (=PullRpcRequest=): the executor fetches the AHR and runs this module.
+  Fleet-Session-Archive.md §5 "Executor targeting" says it is not yet built
+  (FSA7 follow-up).
+
+Tests:
+- =crates/ah-cli/tests/session_resume_archived.rs= (7):
+  - the Claude Code and Codex E2E, each importing the synthetic session
+    with the real =ah session import= into an in-process
+    =ah-rest-server=, then resuming it through the real
+    =ah session resume … --non-interactive= with the real =claude= / =codex=
+    under the real =ah agent record= against the scenario mock LLM;
+  - =resume-ahr= native (the store and nothing else; refusing a taken id);
+  - =resume-ahr= structured context (=--output= only; refusing launch flags);
+  - agents without a capability (refused before writing);
+  - the =ah session resume --agent= error paths: an unknown id named, an
+    unsupported agent, another executor, an unreachable server named;
+  - =--no-launch= from the server, writing the session only and registering
+    nothing.
+- =crates/ah-rest-server/tests/session_continuation_api.rs= (3), both modes.
+- Unit tests:
+  - =ahr_import= (the table);
+  - =CodexSessionStore= (layout, mode =0600=, no clobber across dates,
+    quoting);
+  - =session_continuation= (row, validation);
+  - the contract round-trip;
+  - =session_resume_archived= (executor, capability errors, prompt rule,
+    frame numbering).
+- =session_local_conversion_cli='s stub test became
+  =session_resume_ahr_missing_recording_fails_naming_it=.
+- =cli_doc_flag_parity= gained rows for =ah session resume= and
+  =ah session resume-ahr=.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §5 "Archived session on any executor": the five
+  steps (fetch with =?format=ahr=, read with pairing, the thinking rule and
+  coverage, write under a fresh id with no clobber, launch under
+  =ah agent record=, register after the run with =continues_from=, then
+  upload), "Executor targeting", the continuation-recording limitation, and
+  =resume-ahr= as the local form for every capable agent. Why: §5 named
+  neither how the AHR is fetched nor how a continuation becomes a session.
+  No route registered a session that ran elsewhere: =POST /sessions= queues
+  a launch. The CLI never had the remote dispatch.
+- §7 Code anchors (Resume): the new code, and the remaining /Not there/
+  (remote dispatch and continuation turns, both FSA7; FSA7b).
+  Implementation Status: the FSA7 row is ☐, in progress, this executor
+  only (the review's correction of a ✓).
+- Agent-Session-Supervision.md §7.3: the "Implementation (FSA7)" paragraph
+  and table. They give each agent's mode and result, what =native= and
+  =structured_context= mean as built, the reported coverage, the
+  unmodelled context limits, and that the resume is not yet a step of
+  =SessionContinuationOperation=. Why: the deliverable; the section said
+  "no capability type yet".
+- CLI/session.md: =ah session resume= gains =--agent=, =--executor=,
+  =--cwd=, =--allow-missing-cwd=, =--target-version=, =--no-launch= and
+  =--non-interactive= (the global flag's meaning), with the server options
+  listed. A new =ah session resume-ahr= block. The agent-native paragraph
+  points to FSA7b's =--native= and to =--agent=. Why: the commands changed.
+  Both blocks are now enforced by =cli_doc_flag_parity=.
+- REST-Service/API.md: the =format= query of =GET …/recording=, the new
+  =POST /api/v1/sessions/{id}/continuations=, and its coverage-table row.
+  =public-repo/api/openapi.json= regenerated (=SessionRecordingQuery.format=).
+  =tests/unified-e2e/complete-rest-coverage.yaml= lists the route. Why: new
+  wire surface.
+
+Other runs (2026-10-25, in the dev shell, memory-capped, the FSA7 working
+copy on origin/agents 574752872):
+
+| Run | Result |
+|-+-|
+| ah-cli =session_migration_cli= | 52/52 |
+| ah-cli =session_import_fidelity= | 15/15 |
+| ah-cli =session_file_audit= | 20/20 |
+| ah-cli =session_local_conversion_cli= | 4/4 |
+| ah-cli =cli_help_snapshots= | 2/2 |
+| ah-cli =cli_doc_flag_parity= | 2/3 |
+| ah-cli =--lib= (filter =session_=, =resume=, =ahr=) | 508/509 |
+| ah-rest-server =session_continuation_api= | 3/3 |
+| ah-rest-server =session_import_api= | 11/11 |
+| ah-rest-server, the whole crate | 2738/2752 |
+| ah-rest-api-contract | 307/307 |
+| ah-core | 825/825 |
+| ah-agents, with mock-agent built | 1781/1789 |
+
+Notes on the runs:
+- =cli_doc_flag_parity=: the new rows for =ah session resume= and
+  =ah session resume-ahr= pass. The one failure is
+  =every_command_the_specs_document_is_a_command_the_binary_accepts=
+  (=ah state repair=, =ah state import=), which fails identically on clean
+  origin/agents.
+- =ah-cli --lib=: the failure is the known baseline
+  =an_account_that_can_read_the_daemons_secrets_is_refused=. Two export and
+  import unit tests now count a paired result as part of its call: 3 events
+  instead of 4, and the round trip subtracts the paired results.
+- ah-rest-server, the whole crate: 13 of the 14 failures fail identically on
+  a clean origin/agents worktree:
+  - the 8 =plugin_*= tests;
+  - =hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk=;
+  - =e2e_gw_operation_contract_and_idempotency=;
+  - =e2e_gw_script_action_and_wait_recovery=;
+  - =devcontainer_oci_image_task_launch_live…=;
+  - =e2e_complete_rest_m19_planning_loop=.
+
+  The 14th, =test_inbound_message_api_config_from_env=, passed twice alone
+  and on the baseline; it failed only under the full parallel run.
+- ah-rest-api-contract: =public-repo/api/openapi.json= was regenerated with
+  the =dump_openapi= example for =SessionRecordingQuery.format=. Before
+  that, its two golden tests failed.
+- ah-agents: the failures are the known baseline (6 =live_anti_halting=, 2
+  sandbox network).
+- Clippy =-D warnings= on ah-agents, ah-rest-api-contract, ah-rest-server
+  and ah-cli (lib, bins, tests) is clean.
+- prek on the changed files is clean. =just lint-specs= passes its Markdown
+  lint. Its =md-links= step fails on the pre-existing =specs/Public -> .=
+  symlink loop and on old links, none of them in the touched specs.
+
+*Review (2026-10-25, adversarial pass).* Rebased onto origin/agents
+399e9ec91 (no conflicts) and rerun in the dev shell, memory-capped, with
+=AH_TEST_REQUIRE_REAL_CLAUDE=1= and =AH_TEST_REQUIRE_REAL_CODEX=1= so a
+missing agent fails rather than skips:
+
+| Run | Result |
+|-+-|
+| ah-cli =session_resume_archived= | 7/7 |
+| ah-cli =session_migration_cli= | 52/52 |
+| ah-cli =session_import_fidelity= | 15/15 |
+| ah-cli =session_file_audit= | 20/20 |
+| ah-cli =session_local_conversion_cli= | 4/4 |
+| ah-cli =cli_help_snapshots= | 2/2 |
+| ah-cli =cli_doc_flag_parity= | 3/3 (after the fix below; 2/3 before) |
+| ah-cli =--lib= (filters =session_=, =resume=, =ahr=, =native_session=, =tool_result=) | 510/510 |
+| ah-rest-server =session_continuation_api= | 3/3 |
+| ah-rest-server =session_import_api= | 11/11 |
+| ah-rest-server, the whole crate | 2751/2764 |
+| ah-rest-api-contract | 307/307 |
+| ah-core | 825/825 |
+| ah-agents, with mock-agent built | 1787/1795 (the known 6 =live_anti_halting= and 2 sandbox network) |
+
+- Clippy =-D warnings= on ah-agents, ah-rest-api-contract, ah-rest-server
+  and ah-cli (lib, bins, tests): clean.
+- The local audit, with this change's =ah= (=nice -n 19 ionice -c3 ah
+  session-file audit --json --jobs 2 --file-timeout-secs 3600=): 659
+  sessions, 572 files, 364,187 records; parse, record-parse, conversion,
+  panic, timeout, AHR-count-mismatch, unknown, no-event, orphan-result,
+  unaccounted, lossy, provenance and index failures all 0. Checked for
+  path- or content-shaped values, then saved as
+  =~/.local/state/fsa-corpus/audit/final/nixos-ci-bare-002-fsa7.json=.
+- The 13 ah-rest-server failures fail identically on a clean origin/agents
+  399e9ec91 worktree (13 of the same 30 selected, removed afterwards). 12
+  need the JavaScript dependencies, which this checkout has not installed
+  (no =node_modules/=): =hosted_byo_manager_harness…= and the TypeScript SDK
+  drivers of =e2e_complete_rest_m19_planning_loop= and the two =e2e_gw_*=
+  tests say so; the 8 =plugin_*= tests do not, recorded as
+  =issues/2026-10-25-plugin-host-tests-report-a-missing-child-pid-instead-of-the-missing-tsx.org=.
+  The 13th is the live devcontainer launch, open in
+  =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org=.
+  =test_inbound_message_api_config_from_env= passed in the full run and on
+  the baseline; the implementation round's one parallel-run failure was not
+  reproduced, so no issue is filed.
+- =cli_doc_flag_parity='s =ah state repair= / =ah state import= failure is
+  the same on the clean worktree. Upstream then renamed them =ah db repair=
+  / =ah db import= (specs/CLI/db.md, approved 2026-10-25, "None of it
+  exists yet"), and the test failed on those; they are now listed in
+  =DOCUMENTED_BUT_UNIMPLEMENTED= with that note, which is the remedy the
+  test names.
+- A second rebase, onto origin/agents 9cd42f656, brought FSA4's
+  recording-generation fence (71f0a1e34) and the =CachedWriter= registry.
+  =read_session_file= now flushes through =CachedWriter.writer=, and the two
+  test helpers that upload the imported source name its
+  =recording_generation= (=x-ah-recording-generation=). A continuation is
+  not an imported session, so its upload names none. Rerun after it:
+  =session_resume_archived= 7/7, =session_continuation_api= 3/3,
+  =session_import_api= 19/19, =recording_append_m4= 3/3,
+  =session_migration_cli= 52/52, =session_file_audit= 20/20,
+  =session_import_fidelity= 15/15, =session_local_conversion_cli= 4/4,
+  =cli_help_snapshots= 2/2, =cli_doc_flag_parity= 3/3, ah-cli =--lib=
+  filtered 510/510, ah-rest-api-contract 307/307, the ah-agents and
+  ah-rest-server lib filters for the new modules, and clippy =-D warnings=
+  clean. The whole ah-rest-server crate was not rerun after this rebase.
+- The =md-links= symlink loop is
+  =issues/2026-10-14-spec-link-check-recurses-through-the-public-symlink.org=;
+  the ah-cli lib baseline test is
+  =issues/2026-10-21-the-daemon-secrets-refusal-test-depends-on-the-home-directory-being-searchable.org=.
+
+Review findings and fixes:
+- FSA7 was marked completed; it is in progress (deliverable 2 and the
+  Outstanding Tasks). The spec's Implementation Status row was ✓ and is
+  now ☐, and §5 "Executor targeting" no longer calls remote targeting
+  unowned: it is FSA7's own, not yet built.
+- The =--executor= help, CLI/session.md and the module documentation now
+  say "not built yet" rather than "only local is supported". CLI/session.md
+  states that the uploaded continuation recording does not yet hold the
+  turns.
+- =target_output_path= refused nothing: a session ID read from an AHR or a
+  native file (=goose= and =grok= accept any ID) named the output file
+  under =--output <dir>=, so =../x= or =a/b= wrote outside the directory
+  (=resume-ahr= of a structured-context agent, and =ah session export=).
+  It now refuses an ID with a path separator, tested by
+  =a_session_id_never_names_a_file_outside_the_output_directory=. The
+  native stores were not affected: Claude Code and Codex IDs must be UUIDs.
+- =GET …/recording?format=ahr= checked the ID's path safety after the
+  tenant lookup, whose single-user legacy probe derives a path from it; the
+  check now comes first.
+- The new unit tests carry =#[serial_test::parallel(env)]=, the rule
+  399e9ec91 introduced.
+- Security: both routes are gated twice, by the handler's
+  =require_tenant_session_row= and before it by
+  =session_team_scope_middleware=, which answers 404 for another tenant's
+  or an unknown session on every =/sessions/{id}/…= route; removing either
+  handler check fails no test, because the middleware still answers. The
+  CLI never overwrites: both stores install with =persist_noclobber= after
+  a whole-store scan, and native IDs are UUIDs, so no path is derived from
+  free text. Test homes are temporary (=HOME=, =AH_HOME=, =TMPDIR=,
+  =CLAUDE_CONFIG_DIR=, =CODEX_HOME=, with =env_clear=), the fixtures are
+  synthetic, and the test headers justify the scenario mock LLM and the
+  blocking proxy.
+- The FSA3 issue's removal is right: its two defects (=Thought= always
+  thinking; results never joined to calls) are the two mutations above,
+  each failing the round-trip test it asked for.
+
+Issues:
+- Resolved and removed:
+  =issues/2026-10-22-session-export-reads-every-thought-as-thinking-and-never-pairs-a-tool-result-with-its-call.org=.
+  The reader fix above; the round-trip test it asked for is
+  =resume_ahr_installs_native_sessions_in_their_stores_only=.
+- Not recorded as an issue: the continuation's turns (Outstanding Tasks).
+  The implementation round filed it under =issues/=; the review removed that
+  file before it was pushed, because it is a part of FSA7's own deliverable
+  that is not built yet, not a defect found in other work
+  (=recording-issues.md=: =issues/= is for findings made while doing other
+  work). Its analysis is kept in Outstanding Tasks.
+
+
+**** Round 2 (2026-10-25): another executor, the continuation's turns, its team
+
+The three Outstanding Tasks of the first round, on origin/agents 4f6e902fe.
+
+*Resume on another executor.* =ah session resume <id> --agent <a>
+--executor <e>= with =e= other than =local= posts
+=POST /api/v1/sessions/{id}/continuations/launch= (=executor=, =agent=,
+=prompt=, optional =cwd=, a client-chosen =continuation_id=) and follows the
+continuation until its status is terminal.
+- The server (=launch_continuation= in =handlers/session_continuation.rs=)
+  places the continuation on =e= through =hosted_placement::place_session=,
+  the path every placed session takes: the row (=continues_from=, the
+  source's team, =queued=), launch parameters and assignment in one signed
+  tenant transaction, after =choose_executor= with =required_executor = e= in
+  the caller's signed transaction (its own connected executors of that team;
+  owner-scoped ones for their owner only). A refusal is
+  =single_user_refusal= (=409=, naming =e= and listing the connected ones),
+  and nothing is created. A repeated =continuation_id= answers the same
+  continuation. Only a single-user hub with BYO executors places one; any
+  other server answers =503= (hosted: an executor's recording credential is
+  accepted by a single-user hub only).
+- The channel request is =PullRpcRequest::ResumeAgent(ResumeAgentRequest)=:
+  the continuation id, the agent, the prompt, the optional cwd and
+  =source: ResumeSource=, of which FSA7 sends =Archived { session_id }=.
+  FSA7b adds =Native { native_session_id }= as a sibling source on the same
+  request, placement, durable dispatch and outcome. It is a launch
+  (=is_launch=, non-idempotent): its durable command identity is the
+  placement's, the executor journals it before anything runs, and the
+  gateway delivers it on a task of its own (=is_long_running=). The
+  =RESUME_*= codes and =path_refused= / =session_identity_refused= are
+  terminal for the gateway.
+- The executor (=crates/ah-cli/src/server/archived_resume_executor.rs=,
+  wired by =InVmLocalServices::resume_agent=) runs =resume-ahr='s own steps
+  (=write_resumable_session=, =run_under_record=, =upload_recording=; nothing
+  re-implemented): agent binary on =PATH= (else =resume_agent_unavailable=);
+  its recording credential for the continuation over its SVID connection
+  (none: =resume_source_refused=); the source AHR downloaded with that
+  credential (a =403/404= is =resume_source_refused=); the cwd checked against
+  the roots it serves (=check_agent_cwd=, =path_refused=) and its account
+  decided as for =ExecuteAgent= (=session_run_as=; another account than the
+  daemon's is =resume_unsupported=, not built); one non-interactive turn; the
+  upload with the same credential.
+- The hub admits the executor's =recording_upload= token on one more route,
+  =GET /api/v1/sessions/{source}/recording= with exactly =format=ahr=
+  (=continuation_source_download_route= in the tenant middleware), and the
+  download handler re-checks at use time that the token's session continues
+  =source= and is still placed on the token's executor
+  (=authorize_continuation_source_download=).
+- The job records the outcome on the continuation (=record_resume_outcome= in
+  =hosted_placement.rs=): =completed= / =failed=, and the labels
+  =agentHarbor.continuation.{exitCode,nativeSessionId,uploadedFrames}= or
+  =.{errorCode,errorMessage}= (the gateway's dead-letter envelope is
+  unwrapped to the executor's code). The CLI prints them and fails naming the
+  executor and the code.
+
+*The continuation's turns.* The launch names the transcript it installed to
+the recorder: =ah agent record --follow-native-session <path>= (hidden,
+=requires agent_software=). =prepare_recorder_session_watcher_resuming=
+(=recorder_ingest.rs=) accepts it only when it is a regular file the baseline
+scan of the launch's own roots found, a main Claude Code or Codex transcript
+declaring a session id and the launch's workspace, and empty or ending at a
+=\n=; otherwise the launch is refused (it was asked to follow that file). The
+watch loop starts that file's watcher at its pre-spawn length
+(=WatchStart::Offset=, new on =SessionFileWatcher::start_at=, implemented by
+the Claude Code and Codex watchers: seek, parser reset, causal-gate seeding
+from the prefix) and pins its session. Each event is revalidated (same
+object, length never below the start, same declared session and workspace),
+and an event with an offset before the start fails the source closed. Every
+other baseline file stays ineligible. Both real agents append the resumed
+turn to the transcript they resume, which the E2Es confirm.
+
+*Team of a continuation.* Both routes give the continuation the source's team
+(=session_team_scope_for_tenant=): =register_continuation= inserts with
+=SessionStore::with_team=, =launch_continuation= places with that team.
+
+Tests (each failed first; the change reverted in place, the file restored
+from a copy and checked):
+- =crates/ah-cli/tests/archived_resume_on_executor.rs= (2, new; the
+  verification entry, see below): a real hub process, real enrolled executor
+  processes (=common/oss_hub_harness.rs=), the real client and the real
+  =claude= on the executor against the scenario mock LLM.
+  =an_enrolled_executor_resumes_an_archived_session=: the continuation
+  completes, continues the source, is placed on the executor, the request
+  =claude= built there carries the history before the probe, the native
+  session is in the executor's own store, and its recording holds the new
+  turn and not the history. =refusals_name_the_executor_and_place_nothing=:
+  an executor nobody enrolled and one whose daemon was stopped are refused
+  naming them, with no session created; an executor without =claude= on its
+  =PATH= ends the continuation =failed= with =resume_agent_unavailable=,
+  which reaches the client. Failing first: =InVmLocalServices::resume_agent=
+  stubbed to =not_implemented= failed 2 of 2. The first run also showed the
+  executor's served-roots check refusing the cwd (=path_refused=); the test
+  now sets =AH_EXECUTOR_WORKSPACE_ROOTS=, the operator's mechanism.
+- =session_resume_archived=: =continuation_recording_holds_the_resumed_turn_of_claude_code=
+  and =..._of_codex= (new). Failing first: =--follow-native-session= not
+  passed failed 2 of 2 (no user turn among the agent events); the follow
+  started at offset 0 failed 2 of 2 (the history recorded again). The suite's
+  fixture, mock LLM and blocking proxy moved to
+  =tests/common/archived_session_fixture.rs=, shared with the new suite.
+- =recorder_ingest= unit tests (3, new):
+  =a_named_resumed_transcript_is_followed_from_its_pre_spawn_length_only=,
+  =naming_a_resumed_transcript_reaches_no_other_file= (outside the roots, a
+  symlink, a sub-agent's, another workspace, no record boundary, Gemini),
+  =an_event_before_the_resumed_offset_fails_the_source_closed=. Failing
+  first: offset 0, the baseline check removed and the offset gate removed
+  failed 3 of 3.
+- =session_continuation_api= (2, new):
+  =an_executor_credential_downloads_only_the_source_its_continuation_continues=
+  (the source byte for byte; another session, the JSON document, another
+  executor's credential and the continuation itself =403=) and
+  =launching_a_continuation_places_nothing_it_may_not= (another tenant's
+  session =404= naming it, malformed bodies =400=, =503= in multi-tenant and in
+  a single-user server without BYO executors, no session created for either
+  tenant). Failing first: the download handler's check removed failed the
+  first (another session's recording answered =200=).
+- =hosted_boot_pg=:
+  =hosted_team_member_continues_its_teams_session_and_records_the_continuation=
+  (new; real hosted server on the ephemeral PostgreSQL, a team member who is
+  not an organization operator, cookie session with the team selected):
+  register, upload, finalize and read back; another team's member reaches
+  neither session. Failing first: without =with_team= it failed at the team
+  check, and with that assertion also removed at =recording/append=, =404=
+  (the defect the review found).
+- Unit: the proto round trip (=resume_agent_round_trips_and_is_a_launch=),
+  the contract round trip, the tenant middleware's new route, the CLI's
+  executor target and remote-option refusals, the executor module's up-front
+  refusals.
+
+Security:
+- Another tenant's session: =404= naming it on the launch route, before any
+  executor is looked up (=launching_a_continuation_places_nothing_it_may_not=).
+- Another tenant's executor: never a candidate, since =choose_executor= reads
+  only the caller's organization's leases in its signed transaction; in a
+  multi-tenant server the route answers =503= before placement, so naming
+  another tenant's executor creates nothing (same test).
+- An executor asked to resume a session the continuation does not continue
+  cannot read it: the hub refuses the download (=403=), the executor answers
+  =resume_source_refused= and installs nothing
+  (=an_executor_credential_downloads_only_the_source_its_continuation_continues=).
+- Duplicate delivery: the executor's command journal (=is_idempotent= false)
+  returns the first run's result; a repeated HTTP request with the same
+  =continuation_id= answers the same continuation.
+- The follow reaches one named file only
+  (=naming_a_resumed_transcript_reaches_no_other_file=).
+
+Verification entries:
+- =ah-rest-server --test archived_resume_on_executor= is amended to
+  =ah-cli --test archived_resume_on_executor=: the real hub and enrolled
+  executor processes need the =ah= binary, which =ah-cli= builds, and the
+  harness that starts them (=oss_hub_harness.rs=) is =ah-cli='s. The REST
+  side of the same contract is in =ah-rest-server='s =session_continuation_api=.
+- =continuation_recording_holds_the_resumed_turn= is the filter of the two
+  per-agent tests.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §5: step 4 names =--follow-native-session=; step 5
+  gives the continuation the source's team; "Executor targeting" is the
+  built design (route, placement, =ResumeAgent= and =ResumeSource=, the
+  executor's checks and codes, the outcome labels, single-user hubs only);
+  "The continuation's recording" says the turns are recorded and how; the
+  in-place bullet says FSA7b adds =ResumeSource::Native=. §7 anchors list the
+  new code; /Not there/ is FSA7b and =resume_unsupported=. Implementation
+  Status: ✓. Why: the deliverable, built; the narrowing to single-user hubs
+  and to daemon-account executors is reported below.
+- AHR-Event-Fusion.md, "Native Session Ownership Invariant" item 4: the one
+  exception to the baseline, a transcript the launcher names, its admission
+  rules, offset, pinning and revalidation. Why: the item said a launcher
+  could supply an expected session but not how; the follow is that
+  mechanism, and it must not weaken the invariant.
+- Executor-Enrollment.md §6.3: a =ResumeAgent= section (fields, executor
+  checks, codes, journaling; the review replaced "no capability advertisement"
+  with =sessions.resume=). Why: new verb.
+- Self-Hosted-Fleet.md §3.5 step 3: the =recording_upload= token's one extra
+  route. Why: the executor needs the source and holds no user credential.
+- REST-Service/API.md: =POST …/continuations/launch=, the continuation's team
+  on =POST …/continuations=, the token on =GET …/recording?format=ahr=, the
+  coverage row. Why: new wire surface.
+- CLI/session.md: =ah session resume --executor=. Why: the flag now acts.
+- Agent-Session-Supervision.md §7.3: the consumers run on an enrolled
+  executor too, and record the resumed turns. Federated-Session-Search.md
+  §7.1: the channel request FSA7b extends exists.
+
+Narrowings (reported, not scope widenings): a hosted deployment answers =503=
+to the launch route (its executors' recording credential is not accepted
+there, Self-Hosted-Fleet.md §3.5), and an executor whose sessions run as
+another account refuses with =resume_unsupported= (installing into that
+account's store needs =ExecuteAgent='s privilege-aware writers). An executor
+built before =ResumeAgent= cannot decode it; as implemented, the command
+failed until it was dead-lettered (no capability was advertised for it). The
+review closed this with =sessions.resume= (Round 2 review below).
+
+Runs (2026-10-25, the dev shell, =MemoryMax=31G=, origin/agents 4f6e902fe plus
+this change, =AH_TEST_REQUIRE_REAL_CLAUDE=1= and =AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =session_resume_archived= | 9/9 |
+| ah-cli =archived_resume_on_executor= | 2/2 |
+| ah-cli =session_migration_cli= | 52/52 |
+| ah-cli =session_import_fidelity= | 15/15 |
+| ah-cli =session_file_audit= | 20/20 |
+| ah-cli =session_local_conversion_cli= | 4/4 |
+| ah-cli =cli_help_snapshots= / =cli_doc_flag_parity= | 2/2, 3/3 |
+| ah-cli =fm1_recorder_fusion_e2e= / =sc8_in_vm_recording= / =direct_session_activity= | 4/4, 1/1, 4/4 |
+| ah-cli =durable_execution_m5= / =self_enroll_quic_e2e= | 17/17, 1/1 |
+| ah-cli =single_user_executor_placement_m4= | 1/3 (both failures identical on a clean 4f6e902fe worktree; issue below) |
+| ah-cli =--lib= (filters =session_=, =resume=, =ahr=, =native_session=, =archived_resume=, =pull_rpc=, =command_dispatch=, =agent_result_retention=) | 525/525 |
+| ah-rest-server, the whole crate | 2784/2786 |
+| ah-rest-api-contract | 309/309 (=openapi.json= unchanged: the new route has no OpenAPI path) |
+| ah-executor-control-proto | 12/12 |
+| ah-core | 827/827 |
+| ah-agents, with mock-agent built | 1806/1808 (the 2 known sandbox network tests) |
+| ah-tui =--lib= (filters =native_session=, =record=) | 142/142 |
+
+- ah-rest-server: =devcontainer_oci_image_task_launch_live…= is the known
+  live-devcontainer failure; =e2e_account_limits_responses_contain_no_secret_bytes=
+  ("no SSE frame within 3 s") failed only under the whole-crate run, and
+  passed alone here and on the clean worktree. The 12 tests that need
+  =node_modules/= passed in this checkout.
+- Clippy =-D warnings= on ah-executor-control-proto, ah-rest-api-contract,
+  ah-agents, ah-tui, ah-rest-server and ah-cli (lib, bins, tests): clean.
+- prek on every changed and new file: clean (prettier reflowed
+  Fleet-Session-Archive.md once).
+- Issue recorded:
+  =issues/2026-10-25-single-user-placement-tests-place-their-workspace-outside-the-executors-served-roots.org=
+  (=single_user_executor_placement_m4='s two placement tests: the executor
+  refuses their =cwd= with =path_refused=, on a clean worktree too).
+
+**** Round 2 review (2026-10-26, adversarial pass)
+
+Rebased onto origin/agents 9900ab73d (no conflicts; the issue below landed
+first, on its own). Every claim of Round 2 was checked against the code and
+re-run; the findings and fixes:
+
+- *Capability (the open item).* Executor-Enrollment.md §6.8 already has the
+  mechanism (=Hello= features, =required_features= in placement), so the
+  "not advertised, retries until dead-lettered" gap was closed with it, not
+  recorded. Executors now advertise =sessions.resume= (canonical, version
+  =1.0.0=, =sources: ["archived"]=; FSA7b adds =native=): the enrollment
+  daemon adds it to the probed features before the manifest merge, so an
+  operator override can withdraw it (=session_resume_feature=). The launch
+  route requires it (=hosted_placement::session_resume_requirement=, with
+  =required_executor=), so an executor that does not advertise it (one built
+  before =ResumeAgent=) is refused up front: =409= naming the executor and
+  the unmet capability, connected executors listed, nothing created. Test:
+  =refusals_name_the_executor_and_place_nothing= enrolls an executor whose
+  manifest withdraws the feature; the success test checks the hub recorded
+  the feature. Removing the requirement fails it.
+- *Concurrent duplicate deliveries ran a non-idempotent command more than
+  once* (all launches, not only =ResumeAgent=). =begin_or_dedupe= answered
+  =Execute= to every delivery that read a =received= entry and
+  =mark_started= was unconditional; a new test showed four concurrent
+  deliveries running the resume four times. Fixed with
+  =CommandJournalStore::claim_started= (a conditional =received → started=);
+  a losing delivery answers the stored result or =OutcomeUnknown=. Test:
+  =durable_execution_m5 redelivered_resume_agent_never_runs_twice=
+  (concurrent duplicates, redelivery after completion, crash in =started=
+  then boot recovery) and the journal unit test
+  =only_one_of_two_racing_deliveries_claims_the_side_effect=.
+- *Token reach after the run.* The source download admitted an executor's
+  credential for a continuation whose run had ended. It now requires the
+  placement to be live (=assigned= or =running=); a succeeded, failed or
+  cancelled continuation's credential is refused (=403=), tested. Confirmed
+  otherwise: exactly one route and query (=GET …/recording= with the query
+  exactly =format=ahr=; any other query, method or path is refused by the
+  middleware, unit-tested); a token for continuation X reads only X's
+  =continues_from=; an unplaced continuation's token and one replayed after
+  the placement moved to another executor are refused (=placed_on= compares
+  the executor); hosted deployments never accept the scope.
+- *Follow flag admission.* Added: a named transcript with more than one
+  hard link is refused, and the link count is revalidated per event. New
+  tests: a hard-linked name; a transcript renamed away and replaced (same
+  bytes) between preparation and follow forwards nothing; a transcript
+  truncated and regrown with the same history while followed forwards
+  nothing more (the watcher rereads below the start offset, which fails the
+  source closed). The flag stays reachable by any local caller of
+  =ah agent record=, but it reaches one file of that caller's own native
+  homes, in the launch's workspace, from its current length; it cannot name
+  another account's file or replay history.
+- *Narrowings.* Both are stated in Fleet-Session-Archive.md §5 and the errors
+  are clear: =503= names why (hosted: the credential is single-user only;
+  other: no fleet listener with BYO executors), and =resume_unsupported=
+  names the executor. Accepted for FSA7.
+- *Verification entry 2's amendment* (=ah-cli --test
+  archived_resume_on_executor=) is justified: the real hub and executor are
+  the =ah= binary and their harness is =ah-cli='s, and the test covers every
+  element of the description (control channel, download, native install,
+  =ah agent record=, =continuesFrom=, upload, unknown and offline executors
+  named).
+- *Fixture move* to =tests/common/archived_session_fixture.rs=: the suite
+  still has its 7 Round 1 tests plus the 2 new ones; the skip helper is
+  unchanged and fails under =AH_TEST_REQUIRE_REAL_*=. No ignored, skipped or
+  weakened test in the diff; every test header justifies its stand-ins.
+  Fixtures are synthetic; every agent home is a temporary directory.
+
+Failing first (review re-runs, each reverted and the tree checked identical
+by checksum): the follow flag not passed (2 of 2); offset 0 (2 of 2, and the
+recorder unit test); =resume_agent= stubbed (2 of 2); the download handler's
+check removed and the ended-placement refusal removed (=session_continuation_api=
+1 each); the =sessions.resume= requirement removed (the refusals test); the
+baseline admission check and the offset gate removed (one recorder unit test
+each); the hard-link check removed; =claim_started= bypassed (the m5 test, 4
+runs); =with_team= removed (=hosted_boot_pg=, "the continuation is the team's").
+
+Spec amendments (section: what it now says; why):
+- Executor-Enrollment.md §6.3 =ResumeAgent= and §6.8 (catalog row, Hello
+  paragraph): only an executor advertising =sessions.resume= with the
+  source kind is sent one; it joins the probed set before the manifest
+  merge. Why: replaces "not advertised; dead-lettered", the open item.
+- Fleet-Session-Archive.md §5 "Executor targeting" steps 1 and 3, and §7
+  anchors: the capability requirement; the download only while the run has
+  not ended. REST-Service/API.md (=409=, the token's reach), CLI/session.md
+  and Self-Hosted-Fleet.md §3.5: the same. Why: the review's two fixes.
+- AHR-Event-Fusion.md, Native Session Ownership Invariant item 4: "a regular
+  file with one link (never a symlink or a hard link)", revalidated per
+  event. Why: the hard-link refusal.
+
+Runs (2026-10-26, dev shell, =MemoryMax=31G=, origin/agents 9900ab73d plus
+the three FSA7 commits, =AH_TEST_REQUIRE_REAL_CLAUDE=1=,
+=AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =session_resume_archived= | 9/9 |
+| ah-cli =archived_resume_on_executor= | 2/2 |
+| ah-cli =session_migration_cli= / =session_import_fidelity= / =session_file_audit= | 52/52, 15/15, 20/20 |
+| ah-cli =session_local_conversion_cli= / =cli_help_snapshots= / =cli_doc_flag_parity= | 4/4, 2/2, 3/3 |
+| ah-cli =fm1_recorder_fusion_e2e= / =sc8_in_vm_recording= / =direct_session_activity= | 4/4, 1/1, 4/4 |
+| ah-cli =durable_execution_m5= / =self_enroll_quic_e2e= | 18/18, 1/1 |
+| ah-cli =single_user_executor_placement_m4= | 1/3 (the issue below; same 2 on a clean worktree) |
+| ah-cli =--lib= (filters =session_=, =resume=, =ahr=, =native_session=, =archived_resume=, =pull_rpc=, =command_dispatch=, =agent_result_retention=) | 525/525 |
+| ah-rest-server, the whole crate | 2799/2800 (the known live devcontainer test) |
+| ah-rest-api-contract / ah-executor-control-proto | 309/309, 12/12 |
+| ah-domain-types | 275/276 (the baseline =default_model_ids_have_one_source_of_truth=, below) |
+| ah-local-db / ah-core | 655/655, 827/827 |
+| ah-agents, mock-agent built | 1809/1811 (the 2 known sandbox network tests) |
+| ah-tui =--lib= (=native_session=, =record=) | 142/142 |
+
+- Clippy =-D warnings= on ah-executor-control-proto, ah-domain-types, ah-local-db,
+  ah-rest-api-contract, ah-agents, ah-tui, ah-rest-server and ah-cli (lib, bins,
+  tests): clean.
+- prek ran on every commit (clippy, rustfmt, prettier, markdownlint, cspell).
+- The first sweep found =canonical_catalog_exposes_documented_names= still
+  counting 26 canonical features; fixed with the catalog.
+- =default_model_ids_have_one_source_of_truth= fails identically on a clean
+  9900ab73d worktree (literals added by the account-limits and credentials
+  work); recorded on the existing
+  =issues/2026-10-16-the-darwin-workspace-shard-fails-23-tests-across-eight-crates.org=,
+  where it was listed as a darwin failure, rather than a rival issue.
+
+Issue: =issues/2026-10-25-single-user-placement-tests-place-their-workspace-outside-the-executors-served-roots.org=
+reproduced on a clean origin/agents e10ebaef6 worktree (same 2 failures, the
+=path_refused= dead letter in the hub log); not a duplicate; pushed in its
+own commit (9900ab73d).
+
+After the rebase onto 46f229453, the first rerun of
+=an_enrolled_executor_resumes_an_archived_session= failed: the client saw
+=completed= without the outcome labels. The continuation's uploaded
+recording carries the run's own status events, so its status can turn
+terminal before the hub records the executor's answer; the client stopped
+at the first terminal status. It now reads on, for up to 30 s, until the
+exit code or refusal code is recorded, and fails on a nonzero exit code
+or an error code even when the status says =completed=
+(=a_terminal_continuation_is_read_until_its_outcome_is_recorded=). Rerun
+afterwards: =archived_resume_on_executor= 2/2 three times,
+=session_resume_archived= 9/9, the module's unit tests 6/6.
+
+FSA7 stays completed: every deliverable is built and the four verification
+entries pass after the review.
+
+*** Key Source Files
+- crates/ah-cli/src/session_resume_archived.rs - =resume-ahr=, =ah session resume --agent=, launch, registration, upload
+- crates/ah-cli/src/session_file_cmd.rs - =ahr_events_to_timeline_with_coverage=, =AhrReadCoverage=
+- crates/ah-agents/src/ahr_import.rs - =AhrImportCapability=, =ahr_import_capability=
+- crates/ah-agents/src/codex_session/session_store.rs - =CodexSessionStore=
+- crates/ah-rest-server/src/handlers/session_continuation.rs - =POST /api/v1/sessions/{id}/continuations=
+- crates/ah-rest-server/src/handlers/sessions.rs - =?format=ahr=, =require_tenant_session_row=
+- crates/ah-rest-server/src/ahr_events.rs - =AhrEventWriterRegistry::read_session_file=
+- crates/ah-rest-api-contract/src/recording.rs - =SessionContinuationRequest= / =Response=
+- crates/ah-cli/tests/session_resume_archived.rs - FSA7 verification
+- crates/ah-rest-server/tests/session_continuation_api.rs - the routes, both modes; the executor credential's reach
+- crates/ah-rest-server/src/hosted_placement.rs - =record_resume_outcome= (Round 2)
+- crates/ah-rest-server/src/recording_upload_auth.rs - =authorize_continuation_source_download= (Round 2)
+- crates/ah-executor-control-proto/src/lib.rs - =PullRpcRequest::ResumeAgent=, =ResumeSource=, =RESUME_*= (Round 2)
+- crates/ah-cli/src/server/archived_resume_executor.rs - the executor side (Round 2)
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - =prepare_recorder_session_watcher_resuming=, =ResumedNativeSource= (Round 2)
+- crates/ah-cli/tests/archived_resume_on_executor.rs - real hub, real enrolled executors (Round 2)
+- crates/ah-rest-server/tests/hosted_boot_pg.rs - =hosted_team_member_continues_its_teams_session_and_records_the_continuation= (Round 2)
+- crates/ah-local-db/src/command_journal.rs - =claim_started= (Round 2 review: one run under concurrent deliveries)
+
+*** Outstanding Tasks
+All three were built in Round 2 (Implementation Details).
+- [x] *Resume on another executor.* =ah session resume <id> --agent <a>
+  --executor <e>= for an enrolled executor =e= that is not this machine: the
+  server asks =e= over the enrollment control channel (a new
+  =PullRpcRequest= variant) to download the AHR, write the native session
+  in its store and launch the agent's resume under =ah agent record=, then
+  register and upload the continuation as the local path does. Today any
+  =--executor= but =local= is refused (=check_executor= in
+  =session_resume_archived.rs=). Needs a pending Verification entry with a
+  test server and one enrolled test executor.
+- [x] *Record the continuation's turns.* The uploaded continuation recording
+  holds the terminal output and the session-metadata events only. After a
+  resumed turn that Claude Code wrote to its transcript,
+  =ah session-file inspect-ahr= counts 2 agent events, both
+  =orchestration= (=session_metadata=, =monitoring_capabilities=). Cause:
+  =NativeSessionWatchBaseline= (=crates/ah-agents/src/session_watchers/recorder_ingest.rs=)
+  records every native session file present before the child starts, and
+  a baseline file stays ineligible for the whole launch ("mutation does not
+  prove that the recorded child owns it"). A resumed transcript exists
+  before the agent starts, so the turns appended to it are never forwarded;
+  Codex appends to its existing rollout the same way. Proposed (the
+  implementation round's analysis): a launch that installed the session it
+  resumes names that file to the recorder (=ah agent record=, in
+  =crates/ah-tui/src/record.rs=), which treats it as eligible from its
+  pre-spawn length, forwarding only the records appended after the start.
+  =claude --resume <id> --fork-session= would write a transcript the watcher
+  follows, but it copies the whole history into the continuation, and Codex
+  has no equivalent. Needs a Verification entry asserting that the E2E's
+  continuation recording holds the resumed turn's =UserInput= and =Thought=.
+- [x] *Team of a continuation* (found by the review). The
+  continuation row has no =team_id=, as an imported session has, so it is an
+  organization-level session: =session_team_scope_middleware= then admits
+  only callers with organization authority. A caller who may address a
+  team-owned source only through its team could register the continuation
+  but not upload its recording. A continuation of a team-owned session
+  should take the source's team.
 
 ** FSA7b: Resume a native session in place on its executor
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA7
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] =ah session resume --native <agent>:<native-id> --executor <e>=, as
+- [x] =ah session resume --native <agent>:<native-id> --executor <e>=, as
   Fleet-Session-Archive.md §5 and Federated-Session-Search.md §7.1
   describe. The server asks the executor, over the enrollment control
   channel, to run the agent's own resume in the session's cwd, wrapped in
   =ah agent record=. The executor refuses a session that a live process
   owns.
-- [ ] Federated-Session-Search.md §7.1 Implementation Status updated.
+- [x] Federated-Session-Search.md §7.1 Implementation Status updated.
 
 *** Verification
-- test_name: just test-rust-package-focused ah-rest-server --test native_resume_on_executor
+- test_name: just test-rust-package-focused ah-cli --test native_resume_on_executor
   file: Justfile
   description: A test server with one enrolled test executor holding a synthetic Claude session resumes it in place under ah agent record; a session owned by a live process is refused; an unknown id fails with the id named
-  status: pending
+  status: passing 2026-10-26 (review rerun on origin/agents 47bd3b48c plus the three FSA7b commits, dev shell, MemoryMax=31G, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1, Claude Code 2.1.272 and Codex 0.154.0 from the dev shell's PATH); 4 tests run, 4 passed, none skipped. The review added the fourth, an_enrolled_executor_resumes_a_codex_session_in_place (the same in place with the real codex, and the thread refused while a real codex holds its writer lock). Implementation round: 3 of 3 on the uncommitted working copy on b2c224fa5 (its note named Claude Code 2.1.300; the dev shell's is 2.1.272)
+  amended: 2026-10-26, the test lives in ah-cli, not ah-rest-server, for FSA7's reason: the real hub and enrolled executor are processes of the ah binary, which ah-cli builds, and their harness (common/oss_hub_harness.rs) is ah-cli's. The route's REST-only refusals are unit tests in ah-rest-server (handlers::session_continuation)
+  falsifying_mutation: the executor's ownership check bypassed failed refusals_name_the_native_session_and_run_nothing (the live-owned session was resumed); Claude Code's registry rule removed failed it too (the recent-write rule refused instead, without naming the owning process); the hub's sessions.resume/native requirement removed failed it (the archived-only executor was placed and answered resume_source_not_found instead of a 409); --follow-native-session not passed failed an_enrolled_executor_resumes_a_native_session_in_place (no user turn among the recorded agent events). Each file restored from a copy and checked identical with cmp. Review (2026-10-26), each re-applied by sed to a copy, the file restored and checked with cmp and sha256sum: the executor's ownership check bypassed failed 2 of 4 (refusals_name_the_native_session_and_run_nothing, an_enrolled_executor_resumes_a_codex_session_in_place); Codex's writer-lock rule removed failed 1 of 4 (the Codex test: the open-descriptor rule refused instead, not naming the lock); Claude Code's registry rule removed failed 1 of 4 (the refusals test); the hub's native requirement removed failed 1 of 4 (the refusals test); --follow-native-session not passed failed 2 of 4 (both in-place tests)
+
+*** Implementation Details
+The flow (Fleet-Session-Archive.md §5, "Native session in place"):
+- *Client.* =ah session resume --native <agent>:<id> --executor <e>
+  --non-interactive --message <turn>= (=SESSION_ID= is then absent; =--native=
+  and =--agent= are one clap group, and the agent-only flags require one of
+  them). =NativeSessionRef::parse= takes =claude-code= or =codex= and a
+  lower-case hyphenated UUID. =check_native_options= refuses, each with why,
+  =--executor local= or none (resuming a native session of this machine
+  through the server is not built), =--cwd=, =--allow-missing-cwd=,
+  =--target-version=, =--no-launch=, agent arguments, and a missing
+  =--non-interactive= / =--message=. It then posts and follows the
+  continuation exactly as the archived =--executor= path does (=post_launch=,
+  =follow_continuation=, =report_remote_result= are now shared).
+- *Hub.* =POST /api/v1/native-sessions/resume=
+  (=handlers::session_continuation::resume_native_session=;
+  =NativeSessionResumeRequest= / =Response= in the contract) validates the
+  fields (shared =validate_launch_fields=; the native id must be a canonical
+  UUID, =400=), answers =503= off a single-user BYO hub (shared
+  =require_executor_placement=), replays a known =continuation_id= when its
+  =nativeSource= label matches (=409= otherwise), and places the continuation
+  with =choose_executor= requiring =sessions.resume= with =native= in its
+  sources, so an FSA7 executor (=["archived"]=) gets =409= naming it and the
+  capability, nothing created. The continuation has no =continues_from=, the
+  label =agentHarbor.continuation.nativeSource= = =<agent>:<id>= (in the
+  served session and the launch parameters), the caller's selected team, and
+  the request =ResumeAgent= with =ResumeSource::Native { native_session_id }=
+  and no =cwd=. Placement, journaled dispatch and =record_resume_outcome= are
+  FSA7's, unchanged.
+- *Executor.* =archived_resume_executor::resume_agent_here= now dispatches on
+  the source; its steps were split into reusable helpers
+  (=require_agent_binary=, =hub_target=, =check_resume_cwd=,
+  =upload_continuation=, =resume_workdir=), which the archived path keeps
+  using with the same codes. =native_resume_executor::resume_native_here=:
+  locate the transcript in the store the daemon's environment names
+  (=ClaudeSessionStore::existing_sessions= filtered to =<id>.jsonl=,
+  =CodexSessionStore::existing_rollouts=; none is =resume_source_not_found=
+  naming id, agent, executor and store layout; several or a symlink is
+  =resume_source_unusable=); read it (=read_native_session=) and require the
+  declared id, a recorded absolute cwd and, for Claude Code, the transcript in
+  that cwd's project; =check_resume_cwd= (served roots, existence, account);
+  take the lease =$AH_HOME/native-resume-locks/<agent>-<id>.lock= (=flock=,
+  held for the run); refuse a live owner (=resume_source_in_use=); run
+  =resume_argv= (shared with the archived path) under
+  =run_launch_under_record= with =--follow-native-session <transcript>=;
+  upload. The executor advertises =sources: ["archived", "native"]=.
+- *Ownership* (=ah_agents::native_session_owner::live_owner=), in order:
+  Claude Code's =sessions/<pid>.json= registry (live pid, Linux start time
+  equal to =procStart=, an entry from another =pidDomain= counted as live);
+  Codex's =thread-writer-locks/<thread>.lock= (shared, non-blocking probe on a
+  read-only open); a process with the transcript open (Linux =/proc/*/fd=);
+  a write within 60 s. Both registry and lock layouts were confirmed on this
+  host with temporary homes (Claude Code 2.1.300 writes the registry entry
+  for =-p --resume= runs with the resumed session id and removes it on exit;
+  Codex 0.162.1 holds an exclusive =FLOCK= on the thread's lock and keeps the
+  rollout open). Only structural fields of the real registry were looked at
+  (key names, that =procStart= is =/proc/<pid>/stat= field 22 and
+  =pidDomain= is =linux:<machine-id>:pid:[ns]=); no value was recorded.
+- *Gateway.* =resume_source_not_found= and =resume_source_in_use= are
+  terminal in =command_dispatch_worker.rs=.
+
+Tests:
+- =crates/ah-cli/tests/native_resume_on_executor.rs= (3, new; the
+  Verification entry): a real hub process, real enrolled executor processes,
+  the real client and the real =claude= against the scenario mock LLM.
+  =an_enrolled_executor_resumes_a_native_session_in_place= (feature
+  advertised; continuation completed, placed on the executor, no
+  continuesFrom, nativeSource label; the request carries the history before
+  the probe; the same transcript grew, its prefix unchanged, no other session
+  in the store; the uploaded recording holds the new turn and not the
+  history). =refusals_name_the_native_session_and_run_nothing= (an
+  archived-only executor, made so by a manifest override of the attribute,
+  =409= with no session created; an unknown id =resume_source_not_found=
+  naming it; a real =claude -p --resume= of the session waiting on a silent
+  endpoint is the live owner, refused =resume_source_in_use= naming its
+  registered pid; no agent turn was taken for either refused probe).
+  =the_client_refuses_what_an_in_place_resume_cannot_do= (ten malformed
+  invocations refused before any server is asked).
+- =crates/ah-cli/tests/common/executor_resume_harness.rs= (new): the world,
+  client runner, executor enrollment and hub queries moved out of
+  =archived_resume_on_executor.rs=, which now uses it; its feature assertion
+  now expects =["archived", "native"]=.
+- Unit: =native_session_owner= (6: registry live / other session / malformed
+  / reused pid / exited pid; foreign PID domain; Codex lock held / released /
+  absent and not created; open descriptor; recent write; the stat parser),
+  =native_resume_executor= (4: store lookup and its refusals, recorded cwd
+  and project, the lease, the id form), =session_continuation=
+  (=a_native_session_id_is_a_canonical_uuid=), the proto and contract round
+  trips extended with the native source and request.
+- Falsifying mutations of the unit tests (files restored and checked with
+  cmp): =procStart= comparison removed failed
+  =the_claude_registry_names_a_live_owner_only= (a reused pid); the Codex
+  =WouldBlock= branch answering =None= failed
+  =a_held_codex_writer_lock_owns_the_thread=; the lease's =try_lock= replaced
+  by =Ok= failed =one_resume_of_a_session_at_a_time=.
+
+Runs (2026-10-26, dev shell, =MemoryMax=31G=, working copy on agents
+b2c224fa5, =AH_TEST_REQUIRE_REAL_CLAUDE=1=, =AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =native_resume_on_executor= | 3/3 |
+| ah-cli =archived_resume_on_executor= | 2/2 |
+| ah-cli =session_resume_archived= | 9/9 |
+| ah-cli =durable_execution_m5= | 18/18 |
+| ah-cli =cli_help_snapshots= | 2/2 |
+| ah-cli =cli_doc_flag_parity= | 3/3 (2/3 before the reflow below) |
+| ah-cli =--lib= (=native_resume=, =archived_resume=, =session_resume=, =resume=, =pull_rpc=, =command_dispatch=, =agent_result_retention=, =session_=) | 527/527 |
+| ah-rest-server =session_continuation_api= | 5/5 |
+| ah-rest-server =--lib session_continuation= | 3/3 |
+| ah-executor-control-proto | 13/13 |
+| ah-rest-api-contract | 310/310 |
+| ah-agents =native_session_owner= | 6/6 |
+
+- Clippy =-D warnings= on ah-executor-control-proto, ah-rest-api-contract,
+  ah-agents, ah-rest-server and ah-cli (lib, bins, tests): clean. prek on
+  every changed and new file: clean (rustfmt and prettier reformatted once;
+  cspell refused "journaled" in the spec, reworded).
+- After the formatters, the final rerun: =native_resume_on_executor= 3/3,
+  =archived_resume_on_executor= 2/2, =cli_doc_flag_parity= 3/3,
+  =cli_help_snapshots= 2/2, ah-cli =--lib= (=native_resume=,
+  =archived_resume=, =session_resume=) 11/11, =session_continuation_api= 5/5,
+  ah-rest-server =--lib session_continuation= 3/3, ah-agents
+  =native_session_owner= 6/6.
+- Not run: the whole ah-rest-server and ah-agents crates (only their
+  touched modules and suites above).
+- The first =cli_doc_flag_parity= run failed on this change's own spec
+  text: a wrapped =claude -p --resume= put =--resume= at the start of a line
+  of the =ah session resume= block, which the test reads as a documented
+  flag; the line was reflowed.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §5 "Native session in place": the built design in
+  five steps (route and placement, the continuation's link and label and
+  team, the request, the executor's locate/read/ownership/run/upload with
+  their codes, the outcome and the client's refusals), the definition of
+  "Owned by a live process" (the four rules, their order, what is skipped,
+  the snapshot limit and the lease), and "Import of a resumed session" (the
+  turns land twice after a later import, and FSA6's ledger must not list a
+  followed resumed transcript as an Agent Harbor recording). "Executor
+  targeting" step 2 now says FSA7b added the source. §7 anchors list the new
+  code; Implementation Status: ✓. Why: the deliverable; the spec had one
+  paragraph and did not say what continues what, how the session is found,
+  or what "owned by a live process" means.
+- Federated-Session-Search.md §7.1 Implementation Status (◐) and the table
+  row (✓): what is built, and that the local form and routing from a search
+  hit are not. Why: the deliverable.
+- Executor-Enrollment.md §6.3 =ResumeAgent= and the §6.8 catalog row: the
+  =native= source, its executor steps and the two new codes; =sources:
+  ["archived", "native"]=. Why: new wire surface.
+- REST-Service/API.md: =POST /api/v1/native-sessions/resume= and its coverage
+  row. CLI/session.md: =ah session resume --native=, its refusals and the
+  agent-native paragraph. AHR-Event-Fusion.md, Native Session Ownership
+  Invariant item 4: the followed transcript may also be an existing native
+  session resumed in place after the ownership check. Why: new commands and
+  routes; the follow exception said "installed" only.
+- =tests/unified-e2e/complete-rest-coverage.yaml= lists the route.
+
+*Review (2026-10-26).* The diff was read against the deliverable, the
+pre-FSA7b text of Fleet-Session-Archive.md §5 and Federated-Session-Search.md
+§7.1 (at b2c224fa5), and the rules above; every claim was rerun. Findings and
+fixes:
+- *Codex was accepted but not verified end to end.* The CLI and hub took
+  =codex:<thread>= and the owner check had a Codex rule, but only Claude
+  Code ran through a real hub and executor. Added
+  =an_enrolled_executor_resumes_a_codex_session_in_place=: a Codex thread
+  (the synthetic fixture converted by the real =ah session import= and
+  written by the real =ah session resume-ahr --agent codex --no-launch=) in
+  the executor's =CODEX_HOME= is resumed in place by the real =codex= (its
+  history in the Responses API =input= before the probe, the rollout grown
+  in place, no other rollout, the new turn and not the history in the
+  recording), then refused as =resume_source_in_use= naming the writer lock
+  while a real =codex exec resume= of the thread waits on a silent endpoint.
+  Codex 0.154.0, the dev shell's, also takes =thread-writer-locks/<thread>.lock=
+  (checked with a temporary =CODEX_HOME=); the spec now says 0.154 and 0.162.
+  =codex_executor_env= joined the harness.
+- *Hard links and paths out of the store were not refused.* The executor
+  refused a symlinked transcript only; the agent would have appended to a
+  file another name shares. =check_transcript_is_the_stores_own= now
+  requires one link and the canonical path inside the canonical store root
+  (a linked store root still works); unit-tested
+  (=sessions_are_found_in_the_agents_own_store_only=,
+  =a_transcript_outside_the_store_is_refused=).
+- *A pid hidden by =/proc= counted as dead.* On Linux an unreadable
+  =/proc/<pid>/stat= (a =hidepid= mount) made a registered process not live,
+  erring toward resuming. It now falls back to =kill(pid, 0)=, so an
+  existing process counts (=unix_pid_exists=, shared with other Unixes).
+- *Scope (point 3).* The pre-FSA7b specs gave FSA7b the remote form with the
+  executor named only (Federated-Session-Search.md §7.1: "FSA7b ... builds
+  remote resume in place"; Fleet-Session-Archive.md §5: =--native ...
+  --executor <e>=). The local-daemon form and resuming from a search hit
+  were never FSA7b's: the Federated Session Search plan's M5 ("route to
+  executor, locate native session file") holds them. The implementation's
+  spec text presented them as gaps of this deliverable; §7.1, §5 step 5 and
+  CLI/session.md now say they belong to that M5.
+- *FSA6 (point 4).* The §5 sentence that the ledger "must not list a
+  followed, resumed transcript" was correct but stated in §5 only, and
+  ambiguous: an archived resume also follows a transcript, whose history is
+  on the server. The exception now lives in §3 "Exclusions", where FSA6's
+  ledger is specified (in-place: not listed; installed from an archive:
+  listed; the launcher says which), and §5 points to it. FSA6's deliverable
+  bullet now names it as part of §3's exclusions, adding no scope.
+- *Spec formatting.* prettier had folded §5 step 4's sub-list into one
+  paragraph and split =--follow-native-session= across lines; rewritten as a
+  list.
+- Confirmed as claimed: the native id is a canonical UUID at the CLI, the hub
+  (=400=) and the executor; the probes only read the agent stores (the Codex
+  lock opened read-only, never created; =existing_sessions= and
+  =existing_rollouts= only read directories); the lease is a local binding
+  released on every return; both new codes are terminal in the gateway; an
+  entry of another PID domain and a write within 60 s refuse; the tests use
+  temporary homes only (the executor's =HOME=, =CLAUDE_CONFIG_DIR= and, for
+  Codex, =CODEX_HOME= are under the test root); =cli_doc_flag_parity= and
+  =cli_help_snapshots= pass (no help snapshot covers =session resume=).
+
+Review runs (2026-10-26, origin/agents 47bd3b48c plus the three FSA7b
+commits, dev shell, =MemoryMax=31G=, =AH_TEST_REQUIRE_REAL_CLAUDE=1=,
+=AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =native_resume_on_executor=, =archived_resume_on_executor=, =session_resume_archived=, =durable_execution_m5=, =cli_help_snapshots=, =cli_doc_flag_parity= | 38/38 (4+2+9+18+2+3) |
+| ah-cli =--lib= (the implementation round's eight filters) | 528/528 |
+| ah-executor-control-proto | 13/13 |
+| ah-rest-api-contract | 310/310 |
+| ah-rest-server, whole crate | 2832/2837: the live devcontainer test; the two agent-output e2e tests (time of day, issues/2026-10-26-the-agent-output-e2e-tests-fail-after-15-00-utc.org); the two server dependency-task counts (new issue, below). The four also fail on a clean origin/agents 47bd3b48c worktree |
+| ah-agents, whole crate (mock-agent built) | 1820/1822: the 2 sandbox network tests (known baseline) |
+| clippy =-D warnings=, the five changed crates, all targets | clean |
+
+Mutations (review; sed on the file, restored from a copy, =cmp= and
+=sha256sum -c= identical afterwards): the five in the Verification entry,
+plus the hard-link check removed (failed
+=sessions_are_found_in_the_agents_own_store_only=) and the store-containment
+check removed (failed =a_transcript_outside_the_store_is_refused=).
+
+Issue filed: issues/2026-10-26-server-dependency-task-count-tests-miss-the-history-retention-task.org
+(pushed on its own, 6f9e42660).
+
+*** Key Source Files
+- crates/ah-cli/src/server/native_resume_executor.rs - the executor side: locate, read, lease, ownership, run, upload
+- crates/ah-agents/src/native_session_owner.rs - =live_owner=, the four ownership rules
+- crates/ah-cli/src/server/archived_resume_executor.rs - =resume_agent_here= dispatch and the shared helpers; =session_resume_feature= sources
+- crates/ah-rest-server/src/handlers/session_continuation.rs - =resume_native_session=, =POST /api/v1/native-sessions/resume=
+- crates/ah-rest-api-contract/src/recording.rs - =NativeSessionResumeRequest= / =Response=, =CONTINUATION_NATIVE_SOURCE_LABEL=
+- crates/ah-executor-control-proto/src/lib.rs - =ResumeSource::Native=, =RESUME_SOURCE_NATIVE=, =RESUME_SOURCE_NOT_FOUND_CODE=, =RESUME_SOURCE_IN_USE_CODE=
+- crates/ah-cli/src/session_resume_archived.rs - =NativeSessionRef=, =resume_native_session=, =resume_argv=, =run_launch_under_record=
+- crates/ah-cli/src/session_cmd.rs - =--native=
+- crates/ah-cli/tests/native_resume_on_executor.rs - FSA7b verification
+- crates/ah-cli/tests/common/executor_resume_harness.rs - shared executor-resume test world
+
+*** Outstanding Tasks
+None for the deliverables. Outside FSA7b, and stated in the specs: resuming
+a native session of the machine that runs the command and resuming from a
+federated search hit (Federated Session Search plan M5); the resume on an
+executor whose sessions run as another account (=resume_unsupported=, as for
+the archived resume).
 
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA2 FSA2m FSA2w FSA5 FSA6
 :complexity: medium
 :END:
@@ -3554,7 +5649,7 @@ first. These landed on =agents= with FSA2w:
   through =home-switch.ps1=). A periodic import is added: a home-manager
   systemd user timer / launchd agent (hourly), and a Windows scheduled task
   in =home-switch.ps1=. Committed to the dotfiles' =main=.
-- [ ] HMS hub upgraded to the same revision. This is a =NEEDS-OPERATOR=
+- [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
 - [ ] Backfill: =ah session import --upload --all= on every host except
@@ -3567,6 +5662,112 @@ first. These landed on =agents= with FSA2w:
 - test_name: ah session import --upload --all --dry-run
   description: Run on every host after the backfill; reports nothing left to import
   status: pending
+
+*** Implementation Details
+*2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
+(=ah session import --upload --dry-run --all --server hms --json=) of the
+binary built from =1f8f0a1f350= reported 1,872 sessions =unconvertible=, all
+"parsed no conversation events". Structure only:
+- *Codex, 1,863:* exactly three records each: =session_meta=
+  (=cli_version= 0.0.0, a build from source; =source= =unknown=;
+  =originator= =codex_cli_rs=), then two =response_item= =user= messages
+  that are both injected context, the =# AGENTS.md instructions= …
+  =</INSTRUCTIONS>= fragment and an =<environment_context>= block. No
+  =turn_context=, no =event_msg=: a session that recorded its initial
+  context and never got a prompt (2026-09: 31, 2026-10: 1,832). The two
+  messages are not user input (Codex-Session-File-Format.md, "Injected user
+  messages"); since the injected-context rules they project to no event,
+  so the rollout has no conversation at all.
+- *Claude Code, 7:* only =mode=, =permission-mode=, =system=
+  (=informational=, =local_command=), =file-history-snapshot=, =cost-state=
+  and =last-prompt= records (4 to 8 per file).
+- *Muse, 1:* the session metadata, permission, lifecycle, session-name,
+  task-telemetry and =session.end= records, and no =run= event: the reader
+  hands on only the header.
+- *AntiGravity, 1:* a =conversations/<id>.db= trajectory store with its
+  =trajectory_meta= row and zero =steps= (its =-wal= is empty).
+
+One cause covers all four: R2 of Native-Session-Migration.md calls a session
+of the agent's own non-conversational records an /empty session/, and the
+reader the audit uses followed it for Claude Code, but the upload's
+converter (=require_conversation_events=) refused every zero-event
+conversion as the wrong file. The fix: the converter now tells an empty
+session from a foreign file (=ConvertedSession::recognized_records_only=, the
+=EmptySession= error), with Codex's vocabulary pinned beside Claude Code's
+(=CodexSessionWatcher::is_non_conversational_record=; the rollout must hold
+its =session_meta=, and a by-design =Unknown= record such as =task_complete=
+counts) and Muse's (only its header); a store session with no record is
+empty too. =ah session import --upload= reports such a session =excluded=
+=empty=; the audit counts a conversion that finds one =empty=. A file with
+a record its agent is not known to write is still refused, and so is a
+Codex rollout that holds the user's input in a record that converts to no
+event (an =event_msg/user_message= without its =response_item=, a prompt of
+images only: =CodexSessionWatcher::carries_user_input=), so that no prompt is
+ever counted =empty=.
+
+| dry run              | would-upload | excluded |  of which =empty= | unconvertible |
+|----------------------+--------------+----------+------------------+---------------|
+| before (=1f8f0a1f350=) |        2,169 |       79 |                0 |         1,872 |
+| after                |        2,169 |    1,951 |            1,872 |             0 |
+
+=left_out= is unchanged (22,867 =empty= from discovery, 3 =active=, 34
+=not-a-session=). =CONVERTER_VERSION= stays 1: no session that converted
+before converts differently (the frames are unchanged; only refusals
+became exclusions). Tests: =fsa8_*= in =session_import_fidelity= and
+=one_shot_tests=, =a_session_with_nothing_to_import_is_excluded_as_empty=
+in =session_import_upload=.
+
+*FSA6's =a_killed_run_resumes_without_duplicating_events= timed out.* It
+took about 70 s on this host at =1f8f0a1f350= (the code of FSA6's landing
+=9130914bb00=; only a milestone note lies between them): it passes under
+=--profile single= (600 s, the =just test-rust-package*= recipes, 69.75 s
+here) and is killed under the default profile (60 s plus 10 s grace), which
+=just test-rust= and CI use. Not load and not a merged change: the import's
+fault injection ended the run with =std::process::abort()=, and the host's
+piped =core_pattern= (systemd-coredump, =core_pipe_limit= 16) keeps an
+aborted process until the helper has stored and symbolized its core, which
+for the 650 MB debug =ah= took 63-85 s of CPU per dump in the journal since
+2026-10-27. The fault now ends the process with =SIGKILL=, which is what it
+simulates and which dumps no core, and the test asserts that signal.
+
+*Dotfiles and rollout (2026-10-29).* The dotfiles' =agent-harbor= input
+(=github:agent-harbor/agent-harbor/agents=, package =ah-release=, used by
+every home-manager host) is pinned at =52c70a86ab0= (dotfiles =9a3e3eb=,
+lock hash corrected in =5ceb36f=, main at =41e4d17=). New in the dotfiles:
+=config/session-import.json= (the switch: =enable= false, =server= =hms=, now
+=macbook-2012=,
+=excludeHosts= home-pc), =lib/session-import.nix=,
+=modules/home-manager/services/agent-harbor-session-import.nix= (hourly
+systemd user timer / launchd agent at low priority), and an hourly
+=\AgentHarbor\SessionImport= task in =bin/home-switch.ps1= (registered
+disabled while gated). The periodic command is =ah session import --upload
+--server <server>=, never =--all=. While gated the runner never starts =ah=; the
+flake check =checks.<system>.session-import= fails on every host if it
+does. Enabling the switch *is* the backfill: a host's first run has no
+earlier completed run, so it imports the whole history
+(=docs/agent-harbor-deployment.md=).
+
+home-switch ran and was verified (new =ah= with =--upload=, unit installed,
+a gated run uploads nothing, linger on, =ah credentials pull= works against
+the current hub) on gpu-server-002, nixos-ci-bare-001..004, arch (linger
+enabled), high-mem-server, m1, m3 and m4. Not switched, waiting on the
+operator: eli-pc (=repro exec= fails with the reprobuild Windows
+interface-fingerprint mismatch of
+=issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=,
+so no =ah.exe= at the pin), gpu-server-001 (its dotfiles checkout is on the
+unpushed branch =ai-restore-sessions-safe-sync= with local commits that
+conflict with main), eli-wsl (dotfiles 737 commits behind, with uncommitted
+changes), vm-m4-nixos (not running), m1-mini (unreachable), and home-pc
+(its history needs the operator). The fleet hub still runs its old revision.
+
+*Hub move (2026-11-01).* The fleet hub moved from high-mem-server to
+macbook-2012 with its state (dotfiles =b081661=). The ah config entry is
+now =[servers.macbook-2012]= (=[servers.hms]= remains as a disabled alias
+with the same URL), and =config/session-import.json= says =server=
+=macbook-2012=. Session-import state and locks are keyed by the server
+URL, so nothing recorded above changes. The remaining operator steps, the
+hub upgrade and the first import, now concern the macbook-2012 hub. The
+dry runs above used =--server hms= against the old host.
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:
@@ -3590,6 +5791,6 @@ first. These landed on =agents= with FSA2w:
 - [ ] Fleet-Session-Archive.md Implementation Status updated.
 
 *** Verification
-- test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server hms
+- test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server macbook-2012
   description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
   status: pending

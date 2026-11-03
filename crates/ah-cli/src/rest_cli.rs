@@ -298,9 +298,28 @@ impl RestTarget {
         Self::from_client(client)
     }
 
-    fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
+    pub(crate) fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
         let client = RestClient::from_url(base_url, auth)
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
+        Self::from_client(client)
+    }
+
+    /// A target at `base_url` authenticated with an enrolled executor's
+    /// recording-upload token (`Authorization: AhRecordingToken`), renewed
+    /// through `renewal` when the hub refuses it
+    /// (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
+    pub(crate) fn with_recording_credential(
+        base_url: &str,
+        token: ah_rest_client::AuthMethod,
+        renewal: std::sync::Arc<dyn ah_rest_client::CredentialRenewal>,
+    ) -> Result<Self> {
+        let auth = AuthConfig {
+            method: token,
+            ..AuthConfig::default()
+        };
+        let client = RestClient::from_url(base_url, auth)
+            .with_context(|| format!("invalid REST base URL: {base_url}"))?
+            .with_credential_renewal(renewal);
         Self::from_client(client)
     }
 
@@ -422,6 +441,56 @@ impl RestTarget {
         self.handle_json_response(response).await
     }
 
+    /// `POST path` with a raw body of `content_type` and the extra `headers`,
+    /// decoding a JSON answer; for the binary recording upload
+    /// (`recording/append`, `application/vnd.ah.ahr-frames`).
+    pub async fn post_bytes_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        headers: &[(&str, String)],
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|auth| {
+                let mut request = self
+                    .http
+                    .post(url.clone())
+                    .headers(auth)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(bytes.clone());
+                for (name, value) in headers {
+                    request = request.header(*name, value.as_str());
+                }
+                request
+            })
+            .await?;
+        self.handle_json_response(response).await
+    }
+
+    /// `GET path` returning the status and body whatever the status: the
+    /// [`Self::send_json_status`] of a binary download. An `Err` means no
+    /// HTTP answer was obtained.
+    pub async fn get_raw_with_status(&self, path: &str) -> Result<RawDocument> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|headers| self.http.get(url.clone()).headers(headers))
+            .await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
+        Ok(RawDocument {
+            bytes,
+            status,
+            content_type,
+        })
+    }
+
     pub async fn get_raw(&self, path: &str) -> Result<RawDocument> {
         let url = self.url(path)?;
         let response = self
@@ -435,7 +504,7 @@ impl RestTarget {
             .map(ToOwned::to_owned);
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            bail!("REST request failed with HTTP {status}: {text}");
+            bail!("{}", describe_refusal(status, &text));
         }
         let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
         Ok(RawDocument {
@@ -457,6 +526,19 @@ impl RestTarget {
         path: &str,
         body: Option<&B>,
     ) -> Result<(StatusCode, String)> {
+        let (status, _, text) = self.send_json_typed(method, path, body).await?;
+        Ok((status, text))
+    }
+
+    /// [`Self::send_json_status`], also returning the answer's
+    /// `Content-Type` (when it has one), for callers that must tell a JSON
+    /// answer from a page some other handler served at the same path.
+    pub async fn send_json_typed<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Option<String>, String)> {
         let url = self.url(path)?;
         let body = body.map(serde_json::to_value).transpose().context("encode the request body")?;
         let response = self
@@ -469,8 +551,13 @@ impl RestTarget {
             })
             .await?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
         let text = response.text().await.context("failed to read REST response")?;
-        Ok((status, text))
+        Ok((status, content_type, text))
     }
 
     async fn request_json<T: DeserializeOwned, B: Serialize>(
@@ -500,7 +587,7 @@ impl RestTarget {
         let status = response.status();
         let text = response.text().await.context("failed to read REST response")?;
         if !status.is_success() {
-            bail!("REST request failed with HTTP {status}: {text}");
+            bail!("{}", describe_refusal(status, &text));
         }
         if text.trim().is_empty() {
             serde_json::from_value(serde_json::Value::Null)
@@ -567,6 +654,35 @@ pub fn describe_rest_client_error(error: &ah_rest_client::RestClientError) -> St
         }
     }
     message
+}
+
+/// The user-facing sentence for a refusal `status` whose body is `text`, for
+/// the requests this module sends itself rather than through
+/// [`RestClient`].
+///
+/// A body that is a problem document (RFC 9457,
+/// <https://www.rfc-editor.org/rfc/rfc9457#section-3.1>) carrying only the
+/// members [`ah_rest_api_contract::ProblemDetails`] models reads like a
+/// [`ah_rest_client::RestClientError::ServerError`]: its title, detail,
+/// status and field errors. Any other body, including a problem with
+/// extension members the sentence would drop, is kept verbatim after the
+/// status.
+#[must_use]
+pub fn describe_refusal(status: StatusCode, text: &str) -> String {
+    const PROBLEM_MEMBERS: [&str; 6] = ["type", "title", "status", "detail", "errors", "instance"];
+    let plain_problem = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .filter(|body| {
+            body.as_object().is_some_and(|members| {
+                members.keys().all(|key| PROBLEM_MEMBERS.contains(&key.as_str()))
+            })
+        })
+        .and_then(|body| serde_json::from_value::<ah_rest_api_contract::ProblemDetails>(body).ok());
+    match plain_problem {
+        Some(problem) => problem.describe_with_status(Some(status.as_u16())),
+        None if text.trim().is_empty() => format!("REST request failed with HTTP {status}"),
+        None => format!("REST request failed with HTTP {status}: {text}"),
+    }
 }
 
 /// Write one line of user-facing output (a warning, not a log record) to
@@ -953,10 +1069,14 @@ fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
 ) -> Result<ah_server::client::EnsureDaemonOptions> {
     let this_build = matches!(mode, LocalDaemonEnsureMode::ThisBuild);
-    let executable = match std::env::var_os("AH_BIN") {
-        Some(bin) if !this_build => PathBuf::from(bin),
-        _ => std::env::current_exe().context("locating current executable for daemon spawn")?,
-    };
+    // The same rule the daemon identifies itself by
+    // (`crate::daemon::identity_executable`), so the two identities agree.
+    let executable = if this_build {
+        std::env::current_exe()
+    } else {
+        crate::daemon::identity_executable()
+    }
+    .context("locating current executable for daemon spawn")?;
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -969,10 +1089,11 @@ fn local_daemon_ensure_options(
     );
 
     let mut spawn_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    if this_build {
-        // The daemon launches its sessions with `AH_BIN` when it is set.
-        set_spawn_env_override(&mut spawn_env, "AH_BIN", executable.as_os_str());
-    }
+    // The daemon launches its sessions with `AH_BIN`, and identifies itself by
+    // it (`crate::daemon::identity_executable`): always the executable it is
+    // spawned from, whatever this process inherited (an empty value included,
+    // which its session launchers would read as a path).
+    set_spawn_env_override(&mut spawn_env, "AH_BIN", executable.as_os_str());
     Ok(local_daemon_ensure_options_with(
         executable,
         log_file,
@@ -1156,6 +1277,7 @@ mod tests {
     /// A problem document renders as its detail plus its `errors`, sorted;
     /// any other error keeps its own message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_describe_rest_client_error_renders_problem_documents() {
         let error = ah_rest_client::RestClientError::ServerError {
             status: StatusCode::CONFLICT,
@@ -1180,6 +1302,37 @@ mod tests {
         );
         let other = ah_rest_client::RestClientError::Timeout;
         assert_eq!(describe_rest_client_error(&other), other.to_string());
+    }
+
+    /// A refusal whose body is a plain problem document reads as the
+    /// problem's own words, like a [`ah_rest_client::RestClientError`] does;
+    /// any other body (not a problem, or a problem with extension members
+    /// the sentence would drop) is kept verbatim.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_describe_refusal_renders_a_problem_and_keeps_other_bodies() {
+        let problem = r#"{"type":"https://docs.example.com/errors/not-found","title":"Session Not Found","status":404,"detail":"Session with ID 'nope' not found"}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::NOT_FOUND, problem),
+            "Session Not Found: Session with ID 'nope' not found (HTTP 404)"
+        );
+
+        let not_a_problem = r#"{"error":"stale recording generation","recording_generation":3}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::CONFLICT, not_a_problem),
+            format!("REST request failed with HTTP 409 Conflict: {not_a_problem}")
+        );
+
+        let extended = r#"{"type":"about:blank","title":"Conflict","status":409,"detail":"busy","executor":"byo-1"}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::CONFLICT, extended),
+            format!("REST request failed with HTTP 409 Conflict: {extended}")
+        );
+
+        assert_eq!(
+            describe_refusal(StatusCode::BAD_GATEWAY, ""),
+            "REST request failed with HTTP 502 Bad Gateway"
+        );
     }
 
     struct TestLog {
@@ -1250,6 +1403,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_health_probe_accepts_auth_denial_as_reachable() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::UNAUTHORIZED,
@@ -1264,6 +1418,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_health_probe_reports_server_error() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1283,6 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_session_probe_reports_schema_bootstrap_error() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::OK,
@@ -1306,6 +1462,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_session_probe_treats_any_schema_readiness_failure_as_restartable() {
         let mut log = TestLog::new("schema-probe-restarts-for-stale-column");
         let base_url = spawn_readiness_probe_server(
@@ -1329,6 +1486,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_schema_probe_does_not_wait_for_session_listing() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1372,6 +1530,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_probe_schema_bootstrap_failure_is_restartable() {
         let err = anyhow::anyhow!(
             "local daemon session schema readiness probe failed with HTTP 503 Service Unavailable: \
@@ -1389,6 +1548,7 @@ mod tests {
     // itself unix-only, so keep this test unix-scoped.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_local_daemon_auto_start_uses_unified_server_recipe() {
         let opts = local_daemon_ensure_options_with(
             PathBuf::from("/opt/agent-harbor/bin/ah"),
@@ -1433,6 +1593,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn observer_local_daemon_discovery_reuses_any_reachable_payload() {
         let opts = local_daemon_ensure_options_with(
             PathBuf::from("/opt/agent-harbor/bin/ah"),
@@ -1454,6 +1615,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_local_daemon_uses_live_pid_file_control_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1470,6 +1632,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1481,6 +1644,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_rejects_rest_host_authority_confusion() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1498,6 +1662,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1512,6 +1677,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_rejects_non_local_rest_host() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1529,6 +1695,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1543,6 +1710,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_formats_loopback_ipv6_rest_host() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1560,6 +1728,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1570,6 +1739,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_auto_start_respects_explicit_remote_target() {
         let args = RestTargetArgs {
             remote_server: Some("http://127.0.0.1:9".to_string()),
@@ -1633,7 +1803,9 @@ mod tests {
     /// `ah --api-base-url http://127.0.0.1:<port> list` must NOT spawn a local
     /// daemon and must send its HTTP requests straight to that server.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_api_base_url_flag_bypasses_autodaemonization() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let _guard = ENV_LOCK.lock().await;
@@ -1702,7 +1874,9 @@ mod tests {
     /// `AH_API_BASE_URL=http://127.0.0.1:<port>` selects direct-remote execution
     /// when the `--api-base-url` flag is omitted.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_api_base_url_env_var_honored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = ENV_LOCK.lock().await;
 
         let url = "http://127.0.0.1:9999".to_string();
@@ -1728,6 +1902,7 @@ mod tests {
     /// WebSocket directly to the named remote server (no local daemon), and the
     /// direct base URL outranks `--server` / `--remote-server`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_api_base_url_session_attach_connects_remotely() {
         use tokio::net::TcpListener;
 

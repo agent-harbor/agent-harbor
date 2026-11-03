@@ -1005,6 +1005,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn requests_that_cannot_run_are_refused_before_anything_is_created() {
         // The settings-UI path is planned (part A2), in a throw-away profile
         // unless --browser-profile names one.
@@ -1077,6 +1078,7 @@ mod tests {
     /// CM5 part B (spec § 4, "Playbook CLI"): the Outlook and Yahoo
     /// refusals, all before anything is created.
     #[test]
+    #[serial_test::parallel(env)]
     fn part_b_options_are_refused_before_anything_is_created() {
         let token = || Some(PathBuf::from("/nonexistent/graph-token"));
         let outlook = |via: ViaArg, account: Option<MicrosoftAccountArg>| PlaybookOptions {
@@ -1211,6 +1213,7 @@ mod tests {
     /// CM5 part C (spec § 4, "Playbook CLI"): the Fastmail and Proton
     /// refusals, all before anything is created, and the plans that run.
     #[test]
+    #[serial_test::parallel(env)]
     fn part_c_options_are_refused_before_anything_is_created() {
         let refused = |options: PlaybookOptions, needle: &str| {
             let error = plan_playbook(&options).map(|_| ()).unwrap_err().to_string();
@@ -1421,6 +1424,7 @@ mod tests {
     /// document, on success and on failure; `--mode manual --json` is one
     /// document without `playbook`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_setup_playbook_json_is_one_document() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-cli-test_setup_playbook_json_is_one_document-{}.log",
@@ -1708,6 +1712,7 @@ mod window_tests {
     /// terminal, it closes at once. Every way out stops the host and deletes
     /// the throw-away profile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn test_setup_window_stays_open_after_a_failure_at_a_terminal() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-cli-test_setup_window_stays_open_after_a_failure_at_a_terminal-{}.log",

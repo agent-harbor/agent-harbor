@@ -308,6 +308,7 @@ mod tests {
     /// An entry older than [`ENROLLMENT_TTL`] is expired; a younger one is not.
     /// (Expiry is also what bounds how long a stray request can be approved.)
     #[test]
+    #[serial_test::parallel(env)]
     fn entries_expire_after_the_ttl() {
         assert!(!expired(&entry_created(Duration::from_secs(1))));
         assert!(!expired(&entry_created(
@@ -319,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unsafe_owner_or_id_has_no_path() {
         assert!(entry_path("owner", "abc123").is_some());
         for hostile in ["", "..", "a/b", "a\\b"] {

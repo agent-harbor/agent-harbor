@@ -23,8 +23,10 @@
 //! * [`test_device_bound_refused_and_rotating_gated_on_opt_in`] -- a device-bound
 //!   (Google, DBSC) session never reaches the relay, whether it came from
 //!   `import --from-browser`, a hand-made managed profile or an object an older
-//!   device delivered; an imported rotating login stays local on a bulk push
-//!   and syncs, with the concurrent-use warning, only with `--include-rotating`.
+//!   device delivered; an imported rotating login stays local on a bulk push,
+//!   and `--include-rotating` with no LLM proxy host to hand it over to
+//!   refuses it (decision Q50); one minted on a vault-enrolled device syncs
+//!   with the concurrent-use warning.
 //!
 //! # Mocks and substitutions (justification)
 //!
@@ -42,6 +44,9 @@
 //!
 //! No secret is printed: the per-test log records command lines and exit
 //! statuses, and output only for commands whose output cannot carry a value.
+
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -492,6 +497,25 @@ fn assert_blind(relay: &Relay, values: &[&str], log: &TestLog) {
     }
 }
 
+/// Whether `host`'s vault object `id` (what its push uploads under that id)
+/// carries no login: absent, or the held entry the vault account registry
+/// records for a single-holder login (VAR-AREQ1,
+/// `specs/Vault-Account-Credentials.md` § The account entry: the
+/// holder-tombstone shape, `credential` null), never the login itself.
+fn carries_no_login(host: &Host, id: &str) -> bool {
+    let mut vault = ah_vault::Vault::open(host.credentials_dir());
+    vault.unlock(PASSPHRASE).expect("unlock vault");
+    match vault.read_sealed_object(id).expect("read") {
+        None => true,
+        Some(object) => {
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            plaintext["tombstone"] == true && plaintext["credential"].is_null()
+        }
+    }
+}
+
 fn vault_object_ids(host: &Host) -> BTreeSet<String> {
     let mut vault = ah_vault::Vault::open(host.credentials_dir());
     vault.unlock(PASSPHRASE).expect("unlock vault");
@@ -503,8 +527,9 @@ fn vault_object_ids(host: &Host) -> BTreeSet<String> {
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_credentials_push_and_pull_round_trip_through_the_relay() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("round-trip");
     let relay = Relay::start().await;
 
@@ -802,8 +827,9 @@ async fn test_credentials_push_and_pull_round_trip_through_the_relay() {
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let log = TestLog::new("policy");
     let relay = Relay::start().await;
     let source = Host::new("source");
@@ -894,7 +920,7 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
     let bound_object = ah_vault::object_id(bound_profile, "browser-profile");
 
     // A rotating login imported from an agent's own file (never sealed by import),
-    // and a rotating login minted on the vault-enrolled device (the opt-in).
+    // and a rotating login minted on the vault-enrolled device (kept local too, Q59).
     let codex_home = source.home.join("codex-home");
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::write(
@@ -944,8 +970,8 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         "mint rotating failed; {}",
         log.context()
     );
-    // Minting on a vault-enrolled device is the opt-in, and it is `mint` that
-    // warns (the following push finds the object unchanged and does not repeat it).
+    // `mint` keeps a rotating login on this device (decision Q59) and warns
+    // that it must have a single holder.
     assert!(
         String::from_utf8_lossy(&out.stderr)
             .contains("codex-minted/codex is a rotating OAuth credential"),
@@ -1001,31 +1027,37 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         uploaded.contains(&ah_vault::object_id(&claude_profile, "browser-profile")),
         "{uploaded:?}"
     );
-    // Rotating: the imported login stays local with a reason; the minted one synced with a warning.
+    // Rotating: the imported and the minted login both stay local with a reason (Q59).
     let skipped = outcome(&report, "codex-login/codex");
     assert_eq!(skipped["status"], "skipped", "{skipped}");
     assert!(
         skipped["reason"]
             .as_str()
             .unwrap_or_default()
-            .contains("not yet opted into sync"),
+            .contains("rotating login kept on this device"),
         "{skipped}"
     );
     assert!(
-        !uploaded.contains(&rotating_import_object),
-        "an imported rotating login is not bulk-pushed"
+        !uploaded.contains(&rotating_import_object)
+            || carries_no_login(&source, &rotating_import_object),
+        "an imported rotating login is not bulk-pushed (only its held entry is)"
     );
+    // Decision Q59: minting on a vault-enrolled device is no longer an opt-in
+    // into sync (it sealed the login for every device before); the minted
+    // rotating login stays on this device like the imported one.
     assert!(
-        uploaded.contains(&minted_object),
-        "a rotating login minted on a vault-enrolled device is opted in"
+        !uploaded.contains(&minted_object) || carries_no_login(&source, &minted_object),
+        "a rotating login minted on a vault-enrolled device is never bulk-pushed"
     );
     assert_eq!(
         outcome(&report, "codex-minted/codex")["status"],
-        "unchanged",
-        "sealed at mint, so push has nothing to re-seal: {report}"
+        "skipped",
+        "never sealed at mint, and push keeps it local: {report}"
     );
 
-    // --- push --include-rotating: the imported login now syncs; DBSC still refused -----
+    // --- push --include-rotating: no LLM proxy host to hand the imported login
+    // over to, so it is refused, never sealed for every device (decision Q50);
+    // DBSC still refused -----
     let report = source.must_json(
         &[
             "credentials",
@@ -1039,15 +1071,18 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
     );
     let uploaded = relay.listed_ids().await;
     assert!(
-        uploaded.contains(&rotating_import_object),
-        "--include-rotating uploads the imported login"
+        !uploaded.contains(&rotating_import_object)
+            || carries_no_login(&source, &rotating_import_object),
+        "--include-rotating never uploads a rotating login without a custodian"
     );
+    let refused = outcome(&report, "codex-login/codex");
+    assert_eq!(refused["status"], "refused", "{refused}");
     assert!(
-        report["registry"]["warnings"]
-            .to_string()
-            .contains("codex-login/codex is a rotating OAuth credential"),
-        "the opt-in push warns about concurrent use: {}",
-        report["registry"]["warnings"]
+        refused["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("rotating_login_has_no_custodian"),
+        "{refused}"
     );
     assert_eq!(
         outcome(&report, &format!("{bound_profile}/browser-profile"))["status"],
@@ -1109,18 +1144,31 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         !target.profiles_dir().join(legacy_profile).exists(),
         "a device-bound session is never materialized into a profile"
     );
-    // The legitimately synced credentials did arrive, the rotating one with the warning.
+    // The legitimately synced credentials did arrive; neither rotating login,
+    // imported or minted, reached another device (decision Q59: before it, the
+    // minted one was sealed at mint and materialized here).
     assert!(target.profiles_dir().join(&claude_profile).join("metadata.json").is_file());
-    assert_eq!(
-        outcome(&pulled, "codex-login/codex")["status"],
-        "materialized",
-        "{pulled}"
-    );
-    assert!(
-        pulled["registry"]["warnings"].to_string().contains("rotating OAuth credential"),
-        "pulling a rotating credential warns about concurrent use: {}",
-        pulled["registry"]["warnings"]
-    );
+    // The target lists them from the vault (the vault is the account
+    // registry, VAR-AREQ1), as metadata entries with no key file.
+    let target_registry = ah_credentials::storage::load_registry(&target.credentials_config())
+        .await
+        .expect("target registry");
+    for (name, label) in [
+        ("codex-minted", "codex-minted/codex"),
+        ("codex-login", "codex-login/codex"),
+    ] {
+        assert!(
+            !pulled["registry"]["materialized"].to_string().contains(label),
+            "the rotating login {label} never reaches another device: {pulled}"
+        );
+        assert!(
+            target_registry
+                .find_account_by_name_and_agent(name, &ah_credentials::AgentSoftware::Codex)
+                .is_none_or(|account| account.is_metadata_entry())
+                && !target.credentials_dir().join("keys").join(name).join("codex.json").exists(),
+            "the target holds no copy of {label}"
+        );
+    }
     assert_blind(
         &relay,
         &[

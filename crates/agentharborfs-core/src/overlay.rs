@@ -124,6 +124,10 @@ impl HostLowerFs {
 }
 
 impl LowerFs for HostLowerFs {
+    fn host_path(&self, abs_path: &Path) -> Option<PathBuf> {
+        Some(self.to_host_path(abs_path))
+    }
+
     fn stat(&self, abs_path: &Path) -> FsResult<Attributes> {
         let host_path = self.to_host_path(abs_path);
         // Use symlink_metadata (lstat) to get symlink info without following

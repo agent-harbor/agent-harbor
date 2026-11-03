@@ -610,6 +610,15 @@ pub struct AgentHarborFsFuse {
 impl AgentHarborFsFuse {
     /// Create a new FUSE adapter with the given configuration
     pub fn new(config: FsConfig) -> FsResult<Self> {
+        let core = Arc::new(FsCore::new(config.clone())?);
+        Self::with_core(core, config)
+    }
+
+    /// A FUSE adapter serving an existing core, which other transports of
+    /// the same process also serve: one owner serves every transport of a
+    /// store (`AgentHarborFS-Persistence.md` § Ownership). `config` is the
+    /// configuration `core` was made with.
+    pub fn with_core(core: Arc<FsCore>, config: FsConfig) -> FsResult<Self> {
         info!(
             target = "agentharborfs::fuse",
             default_uid = config.security.default_uid,
@@ -634,27 +643,29 @@ impl AgentHarborFsFuse {
             || std::env::var("AGENTHARBORFS_FUSE_DIRECT_IO")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-        let core = Arc::new(FsCore::new(config.clone())?);
         let host_pid = std::process::id();
         let internal_pid = core.register_process_identity(host_pid, 0, 0, &[0]);
-        if let Err(err) = core.set_owner(
-            &internal_pid,
-            Path::new("/"),
-            config.security.default_uid,
-            config.security.default_gid,
-        ) {
-            warn!(
+        let root_owner = FsCore::with_vfs_paths(|| {
+            core.set_owner(
+                &internal_pid,
+                Path::new("/"),
+                config.security.default_uid,
+                config.security.default_gid,
+            )
+            .and_then(|()| core.getattr(&internal_pid, Path::new("/")))
+        });
+        match root_owner {
+            Err(err) => warn!(
                 target: "agentharborfs::fuse",
                 ?err,
                 "failed to set root directory owner"
-            );
-        } else if let Ok(attrs) = core.getattr(&internal_pid, Path::new("/")) {
-            info!(
+            ),
+            Ok(attrs) => info!(
                 target = "agentharborfs::fuse",
                 root_uid = attrs.uid,
                 root_gid = attrs.gid,
                 "root owner after init"
-            );
+            ),
         }
         let mut inodes = HashMap::new();
         let mut paths = HashMap::new();
@@ -888,6 +899,30 @@ impl AgentHarborFsFuse {
         } else {
             self.core.link(pid, old_path, new_path)
         }
+    }
+
+    /// The inode for a name `mknod` just made: a branch path gets the
+    /// branch-scoped inode `create` and `mkdir` give it, any other path the
+    /// regular one.
+    fn mknod_inode(
+        &mut self,
+        pid: &PID,
+        full_path: &[u8],
+        path: &Path,
+        branch_ctx: &Option<(BranchId, PathBuf)>,
+    ) -> FsResult<u64> {
+        let Some((branch_id, branch_path)) = branch_ctx else {
+            return self.ensure_inode_for_path(pid, full_path, path);
+        };
+        let node_id = self
+            .core
+            .resolve_path_in_branch_public(*branch_id, pid, branch_path)
+            .map(|(nid, _)| nid)
+            .unwrap_or(0);
+        let ino = generate_inode(*branch_id, branch_path, node_id);
+        self.inodes.insert(ino, full_path.to_vec());
+        self.paths.insert(full_path.to_vec(), ino);
+        Ok(ino)
     }
 
     /// Branch-aware open: routes to `open_in_branch` for paths inside
@@ -2504,6 +2539,10 @@ impl Drop for AgentHarborFsFuse {
 
 impl fuser::Filesystem for AgentHarborFsFuse {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> Result<(), c_int> {
+        // Every request is served on the session thread that calls `init`:
+        // this transport names objects by VFS path, also in a core that
+        // serves interposed processes too (a branch view).
+        FsCore::serve_vfs_paths_on_this_thread();
         // Linux-only passthrough capability negotiation
         #[cfg(target_os = "linux")]
         {
@@ -3263,9 +3302,19 @@ impl fuser::Filesystem for AgentHarborFsFuse {
         );
 
         let client_pid = self.get_client_pid(req);
-        match self.core.mknod(&client_pid, path, final_mode, rdev as u64) {
-            Ok(()) => match self.core.getattr(&client_pid, path) {
-                Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+        // Route a name under `/branches/<id>/` to the branch, the way create,
+        // mkdir, symlink, link and rename do: plain `mknod` resolves the path
+        // against the caller's branch, where `branches/<id>/…` names nothing.
+        let branch_ctx = Self::resolve_branch_context(path);
+        let mknod_result = if let Some((branch_id, ref branch_path)) = branch_ctx {
+            self.core
+                .mknod_in_branch(branch_id, &client_pid, branch_path, final_mode, rdev as u64)
+        } else {
+            self.core.mknod(&client_pid, path, final_mode, rdev as u64)
+        };
+        match mknod_result {
+            Ok(()) => match self.branch_getattr(&client_pid, path) {
+                Ok(attr) => match self.mknod_inode(&client_pid, &full_path, path, &branch_ctx) {
                     Ok(ino) => {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         // Clear any negative-dentry caching from earlier

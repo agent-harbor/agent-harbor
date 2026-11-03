@@ -1,0 +1,62 @@
+#+TITLE: A one-shot Claude turn waits about two minutes for background work before exiting
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor @ ac7387082 (operator's macOS build); code read in 08d9bb729cc
+  :area: crates/llm-api-proxy/src/main.rs, crates/llm-api-proxy/src/account_limits.rs, crates/ah-cli/src/agent
+  :END:
+
+* Observed
+
+  On the operator's macOS workstation,
+  =ah claude --account <setup-token account> --no-sandbox --non-interactive "Reply with exactly: OK"=
+  printed the model's =OK=, then stayed alive about 120 s "waiting for
+  background work" after the turn, until it was ended with SIGTERM. The
+  limit windows of the turn had already been recorded (=ah credentials
+  status= showed them, AGE =3m proxy=) before the kill.
+
+* Expected
+
+  Not specified. Proposed: a non-interactive one-shot returns within a few
+  seconds of the agent's final answer, as the AL2b drain bound assumes
+  ("a one-prompt session exits right after that response").
+
+* Evidence
+
+  Inferred from the code; not reproduced (no live Claude Code here, and no
+  real provider may be called).
+
+  - The phrase "waiting for background work" does not occur anywhere in
+    this repository (=grep -rIi "waiting for background"= over the tree,
+    excluding build output), so it is printed by the agent (Claude Code),
+    not by Agent Harbor.
+  - Agent Harbor's own post-turn waits on the capture path are bounded and
+    run *after* the agent exits: the MITM connection drain
+    (=RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT=, 5 s), the account limit recorder's
+    drain (=RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT=, 2 s; AL2b) and the
+    ingest buffer's flush (=INGEST_FLUSH_TIMEOUT=, 5 s; AL2c), all in
+    =crates/llm-api-proxy/src/main.rs= and =account_limits.rs=. The hang
+    was before the agent exited, so none of them is the wait.
+  - The windows were stored before the kill, so the AL2b/AL2c write path
+    completed promptly.
+  - Not ruled out: the agent waiting on a background request of its own
+    (telemetry, an update check, an MCP or usage call) that the MITM proxy
+    holds open, or on a background task it started.
+
+* Suggested direction
+
+  On the workstation, rerun the one-shot with the proxy's debug log
+  (=RUST_LOG=llm_api_proxy=debug=) and note which upstream connection is
+  still open during the wait (host and path only), and whether the wait
+  also happens when the launch uses no capture proxy. If the proxy holds
+  a connection the agent waits on, fix it there with a test; otherwise this
+  is the agent's own behaviour, and the launcher's non-interactive mode
+  could end it once the final answer is captured.
+
+* Related
+
+  - issues/2026-10-24-verify-marks-a-working-claude-setup-token-invalid-and-the-verdict-outlives-successful-turns.org
+  - issues/2026-10-12-a-non-interactive-agent-launch-swallows-sigterm-in-its-stdin-wrapper.org
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org (AL2b, AL2c)

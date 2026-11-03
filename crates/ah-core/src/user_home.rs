@@ -401,7 +401,9 @@ mod tests {
     /// This simulates the sandboxed environment where Claude Code sets HOME
     /// to an agent sandbox directory.
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_real_user_home_ignores_env_home_override() {
+        let _env = crate::test_env::EnvRestore::home();
         // Ensure the test-only override is not set so we exercise the
         // real passwd lookup path.
         let original_test_home = std::env::var("_AH_TEST_HOME").ok();
@@ -443,7 +445,9 @@ mod tests {
     /// Verifies that _AH_TEST_HOME overrides the passwd-based lookup,
     /// enabling unit tests to redirect home-based file lookups.
     #[test]
+    #[serial_test::serial(env)]
     fn test_home_override_takes_precedence() {
+        let _env = crate::test_env::EnvRestore::home();
         let original = std::env::var("_AH_TEST_HOME").ok();
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
@@ -467,6 +471,7 @@ mod tests {
     /// Verifies that resolve_real_user_home() always returns the passwd pw_dir,
     /// which is stable regardless of $HOME overrides.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_real_user_home_returns_consistent_path() {
         // Call twice — the result should be deterministic (same uid, same passwd entry).
         let first = resolve_real_user_home();
@@ -498,8 +503,9 @@ mod tests {
     // ------------------------------------------------------------------
     // `resolve_effective_user_home` — the write-side resolver.
     //
-    // nextest runs every test in its own process, so the `set_var` calls
-    // below cannot race a sibling test.
+    // Every test below that sets a variable is `#[serial_test::serial(env)]`
+    // and restores what it changed (`crate::test_env::EnvRestore`): a plain
+    // `cargo test` runs them all in one process.
     // ------------------------------------------------------------------
 
     /// Point every home-ish variable this repo knows about at `path`.
@@ -510,6 +516,18 @@ mod tests {
         std::env::remove_var(AH_TEST_HOME_ENV);
         std::env::set_var("HOME", path);
         std::env::set_var("USERPROFILE", path);
+        // And the XDG directories, or this redirects only half a home. The
+        // suite runner exports `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+        // `XDG_CACHE_HOME` for the whole run, and every resolver reads them
+        // before `$HOME`, so leaving them set points a caller that asked for
+        // an isolated home back out at the run's shared directories.
+        // Removed rather than set: what these tests want is the DEFAULT
+        // resolution, which is `$HOME/.local/share` and friends under the
+        // isolated home. `EnvRestore::home` captures all three, so this is
+        // put back when the test ends.
+        for key in ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+            std::env::remove_var(key);
+        }
     }
 
     /// The load-bearing isolation regression.
@@ -532,7 +550,9 @@ mod tests {
     /// The `assert_ne!` against `dirs::home_dir()` is therefore not decoration:
     /// it proves the expectation is not one the old code already satisfied.
     #[test]
+    #[serial_test::serial(env)]
     fn effective_user_home_prefers_the_explicit_override_over_ambient_env() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 
@@ -570,7 +590,9 @@ mod tests {
     /// honored, so a harness that only exports `HOME`/`USERPROFILE` (the
     /// portable way to isolate a *child process*) is isolated too.
     #[test]
+    #[serial_test::serial(env)]
     fn effective_user_home_honors_ambient_env_without_the_test_override() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         point_ambient_home_env_at(isolated.path());
 
@@ -592,7 +614,9 @@ mod tests {
     /// disagree would write the agent's state into one directory while the
     /// watcher tailed the other — a silent "no session was ever recorded".
     #[test]
+    #[serial_test::serial(env)]
     fn effective_user_home_prefers_home_over_userprofile() {
+        let _env = crate::test_env::EnvRestore::home();
         let home = tempfile::TempDir::new().expect("HOME");
         let profile = tempfile::TempDir::new().expect("USERPROFILE");
 
@@ -610,7 +634,9 @@ mod tests {
     /// An empty variable is not a home. Letting one through would turn every
     /// `home.join(..)` into a cwd-relative path — isolation lost, silently.
     #[test]
+    #[serial_test::serial(env)]
     fn effective_user_home_ignores_empty_overrides() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         point_ambient_home_env_at(isolated.path());
         std::env::set_var(AH_TEST_HOME_ENV, "");
@@ -630,7 +656,9 @@ mod tests {
     /// a test failing, and so a future `dirs` upgrade that changes the behavior
     /// is caught here rather than by another polluted `~/.claude.json`.
     #[test]
+    #[serial_test::serial(env)]
     fn dirs_home_dir_env_sensitivity_is_platform_asymmetric() {
+        let _env = crate::test_env::EnvRestore::home();
         let scratch = tempfile::TempDir::new().expect("create scratch home");
         point_ambient_home_env_at(scratch.path());
 
@@ -663,7 +691,9 @@ mod tests {
     /// `std::env::var("AH_HOME")`, which accepts `""` and would have rooted the
     /// credential vault and the Extras store at the process cwd.
     #[test]
+    #[serial_test::serial(env)]
     fn ah_base_config_dir_honors_ah_home_and_rejects_an_empty_one() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         point_ambient_home_env_at(isolated.path());
 
@@ -704,7 +734,9 @@ mod tests {
     /// a SHARED location instead. The literal is outside the temp home, so this
     /// case fails against that fallback on every platform.
     #[test]
+    #[serial_test::serial(env)]
     fn effective_local_data_dir_stays_inside_the_isolated_home() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         point_ambient_home_env_at(isolated.path());
         std::env::set_var(AH_TEST_HOME_ENV, isolated.path());
@@ -727,7 +759,9 @@ mod tests {
     /// real home looked like an AH-owned session home and received onboarding
     /// state and snapshot hooks. `_AH_TEST_HOME` stands in for the real home.
     #[test]
+    #[serial_test::serial(env)]
     fn the_real_home_is_the_callers_own_even_when_home_is_redirected() {
+        let _env = crate::test_env::EnvRestore::home();
         let real = tempfile::TempDir::new().expect("create stand-in real home");
         let redirected = tempfile::TempDir::new().expect("create redirected HOME");
         point_ambient_home_env_at(redirected.path());
@@ -747,8 +781,10 @@ mod tests {
     /// names some other directory: no environment setting may make the
     /// developer's real home writable as a session home.
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn the_passwd_home_is_the_callers_own_under_any_override() {
+        let _env = crate::test_env::EnvRestore::home();
         let scratch = tempfile::TempDir::new().expect("create scratch home");
         point_ambient_home_env_at(scratch.path());
         std::env::set_var(AH_TEST_HOME_ENV, scratch.path());
@@ -760,7 +796,9 @@ mod tests {
     /// A directory distinct from every home is an AH-owned session home, and a
     /// symlink to the caller's home is still the caller's home.
     #[test]
+    #[serial_test::serial(env)]
     fn a_session_home_is_not_the_callers_but_a_link_to_home_is() {
+        let _env = crate::test_env::EnvRestore::home();
         let home = tempfile::TempDir::new().expect("create HOME");
         let session = tempfile::TempDir::new().expect("create session home");
         point_ambient_home_env_at(home.path());

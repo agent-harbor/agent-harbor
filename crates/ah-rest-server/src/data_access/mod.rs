@@ -26,6 +26,8 @@
 
 pub mod audit;
 pub mod budget;
+pub mod clipboard;
+pub mod governance;
 pub mod handlers;
 pub mod masking;
 pub mod step_up;
@@ -63,6 +65,15 @@ pub enum ReadKind {
     Transcript,
     /// A list or search result with titles and snippets.
     List,
+    /// A metadata-only (titles-less) list row: ids, timestamps and counts,
+    /// with no content (no titles, snippets, previews or URLs). This is the
+    /// view a UI shows when the content budget is spent, alongside the step-up
+    /// prompt (`specs/Sensitive-Data-Sources.md` § "Display is disclosure":
+    /// "Over budget, the UI shows titles and metadata only"). Because it
+    /// carries no content it charges no content budget, exactly like the
+    /// facets and status endpoints, so a scripted loop cannot read content
+    /// through it — it reads none.
+    Metadata,
 }
 
 impl ReadKind {
@@ -70,6 +81,7 @@ impl ReadKind {
         match self {
             Self::Transcript => "transcript",
             Self::List => "list",
+            Self::Metadata => "metadata",
         }
     }
 
@@ -86,6 +98,9 @@ impl ReadKind {
                 snippets: 1,
                 bytes: 1,
             },
+            // A metadata-only read carries no content, so it touches no content
+            // dimension and is never refused for a spent content budget.
+            Self::Metadata => Charge::default(),
         }
     }
 }
@@ -109,6 +124,13 @@ pub enum DataAccessAlert {
     StepUpLockedOut,
     /// The first step-up factor was enrolled without a prior step-up.
     FirstFactorEnrolled { method: &'static str },
+    /// An agent session asks a human to approve an operation on an
+    /// authenticated endpoint outside its allowlist (SDS10).
+    EndpointApprovalRequested {
+        session_id: String,
+        source: String,
+        request_id: u64,
+    },
 }
 
 /// Where [`DataAccessAlert`]s go.
@@ -192,6 +214,19 @@ pub fn describe_alert(alert: &DataAccessAlert) -> (String, String) {
              your history passphrase."
                 .to_string(),
         ),
+        DataAccessAlert::EndpointApprovalRequested {
+            session_id,
+            source,
+            request_id,
+        } => (
+            "An agent asks to run an operation on an endpoint".to_string(),
+            format!(
+                "Session {session_id} asks to run an operation on {source} that its allowlist \
+                 does not cover (request {request_id}). A signed-in Agent Harbor UI can approve or \
+                 deny it (`/api/v1/sessions/{session_id}/endpoint-approvals`); it is refused if \
+                 nobody answers in time."
+            ),
+        ),
         DataAccessAlert::FirstFactorEnrolled { method } => (
             "History step-up factor set".to_string(),
             format!(
@@ -255,6 +290,18 @@ pub struct DataAccess {
     attempts: AttemptLimiter,
     presence: SharedUserPresence,
     alerts: Arc<dyn DataAccessAlerts>,
+    /// SDS10: the Approval Bus registries of the sessions' endpoint brokers.
+    endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge,
+    /// SDS9: the runner of the history adapters.
+    history_sync: Arc<crate::history_sync::HistorySync>,
+    /// SDS17: how the daemon opens the per-trust-mode screen-activity archive
+    /// indexes the history delivery surface searches.
+    screen_activity: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    /// SDS27: the clear-after-timeout scheduler for revealed values copied to
+    /// the clipboard. The daemon owns no clipboard, so its default sink reports
+    /// that no programmatic clear is possible; a GUI/TUI integration supplies a
+    /// real one.
+    clipboard: clipboard::ClipboardClears<Arc<dyn clipboard::ClipboardSink>>,
 }
 
 impl Default for DataAccess {
@@ -286,7 +333,82 @@ impl DataAccess {
             attempts: AttemptLimiter::new(),
             presence,
             alerts,
+            endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge::new(),
+            history_sync: Arc::default(),
+            screen_activity: crate::screen_archive::default_archives(),
+            clipboard: clipboard::ClipboardClears::new(
+                Arc::new(clipboard::UnavailableClipboard) as Arc<dyn clipboard::ClipboardSink>,
+                clipboard::DEFAULT_CLEAR_AFTER,
+            ),
         }
+    }
+
+    /// The same state clearing copied-to-clipboard values through `sink` after
+    /// `timeout` (SDS27). A GUI/TUI that owns a clipboard installs a real sink;
+    /// without one the daemon only audits copies and reports the timeout.
+    pub fn with_clipboard(
+        mut self,
+        sink: Arc<dyn clipboard::ClipboardSink>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        self.clipboard = clipboard::ClipboardClears::new(sink, timeout);
+        self
+    }
+
+    /// The same state serving screen-activity reads from `archives` (SDS17).
+    pub fn with_screen_activity_archives(
+        mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) -> Self {
+        self.screen_activity = archives;
+        self
+    }
+
+    /// Install the screen-activity archive provider in place (SDS17), for the
+    /// daemon's wiring and for tests that mutate the state before serving.
+    pub fn set_screen_activity_archives(
+        &mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) {
+        self.screen_activity = archives;
+    }
+
+    /// How the daemon opens the screen-activity archive indexes (SDS17).
+    pub fn screen_activity_archives(
+        &self,
+    ) -> &Arc<dyn crate::screen_archive::ScreenActivityArchives> {
+        &self.screen_activity
+    }
+
+    /// The same state answering endpoint approvals through `bridge` (the one
+    /// the daemon's endpoint brokers park their requests on).
+    pub fn with_endpoint_approvals(
+        mut self,
+        bridge: crate::endpoint_brokers::EndpointApprovalBridge,
+    ) -> Self {
+        self.endpoint_approvals = bridge;
+        self
+    }
+
+    /// The same state running the history adapters with `sync` (SDS9).
+    pub fn with_history_sync(mut self, sync: crate::history_sync::HistorySync) -> Self {
+        self.history_sync = Arc::new(sync);
+        self
+    }
+
+    /// The runner of the history adapters (SDS9).
+    pub fn history_sync(&self) -> &crate::history_sync::HistorySync {
+        &self.history_sync
+    }
+
+    /// The endpoint brokers' Approval Bus registries (SDS10).
+    pub fn endpoint_approvals(&self) -> &crate::endpoint_brokers::EndpointApprovalBridge {
+        &self.endpoint_approvals
+    }
+
+    /// Where data-access alerts go.
+    pub fn alerts(&self) -> Arc<dyn DataAccessAlerts> {
+        Arc::clone(&self.alerts)
     }
 
     /// The same state with `alerts` as its alert sink.
@@ -333,7 +455,7 @@ impl DataAccess {
         }
     }
 
-    fn fire(&self, alert: DataAccessAlert) {
+    pub(crate) fn fire(&self, alert: DataAccessAlert) {
         let alerts = Arc::clone(&self.alerts);
         // Alerts never delay or fail the request that raised them.
         tokio::spawn(async move { alerts.alert(alert).await });
@@ -407,6 +529,10 @@ impl DataAccess {
             policy,
             limit,
             grant: elevated_by.cloned(),
+            agent_session: match principal {
+                DataPrincipal::AgentSession { session_id, .. } => Some(session_id.clone()),
+                DataPrincipal::HumanUi { .. } | DataPrincipal::RestCredential => None,
+            },
         };
 
         if read.human && policy.human_access != HumanAccess::Open && read.grant.is_none() {
@@ -422,6 +548,9 @@ impl DataAccess {
         if let Some(refusal) = self.budgets.exhausted(&read.key, limit, kind.touches(), now) {
             return Err(read.refuse_over_budget(refusal).await);
         }
+        if let DataPrincipal::AgentSession { session_id, .. } = principal {
+            read.check_agent_governance(session_id).await?;
+        }
         Ok(read)
     }
 
@@ -430,6 +559,11 @@ impl DataAccess {
         let (key, _, _) = identify(principal);
         self.budgets.usage(&key, Instant::now())
     }
+}
+
+/// The audit principal of a principal.
+pub fn audit_principal(principal: &DataPrincipal) -> AuditPrincipal {
+    identify(principal).1
 }
 
 /// The budget key, audit principal and UI credential of a principal.
@@ -481,19 +615,26 @@ pub struct ContentRead<'a> {
     policy: SourceAccessPolicy,
     limit: ReadBudget,
     grant: Option<StepUpGrant>,
+    /// SDS7: the agent session reading, whose governing set the read joins.
+    agent_session: Option<String>,
 }
 
 impl ContentRead<'_> {
     /// Whether the response must be masked.
     ///
     /// Agent sessions always get masked content. A human gets masked content
-    /// unless the source's `masking = false`, or, as SDS6 implements the
-    /// milestone, the human's UI credential holds a live step-up grant.
+    /// unless the source's `masking = false`, or the human's UI credential
+    /// holds a live step-up grant.
     ///
-    /// The spec's newer "Display is disclosure" section (SDS-AREQ12, SDS27)
-    /// replaces the grant-wide lift with per-item unmask grants that have a
-    /// budget of their own. That change belongs here: this is the one place
-    /// that decides whether a response is masked.
+    /// This is the one place the masking decision is made, and it is
+    /// **grant-wide** (operator decision 2026-10-29, adopted by SDS27): a live
+    /// step-up grant lifts masking for the whole response — every item in the
+    /// conversation — for the grant's lifetime, re-masking automatically once
+    /// the grant expires or is revoked (`self.grant` is only `Some` while the
+    /// grant is live; see [`DataAccess::begin_read`]). The lift rides the
+    /// step-up grant: it is never separately budgeted, because a read's charge
+    /// does not depend on whether masking was lifted
+    /// (`specs/Sensitive-Data-Sources.md` § "Display is disclosure").
     pub fn masks(&self) -> bool {
         if !self.human {
             return true;
@@ -557,6 +698,76 @@ impl ContentRead<'_> {
         })
     }
 
+    /// SDS7: the governance each source of this read imposes on an agent
+    /// session: the source's own `allowed-providers` / `allowed-accounts`
+    /// combined with every partition's (the daemon cannot yet tell which
+    /// partition an item belongs to, so a read of a source is a read of all
+    /// of them; `DataAccessPolicy::read_policy`).
+    fn source_governance(&self) -> Vec<(String, ah_config_types::data_sources::SourceAgentPolicy)> {
+        self.sources
+            .iter()
+            .map(|source| (source.clone(), self.access.policy.read_policy(source)))
+            .collect()
+    }
+
+    /// The session-row store of this read's organization.
+    fn session_store(&self) -> Result<ah_local_db::SessionStore, ServerError> {
+        let tenant = ah_local_db::TenantId::new(self.org_id.clone())
+            .map(ah_local_db::TenantContext::new)
+            .map_err(|error| ServerError::Internal(format!("the read's organization: {error}")))?;
+        Ok(ah_local_db::SessionStore::for_database(self.db, &tenant))
+    }
+
+    /// SDS7, before any content is loaded: an agent session may read a source
+    /// only when the configuration offers it to agents (`agent-access =
+    /// "granted"`; the token's grant was checked by the data-auth layer), and
+    /// only when the session's LLM account satisfies the source's governance
+    /// and what it already read (`specs/Sensitive-Data-Sources.md` § "Session
+    /// availability", conditions 2 and 3). Each refusal is audited first.
+    ///
+    /// This is a check, not a write: [`Self::commit`] records the source in
+    /// the governing set, under the session row's lock, before the response
+    /// is served.
+    async fn check_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
+        let store = self.session_store()?;
+        match governance::probe(&store, session_id, &self.source_governance()).await {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(self.governance_refused(refusal).await),
+        }
+    }
+
+    /// SDS7: add every source of this read to the agent session's governing
+    /// set, under the session row's lock, before anything is served. A
+    /// refusal (the session's account changed since the check) is audited
+    /// and serves nothing; a failure to record serves nothing either, since
+    /// content whose governance is not recorded could later reach an account
+    /// the source excludes.
+    async fn record_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
+        let store = self.session_store()?;
+        match governance::record(&store, session_id, &self.source_governance()).await {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(self.governance_refused(refusal).await),
+        }
+    }
+
+    /// The error a governance refusal answers, audited first (a failure to
+    /// read or write the row is not a policy decision and is not audited).
+    async fn governance_refused(&self, refusal: governance::GovernanceRefusal) -> ServerError {
+        use governance::GovernanceRefusal;
+        if !matches!(refusal, GovernanceRefusal::Unavailable(_)) {
+            if let Err(error) = self.audit_refusal(refusal.code(), Charge::default()).await {
+                return error;
+            }
+        }
+        match refusal {
+            GovernanceRefusal::NotOffered { .. } => {
+                ServerError::DataSourceNotGranted(refusal.message())
+            }
+            GovernanceRefusal::Disjoint(message) => ServerError::DisjointDataSourcePolicy(message),
+            GovernanceRefusal::Unavailable(message) => ServerError::ServiceUnavailable(message),
+        }
+    }
+
     async fn audit_refusal(&self, reason: &str, charge: Charge) -> Result<(), ServerError> {
         let detail = self.detail(charge, Vec::new(), 0, 0);
         self.audit(PolicyDecisionOutcome::Deny, reason, &detail).await
@@ -602,6 +813,13 @@ impl ContentRead<'_> {
         items: Vec<String>,
         masked: usize,
     ) -> Result<(), ServerError> {
+        // SDS7: the content joins the agent session's governing set before it
+        // is charged or served. If the charge then refuses, the session keeps
+        // a governing entry for content it never received: conservative, and
+        // it only narrows the session.
+        if let Some(session_id) = &self.agent_session {
+            self.record_agent_governance(session_id).await?;
+        }
         let now = Instant::now();
         let admitted = self.access.budgets.try_charge(
             &self.key,

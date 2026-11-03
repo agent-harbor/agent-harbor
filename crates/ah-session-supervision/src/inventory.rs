@@ -462,6 +462,7 @@ pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
     unproven!(Goose),
     unproven!(Grok),
     unproven!(Amp),
+    unproven!(Muse),
     unproven!(AntiGravity),
     unproven!(Antigravity),
     unproven!(Acp),

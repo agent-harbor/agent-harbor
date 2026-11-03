@@ -20,6 +20,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::Command;
@@ -297,8 +300,18 @@ async fn seed_running_session_row(env: &TestEnv, session_id: &str) -> Result<()>
 }
 
 fn session_list_command(ah_home: &std::path::Path, pid_file: &std::path::Path) -> Command {
+    session_command(ah_home, pid_file, &["--json", "session", "list"])
+}
+
+/// An `ah` invocation that reaches only the test's daemon, through the
+/// `daemon.pid` in its isolated `AH_HOME`.
+fn session_command(
+    ah_home: &std::path::Path,
+    pid_file: &std::path::Path,
+    args: &[&str],
+) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
-    cmd.args(["--json", "session", "list"])
+    cmd.args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", pid_file)
@@ -417,8 +430,9 @@ async fn wait_for_session_status(
 /// E1: HTTP-GET /api/v1/healthz against the daemon-hosted REST server
 /// returns 200 with a non-empty body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn daemon_serves_health_endpoint() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args_with_rest(60);
 
@@ -453,8 +467,9 @@ async fn daemon_serves_health_endpoint() {
 /// Browser-origin requests from arbitrary websites must not receive CORS
 /// authorization for the unauthenticated local daemon API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn local_daemon_rest_does_not_grant_wildcard_cors_to_untrusted_origins() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args_with_rest(60);
 
@@ -504,8 +519,9 @@ async fn local_daemon_rest_does_not_grant_wildcard_cors_to_untrusted_origins() -
 /// discovery talks to REST and may be the only observer traffic while review
 /// agents are running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn rest_enabled_daemon_stays_discoverable_past_uds_idle_timeout() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args_with_rest(1);
 
@@ -543,8 +559,9 @@ async fn rest_enabled_daemon_stays_discoverable_past_uds_idle_timeout() {
 /// E2: daemon.pid contains rest.host/rest.port; webui.pid shim has the
 /// matching JSON shape with the same pid/host/port/started_at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn pid_file_carries_rest_endpoint_and_webui_shim() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args_with_rest(60);
 
@@ -600,8 +617,9 @@ async fn pid_file_carries_rest_endpoint_and_webui_shim() {
 /// E3: with the daemon already running, `webui::run_thin` discovers it,
 /// prints the URL, and does NOT cause a second daemon spawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn webui_thin_client_prints_url_without_respawning() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let counter = Arc::new(AtomicUsize::new(0));
 
@@ -703,8 +721,9 @@ async fn webui_thin_client_prints_url_without_respawning() {
 /// production entry that refuses with INPROC). The test below proves
 /// that *discovery* hands back the right `rest` endpoint after spawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn discovery_returns_rest_endpoint_after_cold_spawn() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let counter = Arc::new(AtomicUsize::new(0));
 
@@ -782,8 +801,9 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
 /// REST URL. This guards against cloud-reconciler startup regressions in the
 /// real child process spawned by the CLI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn webui_command_cold_starts_local_daemon() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -852,8 +872,9 @@ async fn webui_command_cold_starts_local_daemon() -> Result<()> {
 /// local workspace/session state and controls, so a LAN bind is only allowed
 /// when the daemon has a real REST credential configured.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -923,8 +944,9 @@ async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Resul
 /// When an operator intentionally binds daemon REST off-loopback, the daemon
 /// must honor the configured API key and deny unauthenticated session reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn non_loopback_daemon_rest_requires_configured_api_key_for_sessions() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let _api_key = EnvVarGuard::set("AH_API_KEY", "daemon-test-api-key");
     let _jwt_secret = EnvVarGuard::remove("AH_JWT_SECRET");
@@ -981,8 +1003,9 @@ fn log_file_ref(path: &std::path::Path) -> String {
 /// `ah session` is a read-only observer: without explicit remote config it
 /// discovers a running local daemon's REST endpoint from daemon.pid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1038,12 +1061,97 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
     Ok(())
 }
 
+/// A REST refusal reaches the user as the problem's own words, not the
+/// `Debug` dump of `ProblemDetails`: each session command given an id the
+/// daemon does not hold prints the problem's title, detail and status, and
+/// exits non-zero (specs/CLI/README.md § General Exit Codes: "descriptive
+/// stderr messages"). The commands that add a "session not found" sentence
+/// of their own keep the problem as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
+    std::fs::create_dir_all(&ah_home)?;
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.path().join("daemon.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let handle = tokio::spawn(
+        ServeArgs {
+            pid_file: Some(pid_file.clone()),
+            control_sock: Some(control_sock.clone()),
+            webui_pid_file: Some(webui_pid_file.clone()),
+            ..env.serve_args_with_rest(60)
+        }
+        .run(),
+    );
+
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    let problem = "Session Not Found: Session with ID 'nope' not found (HTTP 404)";
+    let debug_markers = [
+        "ProblemDetails {",
+        "problem_type",
+        "Some(404)",
+        "errors: {}",
+    ];
+    let commands: [&[&str]; 9] = [
+        &["session", "show", "nope"],
+        &["session", "logs", "nope"],
+        &["session", "timeline", "nope"],
+        &["session", "priority", "nope", "high"],
+        &["session", "stop", "nope"],
+        &["session", "prompt", "nope", "hello"],
+        &["session", "pause", "nope"],
+        &["session", "resume", "nope"],
+        &["session", "cancel", "nope"],
+    ];
+    // Every command runs before anything is asserted, so one failing run
+    // shows each command's stderr.
+    let mut failures = Vec::new();
+    for args in commands {
+        let output = session_command(&ah_home, &pid_file, args)
+            .output()
+            .with_context(|| format!("run ah {}", args.join(" ")))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dumped: Vec<&str> =
+            debug_markers.iter().copied().filter(|marker| stderr.contains(marker)).collect();
+        if output.status.success() || !stderr.contains(problem) || !dumped.is_empty() {
+            failures.push(format!(
+                "ah {} (exit {:?}, Debug dump markers {dumped:?}):\n{stderr}",
+                args.join(" "),
+                output.status.code()
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "each command must fail with {problem:?} and no Debug dump:\n{}",
+        failures.join("\n")
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
 /// `ah session list` must not keep using a live but stale local daemon whose
 /// session REST surface is broken. It should restart that local daemon once,
 /// then list sessions through the current binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home-stale-daemon");
     let runtime_dir = tempfile::Builder::new()
@@ -1095,6 +1203,7 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         },
     )
     .context("write stale daemon PID file")?;
@@ -1159,8 +1268,9 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
 /// Foreground recording commands auto-start the unified daemon and publish
 /// a REST endpoint that `ah session` can discover without --remote-server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1271,8 +1381,9 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
 /// Persisted local/ACP sessions from a previous daemon must not survive startup
 /// reconciliation as `running` rows in either REST or CLI session listings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     std::fs::create_dir_all(&ah_home)?;
@@ -1352,8 +1463,9 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
 /// Recorder connections that disappear without a terminal status must not leave
 /// `ah session list --status running` polluted with forever-running sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1471,8 +1583,9 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
 /// daemon startup must reconcile old non-terminal AHR sessions so tray/session
 /// observers do not report dead sessions as running forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1608,8 +1721,9 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
 /// `ah session` auto-starts the local daemon when no REST target is configured,
 /// matching the shared auto-daemonization path used by task-starting commands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn session_list_without_daemon_autostarts_local_daemon() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1766,8 +1880,9 @@ async fn read_pty_stream_until(
 /// recorded terminal from the session's `recording.ahr` and then ends,
 /// rather than hanging on a live stream that will never produce a byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
     let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
@@ -1956,8 +2071,9 @@ fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
 /// both mean the request passed authentication. No token or code is printed.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_core::control_plane_wire::{
         ControlRequest, ControlResponse, MintUiCredentialRequest, UI_CREDENTIAL_LOGIN_CODE,
     };
@@ -2138,8 +2254,9 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
 /// invented fixture.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn cli_passphrase_and_audit_commands_drive_the_daemons_step_up() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_cli::data_access_cmd::{
         AuditDataSourcesArgs, PassphraseArgs, PassphraseCommands, PassphraseSetArgs,
         run_audit_data_sources,
@@ -2280,8 +2397,9 @@ async fn cli_passphrase_and_audit_commands_drive_the_daemons_step_up() {
 /// its credential file. No mock: the real daemon, the real registry files and
 /// the GUI token from `ah webui --gui-token`, which is not printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn daemon_lists_its_credential_registry_on_the_account_limits_endpoint() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const MARKER: &str = "AL3DAEMONMARKER";
 
     let env = TestEnv::new();

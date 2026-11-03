@@ -390,6 +390,9 @@ pub struct LiveAntiHaltingSetup {
     clock: Option<Arc<dyn MonitorClock>>,
     takeover: Option<Arc<dyn CommandTakeover>>,
     takeover_harness: Option<&'static str>,
+    /// Where the monitor publishes its open stall incidents, for a reader in
+    /// the same process ([`OpenStallIncidents`]).
+    open_incidents: OpenStallIncidents,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -409,6 +412,7 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
             .field("clock", &self.clock)
             .field("takeover", &self.takeover.is_some())
             .field("takeover_harness", &self.takeover_harness)
+            .field("open_incidents", &self.open_incidents.snapshot().len())
             .finish()
     }
 }
@@ -432,7 +436,19 @@ impl LiveAntiHaltingSetup {
             clock: None,
             takeover: None,
             takeover_harness: None,
+            open_incidents: OpenStallIncidents::default(),
         }
+    }
+
+    /// The monitor's open stall incidents, readable while it runs.
+    ///
+    /// Held by whoever owns the session (the recorder), so a session-silence
+    /// incident can link to a hang the monitor already diagnosed instead of
+    /// raising a second alarm for it (`specs/Halt-Discovery.md` § "Session
+    /// silence detection").
+    #[must_use]
+    pub fn open_incidents(&self) -> OpenStallIncidents {
+        self.open_incidents.clone()
     }
 
     /// Install the [`CommandTakeover`] transport the monitor drives for an
@@ -1123,6 +1139,55 @@ enum Placed {
     Unrelated,
 }
 
+/// One of the Anti-Halting Monitor's currently open stall incidents, as
+/// anyone outside the monitor task sees it ([`OpenStallIncidents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenStallIncident {
+    /// The incident's `intervention_id`, which the AHR event that eventually
+    /// confirms it carries too.
+    pub intervention_id: String,
+    /// What the stalled command was found blocked on
+    /// ([`ah_command_trace_server::anti_halting::stall_type_for`]).
+    pub stall_type: String,
+}
+
+/// The monitor's open stall incidents, readable from outside its task.
+///
+/// The registry itself lives inside the monitor task and is reachable only
+/// through its input channel, which is one-way. This is a snapshot the task
+/// republishes whenever the registry changes, so another part of the same
+/// process can ask "does an open incident explain what I am seeing?" without
+/// a round trip — which is what a session-silence incident does before it
+/// raises a second alarm for a hang the monitor already diagnosed
+/// (`specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// Empty when no monitor runs at all (`[anti_halting] enabled = false`, or
+/// `--no-monitoring`), which reads as "nothing explains it".
+#[derive(Debug, Clone, Default)]
+pub struct OpenStallIncidents(Arc<std::sync::Mutex<Vec<OpenStallIncident>>>);
+
+impl OpenStallIncidents {
+    /// The incidents open right now, oldest first.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The most recently opened incident, if any: the one most likely to
+    /// explain what is happening now.
+    #[must_use]
+    pub fn latest(&self) -> Option<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().cloned()
+    }
+
+    /// Replace the published snapshot. The monitor task's own call; a test
+    /// that needs a reader to see an open incident without running a monitor
+    /// uses it to stand in for one.
+    pub fn publish(&self, incidents: Vec<OpenStallIncident>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = incidents;
+    }
+}
+
 /// A concluded stall waiting for the session to show progress.
 struct OpenIncident {
     incident: StallIncident,
@@ -1154,6 +1219,9 @@ struct LiveCommands {
     /// recurse).
     placing: bool,
     incidents: VecDeque<OpenIncident>,
+    /// The published snapshot of [`Self::incidents`], refreshed by
+    /// [`Self::publish_open_incidents`] after every change.
+    open_incidents: OpenStallIncidents,
     queued_output: Arc<AtomicUsize>,
     capacity_warned: bool,
     agent_side_full_warned: bool,
@@ -1231,6 +1299,7 @@ impl LiveCommands {
             clock,
             takeover,
             takeover_harness: _,
+            open_incidents,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -1332,6 +1401,7 @@ impl LiveCommands {
             agent_side: HashMap::new(),
             placing: false,
             incidents: VecDeque::new(),
+            open_incidents,
             queued_output,
             capacity_warned: false,
             agent_side_full_warned: false,
@@ -1894,6 +1964,7 @@ impl LiveCommands {
         let _ = command.monitor.stop_command(None);
         self.take_conclusions();
         self.incidents.retain(|open| open.stalled != key);
+        self.publish_open_incidents();
         info!(
             component = "ah-agents",
             operation = "live_anti_halting",
@@ -2158,6 +2229,7 @@ impl LiveCommands {
                 None => true,
             }
         });
+        self.publish_open_incidents();
         for (incident, event) in confirmed {
             info!(
                 component = "ah-agents",
@@ -2230,7 +2302,22 @@ impl LiveCommands {
                 stalled,
                 preexisting: self.commands.keys().copied().filter(|key| *key != stalled).collect(),
             });
+            self.publish_open_incidents();
         }
+    }
+
+    /// Republish the open incidents for readers outside this task
+    /// ([`OpenStallIncidents`]).
+    fn publish_open_incidents(&self) {
+        self.open_incidents.publish(
+            self.incidents
+                .iter()
+                .map(|open| OpenStallIncident {
+                    intervention_id: open.incident.intervention_id.clone(),
+                    stall_type: open.incident.stall_type.clone(),
+                })
+                .collect(),
+        );
     }
 
     /// One tick: notice commands whose process is gone, and check the rest.
@@ -2773,6 +2860,7 @@ impl LiveCommands {
                 "the session ended with stall incidents unconfirmed"
             );
             self.incidents.clear();
+            self.publish_open_incidents();
         }
         // The monitors are gone; with these last references the forwarder's
         // sender closes and the producer ends after acting on what it has.
@@ -3776,6 +3864,7 @@ mod exit_watch {
 
         /// The conversion lands on the documented epoch offset.
         #[test]
+        #[serial_test::parallel(env)]
         fn filetimes_convert_from_their_1601_epoch() {
             assert_eq!(
                 filetime_to_system_time(116_444_736_000_000_000),
@@ -3798,6 +3887,7 @@ mod exit_watch {
         /// ended by the exit of a process that is not it.
         #[cfg(windows)]
         #[test]
+        #[serial_test::parallel(env)]
         fn a_watch_follows_only_the_process_monitoring_started_on() {
             // The child exits with a known code; `child` keeps its handle
             // open, so its process object (and id) stay reserved for it.
@@ -3852,6 +3942,7 @@ mod tests {
     /// command string (a server, a script file, a script given its own `-c`,
     /// an interactive shell) is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_command_invocations_are_the_monitored_unit() {
         for (executable, argv) in [
             ("/bin/zsh", &["/bin/zsh", "-c", "-l", "npm test"][..]),
@@ -3971,6 +4062,7 @@ mod tests {
     /// The first standard-output message of a stdio MCP or language server
     /// shows what it is; a command's ordinary output does not.
     #[test]
+    #[serial_test::parallel(env)]
     fn protocol_peers_show_themselves_in_their_first_message() {
         let first = |text: &str, complete: bool| speaks_protocol(text.as_bytes(), complete);
         assert_eq!(
@@ -4009,6 +4101,7 @@ mod tests {
     /// every launch shape the recorder sees: the agent's own executable, an
     /// `ah` launcher's subcommand or `--agent`, the recording's agent tag.
     #[test]
+    #[serial_test::parallel(env)]
     fn shim_incompatible_agents_are_recognised() {
         let blocked = |command: &str, argv: &[&str], tag: Option<&str>| {
             agent_shim_incompatibility(command, &args(argv), tag).is_some()
@@ -4054,6 +4147,7 @@ mod tests {
 
     /// Agent Harbor's own `ah agent monitor`, however it is spelled.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_notification_monitor_is_recognised() {
         assert!(is_agent_harbor_monitor(
             "/usr/local/bin/ah",
@@ -4127,6 +4221,7 @@ mod tests {
     /// Which reported processes become monitored commands — shells on a
     /// command string that the agent starts — and how processes join them.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_selection_and_attribution() {
         let mut live = scripted(
             Some(HOST),
@@ -4319,6 +4414,7 @@ mod tests {
     /// wrapper marks the agent — and the agent's own shells are. Without the
     /// markers the agent's commands would be members of the wrapper's tree.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_launch_plumbing_is_never_a_command() {
         let processes = [
             (LAUNCHER, HOST),
@@ -4462,6 +4558,7 @@ mod tests {
     /// Grok. The tool shells next to them, which the agents tag as theirs,
     /// are commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_internal_shells_are_never_commands() {
         use crate::notification_capability::{HookFormat, NotificationHookLaunch};
         let processes: Vec<(u32, u32)> = std::iter::once((AGENT, HOST))
@@ -4638,6 +4735,7 @@ mod tests {
     /// package runner's script is plumbing, and the helper it starts runs
     /// commands like any agent-side process.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_runtime_starts_its_commands_whatever_its_shape() {
         let mut live = {
             let backend = ah_hang_diag::engine::mock::MockBackend::new()
@@ -4834,6 +4932,7 @@ mod tests {
     /// a reported end before refusing a new one, so a long session's agent
     /// keeps being recognised.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_full_agent_side_table_forgets_departed_processes() {
         let mut live = scripted(Some(HOST), 8, &[(AGENT, HOST), (9_901, AGENT)]);
         start(&mut live, AGENT, HOST, &["/usr/local/bin/node", "agent.js"]);
@@ -4860,6 +4959,7 @@ mod tests {
     /// agent-side, so the agent's commands are monitored. A helper the agent
     /// itself starts through `npx` is plumbing in the same way.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_agent_started_through_npx_runs_monitored_commands() {
         const NPX: u32 = 7_101;
         const SCRIPT: u32 = 7_102;
@@ -4953,6 +5053,7 @@ mod tests {
     /// JSON-RPC message), or that runs Agent Harbor's `ah agent monitor`, is
     /// released; a command's ordinary output keeps it monitored.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_servers_and_the_notification_monitor_are_released() {
         let mut live = scripted(
             Some(HOST),
@@ -5024,6 +5125,7 @@ mod tests {
     /// Without an agent host (a synthetic feed) every command-string shell is
     /// a command.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_host_every_command_string_shell_is_a_command() {
         let mut live = scripted(None, 8, &[(9_101, 1), (9_102, 9_101)]);
         start(&mut live, 9_101, 1, &["/usr/local/bin/npx", "server"]);
@@ -5082,6 +5184,7 @@ mod tests {
     /// check and stops being monitored.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_without_a_reported_end_is_noticed_gone() {
         let mut live = commands(None, 4);
         let command = Shell::spawn();
@@ -5120,6 +5223,7 @@ mod tests {
     /// reported only once its call **succeeded** and named a path, and a
     /// human's message is a fresh start for both detectors.
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_activity_is_tool_calls_successful_reads_and_the_humans_turns() {
         use crate::session_watchers::SessionEntryType;
         let use_of =
@@ -5233,6 +5337,7 @@ mod tests {
     /// count every Goose edit as a read — and turn the read-before-edit
     /// shape into a `read_loop`, the very false positive B1 fixes.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_read_tool_spellings_are_the_ones_the_watchers_emit() {
         // Claude Code and Codex (`session_watchers/{claude_code,codex}.rs`).
         assert!(reads_files("Read"));
@@ -5309,6 +5414,7 @@ mod tests {
     /// Where a read-tool call keeps its path, in the spellings the agents
     /// use, and what it means when there is none.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_reads_path_is_taken_from_the_argument_the_agent_used() {
         for key in [
             "file_path",
@@ -5347,6 +5453,7 @@ mod tests {
     /// to be in a program position, so `echo cargo test` is not one while
     /// `bash -c 'cargo test'` is.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_test_run_is_recognised_by_the_commands_own_words() {
         for command in [
             "cargo test -p auth",
@@ -5379,6 +5486,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_file_writes_are_successful_file_writing_tool_calls() {
         use crate::session_watchers::SessionEntryType;
         let use_of = |tool: &str, id: &str, args: serde_json::Value| SessionEntryType::ToolUse {
@@ -5455,6 +5563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn descriptions_are_quoted_and_bounded() {
         assert_eq!(
             describe("/bin/sh", &args(&["sh", "-c", "sleep 600; :"])),
@@ -5476,6 +5585,7 @@ mod tests {
     /// read only in that agent's results, so it names nothing quoted in
     /// another agent's, or in an agent whose wording was not read at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_background_launches_are_read_from_tool_results() {
         use crate::session_watchers::SessionEntryType;
         use ah_core::AgentType;
@@ -5619,6 +5729,7 @@ mod tests {
     /// running them (`AI_AGENT=claude-code_<version with dashes>_agent`);
     /// anything else reports nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_command_reports_its_agent_and_version() {
         let env = |entries: &[&str]| -> Vec<Vec<u8>> {
             entries.iter().map(|entry| entry.as_bytes().to_vec()).collect()
@@ -5685,6 +5796,7 @@ mod tests {
     /// every command then gets its backoff reminder, replacing its line, and
     /// session end retracts them.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_live_monitor_resolves_each_commands_delivery_and_reminds() {
         use ah_command_trace_server::anti_halting::{
             ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
@@ -5966,6 +6078,7 @@ mod tests {
     ///  * its summary names the closed-vocabulary pattern and the count, and
     ///    carries none of the text the agent assembled.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
         use ah_hang_diag::EngineConfig;
         use ah_notification_routing::{
@@ -6762,6 +6875,7 @@ mod tests {
     /// published on the queue — and session end terminates the taken-over tree.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it() {
         use ah_notification_routing::STALL_CONCLUDED;
         use ah_test_process_tree::ProcessTree;
@@ -6844,6 +6958,7 @@ mod tests {
     /// timeout` is terminated while the session is still running.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
         use ah_test_process_tree::ProcessTree;
 
@@ -6900,6 +7015,7 @@ mod tests {
     /// queue and the command is left alone.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -6957,6 +7073,7 @@ mod tests {
     /// published on the queue instead, so the agent's call never hangs.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_without_a_transport_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -6993,10 +7110,162 @@ mod tests {
         live.finish().await;
     }
 
+    /// The live monitor of an in-place session persists a concluded stall's
+    /// bundle in the session's working tree — `.ah/diagnostics` anchored at
+    /// `--repo`, as `ah agent record` resolves it — and the queued
+    /// `stall.concluded` names that bundle, yet the working copy's
+    /// `git status` stays clean: the evidence is never committed.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_live_conclusion_leaves_the_working_copys_status_clean() {
+        use ah_command_trace_server::anti_halting::{
+            DEFAULT_EVIDENCE_DIR, ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            STALL_CONCLUDED, register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-evidence";
+        const SESSION: &str = "ses_evidence_in_place";
+        let mut log = TakeoverLog::new("live_conclusion_status_clean");
+        let git = |log: &mut TakeoverLog, dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .expect("run git");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            log.line(format!(
+                "$ git {}\n{stdout}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(output.status.success(), "git {args:?} failed: {log}");
+            stdout
+        };
+
+        // The session's working copy: a repository with its own tracked
+        // `.ah/config.toml`, clean before the session runs.
+        let repo = tempfile::tempdir().expect("working copy");
+        std::fs::create_dir_all(repo.path().join(".ah")).expect("create .ah");
+        std::fs::write(repo.path().join(".ah/config.toml"), "[anti_halting]\n")
+            .expect("write the repository's configuration");
+        git(&mut log, repo.path(), &["init", "-q", "-b", "main"]);
+        git(&mut log, repo.path(), &["add", "-A"]);
+        git(&mut log, repo.path(), &["commit", "-q", "-m", "init"]);
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "clean before the session: {log}"
+        );
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:evidence"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(repo.path().join(DEFAULT_EVIDENCE_DIR))
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Monitor,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        let follow_up = events
+            .iter()
+            .find(|event| event.kind.as_str() == STALL_CONCLUDED)
+            .and_then(|event| event.follow_up.clone())
+            .unwrap_or_else(|| panic!("a stall.concluded with a follow-up: {events:#?}"));
+        let evidence = repo.path().join(DEFAULT_EVIDENCE_DIR);
+        let evidence = evidence.to_str().expect("utf-8 path");
+        assert!(
+            follow_up.contains(evidence),
+            "the follow-up names a bundle in the working tree: {follow_up}"
+        );
+
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "the persisted bundle must not show in git status: {log}"
+        );
+        git(&mut log, repo.path(), &["add", "-A"]);
+        assert_eq!(
+            git(&mut log, repo.path(), &["diff", "--cached", "--name-only"]),
+            "",
+            "git add -A stages no evidence: {log}"
+        );
+        live.finish().await;
+    }
+
     /// A takeover transport that cannot complete the detach degrades to the
     /// queue just like no transport at all.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_failure_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -7049,6 +7318,7 @@ mod tests {
     /// terminates it.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it() {
         use ah_background_proc::KeySequence;
         use ah_notification_routing::STALL_CONCLUDED;
@@ -7196,6 +7466,7 @@ mod tests {
     /// rather than a blank screen (`terminal_of`, `TerminalSession::new`).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended() {
         use ah_background_proc::KeySequence;
         use std::io::Read as _;
@@ -7340,6 +7611,7 @@ mod tests {
     ///   queue.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_process_timeouts_mode_selects_monitor_vs_auto_background() {
         use ah_command_trace_server::anti_halting::ProcessTimeoutMode;
         use ah_notification_routing::STALL_CONCLUDED;
@@ -7524,6 +7796,7 @@ mod tests {
     ///   detached command can be left with no owner.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_transport_reserves_ownership_before_it_releases_the_call() {
         let mut log = TakeoverLog::new("transport_reserves_before_release");
         let mut tree = ah_test_process_tree::ProcessTree::new("live_reserve_order");
@@ -7653,6 +7926,7 @@ mod tests {
     /// manager has room, and terminated when it does not — never simply left.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_transport_that_skips_the_reservation_never_leaves_a_command_unowned() {
         use ah_test_process_tree::ProcessTree;
 
@@ -7741,6 +8015,7 @@ mod tests {
     /// stall is delivered on the queue and the relay keeps relaying it.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_relay_transport_is_not_asked_for_a_backgrounded_command() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -7808,6 +8083,7 @@ mod tests {
     /// agent's call untouched and degrades to the queue.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_real_transport_refusal_leaves_the_call_and_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 

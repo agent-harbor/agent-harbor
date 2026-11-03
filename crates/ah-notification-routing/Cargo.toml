@@ -11,6 +11,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The `EmbeddedMigrationSet` type of the constant `build.rs` generates
+# (`store::NOTIFICATION_EMBEDDED_SET`) and the set-digest definition the
+# embedding test compares it with.
+ah-db-migrations = { workspace = true }
 # Agent Notification Channel M4/M5: the drain-endpoint wire protocol
 # (`drain_endpoint`) carries the `AgentNotice` projection every queue reader
 # renders, which lives with the rest of the shared notice types.
@@ -100,6 +104,12 @@ ah-hang-diag = { workspace = true }
 # milestones file), so the command a reader copies runs whatever directory the
 # path lives in. 1.1 matches the version `ah-cli` already uses.
 shell-words = "1.1"
+
+# `build.rs` watches `migrations/` and compiles in its set digest
+# (specs/Database-Promotion-Gates.md § Rules, rule 4). Without the default
+# `runner` feature, so the build script does not compile SQLx a second time.
+[build-dependencies]
+ah-db-migrations = { path = "../ah-db-migrations", default-features = false }
 
 [dev-dependencies]
 # The real Anti-Halting Monitor, for the class-1 tests in

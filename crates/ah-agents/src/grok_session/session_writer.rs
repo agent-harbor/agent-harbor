@@ -800,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_session_writer_generation() {
         let writer = GrokSessionWriter::new();
         let metadata = sample_metadata();
@@ -864,6 +865,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_session_writer_trim_to_event() {
         let writer = GrokSessionWriter::new();
         let metadata = sample_metadata();
@@ -894,6 +896,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_session_writer_inject_message() {
         let writer = GrokSessionWriter::new();
         let metadata = sample_metadata();
@@ -918,12 +921,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_fixture_structural_validation() {
         let entries = GrokSessionWriter::parse_jsonl(FIXTURE.as_bytes()).expect("parse fixture");
         validate_grok_session_structure(&entries).expect("fixture valid");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_find_dangling_tool_call_ids() {
         let entries = vec![
             GrokSessionWriter::parsed_entry_from_value(
@@ -950,6 +955,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_storage_pattern_encoding() {
         let writer = GrokSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));

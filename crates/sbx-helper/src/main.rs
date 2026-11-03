@@ -238,8 +238,22 @@ async fn main() -> anyhow::Result<()> {
     // Initialize sandbox with cgroups, seccomp, and networking enabled.
     // Supplying a manager makes enforcement mandatory: setup and attachment
     // errors propagate instead of degrading to an unconstrained workload.
-    let mut sandbox =
-        Sandbox::with_namespace_config(namespace_config).with_process_config(process_config);
+    //
+    // The sandbox dies with this helper (`with_launcher_lifecycle`). The
+    // sandbox's PID-namespace init is not this process's child but its
+    // grandchild, behind the setup helper (`agent-harbor-sandbox-setup`), so
+    // killing this process alone tears nothing down: without the lifecycle
+    // the setup helper was reparented to init and the workload ran on. That
+    // is how the safety harness leaked sandboxes spinning for hours: the
+    // harness died, its `PR_SET_PDEATHSIG` killed this helper, and nothing
+    // reached further. With it, the setup helper and the namespace init each
+    // carry a parent-death signal (re-armed after their credential changes),
+    // so the kill propagates down the chain and the namespace init's death
+    // takes every process in the namespace with it. See
+    // issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org.
+    let mut sandbox = Sandbox::with_namespace_config(namespace_config)
+        .with_process_config(process_config)
+        .with_launcher_lifecycle();
     if let Some(cgroup_config) = cgroup_config {
         sandbox = sandbox.with_cgroups(cgroup_config);
     }

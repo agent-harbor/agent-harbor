@@ -1377,7 +1377,7 @@ async fn login_does_not_hand_the_password_or_passphrase_to_the_browser_process()
     let wrapper_dir = TempDir::new().unwrap();
     let seen = wrapper_dir.path().join("browser-env.txt");
     let wrapper = wrapper_dir.path().join("chromium-wrapper.sh");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\nenv > '{}'\nexec '{}' \"$@\"\n",
@@ -1386,10 +1386,6 @@ async fn login_does_not_hand_the_password_or_passphrase_to_the_browser_process()
         ),
     )
     .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let mut cmd = env.ah();
     cmd.args([
         "credentials",

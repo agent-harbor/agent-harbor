@@ -252,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_session_generates_uuid() {
         let (sup, id) = make_supervisor_with_session();
 
@@ -270,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_transitions() {
         let (sup, id) = make_supervisor_with_session();
 
@@ -293,12 +295,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_set_state_on_missing_session_returns_false() {
         let sup = SessionSupervisor::new();
         assert!(!sup.set_state("nonexistent", DesktopSessionState::Ready));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_view_state_preserves_session_id() {
         let (sup, id) = make_supervisor_with_session();
         let original_id = id.clone();
@@ -323,6 +327,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_appium_pid_tracking() {
         let (sup, id) = make_supervisor_with_session();
         assert!(sup.set_appium_pid(&id, 12345));
@@ -331,6 +336,7 @@ mod tests {
 
     /// Core M1.a2 test: session identity survives Appium restart.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_linux_session_identity_survives_appium_restart() {
         let sup = SessionSupervisor::new();
 
@@ -376,6 +382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_stop_session_removes_it() {
         let (sup, id) = make_supervisor_with_session();
         assert_eq!(sup.session_count(), 1);
@@ -391,6 +398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recreated_session_gets_new_id() {
         let (sup, id1) = make_supervisor_with_session();
         sup.stop_session(&id1);
@@ -402,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_multiple_sessions() {
         let sup = SessionSupervisor::new();
 
@@ -433,6 +442,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handle_appium_restart_on_missing_session() {
         let sup = SessionSupervisor::new();
         assert!(
@@ -447,6 +457,7 @@ mod tests {
     /// load cleanly with an empty list — exercising the backward-
     /// compatibility default for the new field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_desktop_session_bind_metadata() {
         let (sup, id) = make_supervisor_with_session();
 

@@ -119,9 +119,32 @@
       # entry would silently undo the managed hook set, and prek would run
       # twice per commit (once directly, once through the moved dispatcher).
       # With the dispatcher present, only prepare the hook environments.
+      #
+      # Otherwise `scripts/install-git-hooks.sh` installs prek's shims wrapped
+      # so that a hook run outside the dev shell (a terminal without direnv,
+      # an IDE) re-enters it: every hook is `language: system` and needs this
+      # shell's PATH. The script handles the dispatcher case itself; the bare
+      # `prek` branches below are for checkouts that predate it (and for the
+      # platform submodule, which has its own hook configuration).
+      #
+      # A hook that re-entered the shell sets AH_GIT_HOOK_IN_DEV_SHELL. Hooks
+      # are not reinstalled from inside a running hook: git is mid-commit or
+      # mid-push, and the wrapper being run is one of the files written.
+      #
+      # The installer also keeps a Reprobuild dispatcher that ANOTHER hook
+      # manager displaced (python `pre-commit install` moves it to
+      # `pre-commit.legacy`, where prek's install would overwrite it); see
+      # "Keeping Reprobuild's dispatchers" in the script. Its stderr is left
+      # visible so that a restore, or a hook it refused to touch, is reported.
       prekHookInstaller = ''
         ah_install_prek_hooks() {
-          local hook
+          local hook top
+          [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
+          top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+          if [ -n "$top" ] && [ -x "$top/scripts/install-git-hooks.sh" ]; then
+            "$top/scripts/install-git-hooks.sh" --install-hooks >/dev/null || true
+            return 0
+          fi
           hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
           if [ -n "$hook" ] && grep -q 'reprobuild hook dispatcher' "$hook" 2>/dev/null; then
             prek prepare-hooks >/dev/null 2>&1 || true
@@ -190,8 +213,8 @@
           inputs'.vm-harness.packages.default
 
           # GuiAssert — the desktop substrate the Rust binding
-          # `crates/ah-desktop-guiassert` drives (opt-in via
-          # `ah desktop --substrate guiassert`). `guiassert` is the
+          # `crates/ah-desktop-guiassert` drives (the `ah desktop` default on
+          # Linux; `--substrate guiassert` elsewhere). `guiassert` is the
           # production CLI; `guiassert-fixture` is the same CLI on GuiAssert's
           # deterministic fixture backend, which `just test-guiassert-binding`
           # runs against. Pinned by the `guiassert` flake input.
@@ -281,6 +304,18 @@
           # The whisper-rs crate uses bindgen which needs libclang to generate
           # Rust FFI bindings from whisper.cpp C headers.
           pkgs.llvmPackages.libclang
+          # And cmake, which the same crate shells out to for whisper.cpp
+          # itself -- `ah-cli/Cargo.toml` says so ("whisper.cpp via whisper-rs
+          # needs CMake + libclang") and only half of that was ever declared
+          # here. The missing half was invisible on a developer machine,
+          # because `cmake` is a common thing to have in a user profile
+          # (`~/.nix-profile/bin/cmake` on the author's Mac), and invisible in
+          # CI for as long as the bindgen step failed first and never reached
+          # it. With `8d1fa25a85` fixing bindgen, the clippy hook's
+          # `--all-features` build got one step further and stopped on
+          # `failed to execute command: No such file or directory ... is
+          # `cmake` not installed?` -- 2026-10-30, run 41032450004.
+          pkgs.cmake
           pkgs.onnxruntime
         ]
         ++ pkgs.lib.optionals isLinux [
@@ -719,6 +754,16 @@
           exit 1
         fi
 
+        # Mark WHICH checkout's dev shell this is, so the `dev-bin/just` and
+        # `scripts/nix-env.sh` launchers can tell "this project's shell is
+        # already active" (stay out of `nix develop`) from "some OTHER
+        # workspace's Nix shell leaked in" (IN_NIX_SHELL is set but this
+        # checkout's CARGO_TARGET_DIR/PATH are not, so they must re-enter).
+        # Keying those launchers on a bare IN_NIX_SHELL made a host-home launch
+        # from a foreign Nix shell build cold -- see
+        # issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-...
+        export AH_DEV_SHELL_ROOT="$_ah_repo_root"
+
         _ah_ws_id="$(printf '%s' "$_ah_repo_root" | sha256sum | cut -c1-16)"
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
@@ -751,6 +796,28 @@
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+
+        # bindgen drives libclang DIRECTLY, so it inherits none of the include
+        # paths the cc wrapper passes to a normal compile. On Nix there is no
+        # /usr/include to fall back on, so a bare `clang -include stdio.h` in
+        # this shell fails -- and so does whisper-rs-sys's build script, with
+        #
+        #   Unable to generate bindings: clang diagnosed error:
+        #   ./whisper.cpp/ggml/include/ggml.h:214:10: fatal error:
+        #   'stdio.h' file not found
+        #
+        # That is what turned `lint` red in `Run Lint` on 2026-10-30
+        # (41006370744, runner gpu-server-002-agent-harbor-002). It had passed
+        # twice on gpu-server-001, which is the tell: nothing about the hosts
+        # differs except whether `whisper-rs-sys` was already built in the
+        # persistent CARGO_TARGET_DIR. A build that only works from a warm
+        # cache is a build that fails on whichever runner draws the cold one.
+        #
+        # The flags come from the cc wrapper's own `nix-support` files rather
+        # than from hardcoded store paths, so this carries no compiler or libc
+        # version to keep in sync, and `-idirafter` for clang's builtin headers
+        # keeps them BEHIND libc's -- the ordering the wrapper itself uses.
+        export BINDGEN_EXTRA_CLANG_ARGS="$(cat ${pkgs.stdenv.cc}/nix-support/libc-cflags 2>/dev/null || true) $(cat ${pkgs.stdenv.cc}/nix-support/cc-cflags 2>/dev/null || true) -idirafter ${pkgs.llvmPackages.libclang.lib}/lib/clang/${pkgs.lib.versions.major pkgs.llvmPackages.libclang.version}/include''${BINDGEN_EXTRA_CLANG_ARGS:+ $BINDGEN_EXTRA_CLANG_ARGS}"
         export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"
         export ORT_PREFER_DYNAMIC_LINK=1
         ${pkgs.lib.optionalString isDarwin ''

@@ -222,6 +222,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             cache_write_1h_tokens: 0,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-1".to_vec(),
         },
     );
 
@@ -253,6 +254,53 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(
         decoded.cache_observation_json.as_slice(),
         br#"{"schemaVersion":1}"#
+    );
+    assert_eq!(decoded.exchange_id.as_slice(), b"x-1");
+}
+
+/// HD-AREQ5: the proxy's LLM traffic notification decodes field for field in
+/// the recorder's mirror (`ah_core::expected_events_client::LlmTrafficData`),
+/// so a chunk, its cap and its exchange size reach the recorder intact.
+#[test]
+fn proxy_llm_traffic_notification_decodes_with_core_client_wire_shape() {
+    use ssz::{Decode, Encode};
+
+    let proxy_event = llm_api_proxy::notification_socket::ExpectedEventRequest::LlmTraffic(
+        llm_api_proxy::notification_socket::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: llm_api_proxy::notification_socket::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        },
+    );
+    let wire = proxy_event.as_ssz_bytes();
+    let decoded = ah_core::expected_events_client::ExpectedEventRequest::from_ssz_bytes(&wire)
+        .expect("ah-core client must decode proxy LlmTraffic notifications");
+    let ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(decoded) = decoded else {
+        panic!("expected LlmTraffic");
+    };
+    assert_eq!(
+        decoded,
+        ah_core::expected_events_client::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: ah_core::expected_events_client::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        }
     );
 }
 
@@ -508,6 +556,56 @@ async fn run_recorded_host_home_launch(
     removed_env: &[&str],
     sender: Option<&Path>,
 ) -> HostHomeLaunch {
+    run_recorded_launch(
+        ah,
+        agent,
+        label,
+        env,
+        removed_env,
+        sender.map_or(StandInTraffic::None, StandInTraffic::Host),
+        false,
+    )
+    .await
+}
+
+/// What the stand-in agent sends.
+enum StandInTraffic<'a> {
+    /// Nothing.
+    None,
+    /// One non-inference probe and one inference request, with this
+    /// `https_origin_client` ([`write_request_sending_stand_in`]).
+    Host(&'a Path),
+    /// One inference request, to a backend it runs itself
+    /// ([`write_in_sandbox_request_stand_in`]).
+    // Constructed only by `sandboxed_capture_reaches_the_recorder_through_the_notification_sink`,
+    // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    InSandbox(InSandboxBackend<'a>),
+}
+
+/// The inference backend a sandboxed stand-in runs on its own loopback: the
+/// sandbox's network namespace cannot reach one on the host's. Built only
+/// with [`StandInTraffic::InSandbox`], so off Linux its fields are unread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct InSandboxBackend<'a> {
+    client: &'a Path,
+    backend: &'a Path,
+    listen: SocketAddr,
+    response_body: &'a Path,
+    request_log: &'a Path,
+}
+
+/// [`run_recorded_host_home_launch`], with any [`StandInTraffic`], in the
+/// default local sandbox when `sandboxed`.
+async fn run_recorded_launch(
+    ah: &Path,
+    agent: &StandInAgent,
+    label: &str,
+    env: &[(&str, std::ffi::OsString)],
+    removed_env: &[&str],
+    traffic: StandInTraffic<'_>,
+    sandboxed: bool,
+) -> HostHomeLaunch {
     let log_path = unique_test_log(&format!("{label}-{}", agent.launcher));
     let temp = tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");
@@ -569,31 +667,36 @@ async fn run_recorded_host_home_launch(
         },
     )
     .expect("install the stand-in agent");
-    let stand_in = match sender {
-        Some(sender) => {
+    let stand_in = match traffic {
+        StandInTraffic::Host(sender) => {
             write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender)
         }
-        None => stand_in,
+        StandInTraffic::InSandbox(backend) => {
+            write_in_sandbox_request_stand_in(&temp.path().join("sender"), &stand_in, &backend)
+        }
+        StandInTraffic::None => stand_in,
     };
 
     let ahr_path = temp.path().join("session.ahr");
     let mut cmd = Command::new(ah);
-    cmd.arg(agent.launcher)
-        .args([
-            "--no-sandbox",
-            "--working-copy",
-            "in-place",
-            "--fs-snapshots",
-            "disable",
-            "--home-isolation",
-            "host",
-            "--cwd",
-        ])
-        .arg(&workspace)
-        .current_dir(&workspace)
-        .env(agent.binary_env, &stand_in)
-        .env("AH_RECORD_OUT_FILE", &ahr_path)
-        .env("NO_COLOR", "1");
+    cmd.arg(agent.launcher);
+    if !sandboxed {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.args([
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+        "--home-isolation",
+        "host",
+        "--cwd",
+    ])
+    .arg(&workspace)
+    .current_dir(&workspace)
+    .env(agent.binary_env, &stand_in)
+    .env("AH_RECORD_OUT_FILE", &ahr_path)
+    .env("NO_COLOR", "1");
     for key in [
         "AH_REQUEST_CAPTURE",
         "AH_REQUEST_CAPTURE_ACTIVE",
@@ -948,6 +1051,98 @@ async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
     );
 }
 
+/// A **sandboxed** launch's captured requests reach the recorder
+/// (`specs/LLM-Request-Capture.md` § "The notification sink").
+///
+/// The capture wrapper runs inside the Linux local sandbox, which carries the
+/// recorder's endpoint directories read-only, so it cannot bind the
+/// notification socket the recorder connects to; before the sink, the session
+/// recorded no `LlmRequest` and superseded its capability with the degraded
+/// profile. The capture now connects to the recorder's sink instead.
+///
+/// The sandbox's network namespace has only its own loopback, so the
+/// stand-in runs the inference backend there ([`InSandboxBackend`]) and the
+/// route points the provider host's inference endpoints at it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let client = https_origin_client_path();
+    let backend = https_origin_client_path().with_file_name("http_canned_backend");
+    let temp = tempdir().expect("tempdir");
+    let case = TRANSPARENT_AHR_CASES
+        .iter()
+        .find(|case| case.agent == "claude")
+        .copied()
+        .expect("the claude capture case");
+    let response_body = temp.path().join("response.json");
+    std::fs::write(&response_body, case.response_body).expect("write the canned response");
+    let request_log = temp.path().join("backend-requests.log");
+    // Any port: the sandbox's loopback is its own. Taken from the host's
+    // free ones only so the route names a plausible address.
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("pick a backend port");
+    // The upstream is never reached: only the inference request is sent, and
+    // the route sends it to the backend.
+    let route = format!(
+        "{}=https://{LOOPBACK_UPSTREAM_HOST}:9,backend=http://{listen}",
+        case.origin_host
+    );
+
+    let launch = run_recorded_launch(
+        &ah,
+        &STAND_IN_CLAUDE,
+        "sandboxed-capture",
+        &[
+            ("AH_LLM_API_PROXY_BIN", proxy.into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.into_os_string()),
+            ("AH_REQUEST_CAPTURE_ROUTES", route.into()),
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
+        ],
+        &["LLM_API_PROXY"],
+        StandInTraffic::InSandbox(InSandboxBackend {
+            client: &client,
+            backend: &backend,
+            listen,
+            response_body: &response_body,
+            request_log: &request_log,
+        }),
+        true,
+    )
+    .await;
+    let context = format!("log={}", launch.log_path.display());
+
+    let served = std::fs::read_to_string(&request_log).unwrap_or_default();
+    assert!(
+        served.starts_with("POST /v1/messages HTTP/1.1"),
+        "the inference request never reached the in-sandbox backend: {served:?}; {context}"
+    );
+    let llm_events = llm_request_events(&launch.events);
+    assert_eq!(
+        llm_events.len(),
+        1,
+        "the sandboxed capture's request reaches the recorder; {context}"
+    );
+    let usage = llm_events[0]
+        .usage
+        .as_ref()
+        .unwrap_or_else(|| panic!("the LlmRequest carries no token usage; {context}"));
+    assert_token_usage(case, usage);
+    let monitoring = monitoring_capabilities(&launch.events);
+    assert_eq!(
+        monitoring["llm_request_capture"], true,
+        "a sandboxed capture that reached the recorder is not degraded; {context}"
+    );
+    assert_eq!(monitoring["event_fusion"], "full", "{context}");
+    assert_eq!(
+        monitoring["transport"], "transparent-mitm-or-proxy",
+        "{context}"
+    );
+}
+
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
 /// arguments (keeping the fake's logs and version output), and then, for a
 /// launch given `ANTHROPIC_BASE_URL`, sends one non-inference probe and one
@@ -980,6 +1175,53 @@ exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agen
 
 #[cfg(not(unix))]
 fn write_request_sending_stand_in(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
+    fake.to_path_buf()
+}
+
+/// Write a Claude stand-in at `dir/claude` that runs `fake` with its
+/// arguments, and then, for a launch given `ANTHROPIC_BASE_URL`, starts the
+/// [`InSandboxBackend`] on its own loopback and sends one `/v1/messages`
+/// request to that URL with the backend's client, trusting only the MITM CA
+/// the capture wrapper provides.
+#[cfg(unix)]
+fn write_in_sandbox_request_stand_in(
+    dir: &Path,
+    fake: &Path,
+    backend: &InSandboxBackend<'_>,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).expect("create sender stand-in dir");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+{fake} "$@" || exit $?
+case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
+[ -n "${{ANTHROPIC_BASE_URL:-}}" ] || exit 0
+addr=${{ANTHROPIC_BASE_URL#https://}}
+addr=${{addr%%/*}}
+exec {backend} {listen} {body} {log} -- {client} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /v1/messages
+"#,
+        fake = quote(fake),
+        backend = quote(backend.backend),
+        listen = backend.listen,
+        body = quote(backend.response_body),
+        log = quote(backend.request_log),
+        client = quote(backend.client),
+    );
+    let path = dir.join("claude");
+    std::fs::write(&path, script).expect("write sender stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make sender stand-in executable");
+    path
+}
+
+#[cfg(not(unix))]
+fn write_in_sandbox_request_stand_in(
+    _dir: &Path,
+    fake: &Path,
+    _backend: &InSandboxBackend<'_>,
+) -> PathBuf {
     fake.to_path_buf()
 }
 

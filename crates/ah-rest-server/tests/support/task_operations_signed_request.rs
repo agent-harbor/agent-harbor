@@ -430,6 +430,7 @@ fn operation_row(
         stored_revision: None,
         execution_report: None,
         effect_nonce: None,
+        nesting: Vec::new(),
     };
     stored.push_event(OperationEventKind::IntentRecorded, at, None, None, None);
     stored.record.status = status;
@@ -498,6 +499,8 @@ async fn seed_session(
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .context("persist the session")?;

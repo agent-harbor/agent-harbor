@@ -39,6 +39,78 @@ A `@VERSION` other than `latest` is refused rather than dropped: a local launch
 runs the agent binary that is installed and cannot select a version, so
 silently ignoring the pin would hand the caller an agent it did not ask for.
 
+**Which priority.** `--priority <urgent|high|normal|low>` sets the new session's
+priority ([Inbox-Prioritization.md](../Inbox-Prioritization.md#session-priority)).
+It is precedence-participating: `--priority` > `AH_PRIORITY` > `[inbox]
+default-priority` ([Configuration.md](../Configuration.md#inbox-section)), and
+`normal` when none is set. `ah task`, `ah agent start` and the direct launchers
+take the same flag.
+
+The level is stored on the session's record, and the launch writes that record
+before the agent starts: a `--detach` launch registers the session before it
+spawns its child, and a recorded foreground launch (the default) registers it
+before its recorder starts, so either session can be changed afterwards with
+`ah session priority`. Two launch shapes create **no** session record of their
+own: a launch with `--no-record`, and `ah agent start`. Both validate every layer
+and refuse an invalid level, and both answer one question the same way — does
+something else hold the session record they run inside?
+
+- A recorder reports the session to a task manager (`AH_TASK_MANAGER_SOCKET`,
+  which `ah agent record` exports with the session's `AH_SESSION_ID`; or
+  `ah agent start --task-manager-socket`): this is how a local task manager and
+  the daemon's executor run every agent, as
+  `ah agent record … -- ah <agent> --no-record …`. The socket's owner created
+  the session with its level. When
+  the recorder reports to the local daemon and the daemon has no row for the
+  session yet — a bare `ah agent record --task-manager-socket <daemon socket>` —
+  the launch registers the row with its level before the agent starts. An
+  explicit `--priority` that the record does not carry is reported as not
+  applied; an inherited `AH_PRIORITY` or configured default is not.
+- A Direct API base URL, a detached launch's child, or the `--no-record` child
+  of a recorded launch: the remote server or the launcher created the record
+  with the level.
+- Otherwise — a `--no-record` launch or `ah agent start` run on its own — no
+  session list, inbox or `ah session priority` can see the session, so it cannot
+  store a level; when a layer set one the launch prints, on stderr,
+  `warning: session priority <level> (from <layer>) is not stored: …` and runs.
+
+**Which description.** `--description <TEXT>` gives the session a one-line
+label, stored on the session's record next to its priority (so a `--no-record`
+launch keeps none) and printed by `ah session list` and `ah session show`. It is
+what this machine's daemon discloses to the servers it registers the session
+with, where it identifies the session in place of the working directory they
+never learn ([Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The
+text is trimmed and must be one line of at most 200 characters with no control
+characters; anything else is refused before the launch starts. A launch without
+it has no description, here or on a server: none is derived from the working
+directory or the prompt.
+
+### ah session priority
+
+```text
+ah session priority <SESSION_ID> <LEVEL> [OPTIONS]
+
+DESCRIPTION: Change a session's priority
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session to change (an id prefix is accepted)
+  LEVEL                       urgent, high, normal or low
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "priority": "<LEVEL>" }` and prints
+the new level (the updated session with the global `--json`). A change is
+recorded on the session's timeline as a `priority_changed` event (`from`, `to`,
+`by`) and broadcast over SSE, so every open view re-sorts; setting the level the
+session already has records nothing. An unknown level is refused before any
+request is sent. A fork or a child session took its parent's level when it was
+created and is not affected by later changes to the parent.
+
 ### ah session list
 
 ```text
@@ -79,6 +151,41 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
+- Each row is the session's short id and status, then, when known, the
+  agent's reported outcome, whether it awaits input, `host: <name>` when the
+  session names the machine it runs on, and the session's `--description`;
+  `--json` carries them as `workspace.host` and `description`.
+- **Sub-sessions fold under their parent.** A session whose parent
+  (`parentSessionIds`, the session DAG of
+  [`ah session children`](#ah-session-children--ah-session-tree), which also
+  links an imported sub-agent or fork to its parent session,
+  [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow)) is
+  among the listed sessions is printed right after that parent, indented by two
+  spaces per level, instead of as a row of its own at its place in the order:
+
+  ```text
+  6c1e2a4f completed host: build-03
+    a7342e21 completed host: build-03
+    b91f0c33 completed host: build-03
+  0f5c77d1 running
+  ```
+
+  - The row itself is unchanged: the indentation is leading spaces before the
+    id column, so a reader that splits on whitespace (`awk '{print $1}'`, a
+    shell `read`) reads the same fields, and one that splits on tabs trims the
+    first field.
+  - The parents and the children keep the list's order (most recent first)
+    among themselves. A session naming several listed parents (a merge node)
+    is printed once, under the first of them in `parentSessionIds`.
+  - A session whose parent is not among the listed sessions (another page, a
+    filtered-out status, a parent the server does not hold) is printed at top
+    level at its own place, so nothing a page holds is hidden, and paging is
+    unchanged: a page is the same sessions, folded. A parentage cycle, which
+    the ledger should never hold, is broken at the first of its sessions in
+    the order, which is printed at top level.
+  - `--json` is the flat page the server returned, in its order; each session
+    carries its `parentSessionIds`, from which a consumer folds it.
+
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
@@ -131,7 +238,14 @@ Where candidates come from:
 - `ah agent monitor --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate lookup is bounded by a short timeout, so an unreachable server
-  cannot stall a command before its normal path.
+  cannot stall a command before its normal path. When the session listing times
+  out or fails and the prefix then matches nothing, the command says so on
+  stderr before its ordinary not-found error, so a transient outage is not
+  mistaken for an unknown id:
+
+  ```text
+  warning: could not resolve session prefix `a7342e21` within 3s (the session store is busy); pass the full id or retry
+  ```
 
 An argument that is already a full id (a canonical UUID, optionally with a
 `.<suffix>`) is used as given, with no lookup — so the suffix after a full
@@ -145,6 +259,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
                                [--split <none|horizontal|vertical|auto>]
                                [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+                               [--connect-timeout <DURATION>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
@@ -179,6 +294,12 @@ OPTIONS
                          server that has none yet. Idempotent. `--split`
                          defaults to `none` here.
   --executor <ID>        With --running: only sessions placed on this executor.
+  --connect-timeout <DURATION>
+                         How long the first connection to the server keeps
+                         being retried while it fails transiently (see FIRST
+                         CONNECTION): `30s`, `2m`, `500ms`, or seconds; `0`
+                         tries once. Default 30s; also read from
+                         AH_ATTACH_CONNECT_TIMEOUT.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -203,6 +324,18 @@ DESCRIPTION
                                           channel and pipes it to you.
     3. A share permalink / token         → `ah session join` semantics.
 
+  With no server named (no `--server`, `--remote-server`, `--api-base-url` or
+  configured `remote-server`), case 2 is the local daemon's: a running daemon
+  that does not hold the session itself is asked to attach it
+  (`AttachSessionTerminal` on its control socket). When the session runs on
+  one of its connected `[servers.<name>]`, the daemon opens that server's
+  terminal WebSocket with the entry's credential (its `ah login` session or
+  API key, which never reaches this command) and the attach reads and writes
+  the terminal over the control connection; a session on an offline server
+  fails with that server's connection state, and a session nobody knows falls
+  through to case 3 with an error naming the servers asked
+  ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
+
   Case 2 requires a server (`ah login`, or `--remote-server`); the machine
   running the session does NOT need a public address, an SSH daemon, or an open
   inbound port. Its executor already holds an outbound connection to the
@@ -226,6 +359,30 @@ BEHAVIOR
     client reconnects by itself, with backoff capped at 30 s, also across a
     restart of the server, and the reattach repaints the screen.
 
+FIRST CONNECTION
+  Reaching a fleet session takes two requests before anything is on the
+  screen: the server is asked whether it has the session, then the terminal
+  WebSocket is opened. While either fails in a way that may pass by itself,
+  it is retried with capped exponential backoff (200 ms doubling to 2 s),
+  under one deadline for both (--connect-timeout, default 30 s); each attempt
+  is bounded at 10 s. Transient means:
+
+  - nothing is listening yet (connection refused), or the connection was
+    reset, aborted or timed out — a server still starting, or a machine so
+    loaded that the first loopback handshake misses;
+  - a `5xx` answer, e.g. `503` from a server or proxy that is starting.
+
+  An answer is final and fails at once with its own message: `401` (naming
+  `ah login` and `api_key_file`, after one renewal of a stored session),
+  `403`, `404` for a session the server does not have, a credential that
+  cannot be produced, a malformed URL or a TLS failure. When the deadline
+  passes the last failure is reported, with the attempt count. This matters
+  most for an attachment placed in a multiplexer pane (PLACEMENT), which
+  runs where nobody may be looking: an attach that gave up on its first
+  attempt left a pane — or, on GNU screen, no window at all — with no
+  attachment in it. Whatever ends an attach with an error is also written
+  to the log (`AH_LOG_FILE`, or the configured log file).
+
 ATTACH IS NOT A LOG VIEWER
   Attach connects to the PTY the agent runs under: the agent's own full-screen
   TUI is repainted in your terminal and your keystrokes drive it.
@@ -247,7 +404,9 @@ PLACEMENT (--split, --running)
   named (or the default this command would have used). It never receives a
   credential, on its command line or in its environment: it authenticates as
   any `ah` you start does (the session `ah login` stored, or the catalog
-  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  entry's `api_key_file`). It uses the default first-connection deadline
+  (FIRST CONNECTION), or AH_ATTACH_CONNECT_TIMEOUT where the multiplexer
+  passes it on. For that reason --api-key, --bearer-token and
   --token are refused with --split and --running.
 
   A pane already attached to the session is focused instead of duplicated. It
@@ -332,11 +491,36 @@ DESCRIPTION
   torn down, and stored beside the daemon database. It therefore answers after
   an isolated workspace is gone, and it answers from the moment a run starts.
 
+  Every session a recorded `ah` launch starts has one, detached or not. (An
+  unrecorded `--no-record` launch that registers its own session row because
+  it runs under an `ah agent record` it did not start assembles none, and
+  `ah session report` says the daemon holds it, below.) A FOREGROUND direct
+  launch (`ah claude ...`, `ah session new ...` without `--detach`)
+  assembles its report when it registers its session, before its recorder
+  starts, and settles it when the agent ends, exactly as a detached launch
+  does: the same report, carrying the outcome (`succeeded`; `failed` for a
+  non-zero exit, including an agent ended by a signal; `cancelled` after an
+  operator's stop) and the failure text, and one `session.finished` published
+  on the session's queue. Holding the terminal is not a reason to publish
+  nothing: the caller of a foreground launch may itself be an agent waiting on
+  `ah agent monitor`.
+
+  An ID with no stored report is refused, and the refusal says which of two
+  things it is. When this installation's daemon database holds a session row
+  for ID, the session exists and no report was ever assembled for it (a
+  session recorded before foreground launches assembled reports, the
+  `--no-record` launch above, or one whose report store could not be
+  written); the refusal says so and names
+  `ah session show <ID>`. The database is read as a file, read-only: the
+  refusal neither starts nor waits for a daemon, and never creates or migrates
+  its database. Otherwise the id is unknown here: it is wrong, or the run was
+  started by another installation.
+
   Output is concise by default: the verdict, the retries and the next action.
   `--detail` adds the agent-written sections, which quote the reviewed material
   and are framed as external input rather than as substrate-authored text.
 
-  The concise output states four things beyond the verdict, and all four are
+  The concise output states five things beyond the verdict, and all five are
   substrate-computed (Agent-Notification-Channel.md § "What a run's terminal
   state is derived from, and what the report states"):
 
@@ -352,7 +536,11 @@ DESCRIPTION
     * the run's RESOURCE DISPOSITION, when it is not "released". A run that kept
       or could not release what it allocated says so here, because that is the
       difference between "done" and "done, and something of yours is still
-      allocated", and the next action names it instead of "nothing".
+      allocated", and the next action names it instead of "nothing";
+    * the SHAPE of what there is to read — a few sizes and counts Agent Harbor
+      measured at settle (§ "The shape line" below) — so a reader chooses
+      between stopping here, `--detail`, the log and the diff before spending
+      tokens on any of them.
 
   A session with NO workers — a direct agent launch such as
   `ah codex --detach`, or a command that does its work itself — has no worker
@@ -370,7 +558,8 @@ DESCRIPTION
   message keeps its last 200 lines and 16 KiB, and every escape sequence and
   control character other than newline and tab is removed from it both when it
   is stored and when it is rendered, so an agent's words cannot drive the
-  reader's terminal.
+  reader's terminal. How long the kept message is, and whether the bound cut
+  it, is stated on the shape line.
 
 ARGS
   ID   The session or run id the notification named
@@ -381,6 +570,89 @@ OPTIONS
   --artifacts   Print the run's artifact paths (debugging; not the advertised
                 interface)
 ```
+
+#### The shape line
+
+The concise output is where a reader decides how deep to pull: stop at the
+verdict, read `--detail`, open the log, or diff the branch. The verdict and
+`next:` lines say _what happened_; they do not say _how much there is to read_,
+so a reader who wants to know whether `--detail` is four lines or 16 KiB has
+to fetch it to find out, and every fetch is paid for in context
+(Agent-Notification-Channel.md § "The final report", "Concise by default,
+fuller on request"). The **shape line** closes that gap: one line of numbers
+Agent Harbor measured itself when the session settled, printed after the
+verdict and before the retry line.
+
+```text
+codex ses_01JD8Z succeeded after 3m6s; the agent reports outcome done
+shape: final message 280 B (4 lines); 2 uncommitted files (2 new); diff n/a; 11 turns, 38 tool calls; 0 retries, 0 restarts; stall warnings n/a; log 12 KiB
+next: ah session report ses_01JD8Z --detail — the agent's own report; its exit status does not say whether the work is done
+```
+
+The rules:
+
+- **Substrate-authored only.** Every field is a count or a byte size that Agent
+  Harbor measured; none is parsed out of, or quoted from, agent text. A length
+  measured on the agent's final message is Agent Harbor's fact _about_ that
+  text, not the text, so the line sits above the external banner beside the
+  annotations, and `session.finished` may carry it (Agent-Notification-Channel.md
+  § "What the notification may say, and what it may not"). The test that pins
+  the `session.finished` summary against agent prose pins this line and its
+  clause too.
+- **`n/a`, never `0`, for what was not observed.** A launch whose events were not
+  recorded has no turn count; printing `0 tool calls` for it would send the
+  reader away from `--detail` on a number that was never measured. Every field
+  distinguishes "none" from "not observable for this launch", in the line as
+  `n/a` and in `--json` as `null`.
+- **Measured at settle, kept with the report.** The numbers are fields of the
+  stored report, computed by the settlement that writes it. They therefore
+  answer after the workspace and the log are gone, and the log size matches the
+  file the final message was read from. A launch that settles twice (the inner
+  and the outer settlement) recomputes them and keeps the later observation, as
+  it does the annotations.
+- **Nothing but retries is summed over children.** A fan-out run's line carries
+  what the run itself has — its retries, its log — and `n/a` for the rest; a
+  child's own report has the child's numbers, and the per-child retry line
+  remains the place that lists attempts, budget and remainder.
+- **Derivable at settle, or the capture is named.** Each field below says where
+  its number comes from. A field whose data the settlement cannot yet read names
+  the capture it needs and is `n/a` until that capture ships. No field may be
+  filled in by reading agent output for a number the agent states.
+
+The fields, in the order the line prints them. The key is the `--json` name.
+
+| Field                                             | Definition                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Source at settle                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `final_message_bytes`, `final_message_lines`      | Length of the stored agent-written section — the report file's kept head or the final message's kept tail, after the bounds and the control-character scrubbing above — in bytes and in lines.                                                                                                                                                                                                                                                                 | The stored text; no new read.                                                                                                                                                                                                                                                                                                                                                |
+| `final_message_truncated`                         | `true` when the capture cut the section at its bound (200 lines / 16 KiB). The length _before_ the cut is not stated: the two capture sites would have to return it, a small capture that is deferred.                                                                                                                                                                                                                                                         | The stored flag.                                                                                                                                                                                                                                                                                                                                                             |
+| `uncommitted_files`, `uncommitted_new_files`      | Paths `git status` lists in the session's working copy at settle (staged, unstaged, untracked), and how many of them were not already uncommitted at launch. The same observation, through the same hardened git, as the uncommitted-changes annotation of [Sub-Session-Reporting.md](../Sub-Session-Reporting.md#how-the-result-reaches-the-parent). `n/a` when the check did not run: no working copy on the row, or a repository reported as _not checked_. | The working-copy check the settlement already makes for the annotation.                                                                                                                                                                                                                                                                                                      |
+| `diff_files`, `diff_insertions`, `diff_deletions` | `git diff --numstat` of the working copy against the commit `HEAD` named at launch, so committed work counts as well as uncommitted. A binary file counts as a file and adds no lines.                                                                                                                                                                                                                                                                         | **Needs capture:** the launch-time `HEAD`, recorded with the launch facts beside the uncommitted baseline, and one numstat through the same hardened git at settle. A session the REST server records already has start and end trees in its git inspection store (`ah session diff`), which is the same number by another route. `n/a` until the launch `HEAD` is recorded. |
+| `turns`, `tool_calls`                             | Agent turns and tool calls in the session's event record (`events.ahr`). A turn is what the analytics crate counts as one, so this report, `ah session cost` and the analytics views agree on the number; a tool call is one `ToolUse` event. `n/a` when the launch has no event record, which is the case when no native session file was discovered.                                                                                                         | One pass over the event record at settle, counting by event kind without decoding payloads.                                                                                                                                                                                                                                                                                  |
+| `retries`                                         | Retries delivered to children, summed — the same number the per-child retry line lists. `0` for a direct launch, which has no children.                                                                                                                                                                                                                                                                                                                        | The report's own attempts.                                                                                                                                                                                                                                                                                                                                                   |
+| `restarts`                                        | Restarts Agent Harbor performed or absorbed on this session's behalf: supervised recovery attempts ([Agent-Session-Supervision.md](../Agent-Session-Supervision.md) § "3. Durable supervision record"), dispatcher restarts, anti-halting resumes, proxy credential rotations and absorbed rate limits. Named separately from retries, which are nudges to a child, and never summed with them. `n/a` without an event record.                                 | The same event-record pass, plus the recovery ledger.                                                                                                                                                                                                                                                                                                                        |
+| `stall_warnings`                                  | How many stall-class conditions — `session.slow`, `stall.concluded`, `process.timeout`, `loop.detected`, `thinking.stall` — were published for this session on its notification recipient's queue, retracted entries included: `session.slow` is retracted by the finish itself, so a live read would always say none. `n/a` when no monitor was watching, or the recipient's queue cannot be read at settle.                                                  | A scan of the recipient's queue by this session's correlation ids, including retracted entries, at settle.                                                                                                                                                                                                                                                                   |
+| `log_bytes`                                       | Size of the detached log at settle, the file the final message was read from. `n/a` for a launch without one, such as an interactive TUI in the foreground.                                                                                                                                                                                                                                                                                                    | One `stat` at settle; stored so the number survives log rotation and GC.                                                                                                                                                                                                                                                                                                     |
+
+**`--json`.** The global `--json` prints the stored report document, and the shape
+is its `shape` object with the keys above. An unobserved field is `null`. A
+report written before the field existed has no `shape` object, and a reader
+treats its absence as "nothing observed", not as an error: the on-disk document
+and `--json` are the same serialization, so what a later reader sees is exactly
+what was stored.
+
+**`session.finished`.** The event's summary ends with a shape clause so a watching
+orchestrator has the shape without a second command. It is a clause inside
+`summary`, not a field of the event, and it is kept to the numbers that change a
+pull decision — files changed (the diff count when recorded, otherwise the
+uncommitted count, labelled as such), insertions and deletions when recorded,
+turns, retries, and whether a stall warning fired. The reasons for both choices
+are recorded in Agent-Notification-Channel.md § "What the notification may say,
+and what it may not".
+
+**Elsewhere, later.** `ah session list` and `ah session show` could show the same
+numbers once the REST session activity type carries them; that is a shared API
+contract change with its own line in `specs/REST-Service/API.md`, and is not part
+of this section.
 
 ### ah session cost
 
@@ -572,6 +844,16 @@ ah session logs <SESSION_ID> [OPTIONS]
 DESCRIPTION
   Stream or tail session logs.
 
+  The logs are the session's log entries and, for a session run under a
+  terminal, its terminal output as text, one line per rendered terminal line,
+  in time order (`GET /api/v1/sessions/{id}/logs`, REST-Service/API.md § Logs
+  and Events). An interactive agent writes no log entry of its own — it talks
+  to its user through its terminal — so its logs are what its screen showed.
+  Through a server, a session that runs on another machine (a direct session)
+  has its logs asked of that machine; while it cannot be reached the command
+  fails with `origin_unreachable` instead of printing nothing. Without --json
+  and --follow, a session with no log output at all says so on stderr.
+
 OPTIONS
   -f, --follow   Follow log output
   --tail <N>     Show last N lines
@@ -590,9 +872,19 @@ DESCRIPTION
   loop that launches its sessions one by one (as `ah review` does for its
   reviewers) still ends up with one window.
 
+  With --server, each pane runs `ah session logs <SESSION_ID> --follow
+  --server <NAME|URL>`: the sessions are looked up on that server, which
+  is resolved and authenticated as for every session command
+  (Self-Hosted-Fleet.md §3.5), and a short session id is resolved there
+  too, before any pane opens. A pane is given the server's name or URL,
+  never a credential.
+
 OPTIONS
   --title <TITLE>              Window to add the panes to [default: ah-sessions]
   --multiplexer <MULTIPLEXER>  Multiplexer to use; detected when omitted
+  --server <NAME|URL>          Server the sessions are on: a [servers.<name>]
+                               catalog name or a URL [default: the
+                               configured / logged-in server]
 ```
 
 ### ah session pause
@@ -607,10 +899,172 @@ DESCRIPTION
 ### ah session resume
 
 ```text
-ah session resume <SESSION_ID> [PROMPT]
+ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
+ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>
+                  --non-interactive --message <TEXT> [OPTIONS]
 
 DESCRIPTION
-  Resume a paused session; if PROMPT is omitted, uses "Please continue".
+  Without --agent: ask the server to resume a paused or dormant session
+  (POST /api/v1/sessions/{id}/resume); --message is then delivered as the
+  next turn.
+
+  With --agent: resume the session's archived recording, imported or
+  recorded, on this machine, or with --executor on one of the enrolled
+  executors of the server (Fleet-Session-Archive.md §5). On this machine the
+  command downloads the session's events.ahr
+  (GET /api/v1/sessions/{id}/recording?format=ahr); installs a native session
+  for the agent in its own store under a fresh ID, never replacing one
+  ($CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl, or
+  $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl); runs the
+  agent's resume (claude --resume <id>, codex resume <thread>; with
+  --non-interactive claude -p and codex exec resume) in the session's
+  working directory under `ah agent record --headless`, which follows the
+  installed transcript from its length at launch, so the continuation's new
+  turns are recorded as conversation events and its history is not
+  recorded again; and then registers the run on the server as a new session
+  whose continuesFrom is SESSION_ID
+  (POST /api/v1/sessions/{id}/continuations) and uploads its recording. It
+  prints the installed path, the read's coverage (events, covered sequence,
+  what was not imported, lossless or not), the resume command and the
+  continuation's session ID. An unknown SESSION_ID fails naming it; a
+  session without a recording, an unreachable server and a working
+  directory that does not exist here fail before anything is installed. A
+  failed agent still registers its continuation (status failed), and the
+  command then fails. When registering or uploading fails, the local
+  recording is kept and its path printed. The continuation belongs to
+  SESSION_ID's team (none for an organization-level session).
+
+  With --executor <EXECUTOR> other than `local`: the server places the
+  continuation on that enrolled executor
+  (POST /api/v1/sessions/{id}/continuations/launch), which runs the same
+  steps there over the enrollment control channel: it downloads the AHR
+  with its own credential for the continuation, installs the native session
+  in its own store, runs one non-interactive turn of the agent's resume
+  under `ah agent record` in a working directory it serves, and uploads the
+  continuation's recording. The command follows the continuation until it
+  ends and prints its session ID, status, the native session ID, the frames
+  uploaded and the executor's exit code. The run is unattended, so
+  --non-interactive and --message are required; --no-launch,
+  --target-version, --allow-missing-cwd and agent arguments are refused.
+  An executor that is not one of the caller's connected executors, or that
+  does not advertise sessions.resume (one built before it), is
+  refused naming it (with the connected ones listed) and nothing is
+  created; a refusal on the executor (resume_agent_unavailable: the agent
+  is not on its PATH; resume_source_refused; resume_source_unusable;
+  resume_unsupported; path_refused; session_identity_refused) ends the
+  continuation failed, and the command fails naming the executor and the
+  code. Only a single-user server with enrolled (BYO) executors places a
+  continuation; another answers 503.
+
+  With --native <AGENT:NATIVE_ID> (claude-code:<session-id> or
+  codex:<thread-id>; no SESSION_ID): resume, in place, an agent-native
+  session that Agent Harbor never recorded, on the enrolled executor
+  --executor names, whose store holds it (Fleet-Session-Archive.md §5,
+  "Native session in place"). The server places a continuation on that
+  executor (POST /api/v1/native-sessions/resume). The executor finds the
+  session in the agent's own store ($CLAUDE_CONFIG_DIR/projects, or
+  $CODEX_HOME/sessions) and refuses it when a live process owns it. Otherwise
+  it runs one non-interactive turn of the agent's own resume
+  (claude -p --resume <id>, codex exec resume <id>) in the working
+  directory the session recorded, under `ah agent record`, which follows the transcript
+  from its current length. The transcript grows in place, nothing is
+  installed, and the continuation's recording holds the new turns only. The
+  continuation continues no session of the server (no continuesFrom); its
+  label agentHarbor.continuation.nativeSource names the native session, and
+  it belongs to the caller's selected team. The command follows it as
+  --executor does above and prints the same fields. The native id must be a
+  lower-case hyphenated UUID. --executor must name an enrolled executor:
+  resuming a native session of this machine is not built (Federated Session
+  Search M5).
+  --non-interactive and --message are required, and --cwd,
+  --allow-missing-cwd, --target-version, --no-launch and agent arguments are
+  refused, each with why. An executor that does not advertise
+  sessions.resume with native in its sources (one built before it) is
+  refused naming it (409), and nothing is created. On the executor, a session
+  that its store does not hold ends the continuation failed with
+  resume_source_not_found, naming the id. A session that a live process owns
+  ends it failed with resume_source_in_use, naming the evidence: Claude Code's
+  live-session registry entry and its process, Codex's thread writer lock, a
+  process holding the transcript open, or a write less than 60 seconds ago.
+  The executor's other refusals are as above. The command fails naming the
+  executor and the code.
+
+ARGS
+  SESSION_ID   The session on the server (not with --native)
+
+OPTIONS
+  --server <NAME|URL>          The server (see ah login --server)
+  --remote-server <NAME|URL>   Agent Harbor REST service (as --server)
+  --api-key <KEY>              API key for Authorization: ApiKey
+  --bearer-token <TOKEN>       Bearer token for Authorization: Bearer
+  --team <TEAM>                Active team id (X-AH-Team)
+  --message <TEXT>             The next turn; with --agent, the first turn
+                               the resumed agent takes
+  --agent <claude-code|codex>  Resume the archived recording in this agent
+  --native <AGENT:NATIVE_ID>   Resume this agent-native session in place on
+                               the enrolled executor whose store holds it
+  --executor <EXECUTOR>        The executor that resumes the session:
+                               `local` (this machine, the default) or an
+                               enrolled executor's id, which the server asks
+                               over the enrollment control channel
+  --cwd <DIR>                  Working directory to resume in (default: the
+                               recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --no-launch                  Install the session and print its resume
+                               command; launch and register nothing
+  --non-interactive            One non-interactive turn; needs --message
+  --json                       (global) Print the result as JSON
+```
+
+### ah session resume-ahr
+
+```text
+ah session resume-ahr <AHR_FILE> --agent <AGENT> [OPTIONS] [-- <AGENT_ARGS>...]
+
+DESCRIPTION
+  Resume a local AHR recording in an agent (the local form of
+  `ah session resume --agent`, Fleet-Session-Archive.md §5). The AHR is read
+  as `ah session export` reads it (each tool result joined to its call,
+  thinking and text kept apart) and written through the agent's session
+  writer in the import mode of its AhrImportCapability
+  (Agent-Session-Supervision.md §7.3):
+
+  - claude-code, codex (native): installed in the agent's own store under a
+    fresh ID (or --session-id), never replacing a session there; unless
+    --no-launch, the agent's resume is run in the session's working
+    directory under `ah agent record --headless`, recording the
+    continuation to --record-to (default
+    <AHR stem>.continuation-<id>.ahr beside the AHR).
+  - goose, opencode, gemini, qwen, grok (structured_context): the agent's
+    session file is written to --output (default: the AHR's directory,
+    <session-id>.<ext>); nothing is installed or launched, so --prompt,
+    --non-interactive, --record-to and agent arguments are refused.
+  - antigravity and the read-only formats are refused, naming the agents
+    that can resume an AHR.
+
+  An AHR without conversation events is refused. The result reports the
+  coverage of the read and whether it was lossless.
+
+ARGS
+  AHR_FILE   The recording (ah session import output, a recorded session's
+             events.ahr)
+
+OPTIONS
+  --agent <AGENT>              The agent to resume in
+  --session-id <ID>            Native session ID (default: a fresh UUID for
+                               claude-code and codex, else the source's)
+  --cwd <DIR>                  Working directory (default: the recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --prompt <TEXT>              The first turn the resumed agent takes
+  --output <PATH>              Where a structured-context file is written
+  --no-launch                  Install and print the resume command only
+  --non-interactive            One non-interactive turn; needs --prompt
+  --record-to <PATH>           The continuation's recording
+  --json                       (global) Print the result as JSON
 ```
 
 ### ah session cancel
@@ -690,6 +1144,66 @@ BEHAVIOR:
 - Lists all available filesystem snapshots for the session
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
+- A session with no snapshot is not an empty, successful stdout: without
+  `--json` the command says so on stderr and exits 0 — `no snapshots:
+filesystem snapshots are disabled for this session` when the session runs
+  with snapshots disabled (`--fs-snapshots disable`), otherwise `no snapshots
+recorded yet` (`no branchable snapshots recorded yet` under `--branchable
+true`). The reason is the server's `snapshotsDisabled`
+  (REST-Service/API.md, `GET /api/v1/sessions/{id}/fs-snapshots`); the CLI
+  does not guess it. `--json` prints the server's document unchanged.
+- Through a server, a session that runs on another machine (a direct session)
+  has its snapshots asked of that machine, as its logs are; while it cannot be
+  reached the command fails with `origin_unreachable`.
+
+### ah session import
+
+```text
+ah session import <SESSION_FILE> [--agent <AGENT>] [--output <AHR>] [--json]
+ah session import --upload [<SESSION_FILE>] [--agent <AGENT>] [--server <NAME|URL>]
+                  [--all | --since <DATE>] [--agents <AGENT,...>] [--dry-run] [--json]
+```
+
+DESCRIPTION
+Without `--upload`, converts one native session file to a local AHR file
+(Fleet-Session-Archive.md §3, "Upload format"), with its Claude Code
+sub-agents beside it.
+
+With `--upload`, imports this host's native sessions into a central server as
+imported sessions (Fleet-Session-Archive.md §3, "Bulk import"): it discovers
+the stores as `ah session-file audit` does, converts each session the server
+lacks, registers it (`POST /api/v1/sessions/import`) and uploads the frames
+past the server's acknowledged sequence. Per-file state under
+`$AH_HOME/session-import/` makes a re-run upload only grown or rewritten
+sessions, and a killed run resumes. Left out: files written within the last
+60 seconds, Agent Harbor's own agent homes, `[import] exclude`, Agent
+Harbor's own test sessions, and sessions the recorder listed as recorded by
+Agent Harbor. A `SESSION_FILE` given with `--upload` is imported alone.
+
+```text
+OPTIONS
+  --upload               Upload to a central server what it lacks
+  --server <NAME|URL>    The server (default: [import] server, else the
+                         default enrollment's server); its API key or ah
+                         login session authenticates, else the enrollment
+                         daemon's session-import token
+  --all                  Every session, not only those changed since the
+                         last completed run
+  --since <DATE>         Only sessions changed at or after DATE (RFC 3339,
+                         or YYYY-MM-DD for midnight UTC)
+  --agents <AGENT,...>   Only these formats (default: all)
+  --dry-run              Report what would be uploaded; contact no server
+                         and write nothing
+  --json                 (global) The report as JSON
+                         (schema ah.session-import-upload.v1)
+```
+
+The report counts sessions per action (`created`, `appended`, `reimported`,
+`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
+`failed`), exclusions per reason and files left out per reason. The exit
+status is non-zero when a session failed to upload; a session the converter
+refuses does not fail the run. Bandwidth, concurrency and IO priority are
+the `[import]` section's (Configuration.md).
 
 ### ah session-file
 
@@ -714,8 +1228,11 @@ use.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
-`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
-read-only formats: they are sources of `convert`, never targets. A `zed`
+`windsurf`, `zed` and `muse`. Copilot, Cursor, Copilot Chat, Windsurf, Zed and
+Muse are read-only formats: they are sources of `convert`, never targets. A
+`muse` source is a Muse Code session log,
+`$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<id>/session.jsonl`
+([docs/research/Muse-Session-File-Format.md](../../docs/research/Muse-Session-File-Format.md)). A `zed`
 source is Zed's `threads/threads.db` or its legacy LMDB store
 `threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
 most recently updated thread with messages is read), or a text thread
@@ -846,6 +1363,7 @@ remote commands.
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
+ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
@@ -853,9 +1371,46 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
-`show` has alias `get`, and `logs` has alias `tail`. If no prompt input is
+`show` prints the session's `Description:` when it has one and its `Host:`
+when the server names one. A field the server does not know is printed as
+such, never as a stand-in value: for a session another machine registered,
+whose working directory, prompt and repository that machine withholds
+(`withheld` in the REST session), `show` prints `Workspace: not disclosed by
+its host (runs on <host>)` and `Prompt: not disclosed by its host` and no
+repository lines, and an agent version or model the machine did not report
+prints as `not reported` (`Agent: claude 1.2.3 (model: not reported, count:
+1)`).
+
+`show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
+prints the turns of the session around the turns that match QUERY, from the
+server's session index (`GET /api/v1/sessions/{id}/excerpt`,
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4), `--context`
+turns (default 2) on each side of each match; `--json` prints the excerpt
+as the server answered it. On this machine's daemon the excerpt is a data
+endpoint of the `session-history` source, so without `--api-key` or
+`--bearer-token` the command presents the same data credential as `ah search
+--sessions` (a session's capability token, else a GUI token minted over the
+control socket for the run); the daemon charges it as one transcript read,
+masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+`show` reports the session's workspace on a `Workspace:` line as
+`Workspace: <path> (provider: <provider>)`, where `<provider>` is the
+**resolved** snapshot provider recorded for the run per
+[README.md "Session Workspace Recording"](README.md#session-workspace-recording)
+(`zfs`/`btrfs`/`agentharborfs`/`git`/`disable`, or `in_place`). An
+auto/isolated launch records its resolved provider at workspace-prep time, so
+an isolated run reports the provider that made its workspace rather than
+`in_place`. When isolation is via a namespaced home clone — a snapshot clone of
+the home dataset bound over the canonical workspace path
+(`--home-isolation`/`--working-copy auto` resolving to a snapshot provider) —
+`show` additionally prints an `Isolated:` line naming the clone's
+dataset/subvolume identifier and the path it is bound at, so an operator (or a
+coordinator watching `ah agent monitor`) can tell a safely isolated run from one
+running in place. A provider recorded as `unrecorded` is rendered distinctly
+from a confirmed `in_place`, so an unrecorded provider is never presented as a
+confirmed in-place run.
 
 The message may be a **second positional argument** or the `--message` flag;
 the two are mutually exclusive, because two messages in one invocation is a
@@ -889,7 +1444,21 @@ The server authorizes the claimed identity against the caller's credential (a
 capability grant or the caller's own identity); it is the CLI form of the REST
 `from` field. Omitting it attributes the message to the caller, unchanged.
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
-agents) via `GET /api/v1/sessions/{id}/participants`.
+agents) via `GET /api/v1/sessions/{id}/participants`. It prints one line per
+roster participant (`<participant_id>\t<kind>\t<state>\t<display name>`); the
+Owner is always among them. Then one line per live **attachment** to the
+session's terminal (`attachment\t<attachment_id>\t<viewer|driver>\t<where>\tsince
+<time>`), where `<where>` is `launch-terminal` for the terminal the session was
+launched from, `through-server` for an attachment relayed by a server the
+session's machine is connected to, and `local` otherwise. An attachment is
+listed while it is connected and is never a roster participant: attaching
+announces nothing to the agent ([Session-Sharing.md § Roster, presence, and
+authority](../Session-Sharing.md#roster-presence-and-authority)). With no
+attachment the command says `no terminal is attached to this session` on
+stderr and exits 0. `--json` prints the server's document. Through a server, a
+direct session's participants are asked of the machine running it, which
+serves every attachment, relayed ones included; while it cannot be reached the
+command fails with `origin_unreachable`.
 
 ### ah session share
 
@@ -938,6 +1507,23 @@ encoded and forwarded to the remote agent's PTY. History navigation uses the
 viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
 Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
 
+The native view of a followed session is a **live** terminal, as in the
+recorder's own viewer: it has no task-entry composer, its grid starts empty
+(the follower's backlog replays the session's terminal from its start), and it
+stays scrolled to the newest output until the user scrolls away. The Agent
+Activity view is fed from the same REST server: `ah session view` opens the
+session's event stream (`GET /api/v1/sessions/{id}/events`, which replays the
+recorded history from the start and then follows live) when the viewer opens,
+so the timeline is caught up whichever view is shown and keeps following while
+hidden (`ah-agent-record.md` §6.0.2). It reads the session record
+(`GET /api/v1/sessions/{id}`) to name the session's agent in the Activity
+view's title (`<agent> session`) and its switch affordance (e.g.
+`F4 Switch to Claude TUI`). Both are best effort: a server that does not know
+the session leaves the Activity view empty and the generic `Switch to Native
+TUI`, and never stops the terminal view. Having a structured event stream does
+not take the native view away: the switch is offered because the session has a
+terminal to follow.
+
 Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with
@@ -956,6 +1542,12 @@ Transport selection:
   `WS /api/v1/sessions/{id}/terminal?framing=binary`, which carries the same
   follower protocol verbatim. This is the route to a session launched directly
   from a terminal, whose recorder serves no session socket.
+
+- **Through the local daemon (remote sessions).** With no explicit target and
+  no session socket on this machine, a running daemon is asked where the
+  session runs; a session on a connected server is viewed read-only through
+  the daemon's elevated stream of it (its PTY frames; typed keys are dropped).
+  See [Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering).
 
 If no transport reaches the session, `ah session view` exits with an error that
 names each route it tried, before opening the viewer.
@@ -1001,6 +1593,8 @@ resume endpoint has no message body. Resume first, then use `ah session prompt`.
 **Resuming Agent-Native Sessions:**
 When `<SESSION_ID>` corresponds to an external agent-native session discovered via federated search (e.g. Claude Code or Codex), `ah session resume` routes the execution request to the target executor where the session file resides. It invokes the native agent with the existing session directory or attaches Agent Harbor's supervisor (`ah agent record`) to capture subsequent turns into AHR.
 
+The in-place form is built as `--native <agent>:<native-id> --executor <e>` (FSA7b of the Fleet Session Archive plan; [`ah session resume`](#ah-session-resume)): it names the native session and the executor that holds it, since routing a search hit to its executor is not built yet. A session the server holds a recording of, imported or recorded, resumes with `--agent`, on this machine or an enrolled executor.
+
 ### ah session search
 
 ```text
@@ -1037,6 +1631,24 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
 
+**Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
+configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
+(and `attach`, see above) first ask a running local daemon where the session runs; a session on a
+connected server is served over the daemon's pooled connection to it and printed
+exactly as a local one, a session on an offline server fails with that server's
+connection state, and everything else takes the path described here
+([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
+
+**Direct sessions through a server.** A session launched directly on a machine
+and registered with a server by that machine's daemon has its workspace, and
+its Git launch baseline, on that machine only. The server asks the machine for
+all three commands' answers over the daemon's reverse stream
+([Auto-Daemonization.md § Daemon as local proxy](../Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+item 6), so `ah session files|file|diff <id> --server <name>` from another
+machine print what the same command prints on the session's machine, filters
+included. While that machine's daemon is not connected they fail with `503
+origin_unreachable`.
+
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
 created during the session contribute all their files as additions. A terminal
@@ -1044,6 +1656,39 @@ session without a finalized manifest returns an explicit inspection error. An
 unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
 Live responses may reuse a capture for up to two seconds, with capture locks scoped
 to the workspace and session.
+
+**Answering while a capture runs.** The first capture of a large working copy
+can take longer than any client should wait (a 40,000-file working copy took
+over 30 s), so a request never waits for a capture beyond the **answer
+deadline**: 10 s by default, set by `AH_INSPECTION_ANSWER_DEADLINE_MS` on the
+machine that holds the workspace and capped at 20 s, so the answer always
+reaches a server relaying it for a direct session within that server's 30 s
+wait. Every request that needs the live capture (`files`, one file's metadata
+or content, the session diff and a per-file diff) starts the capture if none is
+running for the session, or joins the one that is, and then answers with the
+result if the capture finishes within the deadline. Otherwise it answers at
+once `503 Service Unavailable` with a `Retry-After` header and the problem
+document `{"type": "…/errors/inspection-in-progress", "code":
+"inspection_in_progress", "detail": "the session's changes are still being
+captured; retry shortly", "retryAfterSeconds": N}`. A wait on a host cache lock
+that runs out answers the same way, never as an internal error. The capture
+keeps running in the background after the refusal. When it finishes with no
+request still waiting for it, the first request that comes back is answered from
+it if it finished within the last minute, even when it is older than the
+two-second reuse window, and every later request follows that window again. A
+capture that fails is reported, as before, to the requests that were waiting
+for it; the next request starts a new one. Through a server the
+origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
+included, so the answer is the same through the server as on the host and is
+never `origin_no_answer` while the machine is still capturing.
+
+`ah session files`, `file` and `diff` do not retry on their own: the answer
+deadline already bounds how long one invocation waits, and a caller that wants
+to wait longer reruns the command. They print the server's sentence, for
+example `Error: the session's changes are still being captured; retry shortly`,
+and exit non-zero. `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` holds every live
+capture for at least that many milliseconds; it is a test seam for the
+behaviour above, honoured only by a debug build, and has no other use.
 
 Inspection runs outside the agent sandbox and must never execute repository-selected
 clean or process filters. It hashes ordinary worktree bytes without filters and
@@ -1216,6 +1861,26 @@ session?", which is a question about the ledger, and a reader who needs to know
 what is _running_ must not read the count as that. The two coincide for every
 `ah`-mediated fan-out and can differ for an agent that brought its own.
 
+<a id="observed-sub-agents"></a>
+
+#### Observed sub-agents
+
+☐ Proposed (2026-10-23). The gap described above — a worker an agent starts through
+its own tooling is not in the DAG — is closed for display, not for control.
+`ah session tree --observed` adds, under each session, the sub-agents its
+third-party agent started for itself, as leaves marked `observed`:
+
+- they are recognized from the session's captured LLM traffic (the sub-agent marker
+  the proxy already reads, such as Claude Code's `x-claude-code-agent-id`) and from
+  the agent's native session files (sub-agent transcripts);
+- each shows its agent-given name or description, its state (active while its
+  requests continue, ended when its transcript closes) and its token usage;
+- they are not sessions: they have no id that `ah session` commands accept and cannot
+  be prompted or stopped; `--json` gives them `"kind": "observed"`.
+
+The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
+([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+
 #### Branching / Forking Agent-Native Sessions
 
 When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
@@ -1242,6 +1907,10 @@ options) accepts:
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
   --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
 ```
+
+✓ `--description` is implemented (2026-10-31) for `ah session new` and every
+direct launcher, with `list` and `show` printing it; see
+[Which description](#ah-session-new). The rest of this item is planned.
 
 An alias is unique among a workspace's sessions and is written `@NAME` wherever a
 `SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An
@@ -1281,6 +1950,167 @@ command waits for the fork to end. When it expires, the fork is cancelled and
 released, nothing is printed to stdout, and the command exits with an error. The
 fork mechanism per agent is specified in
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
+
+### Planned Changes: Manager Visibility
+
+☐ Proposed (2026-10-21). A manager that learns what sessions are doing by scraping
+their terminals spends its context on noise and still misreads them: a dim
+suggested prompt looks like typed input, a pane outlives the work it showed, and a
+session that finished everything it could while waiting on three decisions looks
+the same as one that failed. These commands give managers
+([Manager-Agent.md → Reading structured status](../Manager-Agent.md#reading-structured-status-not-screens))
+and the operator the same facts as records. Each is concise by default, takes
+`--json`, and works on any session the caller can see, local or on any connected
+server.
+
+<a id="ah-session-status"></a>
+
+#### ah session status
+
+```text
+ah session status <SESSION_ID>... [OPTIONS]
+
+DESCRIPTION
+  Structured status of a session, derived from what the substrate records:
+  nothing in it is written by a model for this command.
+
+OPTIONS
+  --review          Also print the task's review record (spec changes, tests,
+                    implementation details, key source files), as the WebUI
+                    review sidebar shows it
+  --children        Include each sub-session's one-line status
+  --json            Machine-readable output
+```
+
+| Field               | Derived from                                                                                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goal`              | The session's description, else the first line of its task prompt                                                                                                                           |
+| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                     |
+| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                        |
+| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                       |
+| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                    |
+| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                              |
+| `last_landed`       | The newest commit of the session reachable from a tracked branch ([Workspace Feed](../Workspace-Feed.md)), with its subject and time; and the count of the session's commits not yet landed |
+| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                           |
+| `manager`           | The campaign manager that launched or owns it                                                                                                                                               |
+
+A session's **stored summary** is a one-line status for sessions without a plan,
+written with `ah session summary <SESSION_ID> --set <TEXT>` by the session itself
+or by its manager (the Summary refresh situation of
+[Manager-Agent-Invocations.md](../Manager-Agent-Invocations.md#-summary-refresh)).
+It is a durable record with its own timestamp, never generated on read.
+
+#### ah session transcript
+
+```text
+ah session transcript <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  The session's conversation: the prompts it received (with their senders),
+  the agent's messages, the questions it asked and the answers it got. Tool
+  calls are one line each (name, target, exit status), or omitted.
+  `ah session logs` is the raw output stream; this is the readable dialogue.
+
+OPTIONS
+  --turns <N>            Only the last N turns (default: 10)
+  --since <TIME|EVENT>   Only turns after a time or a session event id
+  --no-tools             Omit tool-call lines
+  --questions            Only questions and their answers
+  --json                 One object per turn
+```
+
+The agent's words are framed as external content, under the same banner as the
+agent-written sections of `ah session report`.
+
+#### ah session diff (additions)
+
+```text
+  --base                 Diff from the commit the session started from to its
+                         current state, committed and uncommitted
+  --landed               Only the changes of the session's commits that are
+                         reachable from a tracked branch
+  --commits              List the session's commits instead of a diff, each
+                         marked landed, pushed or local
+```
+
+#### ah session list (additions)
+
+```text
+  --waiting              Only sessions with an open inbox item, oldest first
+  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
+  --executor <ID>        Only sessions placed on that executor
+  --managers             Only manager sessions (fleet and campaign managers)
+```
+
+<a id="ah-session-rewind"></a>
+
+#### ah session rewind (`FM-AREQ31`)
+
+```text
+ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [OPTIONS]
+
+DESCRIPTION
+  Rewind a session's conversation history and working tree snapshot to a clean
+  earlier checkpoint or commit, discarding subsequent turns and uncommitted or
+  superseded branch work, and optionally deliver an updated premise prompt so
+  the session resumes from the clean state.
+
+  Used by the Manager Agent when an upstream spec/AREQ change, operator
+  distillation, or sibling campaign invalidates the premise an in-flight worker
+  was building on, avoiding sunk-cost continuation on an obsolete trajectory.
+
+OPTIONS
+  --to <COMMIT|CHECKPOINT_ID>
+                         Target git commit SHA or Agent Harbor filesystem/turn
+                         checkpoint ID to restore.
+  --prompt <TEXT>        Prompt delivered immediately after rewind (e.g. citing
+                         the updated spec or AREQ and instructing the agent how
+                         to proceed from the restored state).
+  --keep-branch-backup   Preserve the pre-rewind git ref under
+                         refs/ah-rewound/<session-id>/<timestamp> (default: true).
+  --json                 Machine-readable output.
+```
+
+### Planned Changes: Fleet Monitoring Selectors, Attention and Keys
+
+☐ Draft, awaiting operator approval ([Fleet-Monitoring.md](../Fleet-Monitoring.md)).
+
+Launch (`ah session new` and every launcher sharing its options):
+
+```text
+  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner, else the launcher itself)
+  --label <KEY[=VALUE]>  Record a label (repeatable; also AH_LABELS=k=v,k2)
+```
+
+Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
+same meaning in each:
+
+```text
+  --owner <NAME>            Sessions owned by NAME, or launched by NAME's session, transitively
+  --launched-by <ALIAS|ID>  Only structural descendants (as above)
+  --status <STATUS>         Lifecycle status, evaluated at the time of an event on a stream
+  --host <NAME>             Sessions on a host (globs; repeatable)
+  --label <KEY[=VALUE]>     Sessions with the label (repeatable, AND)
+  --actionable              Only sessions whose attention is actionable
+```
+
+`--json` and `show` carry `owner`, `labels` and `activity.attention`
+(`{state, reason, since, actionable}`); `list` prints the state and reason after
+the status when the session is actionable. `awaiting_input` stays and equals
+`attention.state == input`.
+
+```text
+ah session label <SESSION_ID> [--owner <NAME>] [--label <KEY[=VALUE]>]... [--unlabel <KEY>]...
+ah session ack <SESSION_ID>...
+ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
+```
+
+`label` changes the record after launch (recorded with the caller and time).
+`ack` marks the session's current attention handled (driver or owner permission; a session-level record, cleared when the state or prompt changes).
+`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`,
+or one printable character) to the session's terminal, so a modal menu a text prompt cannot dismiss
+can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `prompt_id` given by `--expect` (`--force`
+skips both checks), needs driver permission, and is recorded with the caller.
 
 ---
 

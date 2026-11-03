@@ -39,3 +39,21 @@ mod ssh_archive;
 pub mod tart;
 pub mod utm;
 pub mod wsl;
+
+/// `<tool> --version`, bounded by
+/// [`ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT`]: a tool that
+/// never answers is killed (with its process group) and the probe fails with
+/// a warning naming the command line.
+pub(crate) fn tool_version_probe(
+    command: std::process::Command,
+) -> Result<std::process::Output, ah_proc_contain::bounded_output::ProbeError> {
+    ah_proc_contain::bounded_output::probe_output(
+        command,
+        ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+    )
+    .inspect_err(|error| {
+        if !error.is_not_found() {
+            tracing::warn!(error = %error, "VM tool version probe failed");
+        }
+    })
+}

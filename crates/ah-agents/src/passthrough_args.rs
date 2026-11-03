@@ -20,9 +20,8 @@
 //!   position is per-adapter, which is why it is a call each adapter makes and
 //!   not something done to the finished command.
 //! - **What it already decides.** When the operator chose a model after `--`,
-//!   Agent Harbor must not add a `--model` of its own (`specs/Configuration.md`
-//!   §"Quality-first model defaults": native choices are not displaced by a
-//!   policy model). [`selects_model`] answers that per agent, using the same
+//!   Agent Harbor must not add a `--model` of its own (`specs/Model-Selection.md`:
+//!   two model arguments must never meet on one command line). [`selects_model`] answers that per agent, using the same
 //!   option scanner ([`contains_option`]) that de-duplicating Agent Harbor's
 //!   own flags against the passthrough arguments needs.
 //!
@@ -172,6 +171,37 @@ pub const PERMISSION_MODE: OptionSpelling = OptionSpelling {
     long: "permission-mode",
     short: None,
 };
+
+/// Claude Code's resume option, `--resume [sessionId]` / `-r`.
+pub const CLAUDE_RESUME: OptionSpelling = OptionSpelling {
+    long: "resume",
+    short: Some('r'),
+};
+
+/// Claude Code's continue option, `--continue` / `-c`.
+pub const CLAUDE_CONTINUE: OptionSpelling = OptionSpelling {
+    long: "continue",
+    short: Some('c'),
+};
+
+/// Claude Code's `--fork-session` flag: when resuming/continuing, fork the
+/// restored conversation into a new session id instead of appending to the
+/// original.
+pub const CLAUDE_FORK_SESSION: OptionSpelling = OptionSpelling {
+    long: "fork-session",
+    short: None,
+};
+
+/// Whether the operator's passthrough resumes or continues a Claude Code
+/// session (`--resume`/`-r` or `--continue`/`-c`).
+///
+/// Claude Code refuses to combine either with a pinned `--session-id` unless
+/// `--fork-session` is also present, so the launcher uses this to decide
+/// whether it must add `--fork-session` alongside the `--session-id` it pins
+/// for the Agent Notification Channel (see `claude.rs`).
+pub fn claude_resumes_or_continues(args: &[String]) -> bool {
+    contains_option(args, &CLAUDE_RESUME) || contains_option(args, &CLAUDE_CONTINUE)
+}
 
 pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
     long: "dangerously-bypass-approvals-and-sandbox",
@@ -332,6 +362,36 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn claude_resume_and_continue_are_detected_in_every_form() {
+        // Long and short spellings of --resume / --continue.
+        assert!(claude_resumes_or_continues(&args(&["--resume", "abc"])));
+        assert!(claude_resumes_or_continues(&args(&["--resume=abc"])));
+        assert!(claude_resumes_or_continues(&args(&["-r", "abc"])));
+        assert!(claude_resumes_or_continues(&args(&["--continue"])));
+        assert!(claude_resumes_or_continues(&args(&["-c"])));
+        // Neither present.
+        assert!(!claude_resumes_or_continues(&args(&["--model", "x"])));
+        assert!(!claude_resumes_or_continues(&args(&[])));
+        // A bare `--` ends the option region: a resume *after* it is a
+        // positional, not a resume request.
+        assert!(!claude_resumes_or_continues(&args(&[
+            "--", "--resume", "abc"
+        ])));
+        // --fork-session is matched on its own spelling, not confused with
+        // --resume/--continue.
+        assert!(contains_option(
+            &args(&["--resume", "abc", "--fork-session"]),
+            &CLAUDE_FORK_SESSION
+        ));
+        assert!(!contains_option(
+            &args(&["--resume", "abc"]),
+            &CLAUDE_FORK_SESSION
+        ));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn long_option_is_found_in_separate_and_inline_forms() {
         let option = MODEL_LONG_ONLY;
         assert!(contains_option(&args(&["--model", "x"]), &option));
@@ -349,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn short_option_is_found_in_separate_inline_and_attached_forms() {
         let option = MODEL_WITH_SHORT_M;
         assert!(contains_option(&args(&["-m", "x"]), &option));
@@ -360,6 +421,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nothing_after_an_inner_separator_is_an_option() {
         let option = MODEL_WITH_SHORT_M;
         assert!(!contains_option(
@@ -374,6 +436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn option_values_reads_inline_and_following_values() {
         let option = CODEX_CONFIG_OVERRIDE;
         let list = args(&[
@@ -392,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn model_selection_is_recognised_per_agent() {
         // Claude Code has no `-m`; only `--model` selects its model.
         assert!(selects_model(
@@ -436,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn append_preserves_every_argument_verbatim_and_in_order() {
         let list = args(&[
             "--permission-mode",
@@ -458,6 +523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_sandbox_bypass_is_recognised_per_agent() {
         assert!(disables_native_sandbox(
             AgentSoftware::Claude,

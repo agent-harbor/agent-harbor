@@ -580,6 +580,17 @@ pub async fn check_fleet_availability(
 // Executor Summary Endpoint (M12)
 // =============================================================================
 
+/// The `byOs` key of the executor summary for an executor known only from
+/// its gateway lease: the operating system its advertised `os.*` feature
+/// names (`capability_vocabulary::operating_system`, the projection the
+/// inventory uses), else `unknown`.
+fn gateway_summary_os(features: &[FeatureDescriptor]) -> String {
+    capability_vocabulary::operating_system(features)
+        .map(|os| os.trim().to_lowercase())
+        .filter(|os| !os.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Get executor summary for dashboard badge.
 ///
 /// GET /api/v1/executors/summary
@@ -622,15 +633,19 @@ pub async fn get_executor_summary(
         }
     }
 
-    // A hosted REST replica does not own the long-lived QUIC connections, so
-    // its in-memory host registry cannot describe operator-supplied executors.
-    // Fold in the same durable, live-SVID gateway authority used by placement
-    // and the full inventory endpoint. Unknown OS is deliberate: gateway
-    // ownership does not yet persist the executor's display-only Hello labels.
-    if state.config.deployment_mode == DeploymentMode::MultiTenant
-        && state.config.platform.enabled
-        && state.config.platform.byo_executor_enabled
-    {
+    // The REST process's in-memory host registry cannot describe
+    // operator-supplied executors: on a hosted deployment the long-lived QUIC
+    // connections are owned by another process, and on a single-user hub
+    // (`ah server start`) an executor enrolled through the enrollment daemon
+    // holds a gateway lease but never joins the registry. Fold in the same
+    // durable, live-SVID gateway authority used by placement and the full
+    // inventory endpoint, wherever BYO executors are enabled — the gate the
+    // inventory (`handlers::capabilities`) has used since Fleet Connect M2,
+    // which Self-Hosted-Fleet M14 extends to the summary so the dashboard
+    // badge counts the machines the listing shows. Each executor's OS is
+    // projected from its advertised `os.*` feature (Self-Hosted-Fleet M4),
+    // `unknown` when it advertised none.
+    if state.config.platform.byo_executor_enabled {
         let org_id = team_ctx.org_id().as_str();
         let team_id = team_ctx.team().map(|team| team.as_str());
         let summary_unavailable = |error: String| {
@@ -638,11 +653,9 @@ pub async fn get_executor_summary(
                 org_id,
                 team_id = team_id.unwrap_or("<org-level>"),
                 error = %error,
-                "hosted BYO executor summary authority is unavailable"
+                "BYO executor summary authority is unavailable"
             );
-            ServerError::Internal(
-                "Hosted BYO executor summary is temporarily unavailable".to_string(),
-            )
+            ServerError::Internal("BYO executor summary is temporarily unavailable".to_string())
         };
         // In the caller's signed org transaction: the team predicate reads the
         // forced-RLS `executor_team_authorizations` (see
@@ -661,16 +674,38 @@ pub async fn get_executor_summary(
         )
         .await
         .map_err(|error| summary_unavailable(error.to_string()))?;
-        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
         let registry_ids: std::collections::HashSet<&str> =
             all_hosts.iter().map(|host| host.name.as_str()).collect();
+        let mut gateway_os = Vec::new();
         for gateway in gateways {
             if registry_ids.contains(gateway.executor_id.as_str()) {
                 continue;
             }
+            // A feature inventory that cannot be read is reported as an
+            // unknown OS rather than failing the badge: the executor is still
+            // live and counted.
+            let features: Vec<FeatureDescriptor> =
+                ah_local_db::ExecutorFeaturesStore::list_for_executor_on(
+                    &mut tx,
+                    &gateway.executor_id,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        executor_id = %gateway.executor_id,
+                        error = %error,
+                        "could not read this executor's advertised features; \
+                         counting its OS as unknown"
+                    );
+                    Vec::new()
+                });
+            gateway_os.push(gateway_summary_os(&features));
+        }
+        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
+        for os_key in gateway_os {
             total += 1;
             available += 1;
-            let entry = by_os.entry("unknown".to_string()).or_insert(OsExecutorCount {
+            let entry = by_os.entry(os_key).or_insert(OsExecutorCount {
                 total: 0,
                 available: 0,
             });
@@ -710,6 +745,7 @@ mod tests {
 
     /// Verifies that hosts are correctly aggregated by OS.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_by_os() {
         let hosts = vec![
             AvailableHost::new("linux-01", OperatingSystem::Linux),
@@ -744,6 +780,7 @@ mod tests {
 
     /// Verifies OS filter works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_os_filter() {
         let hosts = vec![
             AvailableHost::new("linux-01", OperatingSystem::Linux),
@@ -766,6 +803,7 @@ mod tests {
 
     /// Verifies status filter works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_status_filter() {
         let mut unavailable = AvailableHost::new("linux-02", OperatingSystem::Linux);
         unavailable.available = false;
@@ -788,6 +826,7 @@ mod tests {
 
     /// Verifies empty host list returns empty response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_empty() {
         let hosts: Vec<AvailableHost> = vec![];
         let query = FleetAvailabilityQuery::default();
@@ -800,6 +839,7 @@ mod tests {
 
     /// Verifies case-insensitive OS filter.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_os_filter_case_insensitive() {
         let hosts = vec![AvailableHost::new("macos-01", OperatingSystem::Macos)];
 
@@ -824,6 +864,7 @@ mod tests {
 
     /// Verifies satisfaction check passes for valid configuration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_success() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -841,6 +882,7 @@ mod tests {
 
     /// Verifies satisfaction check fails for unsatisfiable configuration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_failure() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -857,6 +899,7 @@ mod tests {
 
     /// Verifies proposed assignment includes correct leader.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_proposed_assignment() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -880,6 +923,7 @@ mod tests {
 
     /// Verifies that aggregate_availability works with DynamicHostRegistry hosts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -898,6 +942,7 @@ mod tests {
 
     /// Verifies that fleet check works against DynamicHostRegistry.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_check_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -913,6 +958,7 @@ mod tests {
 
     /// Verifies fleet check fails when DynamicHostRegistry is empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_check_empty_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -926,6 +972,7 @@ mod tests {
 
     /// Verifies that unregistering a host from DynamicHostRegistry affects availability.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_availability_after_unregister() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -981,6 +1028,7 @@ mod tests {
 
     /// Verifies summary returns correct per-OS counts with mixed availability.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_summary_counts() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -1015,6 +1063,7 @@ mod tests {
 
     /// Verifies summary with empty registry returns zero counts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_summary_empty_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -1051,6 +1100,7 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
     }
 
@@ -1063,6 +1113,7 @@ mod tests {
     /// Fails if capabilities come back as text an agent must parse, which makes
     /// automated target selection guesswork.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_executor_capability_projection_is_machine_matchable() {
         // An executor that advertises everything: each field is a value or a
         // list of values, and the wire form carries no sentence.
@@ -1197,6 +1248,7 @@ mod tests {
     /// empty list at the source, in which case no CLI wording can tell them
     /// apart.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_empty_fleet_and_an_unentitled_caller_are_different_responses() {
         // An entitled caller with an empty fleet.
         let entitled = fleet_entitlement(DeploymentMode::MultiTenant, Some("viewer"));
@@ -1385,6 +1437,7 @@ mod tests {
     /// ignored and the mutation is observationally identical. Switching the
     /// deployment mode in-process is what makes the reader observable at all.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_list_handler_applies_the_requests_own_entitlement() {
         use crate::fleet_assignment::DynamicHostRegistry;
         use crate::handlers::capabilities::list_executors_legacy;
@@ -1487,6 +1540,7 @@ mod tests {
 
     /// Verifies pagination on executor list (unit-level logic test).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_list_pagination_logic() {
         // Test the pagination math directly
         let all: Vec<u32> = (1..=10).collect();

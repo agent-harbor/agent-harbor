@@ -29,6 +29,14 @@
 //! `Provenance::changes` — the same input `ah_extensions::floor` consumes for
 //! `extensions.default`. This module reads that and nothing else, so the floor cannot
 //! disagree with `ah config <key> --explain` about who asked for what.
+//!
+//! That history is recorded *after* pins mask values out, so it is complete only
+//! because no untrusted layer can pin a security-critical key: `config-core`
+//! refuses a `repo`/`repo-user` pin on one (`PinRefusal::SecurityCritical`), and
+//! applies such a layer's other pins only to keys it sets
+//! (`specs/Configuration.md` §"Non-overridable pins (generalized)"). A trusted
+//! pin's masking is the pin working; an untrusted one would hide a stricter
+//! request from a higher layer before the floor saw it.
 
 use ah_config_types::policy_floor::{
     Constraint, FloorRefusal, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
@@ -36,6 +44,185 @@ use ah_config_types::policy_floor::{
 };
 use config_core::provenance::Provenance;
 use serde_json::Value as Json;
+
+/// The `[anti_halting.proxy_silence] on_silence` action that is always safe:
+/// record the incident and deliver it, and launch nothing.
+pub const PROXY_SILENCE_SAFE_ACTION: &str = "notify";
+
+/// Replace `settings.on_silence` with what the policy floor allows.
+///
+/// `investigate` launches an agent session that reads a stalled session's
+/// evidence and files issues into a repository
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions"), so only
+/// a trusted scope may ask for it. The floor has already clamped a
+/// repository's request to `notify`; this writes that answer back over the
+/// value the merged document carried, which is the only copy the launcher
+/// goes on to read.
+pub fn floor_proxy_silence_on_silence(
+    clamped: &ClampedConsumerKeys,
+    settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
+) {
+    let Some(floored) = clamped.proxy_silence_on_silence() else {
+        return;
+    };
+    if floored.trim() != settings.on_silence.trim() {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "security_floor",
+            requested = %settings.on_silence,
+            effective = %floored,
+            "[anti_halting.proxy_silence] on_silence was clamped by the policy floor: only a \
+             trusted scope may make a silence launch an investigating session"
+        );
+        settings.on_silence = floored;
+    }
+}
+
+/// The dotted prefix of `[anti_halting.proxy_silence.investigator]` under
+/// the spelling `resolved` is actually read through.
+///
+/// `[anti_halting]` is accepted under either spelling, and provenance keys
+/// carry the **literal** path a layer wrote, so a floor that read only one
+/// spelling would be a boundary with a bypass. It reads whichever spelling
+/// [`crate::live_anti_halting::anti_halting_table_key`] selected, and not
+/// both, which is what keeps the floor **restrictive**:
+///
+/// When a document carries both tables, the merged read takes the snake one
+/// outright and discards the other entirely. A floor that scanned both
+/// prefixes would find a trusted `[anti-halting…investigator]` value that
+/// the merged settings never had, and write it in — putting a key *back*
+/// rather than taking one away. Trusted-only, so never a hole, but the floor
+/// is specified as purely restrictive and an additive one is harder to
+/// reason about than the thing it guards.
+fn investigator_table_prefix(resolved: &Json) -> Option<String> {
+    crate::live_anti_halting::anti_halting_table_key(resolved)
+        .map(|table| format!("{table}.proxy_silence.investigator."))
+}
+
+/// Rebuild `[anti_halting.proxy_silence.investigator]` from the layers that
+/// are allowed to shape an investigation, and write it over `settings`.
+///
+/// # Why the whole subtable, and why by trust tier
+///
+/// [`floor_proxy_silence_on_silence`] stops an untrusted layer *asking* for
+/// an investigation. It does not stop one **shaping** an investigation a
+/// trusted layer asked for, and every key in this subtable shapes one in a
+/// way that matters:
+///
+/// - `issue_repository` becomes a writable carve-out in an otherwise sealed
+///   static sandbox. `"/home/<user>"` or `"/"` hands the investigating agent
+///   the user's whole home — `~/.ssh`, `~/.claude`, shell rc files — with
+///   write access, which inverts the guarantee the spec states and turns an
+///   accepted read-only gap into write-and-persist.
+/// - `agent` becomes the `ah` subcommand the investigation runs as.
+/// - `max_concurrent = 0`, `cooldown = "9999h"` and `time_budget = "1s"`
+///   each **suppress** the investigation (refuse every admission, refuse
+///   every admission after the first, and guarantee an overrun), so a
+///   repository could disable the very protection the floor exists to keep.
+///   The monotonic floor is monotonic in one direction only: it stops a
+///   repository turning protection *up*, and these turn it off.
+///
+/// So the rule is the subtable's, not any single key's: a layer may shape an
+/// investigation only if it could have asked for one. That is
+/// [`ConfigScopeTier::Untrusted`] — the `repo`, `repo-user` and
+/// un-enrolled workspace-file layers — dropped, and every other layer kept,
+/// at the same tier the floor itself reads
+/// ([`Provenance::trust_tier`], which is the *loaded layer's* tier and not
+/// the scope's, so an un-enrolled workspace revision is untrusted).
+///
+/// # Why this shape rather than six floor keys
+///
+/// Adding the six keys to [`SecurityCriticalKey`] would floor *these six*.
+/// A seventh key added later would default to unfloored — the same
+/// wildcard-default defect that let two session-steering request types
+/// through the control plane's gate. This reads the provenance by **prefix**,
+/// so a key that does not exist yet is covered on the day it is added, and
+/// there is no second list to drift. It is also the honest lattice answer:
+/// there is no order over repository paths or agent names to clamp *to*, so
+/// the only safe verdict is the one [`Monotonicity::TrustedScopesOnly`]
+/// already names for the routing-rule attributes — do not listen.
+///
+/// [`Monotonicity::TrustedScopesOnly`]: ah_config_types::policy_floor::Monotonicity::TrustedScopesOnly
+/// [`ConfigScopeTier::Untrusted`]: ah_config_types::policy_floor::ConfigScopeTier::Untrusted
+pub fn floor_proxy_silence_investigator(
+    provenance: &Provenance,
+    resolved: &Json,
+    settings: &mut ah_command_trace_server::anti_halting::ProxySilenceSettings,
+) {
+    let Some(prefix) = investigator_table_prefix(resolved) else {
+        // No `[anti_halting]` table at all, so the merged read produced the
+        // defaults and there is nothing for this to restrict.
+        return;
+    };
+    let trusted = trusted_investigator_table(provenance, &prefix);
+    let floored = match serde_json::from_value::<
+        ah_command_trace_server::anti_halting::InvestigatorSettings,
+    >(Json::Object(trusted.clone()))
+    {
+        Ok(floored) => floored,
+        Err(error) => {
+            // Only a trusted layer's value can reach here, and
+            // `load_config` already validated the document, so this is a
+            // "cannot happen" that still must not launch an investigation
+            // shaped by a value nobody could parse. The defaults are the
+            // spec's.
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "security_floor",
+                error = %error,
+                "[anti_halting.proxy_silence.investigator] could not be rebuilt from the trusted \
+                 layers; the spec's defaults are used"
+            );
+            Default::default()
+        }
+    };
+    if floored != settings.investigator {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "security_floor",
+            "[anti_halting.proxy_silence.investigator] was rebuilt from the trusted layers only: \
+             a scope that may not ask for an investigation may not shape one either"
+        );
+        settings.investigator = floored;
+    }
+}
+
+/// The investigator subtable as the trusted layers left it: for each key the
+/// subtable carries, the value of the **highest-precedence layer that is not
+/// untrusted**, or nothing when only untrusted layers set it.
+///
+/// `Provenance::changes` records each key's history lowest-precedence first,
+/// so the last surviving entry is the winner among the layers we listen to.
+fn trusted_investigator_table(
+    provenance: &Provenance,
+    prefix: &str,
+) -> serde_json::Map<String, Json> {
+    use ah_config_types::policy_floor::ConfigScopeTier as Tier;
+    let mut table = serde_json::Map::new();
+    for (dotted, history) in &provenance.changes {
+        let Some(leaf) = dotted.strip_prefix(prefix) else {
+            continue;
+        };
+        // Only the subtable's own leaves, never a deeper path: a nested
+        // table under a key this version does not know is not a value this
+        // function can vouch for.
+        if leaf.contains('.') {
+            continue;
+        }
+        let winner = history
+            .iter()
+            .rfind(|(scope, _)| provenance.trust_tier(*scope) != Tier::Untrusted);
+        if let Some((_, value)) = winner {
+            // A later `null` is a layer unsetting the key, which the floor
+            // reads as "nothing requested" exactly as `security_value_from_json`
+            // does.
+            if !value.is_null() {
+                table.insert(leaf.to_string(), value.clone());
+            }
+        }
+    }
+    table
+}
 
 /// Extract the per-scope requested history for every security-critical key.
 ///
@@ -375,6 +562,50 @@ impl ClampedConsumerKeys {
         self.boolean_verdict(SecurityCriticalKey::CredentialsNativeProjection)
     }
 
+    /// The action `[anti_halting.proxy_silence] on_silence` resolves to after
+    /// the floor (HD-AREQ2/HD-AREQ3), or `None` when no layer named one.
+    ///
+    /// Text rather than a [`FloorVerdict`], which carries a bool: this is a
+    /// `Monotonicity::Ladder` key. Both spellings of the `[anti_halting]`
+    /// table are declared keys, and the stricter of the two answers, because
+    /// a layer may write either and the floor matches literal dotted paths.
+    ///
+    /// A non-text effective value for a ladder key is a floor bug, and the
+    /// fail-safe reading of one is the safe rung rather than the request.
+    pub fn proxy_silence_on_silence(&self) -> Option<String> {
+        [
+            SecurityCriticalKey::AntiHaltingProxySilenceOnSilence,
+            SecurityCriticalKey::AntiHaltingProxySilenceOnSilenceKebab,
+        ]
+        .into_iter()
+        .filter_map(|key| match self.report.row(key) {
+            None => None,
+            Some(row) if row.refusal().is_some() => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+            Some(row) => match &row.effective {
+                Some(SecurityValue::Text(action)) => Some(action.clone()),
+                Some(_) => Some(PROXY_SILENCE_SAFE_ACTION.to_string()),
+                None => None,
+            },
+        })
+        // Two tables naming different actions is not a shape the floor can
+        // order, so the safe rung wins.
+        .reduce(|a, b| {
+            if a == PROXY_SILENCE_SAFE_ACTION || b == PROXY_SILENCE_SAFE_ACTION {
+                PROXY_SILENCE_SAFE_ACTION.to_string()
+            } else {
+                a
+            }
+        })
+    }
+
+    /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the
+    /// session's full LLM traffic in its AHR file. `NoOpinion` is the key's default
+    /// (off); a repository scope cannot turn it on by itself, and a third-party grant
+    /// makes a request for it `Refused`.
+    pub fn llm_traffic_capture(&self) -> FloorVerdict {
+        self.boolean_verdict(SecurityCriticalKey::MonitoringRecordLlmTrafficInAhr)
+    }
+
     /// The five sandbox keys the lattice clamps, substituted into `config`.
     ///
     /// **M17 residual 1.** The sweep is over an explicit list because these five are
@@ -600,6 +831,7 @@ mod tests {
     /// scope *did* set arrives with its scope and its value, and that a key no
     /// scope set arrives empty rather than fabricated.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_the_reader_actually_reads_provenance() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),
@@ -653,6 +885,7 @@ mod tests {
 
     /// An explicit `null` in a layer is an absence, not a request.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_a_null_layer_value_is_not_a_request() {
         let prov = provenance_with(&[("sandbox.debug", Scope::Repo, json!(null))]);
         let requests = key_requests_from_provenance(&prov);
@@ -676,6 +909,7 @@ mod tests {
     /// Secret-source flattening reaches both host-reading source kinds and skips
     /// the inline literals.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_secret_sources_flatten_files_and_env_but_not_inline_values() {
         let prov = provenance_with(&[(
             "secret-shielding.secrets",
@@ -708,6 +942,7 @@ mod tests {
     /// The gate refuses a hostile repo configuration under a grant, and the same
     /// configuration with the grant removed is not refused by the grant floor.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_gate_refuses_under_a_grant_and_the_control_does_not() {
         let hostile = provenance_with(&[
             ("sandbox.mode", Scope::Repo, json!("disabled")),
@@ -755,9 +990,80 @@ mod tests {
         );
     }
 
+    /// **An untrusted pin cannot weaken the floor** (Plugin Framework X10 slice
+    /// 2a review). The floor reads `Provenance::changes`, which the engine
+    /// records *after* pins mask values out, so a repository pin used to remove
+    /// a stricter request from a higher layer before the floor saw it: here the
+    /// database repository layer's (case 1) or the flags' (case 2)
+    /// `sandbox.debug = false` vanished and the floor honoured the user's
+    /// `true`. Driven through the real resolution, so the engine's pin rule and
+    /// this reader are tested together.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor() {
+        crate::unit_test_log::logged(
+            "t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor",
+            |log| {
+                use config_core::InjectedLayer;
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = config_core::paths::Paths {
+                    system: dir.path().join("system.toml"),
+                    user: dir.path().join("user.toml"),
+                    repo: None,
+                    repo_user: None,
+                    cli_config: None,
+                };
+                let user = InjectedLayer::new(Scope::User, json!({"sandbox": {"debug": true}}));
+                let cases = [
+                    (
+                        "repo sets and pins the key; db-repo is stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(
+                                Scope::Repo,
+                                json!({"enforced": ["sandbox.debug"], "sandbox": {"debug": true}}),
+                            ),
+                            InjectedLayer::new(Scope::DbRepo, json!({"sandbox": {"debug": false}})),
+                        ],
+                        None,
+                    ),
+                    (
+                        "repo pins the table it does not set; flags are stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(Scope::Repo, json!({"enforced": ["sandbox"]})),
+                        ],
+                        Some(json!({"sandbox": {"debug": false}})),
+                    ),
+                ];
+                for (what, injected, flags) in cases {
+                    let resolved =
+                        config_core::load_all_with_injected(&paths, flags.as_ref(), &injected)
+                            .map_err(|e| e.to_string())?;
+                    let rows =
+                        explain_rows(&evaluate(&resolved.provenance, SessionPolicy::UNRESTRICTED));
+                    let row = rows
+                        .iter()
+                        .find(|row| row.key == "sandbox.debug")
+                        .ok_or("no sandbox.debug row")?;
+                    log.line(format!("{what}: {row:?}"));
+                    log.ensure(
+                        row.effective.as_deref() == Some("false"),
+                        format!(
+                            "{what}: the floor's effective sandbox.debug is {:?}",
+                            row.effective
+                        ),
+                    )?;
+                }
+                Ok(())
+            },
+        );
+    }
+
     /// The explain rows carry the three columns the deliverable names, and a
     /// refused row carries **no** effective value.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_explain_rows_separate_requested_from_effective() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),

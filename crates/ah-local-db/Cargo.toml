@@ -79,6 +79,12 @@ uuid = { workspace = true }
 # is built (`src/sqlcipher.rs`). Same release line as `ah-vault-crypto`.
 zeroize = "1.8"
 
+# `build.rs` watches the migration roots and compiles in their set digests
+# (specs/Database-Promotion-Gates.md § Rules, rule 4). Without the default
+# `runner` feature, so the build script does not compile SQLx a second time.
+[build-dependencies]
+ah-db-migrations = { path = "../ah-db-migrations", default-features = false }
+
 [dev-dependencies]
 # M8.d simulated-executor integration test: builds the same `Hello`
 # message the executor sends on enrollment and feeds its `features` vec

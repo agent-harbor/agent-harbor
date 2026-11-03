@@ -197,16 +197,50 @@ pub enum Probe {
 }
 
 impl Probe {
-    /// Whether the process identified by `start` is known to have exited: it
-    /// is gone, a zombie, or its PID names a younger process now. Unknown
-    /// state is never taken for an exit.
-    fn exited(self, start: u64) -> bool {
+    /// Whether the process identified by `pid` and `start` is known to have
+    /// exited: it is gone, a zombie, or its PID names a younger process now.
+    /// No information is still never taken for an exit.
+    pub fn exited(self, pid: i32, start: u64) -> bool {
         match self {
             Self::Live(stat) => stat.zombie || stat.start != start,
             Self::Gone => true,
-            Self::Hidden | Self::Unknown => false,
+            // A state we may not read is NOT the same as a PID that does not
+            // exist, and until this asked, the two were one answer. `kill(pid,
+            // 0)` is the existence check a `hidepid` `/proc` does not hide, and
+            // `ESRCH` from it is unambiguous: the kernel has no such PID, so
+            // there is no younger process to mistake this for either, which is
+            // the only thing `start` was guarding. `EPERM` and success both say
+            // it is still there, so the conservative answer survives wherever
+            // the kernel still has something to point at.
+            //
+            // Without it, a host whose `/proc` hides processes can never
+            // conclude a teardown: every member stays "possibly alive", so
+            // `Guard::members_have_exited` never holds, `Retirement` runs to
+            // `abandon_at` and reports as survivors processes that exited at
+            // once. Measured as 25.001242198s against a 15 s + 10 s budget on
+            // agent-harbor-001 (`/proc` restricted: true), where every other
+            // assertion in the test passed.
+            Self::Hidden | Self::Unknown => pid_is_absent(pid),
         }
     }
+}
+
+/// Whether the kernel has no process with this PID.
+///
+/// `kill(pid, 0)` performs the permission check and delivers nothing. `ESRCH`
+/// is the one answer that proves absence; `EPERM` proves the opposite (a
+/// process exists, owned by somebody else), and any other errno says only that
+/// the question could not be put, which is not absence.
+fn pid_is_absent(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks for existence and permission, and delivers no
+    // signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    errno() == libc::ESRCH
 }
 
 /// One listed process.
@@ -413,7 +447,7 @@ impl Guard {
     /// Whether every remembered member is known to have exited (gone, a
     /// zombie, or its PID reused). Unknown state counts as alive.
     pub fn members_have_exited(&self) -> bool {
-        self.members.iter().all(|(pid, start)| probe(*pid).exited(*start))
+        self.members.iter().all(|(pid, start)| probe(*pid).exited(*pid, *start))
     }
 
     /// The checks every PID-addressed signal must pass (see the module docs);
@@ -654,7 +688,7 @@ impl Guard {
     pub fn survivors(&self) -> Vec<i32> {
         self.members
             .iter()
-            .filter_map(|&(pid, start)| (!probe(pid).exited(start)).then_some(pid))
+            .filter_map(|&(pid, start)| (!probe(pid).exited(pid, start)).then_some(pid))
             .collect()
     }
 
@@ -792,6 +826,83 @@ impl Guard {
 /// grants it nothing it lacks: it could signal or ignore the child directly,
 /// and a stop's `SIGKILL` escalation does not depend on the mark.
 pub const TREE_SIGNAL: usize = 0x4148_5452;
+
+/// The environment variable through which the command supervisor
+/// (`crate::command_supervisor`) tells the command it runs its own pid, on
+/// macOS. Darwin has no queued signals, so the supervisor's stop of the tree
+/// cannot carry [`TREE_SIGNAL`]; it is a plain `kill(2)` instead, whose
+/// `si_pid` the kernel fills in. Every signal the supervisor sends its tree is
+/// one of a stop sent to every member individually, so a forwarding launcher
+/// in the tree reads a `kill(2)` from this pid as tree-wide
+/// ([`tree_signal_sender`]).
+///
+/// Like the mark, it is advisory: a process that can set a launcher's
+/// environment could only make it skip a forward from one pid, which grants
+/// nothing it lacks (it could signal or ignore the command directly).
+pub const TREE_SIGNAL_SENDER_ENV: &str = "AH_TREE_SIGNAL_SENDER";
+
+/// The pid [`TREE_SIGNAL_SENDER_ENV`] names: the command supervisor this
+/// process runs under, whose every signal is tree-wide. `None` when it is
+/// unset or not a pid above 1. Read it once, before signals are handled (a
+/// signal handler cannot read the environment).
+#[must_use]
+pub fn tree_signal_sender() -> Option<libc::pid_t> {
+    parse_tree_signal_sender(std::env::var_os(TREE_SIGNAL_SENDER_ENV)?.to_str()?)
+}
+
+/// [`tree_signal_sender`] of a value.
+fn parse_tree_signal_sender(value: &str) -> Option<libc::pid_t> {
+    value.trim().parse::<libc::pid_t>().ok().filter(|pid| *pid > 1)
+}
+
+/// Whether a *forwarding launcher* — a process that waits for the command it
+/// started and passes the termination signals it receives (`SIGHUP`,
+/// `SIGINT`, `SIGTERM`) on to it — must **not** pass this one on, because the
+/// command received it itself, so that a second copy would turn one request
+/// into two (one Ctrl-C into two, enough for an interactive agent to exit; a
+/// `SIGTERM` into a second one that cuts its clean-up short).
+///
+/// The signal is `signal`, with the `si_code` and (for `SI_QUEUE`) the
+/// `si_value` of its `siginfo_t`; the command is in process group
+/// `command_group` (`-1` once gone), the launcher in `own_group`, leading its
+/// session when `session_leader`. Pure and async-signal-safe, so a signal
+/// handler can call it. Two cases can be told apart:
+///
+/// - a signal the **kernel** generated (`SI_KERNEL`: Ctrl-C, Ctrl-\) went to
+///   the terminal's foreground process group, which the launcher is in (it
+///   received it): the command received it too unless it has left the
+///   launcher's process group. A terminal **hangup** is the exception: the
+///   kernel sends its `SIGHUP` to the session leader alone
+///   (`tty_signal_session_leader`), so a launcher that leads its session
+///   always passes it on;
+/// - a signal marked as one of a stop sent to **every process of a tree**
+///   individually (`SI_QUEUE` with the value [`TREE_SIGNAL`]: the command
+///   supervisor's retirement, or a launcher's stop of what a session left
+///   behind) reached the command from its sender as well.
+///
+/// One sent with `kill(2)` (`SI_USER`) is passed on: it may have been
+/// addressed to the launcher's process group, but the kernel records nothing
+/// that tells that apart from one addressed to its PID. See
+/// <https://man7.org/linux/man-pages/man2/sigaction.2.html> ("The siginfo_t
+/// argument to a SA_SIGINFO handler") and
+/// <https://man7.org/linux/man-pages/man2/rt_sigqueueinfo.2.html>.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn command_received_forwarded_signal(
+    signal: libc::c_int,
+    si_code: libc::c_int,
+    si_value: usize,
+    command_group: libc::pid_t,
+    own_group: libc::pid_t,
+    session_leader: bool,
+) -> bool {
+    match si_code {
+        libc::SI_KERNEL if signal == libc::SIGHUP && session_leader => false,
+        libc::SI_KERNEL => command_group == own_group,
+        libc::SI_QUEUE => si_value == TREE_SIGNAL,
+        _ => false,
+    }
+}
 
 /// A `siginfo_t` as a queued signal's sender fills it in
 /// (`rt_sigqueueinfo(2)`): the common header, then `_rt`'s `si_pid`,
@@ -1048,7 +1159,9 @@ impl Walker {
     /// known to have exited (gone, a zombie, or its PID names another process
     /// now). Unknown state counts as alive.
     pub fn signalled_have_exited(&self) -> bool {
-        self.signalled.iter().all(|entry| probe(entry.pid).exited(entry.start))
+        self.signalled
+            .iter()
+            .all(|entry| probe(entry.pid).exited(entry.pid, entry.start))
     }
 
     /// Whether the guard's tree is proven dead right now: the guard is armed

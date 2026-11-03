@@ -540,7 +540,12 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => 0,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::PriorityChanged(_)
+        | SessionEvent::LlmTraffic(_)
+        | SessionEvent::LlmTrafficCapReached(_)
+        | SessionEvent::ProxySilence(_)
+        | SessionEvent::InvestigationVerdict(_) => 0,
     }
 }
 
@@ -550,6 +555,7 @@ mod tests {
     use ah_rest_api_contract::SessionStatus;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_aggregator_reports_zero_active_and_some_idle_since() {
         let agg = TokenRateAggregator::new(0.0);
         let snap = agg.snapshot();
@@ -564,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn token_deltas_accumulate_into_rate() {
         let agg = TokenRateAggregator::new(0.0);
         // Two sessions, 300 tokens each -> 600 total -> 20 t/s averaged
@@ -582,6 +589,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tenant_snapshots_exclude_other_tenant_activity() {
         let agg = TokenRateAggregator::new(0.0);
         for ts in 0..3u64 {
@@ -621,6 +629,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tenant_snapshots_do_not_include_unscoped_single_user_samples() {
         let agg = TokenRateAggregator::new(0.0);
         agg.record_event(
@@ -641,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn activity_signals_keep_session_active_without_tokens() {
         let agg = TokenRateAggregator::new(0.0);
         agg.record_event("s1", &SessionEvent::status(SessionStatus::Running, 1));
@@ -650,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn idle_since_locks_in_after_threshold_expires() {
         // Tiny threshold so we can flip to idle in-test.
         let agg = TokenRateAggregator::with_threshold(0.0, Duration::from_millis(50));
@@ -1246,6 +1257,7 @@ mod multi_server_tests {
     /// A redirect must not extend the catalog entry's credential authority to
     /// its Location target, even if that target offers a valid SSE response.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn subscription_redirect_cannot_forward_credentials_to_another_origin() {
         use axum::{
             Router,
@@ -1314,6 +1326,7 @@ mod multi_server_tests {
         let origin_task = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
 
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.clone(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("fixture-key".to_string()),
@@ -1387,6 +1400,7 @@ mod multi_server_tests {
     /// Drive callbacks after replacement synchronously, reproducing the window
     /// between a reconcile's abort request and a running task noticing it.
     #[test]
+    #[serial_test::parallel(env)]
     fn stale_subscription_cannot_update_replaced_or_recreated_identity() {
         use std::io::Write as _;
 
@@ -1453,6 +1467,7 @@ mod multi_server_tests {
     /// A redirect must never forward the configured server's credentials or
     /// cooperative identity to the second origin.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn subscription_redirect_does_not_disclose_authentication_headers() {
         use axum::{Router, http::HeaderMap, response::Redirect, routing::get};
         use eventsource_client::Client;
@@ -1528,6 +1543,7 @@ mod multi_server_tests {
                 axum::serve(listener, origin).await.unwrap();
             }));
             let entry = ServerEntry {
+                fallback_urls: Vec::new(),
                 url: origin_url.clone(),
                 auth_mode: ServerAuthMode::ApiKey,
                 api_key: Some(key.to_string()),
@@ -1579,6 +1595,7 @@ mod multi_server_tests {
                 (
                     name.to_string(),
                     ServerEntry {
+                        fallback_urls: Vec::new(),
                         url: url.to_string(),
                         auth_mode: ServerAuthMode::Header,
                         api_key: None,
@@ -1630,6 +1647,7 @@ mod multi_server_tests {
     /// The aggregate rate and agent count are the local snapshot plus every
     /// connected server's latest frame — the core M4 roll-up.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tray_metrics_aggregates_local_and_remote_token_rates() {
         let agg = MultiServerAggregator::new();
         let delta = agg.configure(&catalog(&[
@@ -1668,6 +1686,7 @@ mod multi_server_tests {
     /// The breakdown carries one entry per server (local + each remote), each
     /// attributable by device name, and the entries sum to the totals.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tray_metrics_reports_per_server_executor_breakdown() {
         let agg = MultiServerAggregator::new();
         agg.configure(&catalog(&[
@@ -1707,6 +1726,7 @@ mod multi_server_tests {
     /// local feed and the still-connected servers keep publishing — the tray
     /// shows fewer agents rather than going blank.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tray_metrics_marks_disconnected_server_offline_without_clearing_local_feed() {
         let agg = MultiServerAggregator::new();
         agg.configure(&catalog(&[
@@ -1763,6 +1783,7 @@ mod multi_server_tests {
     /// servers, and re-points a changed URL — the delta a reload feeds the
     /// subscriber.
     #[test]
+    #[serial_test::parallel(env)]
     fn configure_tracks_added_removed_and_disabled_servers() {
         let agg = MultiServerAggregator::new();
         agg.configure(&catalog(&[

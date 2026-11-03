@@ -855,6 +855,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn program_is_refused_naming_why_and_the_alternatives() {
         let error = validate_review_loop_mode(LoopMode::Program)
             .expect_err("--loop program must be refused for ah review");
@@ -870,6 +871,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_smart_and_agentic_reach_the_decision_point() {
         assert!(!review_loop_resolves_conflicts(LoopMode::Rigid));
         assert!(review_loop_resolves_conflicts(LoopMode::Smart));
@@ -878,6 +880,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn external_reviewer_prose_is_not_substituted_into_the_prompt() {
         let request = ReviewConflictRequest {
             coordinator_branch: "ah-review/run".to_string(),
@@ -922,6 +925,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unfilled_substrate_placeholder_is_refused() {
         let request = ReviewConflictRequest {
             coordinator_branch: "b".to_string(),
@@ -937,6 +941,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_derived_check_needs_a_cargo_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let error = resolution_checks_for(dir.path(), &["a.txt".to_string()], None)
@@ -948,6 +953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_derived_check_is_scoped_to_the_affected_packages() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
@@ -977,6 +983,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_override_replaces_the_derived_check() {
         let dir = tempfile::tempdir().expect("tempdir");
         let checks = resolution_checks_for(dir.path(), &[], Some("just test-fast"))
@@ -990,6 +997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deleted_conflicting_file_is_a_resolution_and_a_marker_is_not() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("kept.txt"), "fine\n").expect("write");
@@ -1010,6 +1018,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_commit_message_names_the_mode_and_denies_reviewer_authorship() {
         let request = ReviewConflictRequest {
             coordinator_branch: "ah-review/run".to_string(),

@@ -36,11 +36,20 @@ pub use ah_server::pidfile::{
 
 pub mod account_limits_import;
 pub mod account_limits_scheduler;
+pub mod account_limits_sync;
 pub mod activate;
+#[cfg(unix)]
+pub mod agent_screen_collector;
+pub mod browser_page_collector;
+pub mod desktop_input;
 pub mod footprint;
+pub(crate) mod handover;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
+pub mod server_pool;
+pub(crate) mod shutdown;
+pub(crate) mod startup_progress;
 pub mod status;
 pub mod upgrade;
 pub mod vault_sync_startup;
@@ -112,6 +121,57 @@ pub fn payload_version_for_executable(executable: &Path) -> String {
         binary_identity,
         daemon_runtime_tool_fingerprint()
     )
+}
+
+/// The executable a process of this build identifies itself by: `AH_BIN`
+/// when it is set, else the running executable.
+///
+/// This is the rule every strict client applies to itself before it compares
+/// identities (`crate::rest_cli::local_daemon_ensure_options`), so a daemon
+/// must apply the same rule to be recognised. They differ under the Nix
+/// packages: the wrapper exports `AH_BIN=<pkg>/bin/ah`, a script, while the
+/// running executable is the `.ah-wrapped` binary it execs
+/// (`nix/lib/agent-harbor-wrapper.nix`).
+pub fn identity_executable() -> std::io::Result<PathBuf> {
+    match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
+        Some(bin) => Ok(PathBuf::from(bin)),
+        None => std::env::current_exe(),
+    }
+}
+
+/// The payload identity this daemon publishes as its PID file's `version`.
+///
+/// Every strict client compares that field with
+/// [`payload_version_for_executable`] of its [`identity_executable`] and
+/// replaces a daemon that differs (`ah_server::client::ensure_daemon_running`).
+/// So the daemon must publish exactly that identity, whoever started it:
+///
+/// * the CLI's own spawn computes it for the executable it starts and passes
+///   it in `AH_DAEMON_PAYLOAD_VERSION`, which is used as given (here an empty
+///   value counts as unset);
+/// * anything else that starts a daemon passes nothing, and the daemon
+///   computes it for its own [`identity_executable`]. That covers the daemon
+///   a recorder respawns (its spawn env is the recorder's environment) and
+///   the hot-upgrade successor, which used to be stamped with the
+///   installed-version directory's name, a value no client computes.
+///
+/// Either way, the next `ah <agent>` launch of the same build keeps the
+/// daemon instead of replacing it (issue
+/// `2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon`,
+/// `specs/Live-Upgrades.md` § Daemon identity).
+pub fn own_payload_version() -> String {
+    if let Some(stamped) = std::env::var("AH_DAEMON_PAYLOAD_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        return stamped;
+    }
+    match identity_executable() {
+        Ok(executable) => payload_version_for_executable(&executable),
+        // No way to name our own executable: the bare version is the best
+        // remaining identity, as before this function existed.
+        Err(_) => env!("CARGO_PKG_VERSION").to_string(),
+    }
 }
 
 fn daemon_runtime_tool_fingerprint() -> String {
@@ -328,6 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn payload_version_for_executable_changes_with_binary_metadata() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let executable = dir.path().join("ah-test-bin");
@@ -358,8 +419,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn payload_version_for_executable_changes_with_runtime_helper_resolution() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("create tempdir");

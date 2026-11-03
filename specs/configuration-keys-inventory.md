@@ -90,7 +90,7 @@ Configuration keys:
 
 Configuration keys:
 
-- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider
+- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider; a provider name also opts into continuous (per-tool-call) snapshots, which are off by default (`auto` does not opt in)
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)
@@ -166,6 +166,41 @@ Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived 
 applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
+
+### 4b-inbox. Inbox Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[inbox]` section):
+
+- `inbox.default-priority` (enum string: `urgent`|`high`|`normal`|`low`) - Priority of a session created without one. Forks and child sessions inherit their parent's level instead.
+  - **CLI**: `--priority <level>` on `ah task`, `ah agent start`, `ah session new` and the direct launchers · **Env**: `AH_PRIORITY` · **REST**: `priority` on `CreateTaskRequest`
+  - **Default**: `normal`, applied after merge.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Session Priority")
+
+Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/system).
+Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
+value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
+the layer that holds an invalid level.
+
+**Subsystem Config Type**: `InboxConfig`
+
+### 4b-import. Session Import Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[import]` section), read by `ah session import --upload`:
+
+- `import.upload` (bool, default `true`) - `false`: this host uploads nothing.
+- `import.server` (string) - The server to import into (`[servers.<name>]` name or URL).
+  - **CLI**: `--server` overrides it. **Default**: the default enrollment's server.
+- `import.exclude` (array of strings) - Native session paths (and what is under them) or glob patterns never imported; `~/` is the home directory.
+- `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
+- `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
+- `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
+
+**Subsystem Config Type**: `ImportConfig`
 
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
@@ -324,20 +359,235 @@ Configuration keys (re-read on every scheduler tick):
 - `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
   `"4h"`; at least 1 minute) - The interval's clamp
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
-- `credentials.account-limits.collectors` (array of `"provider_api"` | `"browser_page"`,
-  default both) - Collector classes this device may run, cheapest first
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"agent_screen"` |
+  `"browser_page"`, default all three) - Collector classes this device may run, cheapest
+  first
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
 - `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
   collector may run
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.agent-screen-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - The agent-screen collector may run: it starts the agents' own processes,
+  headless and behind the capture proxy in collection mode, to read their usage screens
+  (milestone AL19)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
-  this device syncs observations with (milestone AL16)
-  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+  this device syncs observations with (milestone AL16): **the hub**, whose fleet view every
+  display surface reads from milestone AL40 (the daemon's account limits routes relay it). User
+  configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Multi-device synchronization", §"Hub as the source of truth"
+- `credentials.account-limits.hub-timeout` (duration, default `"3s"`; 1 s to 60 s; any scope) -
+  How long a display read waits for the hub before it serves the local copy, marked (milestone
+  AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
+- `credentials.account-limits.fallback-max-age` (duration, default `"24h"`; at least 1 s; any
+  scope) - The oldest merged fleet copy the local fallback shows; older (or never merged), the
+  fallback holds this device's own rows only (`scope: own_device`; milestone AL40)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"The local fallback copy", §"Configuration"
+- `credentials.account-limits.fallback-exercise.device-class` (`"production"` |
+  `"development"`, default `"production"`; **security-critical**, ladder `development` <
+  `production`) - This device's class; never inferred. A repository scope may only set
+  `production` (milestone AL23)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.ratio` (number or string in `[0, 1]`, default
+  0 on a production device and 0.2 on a development device; **security-critical**,
+  `TrustedScopesOnly`) - The probability that a successful scheduled refresh also exercises one
+  fallback collector; a value outside `[0, 1]` is reported and resolves to 0; a repository
+  scope's value is ignored and reported
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.max-per-day` (whole number or string, default 12) - At most this many exercise runs per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.auto-refresh` (boolean or `"true"`/`"false"`, default `true`) -
+  A stale reading triggers a refresh through the account's quota-free path, whether or not
+  `refresh-enabled` is on (milestone AL25)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.auto-refresh-after` (duration, default `"15m"`; at least 1
+  minute) - A stale reading triggers a refresh once its newest window is this old, and a path
+  is tried again for the account no sooner than this
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.enabled` (boolean or string; unset: `false` on a production
+  device, `true` on a development device; **security-critical**, `BoolSafe(false)`) -
+  Unattended setup-token probes; an explicit refresh may probe either way. A repository scope may
+  only turn it off
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.min-interval` (duration; unset: `"1h"` production, `"15m"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - The least
+  time between two probes of one account, explicit refreshes included
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.stale-after` (duration; unset: `"6h"` production, `"1h"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - An unattended
+  probe runs only when the account's newest window is this old, or it has none
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.max-per-day` (whole number or string; unset: 4 production,
+  48 development; **security-critical**, `TrustedScopesOnly`) - At most this many unattended
+  probes per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.exclude-accounts` (array of `"claude:<name>"` or bare names,
+  default empty; **security-critical**, `GrowIsTightening`) - Accounts never probed, not even
+  on an explicit refresh; a repository scope may only add entries
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
 - `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
   `base-interval`, also read by `ah credentials refresh-usage`
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
 
 **Subsystem Config Type**: `AccountLimitsConfig`
+
+### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
+
+**Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);
+consumed only by `ah-breakage-report`'s `client` feature (`client::ConsentGate`), which the
+device daemon runs (milestone BI5b)
+
+Configuration keys (all security-critical; a repository scope may only make them stricter):
+
+- `breakage-reports.enabled` (boolean, default `false`) - Send breakage reports to the Agent
+  Harbor maintainers; needs the operator's consent receipt as well. Pinnable off with
+  `enforced = ["breakage-reports.enabled"]`
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", Configuration.md
+    §"`[breakage-reports]` Section"
+- `breakage-reports.dry-run` (boolean, default `false`) - Build, aggregate and log, never send
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- `breakage-reports.endpoint` (string, no default yet) - The ingest report route; trusted
+  scopes only
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", §"Open Questions" (1)
+- `breakage-reports.subsystems` (array of strings, default every registered subsystem) -
+  Subsystems allowed to report
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- ENV (read by hand, disable only): `AH_DISABLE_BREAKAGE_REPORTS` (any value), `DO_NOT_TRACK=1`
+
+**Subsystem Config Type**: `BreakageReportsConfig`
+
+### 6d. Screen Activity Capture (ah-config-types, ah-screen-activity, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`ScreenActivityConfig`,
+`CaptureExclusionConfig::from_layers`); consumed by `ah desktop snapshot` and
+`ah desktop detect-windows` (`ah-cli`), which build an
+`ah_screen_activity::exclusions::ExclusionPolicy` from it (milestone SDS15)
+
+Configuration keys (all security-critical; a repository or workspace scope may only make them
+stricter):
+
+- `screen-activity.paused` (boolean, default `false`; `BoolSafe(true)`) - No capture building
+  block reads the screen while true
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)",
+    Configuration.md §"`[screen-activity]` Section"
+- `screen-activity.exclusions.deny-apps` (array of strings, default empty; `GrowIsTightening`) -
+  Applications never captured
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)"
+- `screen-activity.exclusions.deny-urls` (array of strings, default empty; `GrowIsTightening`) -
+  Browser windows never captured, by URL pattern
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)"
+
+**Subsystem Config Type**: `ScreenActivityConfig`
+
+### 6e. LLM Traffic Capture in AHR (ah-config-types, llm-api-proxy, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-config-types` (`MonitoringConfig`, `AhrTrafficCapture::resolve`);
+read through the policy floor by `ah-cli`'s capture launcher, enforced by `llm-api-proxy`
+(`traffic_capture`), written by the recorder (`ah agent record`)
+
+Configuration keys (under `[monitoring]`; both security-critical):
+
+- `monitoring.record-llm-traffic-in-ahr` (boolean, default `false`) - Keep every request and
+  response the agent exchanges through the LLM proxy, redacted, in the session's AHR file,
+  linked to its `LlmRequest` events. Only a trusted scope can turn it on; refused under a
+  third-party grant with `ahr_raw_body_capture_forbidden`
+  - **CLI** (proxy): `--record-llm-traffic-in-ahr`
+  - **Sources**: Halt-Discovery.md §"LLM traffic capture in AHR", Configuration.md
+    §"`[monitoring]` Section"
+- `monitoring.llm-traffic-max-bytes` (byte size, default `"2GiB"`) - Per-session cap on the
+  capture; reaching it stops the capture and records an `LlmTrafficCapReached` notice
+  - **CLI** (proxy): `--llm-traffic-max-bytes`
+  - **Sources**: Halt-Discovery.md §"LLM traffic capture in AHR"
+
+**Subsystem Config Type**: `MonitoringConfig`
+
+### 6f. Session Silence Detection (ah-command-trace-server, llm-api-proxy, ah-tui crates)
+
+**Primary Crate**: `ah-command-trace-server` (`ProxySilenceSettings`, `settings_notices`);
+passed to the proxy by `ah-cli`'s capture launcher, detected by `llm-api-proxy`
+(`silence`), decided and recorded by the recorder (`ah agent record`)
+
+Configuration keys (under `[anti_halting.proxy_silence]`; `on_silence` is
+security-critical, the other three are not). The underscore spelling is the only
+one accepted, because the policy floor matches the literal dotted path:
+
+- `anti_halting.proxy_silence.enabled` (boolean, default `false`) - Watch the session for
+  silence: when the proxy has seen no LLM request for `threshold`, classify the silence by
+  how the last exchange ended and raise one incident per silent period
+  - **CLI** (proxy): `--proxy-silence-threshold` (its presence is the switch)
+  - **Sources**: Halt-Discovery.md §"Session silence detection", Configuration.md
+    §"`[anti_halting.proxy_silence]` Section"
+- `anti_halting.proxy_silence.threshold` (duration text, default `"10m"`) - How long without
+  an LLM request before the session counts as silent; needs a unit, a bare number is refused
+  - **CLI** (proxy): `--proxy-silence-threshold`
+  - **Sources**: Halt-Discovery.md §"Session silence detection"
+- `anti_halting.proxy_silence.on_silence` (`"notify"` | `"investigate"`, default `"notify"`) -
+  What to do with a silence incident; `investigate` launches an investigating session
+  (Halt-Discovery H4). **Security-critical**: the lattice is `investigate` → `notify`
+  with `notify` the safe rung, so only a trusted scope may ask for `investigate`
+  - **CLI** (proxy): `--proxy-silence-on` (passed only for an action this build performs)
+  - **Sources**: Halt-Discovery.md §"Session silence detection", §"Investigation of
+    silent sessions", Configuration.md §"Security-critical keys and the monotonic policy
+    floor"
+- `anti_halting.proxy_silence.unattended_only` (boolean, default `true`) - Suppress a
+  `turn_ended` silence in an attended session; a human who typed after the turn ended
+  suppresses it in any case
+  - **CLI** (proxy): `--proxy-silence-unattended-only`
+  - **Sources**: Halt-Discovery.md §"Session silence detection"
+
+Configuration keys under `[anti_halting.proxy_silence.investigator]`, read only when
+`on_silence = "investigate"` and therefore behind that key's floor. The **whole subsection**
+is read from trusted scopes only — the `repo`, `repo-user` and un-enrolled workspace-file
+layers are dropped from it — rather than each key carrying a floor, so a key added here
+later is covered on the day it is added. That is the subsection's rule because each of these
+keys shapes what `on_silence`'s floor exists to bound: `issue_repository` becomes a
+writable sandbox carve-out, `agent` decides what runs, and `max_concurrent`, `cooldown`
+and `time_budget` can each suppress the investigation outright. Underscores only, for the
+same reason as the parent table. They do not travel through the proxy — the launcher
+resolves and floors them and passes them to the recorder, which owns the launch:
+
+- `anti_halting.proxy_silence.investigator.agent` (string, default `"claude"`) - The agent
+  that investigates; an allowlist of the direct launchers (`claude`, `codex`, `goose`,
+  `grok`, `muse`, `opencode`), each sandboxed by default. A value outside it falls back to
+  the default; `ah agent start` is deliberately not on the list
+  - **CLI** (recorder): `--silence-investigator` (the whole table, as JSON)
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.model` (string, default `""`) - The model it
+  runs; empty leaves the agent's own
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.max_concurrent` (integer, default `1`) - How many
+  investigations of **one** stalled session may run at once
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.cooldown` (duration text, default `"1h"`) - How
+  long after an investigation of this session before another may start; needs a unit
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.time_budget` (duration text, default `"30m"`) -
+  How long an investigation may run before it is stopped and recorded as `inconclusive`;
+  needs a unit
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions"
+- `anti_halting.proxy_silence.investigator.issue_repository` (string, default `""`) - Where
+  bug reports are filed; empty files none rather than guessing a repository. Tilde-expanded,
+  and required to be absolute after expansion — the value becomes a writable carve-out, and
+  a relative one would point the carve-out and the task at different places
+  - **CLI** (recorder): `--silence-investigator`
+  - **Sources**: Halt-Discovery.md §"Investigation of silent sessions",
+    ah-lib/guides/Recording-Issues.md
+
+**Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
+`AntiHaltingSettings`)
 
 ### Fleet Configuration
 
@@ -360,14 +610,16 @@ Configuration keys:
   tenant repositories from; empty by default, so only globally routable addresses are
   reached. A malformed entry stops the server.
   - **Sources**: Configuration.md §"`[workspace-feed]` Section (server)",
-    Hosted-Tenant-Isolation.md §"The server's network position", Coordinator-Agent.md
-    §"What it is fed"
+    Hosted-Tenant-Isolation.md §"The server's network position", Workspace-Feed.md
+    §"What the feed carries"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
 
 - `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
   tokens to requests that reached the server over plain HTTP from another host (otherwise
-  `403 llm_proxy_plain_http_refused`)
+  `403 llm_proxy_plain_http_refused`). `ah-rest-server` reads it from its `--config` TOML file;
+  `ah server start` from the system or user `ah` configuration, environment or command line
+  (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
 

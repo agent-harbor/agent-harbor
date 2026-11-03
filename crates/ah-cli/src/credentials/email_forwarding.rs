@@ -1886,6 +1886,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn urls_escape_segments_and_keep_a_base_path() {
         let client = LoginMailboxClient::new(
             "https://ah.example.test/prefix",
@@ -1911,6 +1912,7 @@ mod tests {
     /// `setup` has no option that hides a window, and playbook options need
     /// `--mode playbook`.
     #[test]
+    #[serial_test::parallel(env)]
     fn setup_offers_no_hidden_window_option() {
         use clap::{CommandFactory, Parser};
 
@@ -1954,6 +1956,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn channel_errors_follow_the_status() {
         let problem = |status, code: &str| LoginMailboxClientError::Problem {
             status,
