@@ -8679,7 +8679,7 @@ export interface AccountLimitsView {
   as_of_ms: number | null;
   /** `local_fallback`: the first failure of the current outage (Unix ms). */
   hub_unreachable_since_ms?: number;
-  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`; never response text. */
+  /** `unreachable`, `timeout`, `refused`, `unavailable`, `unsupported`, `forced_local`, `not_configured`, and (AL49, a hub named by several addresses) `all_addresses_unreachable`, `all_addresses_timeout`; never response text. A later value reads as "could not be read". */
   reason?: string;
   /** `fleet` (the merged copy) or `own_device` (this device's rows only: the copy is older than `fallback-max-age`). */
   scope?: 'fleet' | 'own_device' | (string & {});
