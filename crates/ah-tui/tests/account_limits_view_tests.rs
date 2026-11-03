@@ -300,6 +300,17 @@ fn the_view_line_says_where_the_rows_come_from() {
             "own_device",
             "Hub hub-al35 refused this device's credential since 07:30; showing this device's own readings only (the fleet copy, as of 07:00, is too old to show). Check its [servers.hub-al35] entry, or run ah login --server hub-al35",
         ),
+        // AL49: a hub named by several addresses.
+        (
+            "all_addresses_unreachable",
+            "fleet",
+            "Hub hub-al35 unreachable at every address since 07:30; showing this device's local copy as of 07:00",
+        ),
+        (
+            "all_addresses_timeout",
+            "fleet",
+            "Hub hub-al35 not answering at any address since 07:30; showing this device's local copy as of 07:00",
+        ),
         (
             "a later reason",
             "fleet",

@@ -161,7 +161,7 @@ credentials); fixed together with the logging below
 | `upstream_session_registration_failed`       | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | A registration is retried. ✓                                                                                                                                                                                                                                                                                                   |
 | `upstream_session_upload_failed`             | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | An append or finalize is retried. ✓                                                                                                                                                                                                                                                                                            |
 | `upstream_session_upload_recovered`          | INFO                                                        | `session_id`, `server`, `acked`                                                                                                                                                                                                             | The append that ends a failure streak. ✓                                                                                                                                                                                                                                                                                       |
-| `upstream_session_reregistering`             | INFO                                                        | `session_id`, `server`, `reregistrations`                                                                                                                                                                                                   | The hub answered that it does not know the session (an append or a finalize). ✓ A finalize answered `404` repeats on every pass without bound (issue `2026-11-03-a-finalize-the-server-answers-404-is-retried-forever`), so that case is logged once per streak.                                                               |
+| `upstream_session_reregistering`             | INFO                                                        | `session_id`, `server`, `reregistrations`                                                                                                                                                                                                   | The hub answered that it does not know the session (an append or a finalize): it is registered again and every record resent, at most `max_reregistrations` times for the session, after which `upstream_session_abandoned`. ✓                                                                                                 |
 | `upstream_session_already_finalized`         | INFO                                                        | `session_id`, `server`                                                                                                                                                                                                                      | The hub answered `409` to an append. ✓                                                                                                                                                                                                                                                                                         |
 | `upstream_session_finalized`                 | INFO                                                        | `session_id`, `server`, `records`                                                                                                                                                                                                           | The recording is complete on the hub. ✓                                                                                                                                                                                                                                                                                        |
 | `upstream_session_abandoned`                 | WARN                                                        | `session_id`, `server`, `reason`                                                                                                                                                                                                            | A refusal ends the session's upload. ✓                                                                                                                                                                                                                                                                                         |
@@ -526,6 +526,25 @@ explicit:
   them, not reported as "daemon offline".
 - The live recorder's watchdog state as a `relay` object in
   `ah session show --json`.
+
+### D16. Sessions that ended before a server joined
+
+Since `cb956baf6a` a server added to the catalog is sent every session that
+is still live when it joins (`upstream_session_owed_late`). A session that
+had already ended is not sent, and the daemon reports it once per session and
+server as `upstream_session_not_owed`. Auto-Daemonization.md AD-AREQ1 and
+AD-AREQ5 say nothing about a server added after a session ended.
+
+- (a) Do not send ended sessions. Their absence shows as `not_owed` (and
+  `not_owed_reason`) in `GetUpstreamSessions`. **Recommended**: adding a
+  server should not replay the host's history into it without being asked.
+- (b) Send every ended session the daemon still tracks, as for a live one.
+- (c) Send ended sessions only when the operator asks (for example
+  `ah servers add --backfill`). This is a new CLI flag, so it would amend
+  Auto-Daemonization.md.
+
+If (a) is chosen, `upstream_session_not_owed` drops from WARN to INFO,
+because it then reports intended behaviour.
 
 ## 8. Landed before approval
 

@@ -786,6 +786,7 @@ name = "ah-account-limits-hub"
 version = "0.6.16"
 dependencies = [
  "ah-account-limits",
+ "ah-config-types",
  "ah-local-db",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -863,6 +864,16 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "ah-agent-activity"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,566 @@
+#+TITLE: Front-End Surfaces: Every AH Session Visible, Presentable and Testable From Any Front-End Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. Before FES-M5 the operator schedules UI-Broker M1, or approves this campaign's hosts to execute it in its own file. FES-M9 waits for Self-Hosted-Fleet M11.
+  :last_updated: 2026-11-03
+  :current_milestone: FES-M0
+  :executive_summary: Planned. AH surfaces for GUI front-ends: live direct sessions, initiatives, review record, inbox cursors, front-end presence, trace URLs, remote test runs.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) Every session an operator starts through any AH surface, direct launches (`ah claude`, `ai --ah-lite`) included, appears live to every front-end. (2) A front-end can show the running initiatives, the sessions behind each and their progress, what each branch changed (spec changes, tests, implementation details, code) and the inbox with Prev/Next. (3) The agent knows which front-end the operator is using and how to present to it, and the resources it creates are cited as URLs every front-end can open. (4) Any test of a change can be run and recorded on any platform the fleet offers, with no test work on the front-end's machine, through pluggable execution backends.
+  :related_specs: [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Remote-Test-Execution.md][Remote-Test-Execution.md]], [[file:../specs/REST-Service/Direct-Sandbox-Launch.md][REST-Service/Direct-Sandbox-Launch.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (Review Record), [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet-and-Campaign-Manager plan]] (FM5, FM9, FM10), [[file:2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org][UI-Introspection-and-Steering-Broker plan]] (UI-Broker-M1, UI-Broker-M4), [[file:2026-10-14-Inbox-Prioritization.milestones.org][Inbox-Prioritization plan]] (Inbox-M4, Inbox-M5, Inbox-M7), [[file:2026-10-13-Self-Hosted-Fleet.milestones.org][Self-Hosted-Fleet plan]] (SHF-M11), reprobuild-specs =milestones/Distributed-Execution.milestones.org= (Distributed-Execution-M2), reprobuild-specs =milestones/2026-11-03-Remote-Test-Runs-For-Agent-Harbor.milestones.org= (RTR-M1)
+  :END:
+
+  These are the Agent Harbor surfaces graphical front-ends need. Front-end
+  applications built on them are planned in their own repositories; this plan
+  depends on none of them. Its test runners and recorders are the ones
+  extensions contribute (RTX § Test Runners); its own tests use a fixture
+  runner. A small reprobuild-specs plan (RTR-*) gives Reprobuild what
+  FES-M10 needs.
+
+  Work planned elsewhere, and how this plan relates to it:
+  - *Moved into this plan.* The zero-model-call parts of two FCM milestones
+    sit behind FCM's manager chain (FM5 depends on FM1-FM4, FM9 on FM3 and
+    FM6), which would stall every front-end. They are done here instead, and
+    FES-M0 records the move in the FCM file:
+    - FES-M12 builds FM5's =milestone_parser= extension and
+      =GET /api/v1/tasks/{id}/review-record=. FM5 keeps Fork-to-Distill,
+      revert, request-changes, reopen and =ReviewSidebar.tsx=, built on
+      FES-M12.
+    - FES-M13 builds FM9's =GET /api/v1/inbox/events= and the server
+      cursors (=POST /api/v1/inbox/cursors/{name}/next|prev=, with the
+      visited stack). FM9 keeps =ah inbox …=, the multiplexer cascade and
+      the status line, built on FES-M13.
+  - *Used as is.* =GET /api/v1/inbox= is Inbox-Prioritization M4 (depends
+    only on completed M0 and M2). Inbox M5's client-side "Prev walks visited
+    items" is superseded by FES-M13's server-side stack.
+  - *Prerequisite.* Presence ingestion (=UserPresenceState=,
+    =/api/v1/ui/stream=) is UI-Broker M1; none of it exists in code. FES-M5
+    adds the small part of UI-Broker M4 it needs (=ah agent ui presence
+    --json=) and records that in the UI-Broker file.
+  - *Prerequisite.* A Windows executor that accepts remote tasks is
+    Self-Hosted-Fleet M11.
+  - *Prerequisite.* =repro test X --on <platforms>= is Reprobuild
+    Distributed-Execution M2, extended by RTR-M1.
+  - FCM FM10's managers strip should read FES-M3's initiatives; FES-M0 adds
+    that cross-reference to FM10.
+
+  Starting point (2026-11-03, origin/agents 26d07abaf), from reading the code:
+  - =handlers/direct_sessions.rs= =register_direct_session= writes the
+    session row directly (=ah_local_db::SessionStore::insert_on=) and never
+    reaches =SessionLifecycleJournal=, on purpose: a store lifecycle write
+    would put a server event in the origin's recording and take a sequence
+    number the origin's next upload needs (comment in =update_registered=).
+    So =/api/v1/session-lifecycle/events= never shows a direct session.
+    =DirectSessions= has no removal.
+  - =milestone_parser.rs= (=parse_milestone_file=, =plan_facts=) serves
+    =GET /tasks/:id/milestones=, per task workspace (or
+    =WorkspaceInspection::TaskMilestones= on an executor). Nothing lists the
+    plans a server knows, and sessions carry no plan association (only
+    =parentSessionIds=).
+  - =ah session diff= and =/sessions/:id/diff= diff the session's start and
+    end snapshots, over three paths: the local snapshot diff, the direct
+    daemon channel (=daemon_channel.rs= =Diff { id, session_id }=) and the
+    executor =GetSessionDiff= RPC. The merge-base logic exists in
+    =ah-cli/src/review/merge.rs=.
+  - =ChannelCapabilities= (=crates/ah-core/src/communication.rs=) describes
+    channels. Nothing describes a front-end, and nothing tells a session
+    which front-end the operator is using. "Surface" already means two other
+    things: =?surface=app|tui= in Handling-AH-URL-Scheme (AUL-AREQ2) and the
+    LLM cache surfaces of Inbox M1; this plan says "front-end".
+  - =agent-harbor://= is handled by the AH Electron app
+    (=electron-app/src/main/protocol-handler.ts= =parseAgentHarborUrl=;
+    =index.ts= calls =setAsDefaultProtocolClient= on every launch) and by
+    =ah open=. "Recording" already names AH terminal recordings
+    (=handlers/recording.rs=); a test's execution recording is called a
+    /trace/ here.
+  - Sandbox jobs (=handlers/sandbox_jobs.rs=, =SandboxJobManager=) run only
+    on the server's own host: the daemon installs a =local-sandbox= backend
+    that wraps each job in =ah sandbox= (=process_backend.rs= has Windows
+    code), =cloud-vm= launches a VM, =vm= answers 501. Jobs are not placed
+    on enrolled executors (=ExecutorPlacementMatcher= serves sessions only),
+    and logs are fetched, not streamed.
+  - The mock server (=bin/mock_server.rs=) serves the production router.
+    With =--scenario= its =ScenarioSessionStore= has no lifecycle journal, so
+    the lifecycle feed answers 501; only =MockControlSessionStore= has one.
+    =/__mock__/state= is POST only. The AH flake has no package for the mock
+    server and no =repro= input.
+
+  Executors (one window per host, queues run in order; before launch check
+  =fleet-campaign capacity <host>= and free disk: nixos-ci-bare-004 was at
+  98% on 2026-10-16, so it is not used):
+  | Host              | Milestones, in order                                | Why                                                  |
+  |-------------------+-----------------------------------------------------+------------------------------------------------------|
+  | nixos-ci-bare-003 | FES-M0, FES-M1, FES-M2, FES-M3, FES-M12, FES-M4      | Linux; lifecycle, initiatives, review record, diff   |
+  | nixos-ci-bare-001 | FES-M13, FES-M5, FES-M6                              | Linux; inbox, front-end presence, trace URLs         |
+  | high-mem-server   | FES-M7, FES-M14, FES-M10, FES-M11                    | Linux; test runs, replay, Reprobuild backend, WebUI  |
+  | m3                | FES-M8                                              | macOS executor (=:requires: os.macos=)                |
+  | eli-gpu-laptop    | FES-M9 (executor under test: eli-pc)                | Windows (=:requires: os.windows=)                     |
+
+  Cross-host ordering: before starting a milestone, pull this file and check
+  that its =:depends_on:= milestones are =completed= here and its
+  =:external_prereqs:= are =completed= in their own files. If not, take the
+  next unblocked milestone in the host's queue, or wait and re-pull. FES-M3
+  and FES-M12 both extend =milestone_parser.rs=; they run in that order on
+  one host.
+
+  External steps, named in advance:
+  - The operator approves every =*** Spec Changes= entry (asked in the
+    host's window under the old-school process). Dependent milestones do not
+    start on =approval: pending=.
+  - The operator schedules UI-Broker M1, or approves this campaign's hosts to
+    execute it in its own file, before FES-M5; likewise Self-Hosted-Fleet
+    M11 before FES-M9, and the RTR plan before FES-M10.
+  - FES-M0's edits to the FCM and UI-Broker files (the moves above) are
+    approved by the operator with FES-M0's specs.
+  - FES-M3's session-to-plan association needs =fleet-campaign launch= in
+    the dotfiles to pass the plan path; that dotfiles commit is the
+    operator's to approve.
+  - A fleet pin bump (dotfiles =agent-harbor= input, then =system-switch= of
+    the hub host and the other hosts) is the operator's, after FES-M2 and
+    again after FES-M7 land.
+  - m3 and eli-pc must be enrolled AH executors before FES-M8 and FES-M9
+    (unverified on 2026-11-03); enrolling them is the operator's.
+
+* Milestones
+
+** FES-M0: Specifications for front-end surfaces, trace URLs, initiatives and remote test execution
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =specs/Remote-Test-Execution.md= (RTX): land the proposed spec (committed with this plan, =status: proposed=) and settle its Open Decisions D1-D5 with the operator. Reprobuild Distributed-Execution M2 ships the dirty working tree, which changes D2 for that backend. D5 (where traces are published) names the store FES-M7 implements. Test selection: whether a backend receives runner test ids or its own selectors (RTR-M0 assumes ids).
+    - [ ] =specs/Session-Lifecycle.md= (or the feed's section of =specs/REST-Service/API.md=): an AREQ that every session the server knows, direct sessions included, appears on =/api/v1/session-lifecycle/events= (=session_created=, =status_changed=, =completed=, =removed=), with no event written into the origin's recording; what removal of a direct session means; and that a session records the front-end it was started from.
+    - [ ] Front-end descriptors (a section of =specs/UI-Introspection-and-Steering-Broker.md=, or a new =specs/Front-End-Descriptors.md=; the spec owner picks), reconciled with AUL-AREQ2's =?surface== and the LLM cache surfaces: an id (=telegram=, =ah-tui=, =ah-webui=, =ah-gui=, and ids contributed by extensions); presentation capabilities as one vocabulary that subsumes =ChannelCapabilities= and adds front-end ones (=trace_replay=, =diff_view=, =test_run=); a skill file per front-end under =ah-lib/skills/front-ends/<id>.md=. Presence names the active front-end by id, and the session learns of it at start and on change.
+    - [ ] One rule for where a feedback request goes: the task's origin channel (Communication-Channels, Channel Symmetry) or where the operator is present (Notification-Routing).
+    - [ ] =specs/Handling-AH-URL-Scheme.md=: trace URLs (=agent-harbor://trace/<id>= and the https form for a front-end without the scheme), cited by an agent whenever it creates a trace. Who handles them: the AH app stays the only registered handler of =agent-harbor://= and hands =trace/= URLs to the application an installed extension registers for traces (and how it learns that), else opens them in the WebUI's remote replay; or that application registers a scheme of its own. Settle one.
+    - [ ] Initiatives (=specs/Manager-Agent.md= or =specs/REST-Service/API.md=): which plans a server knows (which repositories and branches it scans), how a session is tied to a plan (a launch-time field, set by =ah <launcher> --plan <path>= and =ah implement=), and =GET /api/v1/initiatives=, =/initiatives/{id}= and their event stream.
+    - [ ] A base-relative diff: =ah session diff --base [<rev>]= and =GET /sessions/{id}/diff?base=<rev>=, against the merge base with the landing branch (committed work included), over all three diff paths.
+    - [ ] =specs/Scenario-Format.md=: fleet scenarios (several sessions with their own timelines, plus fleet-level events: a session started elsewhere, status changes, inbox items, initiative progress, test-run events), played by the mock server.
+    - [ ] Record the moves of this plan's Introduction in the FCM file (FM5, FM9: "delivered by FES-M12 / FES-M13"; FM10: reads FES-M3) and the UI-Broker file (M4: =ah agent ui presence --json= delivered by FES-M5). Re-point or retire the moved deliverables' verification entries there (FM5's =test_milestone_parser_all_three_wiki_layouts_and_review_record= becomes FES-M12's =test_milestone_parser_all_three_layouts_and_review_record=; FM9's cursor tests become FES-M13's), so no plan demands a test under a second name.
+    - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
+
+*** Verification
+    - test_name: just lint-specs
+      file: Justfile
+      description: The repository's spec lint (markdown, links, spelling) passes on the changed specs.
+      status: pending
+    - test_name: bash -c 'ah lint milestones/2026-11-03-Front-End-Surfaces.milestones.org milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org milestones/2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org'
+      description: This plan and the two plans it edits pass the milestones linter.
+      status: pending
+
+*** Manual steps required
+    - The operator reads each changed spec section and approves it; the approval is what Spec Changes cites.
+
+*** Modules to Study & Entry Points
+    - =ah-lib/guides/Spec-Driven-Development.md= and =specs/Spec-Writing.md=: AREQ form (=<NS>-AREQ<n>=, outcome, rationale, observation, =Serves:=).
+    - =crates/ah-rest-server/src/session_lifecycle.rs= =SessionLifecycleJournal=; =handlers/direct_sessions.rs= =register_direct_session=, =update_registered=.
+    - =crates/ah-core/src/communication.rs= =ChannelCapabilities=, =builtin_channel_capabilities()=.
+    - =electron-app/src/main/protocol-handler.ts= =parseAgentHarborUrl=; =electron-app/src/main/index.ts= (=setAsDefaultProtocolClient=); =crates/ah-cli/src/open.rs=.
+    - =crates/ah-rest-server/src/milestone_parser.rs= =plan_facts=; =handlers/milestones.rs= =discover_milestone_files=.
+
+** FES-M1: Fleet scenarios played by the mock server
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-scenario-format=: parse fleet scenarios per FES-M0, keeping every existing scenario valid.
+    - [ ] The scenario-backed mock store gets a lifecycle journal, so =/api/v1/session-lifecycle/events= works under =--scenario=; a fleet scenario's sessions appear in =GET /api/v1/sessions= and on the feed as the timeline reaches them. A =GET /__mock__/state= reports the fleet clock.
+    - [ ] Fleet scenarios under =tests/scenarios/fleet/=: three sessions started from different front-ends (one direct), one ending idle and one needing input.
+    - [ ] The AH flake exposes the mock server as a package (=packages.<system>.ah-mock-server=), so front-end repositories' tests run it without building AH.
+    - [ ] Later milestones here add their endpoints to the mock and extend these scenarios.
+
+*** Verification
+    - test_name: test_fleet_scenario_parses_sessions_and_fleet_events
+      file: crates/ah-scenario-format/tests/fleet_scenarios.rs
+      description: A fleet scenario parses into its sessions and fleet events; every existing scenario under tests/scenarios parses unchanged.
+      status: pending
+      negative_control: A single-session scenario yields one session and no fleet events.
+    - test_name: test_mock_server_plays_fleet_scenario_onto_lifecycle_feed
+      file: crates/ah-rest-server/tests/mock_fleet_scenario.rs
+      description: The mock server, given a fleet scenario, emits session_created for each session on the lifecycle feed in timeline order and lists them in GET /api/v1/sessions.
+      status: pending
+      vacuity_guard: Asserts the exact number and order of session_created events.
+    - test_name: bash -c 'nix build .#ah-mock-server && ./result/bin/mock_server --help'
+      description: The mock server builds as a flake package and starts.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-scenario-format/src/loader.rs= =ScenarioLoader=; =playback.rs= =PlaybackIterator=.
+    - =crates/ah-rest-server/src/bin/mock_server.rs=; =mock_dependencies.rs= =MockServerDependencies=, =ScenarioSessionStore=; =mock_control_store.rs= (the journal it already has); =mock_control.rs= =MockControlState=.
+    - =crates/ah-rest-server/src/models.rs= =SessionStore::session_lifecycle= (the default that answers 501).
+
+** FES-M2: Direct sessions on the lifecycle feed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =register_direct_session= publishes =session_created= on first registration, and =update_registered= publishes =status_changed= / =completed= when the status changes, by writing to the =SessionLifecycleJournal= of =state.session_store.session_lifecycle()= directly, never through the store's lifecycle write: nothing is added to the origin's recording and no sequence number is taken.
+    - [ ] Removal of a direct session as FES-M0 defines it, publishing =removed=.
+    - [ ] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
+    - [ ] A front-end subscribed to the hub's feed sees an =ai --ah-lite= session appear within one registration round trip.
+    - [ ] A fleet scenario with a direct session starting mid-scenario.
+
+*** Verification
+    - test_name: test_direct_session_registration_emits_lifecycle_created_without_recording_event
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: PUT /sessions/{id}/direct emits session_created on the lifecycle feed; re-registration with a new status emits status_changed; the origin's recording gains no event and its next upload sequence is unchanged.
+      status: pending
+      falsifying_mutation: Routing the write through SessionStore::insert_session makes the recording assertion fail.
+      negative_control: Re-registration with an unchanged status emits nothing.
+    - test_name: test_direct_session_removal_emits_lifecycle_removed
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: Removing a direct session emits removed with the session id.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/handlers/direct_sessions.rs= =register_direct_session=, =update_registered= (read the comment there first).
+    - =crates/ah-rest-server/src/session_lifecycle.rs= =SessionLifecycleJournal::session_created=, =session_updated=, =session_removed=.
+    - =crates/ah-local-db/src/direct_sessions.rs= =DirectSessions=.
+
+** FES-M3: Initiatives read model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Sessions carry a plan association set at launch (=ah <launcher> --plan <path>=, =ah implement=), stored with the session and on the wire.
+    - [ ] The server scans the repositories and branches FES-M0 names for plan files, with =milestone_parser.rs= and no model calls.
+    - [ ] =GET /api/v1/initiatives=, =/initiatives/{id}= and the initiatives event stream; wire types in =ah-rest-api-contract=; the mock server serves them from fleet scenarios.
+    - [ ] =ah initiative list [--json]=.
+    - [ ] The dotfiles change for =fleet-campaign launch --milestones= to pass =--plan= (operator-approved; see External steps).
+
+*** Verification
+    - test_name: test_initiatives_endpoint_lists_plans_with_progress_and_sessions
+      file: crates/ah-rest-server/tests/initiatives.rs
+      description: With two plan files and three sessions (two associated with one plan), GET /api/v1/initiatives returns both plans with milestone counts by status, current milestone, manager alias and the associated sessions.
+      status: pending
+      vacuity_guard: Asserts exact counts for a plan with milestones in four different statuses.
+    - test_name: test_initiative_events_on_milestone_status_change
+      file: crates/ah-rest-server/tests/initiatives.rs
+      description: Changing a milestone's status in a scanned plan produces one progress event.
+      status: pending
+      negative_control: Rewriting the plan with no status change produces none.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/milestone_parser.rs= =parse_milestone_file=, =PlanFacts=, =plan_facts=.
+    - =crates/ah-rest-server/src/handlers/milestones.rs= =workspace_milestone_progress=, =discover_milestone_files=.
+    - =ah-rest-api-contract= session types (=parentSessionIds=).
+
+** FES-M12: Review record from milestones files
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M3
+   :complexity: medium
+   :END:
+
+   The zero-model-call part of FCM FM5, moved here (see Introduction).
+
+*** Deliverables
+    - [ ] =milestone_parser.rs= reads all three layouts of Milestones-Files.md and the Review Record subsections: =*** Spec Changes= (with approval), =*** Verification= (with status and the assurance fields), =*** Implementation Details=, =*** Key Source Files=, =*** Deliverables=.
+    - [ ] =GET /api/v1/tasks/{id}/review-record= returns them per milestone, plus the plan's verification pointers resolved to test ids where they can be.
+    - [ ] The mock server serves it from fleet scenarios.
+
+*** Verification
+    - test_name: test_milestone_parser_all_three_layouts_and_review_record
+      file: crates/ah-rest-server/src/milestone_parser.rs
+      description: The parser extracts Spec Changes, Verification, Implementation Details, Key Source Files and Deliverables across the inline, indexed-wiki and split-only layouts.
+      status: pending
+      negative_control: Explanatory "**" headings outside the Milestones section produce no milestone.
+    - test_name: test_review_record_endpoint_returns_four_reviewer_views
+      file: crates/ah-rest-server/tests/review_record.rs
+      description: For a task whose plan has all four subsections, the endpoint returns them in the reviewer's order with pending spec approvals marked.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =ah-lib/specs/Milestones-Files.md= § Review Record, § Supported Layouts.
+    - =crates/ah-rest-server/src/milestone_parser.rs=; FCM FM5's deliverables (the endpoint shape it expects).
+
+** FES-M4: Base-relative session diff
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =GET /sessions/{id}/diff?base=<rev>= and the per-file variant; omitting =base= keeps today's snapshot diff.
+    - [ ] All three paths carry =base=: the local snapshot diff, the direct daemon channel (=daemon_channel.rs= =Diff=) and the executor =GetSessionDiff= RPC.
+    - [ ] =ah session diff --base [<rev>]=; without a rev, the merge base with the session's landing branch, reusing the merge-base logic of =ah-cli/src/review/merge.rs=.
+
+*** Verification
+    - test_name: test_session_diff_against_merge_base_includes_committed_work
+      file: crates/ah-rest-server/tests/session_diff_base.rs
+      description: A session that committed one change and left one uncommitted returns both in the base-relative diff, while the snapshot diff is unchanged.
+      status: pending
+      negative_control: A session with no changes since the merge base returns an empty diff.
+    - test_name: test_direct_session_diff_base_over_daemon_channel
+      file: crates/ah-rest-server/tests/session_diff_base.rs
+      description: The same holds for a direct session answered over the daemon channel.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/handlers/sessions.rs= =get_session_diff=, =get_session_file_diff=; =session_git.rs= =load=; =daemon_channel.rs= =Diff=.
+    - =crates/ah-cli/src/session_cmd.rs= =SessionCommands::Diff=, =SessionDiffArgs=; =crates/ah-cli/src/review/merge.rs=.
+
+** FES-M13: Inbox events and server cursors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M1
+   :external_prereqs: Inbox-M4
+   :complexity: medium
+   :END:
+
+   The server part of FCM FM9, moved here (see Introduction). Built on
+   Inbox-Prioritization M4's =GET /api/v1/inbox=.
+
+*** Deliverables
+    - [ ] =GET /api/v1/inbox/events= (SSE): item added, changed, removed, reordered.
+    - [ ] Named server cursors: =POST /api/v1/inbox/cursors/{name}/next= and =/prev=, with the visited stack on the server, so any front-end continues where another left off.
+    - [ ] The mock server serves both from fleet scenarios.
+
+*** Verification
+    - test_name: test_inbox_cursor_next_prev_walks_server_order_and_visited_stack
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: With three items, next walks them in the selector's order and prev returns along the visited stack; a second client using the same cursor name continues from the same position.
+      status: pending
+      negative_control: With no items, next answers an empty result and leaves the cursor unchanged.
+    - test_name: test_inbox_events_stream_item_changes
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: A session becoming idle adds one item event; answering it removes it.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - Inbox-Prioritization M4 as landed (the selector); =specs/Inbox-Prioritization.md=; FCM FM9's deliverables (the cursor contract).
+
+** FES-M5: Front-end descriptors and per-front-end skills on top of presence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M0
+   :external_prereqs: UI-Broker-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Front-end descriptors per FES-M0, built in for =telegram=, =ah-tui=, =ah-webui= and =ah-gui=; an extension (=extension.toml=) contributes the descriptor and skill of any other front-end.
+    - [ ] A front-end reports its id with its presence; the WebUI and TUI report theirs.
+    - [ ] The session learns the active front-end at start (in its context) and on change (a delivered event); =ah agent ui presence --json= (moved from UI-Broker M4) includes the id and capabilities.
+    - [ ] =ah-lib/skills/front-ends/<id>.md= for each built-in front-end, loaded for the active one.
+    - [ ] The feedback-routing rule FES-M0 settled is what the code does.
+
+*** Verification
+    - test_name: test_session_receives_active_front_end_on_start_and_on_change
+      file: crates/ah-rest-server/tests/front_end_presence.rs
+      description: A session started while the operator is in the WebUI gets ah-webui in its start context; when presence moves to a front-end contributed by a fixture extension, it receives one change event carrying that descriptor.
+      status: pending
+      negative_control: A presence update with the same front-end delivers nothing.
+    - test_name: test_extension_contributes_front_end_descriptor
+      file: crates/ah-rest-server/tests/front_end_presence.rs
+      description: An extension.toml front-end entry is listed with its capabilities, and its skill file is loaded when that front-end is active.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - UI-Broker M1 as landed (presence ingestion); it does not exist on 2026-11-03.
+    - =crates/ah-core/src/communication.rs= =ChannelCapabilities=; =ah-lib/skills/=; =crates/ah-cli/src/lib.rs= =AgentCommands= (no =Ui= variant yet).
+    - =specs/Extensions.md= (=extension.toml=).
+
+** FES-M6: Trace URLs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M0 FES-M5
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =agent-harbor://trace/<id>= and its https form per FES-M0, parsed by =parseAgentHarborUrl= and =ah open=, handled per FES-M0's handler rule.
+    - [ ] When a session creates a trace (through a runner's record command), the agent is told its URL and the active front-end's skill tells it to cite it.
+    - [ ] The WebUI and TUI render trace URLs per their descriptors: a link, plus an "Open in <application>" action when an extension has registered an application for traces on the operator's machine.
+
+*** Verification
+    - test_name: parses trace deep links
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
+      description: agent-harbor://trace/<id> parses to a trace action; malformed ids are refused.
+      status: pending
+    - test_name: test_trace_url_assigned_for_fixture_trace
+      file: crates/ah-rest-server/tests/trace_urls.rs
+      description: Registering a fixture trace for a session gives the session its trace URL, and the URL parses back to that trace's id.
+      status: pending
+    - test_name: renders trace URLs as links with an open-in action
+      file: webui/e2e-tests/tests/trace-urls.spec.ts
+      description: Against the mock server, a session message containing a trace URL renders a link, and an open-in action when a fixture extension has registered an application for traces.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =electron-app/src/main/protocol-handler.ts= =parseAgentHarborUrl=; =deep-link-navigation.ts=; =index.ts= =setAsDefaultProtocolClient=.
+    - =crates/ah-cli/src/open.rs= =is_ah_shared_link=.
+
+** FES-M7: Remote test execution core and the AH-executors backend on Linux
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M1 FES-M6
+   :requires: os.linux
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The RTX REST surface: =GET /api/v1/test-platforms=, =GET /api/v1/test-catalog=, =POST /api/v1/test-runs=, =GET /test-runs/{id}=, =GET /test-runs/{id}/events= (SSE), =DELETE /test-runs/{id}=, =GET /sessions/{id}/test-runs=; wire types in =ah-rest-api-contract=.
+    - [ ] The =TestExecutionBackend= trait and backend selection per RTX (as approved in FES-M0).
+    - [ ] Sandbox jobs dispatched to an enrolled executor: placement through =ExecutorPlacementMatcher= on the platform's features, the job sent over the executor's enrollment channel, its output and events streamed back (not polled). Today jobs run only on the server's own host.
+    - [ ] The AH-executors backend on that: the runner's =discover=, =run= or =record= command with a =startingPoint=.
+    - [ ] Test runners declared in =extension.toml= per RTX § Test Runners.
+    - [ ] Trace publication to the store FES-M0 chose (RTX D5), before =trace-created= is emitted; the event carries the FES-M6 URL.
+    - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
+    - [ ] The mock server serves test runs from fleet scenarios.
+
+*** Verification
+    - test_name: test_test_run_on_linux_executor_streams_test_run_events
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: POST /api/v1/test-runs for two tests on os.linux runs them on an enrolled Linux executor other than the server's host and streams test-started and test-finished for each, with testRunId, platform and backend set.
+      status: pending
+      allowed_mocks: the fixture runner extension stands in for a real test runner; the executor, its enrollment, placement and the sandbox are real.
+    - test_name: test_unservable_platform_is_409
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A platform no backend can serve is refused with 409 naming the missing feature; recording on a platform that cannot record is refused for that platform.
+      status: pending
+    - test_name: test_recorded_test_run_publishes_before_recording_created
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: With record failing, a failing test's trace is fetchable at the URL in trace-created when that event arrives.
+      status: pending
+      falsifying_mutation: Emitting trace-created before the publish completes makes the fetch fail.
+    - test_name: test_trace_url_reaches_agent_after_record_test
+      file: crates/ah-rest-server/tests/trace_urls.rs
+      description: A session that records a test with the fixture runner's record command is given the trace URL, and the URL resolves to the published trace.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Remote-Test-Execution.md= (the approved text); =specs/REST-Service/Direct-Sandbox-Launch.md=.
+    - =crates/ah-rest-server/src/handlers/sandbox_jobs.rs= =create=, =logs=; =sandbox_jobs/mod.rs= =SandboxJobManager=, =SubstrateBackend=; =sandbox_jobs/process_backend.rs= =ProcessSubstrateBackend=; =sandbox_jobs/starting_points.rs=.
+    - =crates/ah-local-db/src/placement.rs= =ExecutorPlacementMatcher::find_candidates_for_request=; =crates/ah-domain-types/src/executor_features.rs= =OS_LINUX=.
+
+** FES-M14: Remote replay of published traces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Opening a trace from a front-end starts the runner's replay host (RTX § Test Runners) near the trace (the executor that published it, or one the placement matcher picks) and returns the connection the front-end's replay client attaches to; the trace is not copied to the front-end unless the operator asks to download it.
+    - [ ] The replay session ends when the front-end detaches or after an idle timeout.
+
+*** Verification
+    - test_name: test_open_trace_starts_remote_replay_host_and_returns_connection
+      file: crates/ah-rest-server/tests/trace_replay.rs
+      description: Opening a published trace starts the fixture runner's replay host on the executor holding it and returns a connection the fixture replay client attaches to; the front-end's host receives no trace file.
+      status: pending
+      negative_control: Detaching stops the replay process within the timeout.
+
+*** Modules to Study & Entry Points
+    - RTX § Traces and § Test Runners (the replay-host declaration); FES-M7's fixture runner extension.
+
+** FES-M8: Test runs on macOS executors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M7
+   :requires: os.macos
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An enrolled macOS executor accepts dispatched test jobs and runs them in its local sandbox.
+    - [ ] The FES-M7 tests pass with =os.macos=; recording is reported as unavailable on macOS until a recorder exists (no silent unrecorded run).
+
+*** Verification
+    - test_name: test_test_run_on_macos_executor_streams_test_run_events
+      file: crates/ah-rest-server/tests/test_runs_macos.rs
+      description: From a Linux server, a test run for os.macos runs on m3 and streams per-test events; record is refused for the platform with a reason.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - The FES-M7 dispatch as landed; =crates/ah-cli/src/sandbox_jobs.rs= =local_sandbox_backend=.
+
+** FES-M9: Test runs on Windows executors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M7
+   :external_prereqs: SHF-M11
+   :requires: os.windows
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] An enrolled Windows executor (Self-Hosted-Fleet M11) accepts dispatched test jobs and runs them in its local sandbox (=process_backend.rs= has Windows code).
+    - [ ] The FES-M7 tests pass with =os.windows=; recording uses TTD where the backend reports it can, and is refused otherwise.
+
+*** Verification
+    - test_name: test_test_run_on_windows_executor_streams_test_run_events
+      file: crates/ah-rest-server/tests/test_runs_windows.rs
+      description: From a Linux server, a test run for os.windows runs on eli-pc and streams per-test events.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - Self-Hosted-Fleet M11 as landed; =crates/ah-domain-types/src/executor_features.rs= =OS_WINDOWS=; =sandbox_jobs/process_backend.rs=.
+
+** FES-M10: The Reprobuild test backend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M7
+   :external_prereqs: RTR-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A =TestExecutionBackend= that submits =repro test --on <platform> --tests <ids> --events -= (RTR-M1) and maps its events to the RTX events.
+    - [ ] =reuse: certified= answers from Reprobuild test certificates without running; recorded runs are never reused.
+    - [ ] With both backends configured, selection follows the configured order.
+    - [ ] =repro= in the AH dev shell for these tests.
+
+*** Verification
+    - test_name: test_reprobuild_backend_runs_and_reuses_certificates
+      file: crates/ah-rest-server/tests/test_runs_reprobuild.rs
+      description: A test run through the Reprobuild backend streams per-test events; a second identical run with reuse certified completes from certificates without executing.
+      status: pending
+      falsifying_mutation: Ignoring reuse makes the second run execute and the no-execution assertion fail.
+
+*** Modules to Study & Entry Points
+    - reprobuild-specs =spec/Distributed-Execution.md=; the RTR-M1 event format.
+
+** FES-M11: Tests in the WebUI task details
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FES-M7 FES-M12 FES-M14
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A Tests section in the task details page lists the change's tests (review record and catalog) with per-platform status and Run and Record actions through =POST /api/v1/test-runs=; results stream in; the backend that served each result is shown. When FCM FM5's review sidebar lands it hosts this section.
+    - [ ] Record is disabled with the backend's reason where a platform cannot record.
+    - [ ] A trace opens through its URL (FES-M6) in a remote replay (FES-M14), or in the application an extension registered for traces.
+
+*** Verification
+    - test_name: runs a single test on two platforms from the Tests section
+      file: webui/e2e-tests/tests/test-runs.spec.ts
+      description: Against the mock server's fleet scenario, Run on one test for linux and windows shows two streaming rows and their final statuses.
+      status: pending
+    - test_name: record is disabled with a reason on a platform that cannot record
+      file: webui/e2e-tests/tests/test-runs.spec.ts
+      description: The Record action for macOS is disabled and its tooltip carries the backend's reason.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =webui/app/src/routes/(app)/tasks/[id].tsx= =TaskDetailsPage=; =webui/shared/src/components/task-details/TaskDetailsShell.tsx=.
+    - =webui/e2e-tests/= (the Playwright harness).

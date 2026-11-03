@@ -1443,8 +1443,9 @@ impl NativeTurnSettle {
         if self.candidate.is_some_and(|candidate| now >= candidate) {
             self.candidate = None;
             self.awaiting = true;
-            Some(SessionEvent::session_awaiting_input(
+            Some(SessionEvent::session_awaiting_input_of(
                 "codex-task-complete",
+                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
                 chrono::Utc::now().timestamp_millis() as u64,
             ))
         } else {
@@ -9104,7 +9105,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
                         let now = chrono::Utc::now().timestamp_millis() as u64;
                         let event = if awaiting_input {
-                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                            SessionEvent::session_awaiting_input_of(
+                                "claude-stop-hook",
+                                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                                now,
+                            )
                         } else {
                             SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
                         };
@@ -13461,7 +13466,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         let now = chrono::Utc::now().timestamp_millis() as u64;
                         let event = if awaiting_input {
                             tui_injection.turn_ended(std::time::Instant::now());
-                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                            SessionEvent::session_awaiting_input_of(
+                                "claude-stop-hook",
+                                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                                now,
+                            )
                         } else {
                             tui_injection.turn_started();
                             SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)

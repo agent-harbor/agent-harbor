@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); home-pc: resume BPP-M2 final AppImage qualification, checking that =git submodule status platform= is clean before trusting any Cargo lock result. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :next_steps: Implement BPP-M3 (planned): the operator approved specs/Agent-Harbor-GUI.md § "Background Process Problems" on 2026-11-03 and chose Option A, the interim Help → Background Process Status… dialog. Implement deliverable 2 and its two tests; the implementation also updates that section's Status line and settles its Open question in the spec. Then validate BPP-M1 with a real release cut from agents: a release.yml workflow_dispatch dry run on agents, then the version bump to 0.6.17 and tag v0.6.17; the macOS DMG check steps must pass in that run (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); home-pc: resume BPP-M2 final AppImage qualification, checking that =git submodule status platform= is clean before trusting any Cargo lock result. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
   :last_updated: 2026-11-03
   :current_milestone: BPP-M3
-  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
+  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app. BPP-M0 is completed: the Nix-built macOS app carries that bundle, its Packaging.md amendment is approved, and m4's home-manager installs it (dotfiles pins agent-harbor 7611e7b66; GUI relaunch left to the operator, since m4's always-on voice would open the microphone). BPP-M1 (on agents, amendment approved) ships the bundle in the DMG with its entitlements, without ONNX Runtime from /nix/store, and release.yml fails a build that lacks it; it stays partially_completed until the v0.6.17 release run, cut after BPP-M3, passes those checks. BPP-M3 (a visible missing Background Process, Option A Help-menu dialog) is approved and planned.
   :status: active
   :END:
 
@@ -60,7 +60,7 @@
 
 ** BPP-M0: The Nix macOS app ships and starts the Background Process
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on:
    :complexity: medium
    :requires: macos
@@ -81,15 +81,19 @@
     - [x] Launching the built app on m4 starts =ah-background=; the process is visible in =pgrep=, and it registers its login item.
     - [x] Re-run the hooks for =834cb1666= in a full workspace (with =platform/=). Merge the branch into =agents=.
       =prek run --from-ref 834cb1666~1 --to-ref 834cb1666= passed on m3 in a full clone with =platform/=. bg-packaging (the branch merged at =92acd8b86=, plus the BPP-M0 commits =af67a53f7= and =348767b25=) is merged into =agents= by the fast-forward push that carries this record.
-    - [ ] Hand the operator the dotfiles steps: =nix flake update agent-harbor= in =~/dotfiles=, commit, =home-switch=, relaunch Agent Harbor.
-      Open: the operator runs these now that BPP-M0 is on =agents=. The commands are the ones in this deliverable.
+    - [x] Hand the operator the dotfiles steps: =nix flake update agent-harbor= in =~/dotfiles=, commit, =home-switch=, relaunch Agent Harbor.
+      Done on m4 on 2026-11-03, except the relaunch, which the operator skipped by decision (below):
+      - =~/dotfiles= =main= pins =agent-harbor= at =7611e7b665eda878eaab6bbd78d42ef49d1070f7= (dotfiles commit =50284e1=, made by the operator). That revision contains BPP-M0 (=2055a1326=) and BPP-M1 (=98ec9542c=).
+      - home-manager generation 225 (=/nix/store/bmwinhnk7msl1lzkg677kggps93k82w9-home-manager-generation=) was activated on m4 at 18:27. Running sessions and the Agent Harbor daemon were not disrupted (rule C8 checked: the per-user daemon, pid 89162, kept running).
+      - =/Applications/Agent Harbor.app= is identical to the pinned store copy =mh8pma4f…-agent-harbor-macos-app-release-0.6.16=. It contains =Contents/Library/LoginItems/Agent Harbor Background Process.app=, passes =codesign --verify --deep --strict=, and its =AgentHarborSourceRevision= is =7611e7b66…=.
+      - Caveat: the GUI was not relaunched. The stowed dotfiles config sets =[background] always-on-voice = true=, so starting =ah-background= on m4 would open the microphone, which the m4 rules forbid. The operator accepted the verified install as completing this deliverable and launches the app himself. That the installed app starts =ah-background= is therefore not re-checked here; the launch Verification entry below checked it on the same bundle layout.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Nix-Built macOS App
       summary: The Nix-built app now ships the Tier-1 Background Process at Contents/Library/LoginItems (a new table row says how it is built and signed, and that ah-background links only system libraries so its bundle holds no dylibs); the bullet that listed it as not built is removed.
       commits: 348767b25
-      approval: pending
+      approval: approved 2026-11-03 by Zahary Karadjov (operator answer in the bg-packaging driver session)
 
 *** Verification
     - test_name: nix build --eval-store auto --store ssh-ng://m3 --print-out-paths .#agent-harbor-macos-app.backgroundApp
@@ -131,10 +135,6 @@
     - =ah-background --help= / =-h= (=Tier1Mode::Help=, =USAGE=): help wins over every other argument and does not read the environment, so it prints usage and exits 0 even when other arguments or =AH_BACKGROUND_*= variables are invalid, and =install --help= does not change the login item.
     - The launch test registered =com.agent-harbor.background= in =~/Library/LaunchAgents= pointing at the scratch copy; =ah-background uninstall= removed it. launchd keeps a =com.agent-harbor.background => enabled= override record, as it does for any label that was ever enabled; no plist or job remains.
 
-*** Outstanding Tasks
-    - [ ] Operator: approve the specs/Packaging.md entry under Spec Changes (=approval: pending=).
-    - [ ] Operator: the dotfiles steps in the last deliverable.
-
 *** Key Source Files
     - nix/macos-app.nix - =skiaBinaries=, =backgroundBinary=, =backgroundApp= and the LoginItems placement and signing in =mkMacosApp=.
     - scripts/bundle-macos-dylib-closure.sh - Makes a bundle directory's Mach-O files relocatable; now removes an empty =lib/=.
@@ -162,7 +162,7 @@
       sections: macOS App Bundle Structure; What Goes in the DMG vs. What's Separate; Signing Order; CI (Production); Entitlements
       summary: The documented Electron app layout now includes Contents/Library/LoginItems/Agent Harbor Background Process.app. The bundle is signed with its own audio-input entitlement (new table), as its own step of the inside-out signing order. The CI section now says that the single rcodesign re-sign gives each nested bundle its entitlements through a scoped --entitlements-xml-file. It also says that scripts/check-macos-background-process.py fails the release workflow, after the re-sign and again on the DMG, unless the bundle, its bundle id and executable, its system-only linkage, its entitlement and codesign --deep --strict all pass. It also states that the macOS CLI recipes build ah-background in a cargo invocation of its own, so that it does not link ONNX Runtime, and that staging deletes the dev shell's /nix/store LC_RPATH from binaries that load nothing through @rpath.
       commits: 33d9155c5
-      approval: pending
+      approval: approved 2026-11-03 by Zahary Karadjov (operator answer in the bg-packaging driver session)
 
 *** Verification
     - test_name: just test-check-macos-background-process
@@ -208,8 +208,7 @@
     - Review (2026-11-02, m4 and m3): the m3 build tree's ten changed and new files are byte-identical to m4's. They were last copied to m3 at 21:50, after the 21:36 rebuild, so the reviewer re-ran =just build-cli-darwin-arm64= there with the same =CARGO_TARGET_DIR=: both cargo invocations were already fresh (nothing recompiled), and staging with the current scripts left =ah-background=, =ah-fs-snapshots-daemon= and =llm-api-proxy= with no =LC_RPATH= and only system libraries, =ah= with its one onnxruntime rpath, and =ah-background='s load commands identical to the shipped bundle's. =just build-ai-agents-darwin= (the other =fix-macos-nix-refs.sh= caller in the build) also passed; =codex= and =codex-acp= came out with no =/nix/store= load command or =LC_RPATH= and verify (=claude-code-acp= is a shell script, which the fix skips). Two falsifying mutations were repeated in a scratch copy with the claimed results: dropping the =drop_unused_nix_store_rpaths= call fails =test_staging_drops_unused_store_rpath_only=, and an empty =REQUIRED_ENTITLEMENTS= fails 5 tests. =drop_unused_nix_store_rpaths= extends the existing cleanup rather than working around a defect: the dev shell bakes the onnxruntime rpath on purpose, so that raw dev builds of =ah= load on Nix hosts (=nix/devshell.nix=), and =bundle_onnxruntime_closure= and afterPack.cjs already delete it from the binaries that do use =@rpath=. Before this change =ah-fs-snapshots-daemon= and =llm-api-proxy= also shipped with it.
 
 *** Outstanding Tasks
-    - [ ] Operator: approve the specs/Packaging.md entry under Spec Changes (=approval: pending=).
-    - [ ] Confirm the two new release.yml steps on the next release (or dry run) of the macOS job, with the real Developer ID certificate and =--for-notarization=.
+    - [ ] Validate with a real release cut from =agents=, after BPP-M3 is implemented (operator decision, 2026-11-03). First a =release.yml= =workflow_dispatch= dry run on =agents=; then the version bump to 0.6.17 and the tag =v0.6.17=. The macOS job's DMG check steps ("Check Background Process bundle (app)" and "Check Background Process bundle (DMG)") must pass in that run, with the real Developer ID certificate and =--for-notarization=. BPP-M1 stays =partially_completed= until then.
 
 *** Key Source Files
     - scripts/check-macos-background-process.py - The release check, for an app or a DMG: bundle, bundle id and executable, linkage, audio-input entitlement, codesign --deep --strict.
@@ -812,12 +811,12 @@
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:
-   :status: blocked
+   :status: planned
    :depends_on: BPP-M0
    :complexity: small
    :END:
 
-   Blocked on operator approval. The spec text is proposed (deliverable 1). Implementation (deliverable 2) may not start until the operator approves the Spec Changes entry below and settles its Open question. =blocked= keeps the milestone out of =ah implement='s default selection until then.
+   Approved: on 2026-11-03 the operator, Zahary Karadjov, approved the proposed section (Spec Changes below) by name and settled its Open question with Option A, the interim Help → Background Process Status… dialog. Implementation (deliverable 2) may proceed. The implementation also updates the section in specs/Agent-Harbor-GUI.md: its Status line, and its Open question, replaced by the decision.
 
 *** Deliverables
     - [x] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
@@ -838,7 +837,7 @@
       sections: Background Process Problems (proposed)
       summary: Proposes, without implementing, what a packaged GUI does when ah-background is missing, fails to start (spawn error, or non-zero/signal exit within 10 s) or exits later: one notification for each pair of app version and state, with exact text, that never blocks startup; a diagnostics entry (state, expected path, exit code or signal, duration, timestamp, consecutive failures, version, log path, last 20 output lines) from a persisted record that a healthy start clears; output captured to userData/logs/ah-background.log; no GUI restart; exit 0 ("already running" or tray Quit) is healthy; and a main-process test against a fake packaged layout plus a packaged-build check on m4. It asks the operator whether the entry is an interim Help-menu dialog now or a Health page row only.
       commits: 26221fb28
-      approval: pending
+      approval: approved 2026-11-03 by Zahary Karadjov (operator answer in the bg-packaging driver session)
 
 *** Verification
     - test_name: gui_reports_missing_background_process
@@ -856,7 +855,5 @@
     - The docstring of =getBackgroundProcessBinaryPath= still names =Agent Harbor Launcher.app=. The code uses =Agent Harbor Background Process.app=. Fix it with the implementation.
 
 *** Outstanding Tasks
-    - [ ] Operator: review the committed proposal and approve it or ask for changes (=approval: pending=).
-    - [ ] Operator: decide the Open question (interim Help-menu dialog now, or the Health page only).
-    - [ ] After approval: implement deliverable 2 and the two tests, then set =:status:= to =in_progress=.
+    - [ ] Implement deliverable 2 with Option A (the interim Help → Background Process Status… dialog) and the two tests; set =:status:= to =in_progress= when the work starts. In the same change, update specs/Agent-Harbor-GUI.md § "Background Process Problems": its Status line, and its Open question, replaced by the operator's decision.
     - [ ] Linux: until BPP-M2 ships the binary, every Linux packaged build will report =missing=. Land the implementation after BPP-M2, or accept that report.
