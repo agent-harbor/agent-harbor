@@ -24,6 +24,7 @@
 mod capture;
 mod checkpoint;
 mod discrepancy;
+mod draft;
 mod record;
 
 pub use capture::{
@@ -34,4 +35,5 @@ pub use checkpoint::{
     Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
+pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
