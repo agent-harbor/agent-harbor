@@ -10509,10 +10509,11 @@
       the resolver's defaults, so either answer changes =ah-config-types= alone.
 
     The integration design, as specified:
-    - *Deadline.* Each read's =hub-timeout= is the deadline the resolver walks under. An
-      attempt runs up to the response headers and is bounded by the smaller of the remaining
-      deadline and the resolver's cap. The body is due by the same deadline. The reader's own
-      guard is 250 ms past it.
+    - *Deadline.* Each read's =hub-timeout= is the deadline the resolver walks under. The
+      resolver's per-address cap bounds connection establishment (the client's connect
+      timeout); an address that accepted the connection owns the rest of the deadline (review
+      decision, below). The body is due by the same deadline. The reader's own guard is 250 ms
+      past it.
     - *Outage.* The reader's outage starts only when the walk as a whole fails, or when an
       address answers with a failure (the AL40 reasons). Its probe, 1 s doubling to 30 s, is
       one more walk. The resolver alone chooses the address, so the two never back off twice.
@@ -10522,26 +10523,50 @@
       snapshot, both within the deadline. After that the stream has no deadline, and only the
       45 s silence rule bounds it. A broken stream's address is reported to the resolver, so
       the reconnect walks from =url=.
-    - *Sync worker.* The AL16 worker walks the same entry under its 30 s request bound. No
-      address answering is =unreachable= in =sync_status=.
+    - *Sync worker.* The AL16 worker walks the same entry under its 30 s request bound, the
+      cap again bounding the connection only. No address answering is =unreachable= in
+      =sync_status=.
     - *Single-address entries.* An entry with one address keeps its AL40 behaviour and
-      reasons. The cap does not apply to it, and a =421= from it is an answer.
+      reasons: its connect bound stays 5 s, and a =421= from it is an answer.
 
-    Runs (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside =scripts/nix-env.sh=; 1968 GB or more free on =/home= at every launch):
+    Review (2026-11-03, a separate review agent):
+    - *The per-address cap bounds connecting only.* As first implemented, the cap bounded an
+      attempt up to its response headers, so a hub that took longer than 1 s to answer (a large
+      list, a batch it stores before it acknowledges, a slow link) moved every address on: a
+      healthy, slow hub became =all_addresses_unreachable= for the reader and =unreachable= for
+      the sync worker. Now =HubAddresses::new= gives a multi-address client the cap as its
+      connect timeout, and =HubAddresses::walk= bounds an attempt by the deadline only. This is
+      Self-Hosted-Fleet §3.10's own list of the failures that move on (connection refused,
+      connect timeout, TLS failure), and needed no change to =ah-config-types=. The cost, an
+      address that accepts and then hangs holding one read until the deadline, is written
+      into the spec's known limits and into OQ-SF2's text as input for the operator.
+    - *A deadline hit resets the order.* An attempt that runs into the deadline is reported to
+      the selector as failed, so the next walk (the outage probe included) starts at =url=; a
+      hung sticky fallback is not asked again.
+    - *The e2e log scan* leaves out only the server pool's "upstream server joined the
+      connection pool" line (its target and message), not every =ah_server::server_pool= line.
+    - *=Navbar-portal-menu=* (AL47): "each entry opens its page" made fifteen navigations in
+      one test (2.2 s alone) and crossed vitest's 5 s timeout under the full suite. It is now one
+      test per entry with the same assertions.
+    - The TS mirror's =view.reason= comment (=js-libs/rest-client/src/types.ts=) names the two
+      new values; =openapi.json= carries no enum for it and is unchanged.
+
+    Runs after the review, on =origin/agents= @ 3c0050c0184 with the review's fixes
+    (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside =scripts/nix-env.sh=; more than 1900 GB
+    free on =/home= at every launch):
 
     | Run | Result |
     |-----+--------|
-    | ah-config-types, ah-account-limits-hub (with the new =reader_addresses= binary) and ah-rest-client, complete, before and after =rustfmt= | 400 of 400 (3 pre-existing skips), twice |
+    | ah-config-types, ah-account-limits-hub (=reader_addresses= included), ah-rest-client, ah-rest-api-contract, complete | 758 of 758 (8 pre-existing skips), twice; a third run failed =sse_reconnection_tests::test_sse_connection_stable_during_inactivity= once (code AL49 does not touch; green alone and in three further runs) |
     | Through =scripts/with-ephemeral-postgres.sh=: ah-rest-server lib =account_limits= and every =account_limits_*= binary (=_hub_relay= included) | 127 of 127 |
-    | ah-cli (=account-limits-test-support=): =account_limits_hub_view=, =account_limits_sync=, =account_limits_cli_hub=, =credentials_status=, =private_daemon_owner_death=, and the lib's account-limits, =server_access=, =credentials::= and =login::= tests | 274 of 274 |
-    | ah-cli =account_limits_hub_view= (the whole binary, the AL49 e2e included), five times | 12 of 12 each time |
-    | ah-tui =account_limits_page_hub=, =account_limits_view_tests=, =account_limits_page= and the lib's account-limits tests | 19 of 19 |
-    | The thirteen mutations (M1-M13), each against its test | each red, each reverted |
+    | ah-cli (=account-limits-test-support=): =account_limits_hub_view=, =account_limits_sync=, =account_limits_cli_hub=, =credentials_status=, =private_daemon_owner_death=, and the lib's =account_limits=, =server_access=, =credentials::= and =login::= tests | 267 of 267 |
+    | =reader_addresses= (10 of 10), and the lib's =al49= tests with the whole =account_limits_hub_view= binary (14 of 14), five times | green each time |
+    | ah-tui =account_limits*= binaries and the lib's account-limits tests | 19 of 19 |
+    | Mutations M1-M13 (the implementation's), M3, M5-M9 and M13 re-run by the review, and MA1, MA2, MB1, MB2 (below) | each red, each reverted |
     | =cargo clippy --all-targets -- -D warnings= on ah-account-limits-hub, ah-rest-client, ah-cli, ah-tui, ah-rest-api-contract, ah-rest-server; =rustfmt --check= on every touched Rust file | clean |
     | =webui/shared= =tsc --noEmit=, =webui/app= =tsc -b --noEmit=; eslint and prettier on the changed TS files and specs | clean |
     | =webui/shared= vitest | 153 of 153 |
-    | =webui/app= vitest | 6933 passed, 8 failed: the 7 known SHF M14 failures, and =Navbar-portal-menu= timed out at 5 s under the full-suite load (3 of 3 green alone) |
-    | The account-limits view-model file alone | 132 of 132 |
+    | =webui/app= vitest | 6948 passed, 7 failed: the 7 known SHF M14 failures (=ssr-rendering= ×6, =local-mode-shell= ×1); =Navbar-portal-menu= 22 of 22 |
 
     Resolver defects found: none in its semantics. Two gaps were recorded as issues, both
     outside =ah-config-types='s resolver code:
@@ -10597,11 +10622,21 @@
       status: passing
       allowed_mocks: loopback relays in front of a real =RestHarness= hub, one per address, which forward or refuse, hang, or answer one status (justified in the file header)
       falsifying_mutation: M1 (the transport reads =url= only): red, =unreachable= fallback (verified 2026-11-03)
-    - test_name: e2e_al49_a_hanging_primary_moves_on_within_the_cap
+    - test_name: e2e_al49_a_primary_that_never_connects_moves_on_within_the_cap
       file: crates/ah-account-limits-hub/tests/reader_addresses.rs
-      description: The primary accepts and never answers. The fallback serves after the per-address cap (1 s) and within the cap plus 1 s; the primary was tried first.
+      description: The primary's connection is never established (a loopback listener whose one-slot accept queue is full, so the kernel drops each SYN). The fallback serves after the per-address cap (1 s) and within the cap plus 1 s.
       status: passing
-      falsifying_mutation: M2 (each attempt gets the whole remaining deadline): red, =all_addresses_timeout= (verified 2026-11-03)
+      falsifying_mutation: MA2 (the multi-address client keeps the 5 s connect timeout): red, =all_addresses_timeout= (verified 2026-11-03)
+    - test_name: e2e_al49_a_hub_slower_than_the_cap_is_not_an_outage_or_a_failover
+      file: crates/ah-account-limits-hub/tests/reader_addresses.rs
+      description: The primary forwards to the hub but holds its answer 1.5 s (over the 1 s cap). With the fallback down, the list is the hub's, with no outage; with the fallback up, a stream opens on the primary, and the fallback receives no connection.
+      status: passing
+      falsifying_mutation: MA1 (the cap bounds the attempt up to its headers, as first implemented): red, =all_addresses_unreachable= (verified 2026-11-03)
+    - test_name: e2e_al49_a_deadline_at_the_sticky_fallback_sends_the_next_walk_to_url
+      file: crates/ah-account-limits-hub/tests/reader_addresses.rs
+      description: The sticky fallback accepts and hangs while =url= has recovered. The read is =all_addresses_timeout=; the outage's probe walks from =url= and ends the outage, and the hung fallback is not asked again.
+      status: passing
+      falsifying_mutation: MB1 (no refusal reported on a deadline hit): red, "the outage never ended"; MB2 (the walk's selector state not written back): red, with =e2e_al49_the_reprobe_returns_to_url_when_it_recovers= (verified 2026-11-03)
     - test_name: e2e_al49_a_401_is_a_refusal_and_only_a_421_moves_on
       file: crates/ah-account-limits-hub/tests/reader_addresses.rs
       description: A =401= from the primary is the answer: the fallback copy, =refused=, and the fallback address is never contacted. A =421= moves on, and the hub's answer is served.
@@ -10614,7 +10649,7 @@
       falsifying_mutation: M4 (=AllAddressesRefused= read as =unreachable=): red (verified 2026-11-03)
     - test_name: e2e_al49_slow_addresses_exhaust_the_deadline
       file: crates/ah-account-limits-hub/tests/reader_addresses.rs
-      description: Both addresses hang, with a 1.5 s =hub-timeout=. The walk ends at the deadline (one attempt each): =all_addresses_timeout=. A single hung address keeps =timeout= and its whole deadline.
+      description: Both addresses accept and hang, with a 1.5 s =hub-timeout=. The primary accepted, so it owns the deadline: the walk ends there, =all_addresses_timeout=, and the fallback is never contacted. A single hung address keeps =timeout= and its whole deadline.
       status: passing
       falsifying_mutation: M5 (=DeadlineExhausted= read as =timeout=): red (verified 2026-11-03)
     - test_name: e2e_al49_a_stream_on_the_fallback_outlives_the_deadline
@@ -10647,6 +10682,12 @@
       description: A real =RestHarness= hub with named keys. The entry's =url= (=127.0.0.2= on the hub's port) refuses. The worker's batch is acknowledged, and its pull returns the pushed window.
       status: passing
       falsifying_mutation: M10 (every attempt sent to =url=): red, =Unreachable= (verified 2026-11-03)
+    - test_name: al49_a_hub_slower_than_the_cap_is_not_unreachable_for_the_sync_worker
+      file: crates/ah-cli/src/daemon/account_limits_sync.rs
+      description: The entry's =url= is a loopback relay in front of a real hub that holds each answer 1.5 s; its fallback refuses. The batch is acknowledged and the pull answers, from =url=, within the worker's 30 s bound.
+      status: passing
+      allowed_mocks: the delaying loopback relay (justified in the test's doc comment)
+      falsifying_mutation: MA1: red, =Unreachable= (verified 2026-11-03)
     - test_name: fallback_urls_reach_the_access_only_when_they_share_the_urls_shape
       file: crates/ah-cli/src/server_access.rs
       description: Valid =fallback_urls= reach the access and the client's address set. Another scheme, port or path makes the entry unusable, and the error names the entry and no address.
@@ -10658,7 +10699,7 @@
         - B's sync worker pushes B's reading to the hub and pulls A's;
         - B's daemon list is =origin: hub= under the catalog name, with no reason;
         - =ah credentials status --json= (read from the hub directly) is =hub=;
-        - no account-limits log line of B names the address.
+        - no line of B's log names the address, but the server pool's one known line (its own issue).
       status: passing
       allowed_mocks: none
       falsifying_mutation: M12 (the client built without its alternates): red, the sync never converges (verified 2026-11-03)
