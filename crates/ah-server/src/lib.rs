@@ -11,6 +11,8 @@
 
 pub mod adaptive_stream;
 pub mod client;
+pub mod current_build;
+pub mod daemon_spawn_route;
 pub mod desktop_input;
 pub mod direct_upstream;
 pub mod fleet_tasks;

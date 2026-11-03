@@ -492,3 +492,59 @@ async fn a_direct_session_row_is_stopped_by_the_start_as_before() {
         "nothing is written into a direct session's recording"
     );
 }
+
+/// A daemon restart while a session's recorder runs but has not reconnected
+/// yet (an idle event producer reconnects only with its next event): the
+/// session is not stopped after the grace while that recorder process lives,
+/// and is stopped once it exits without reconnecting
+/// (`specs/Live-Upgrades.md` § Daemon replacement (LU-M2): "Only a session
+/// whose runner has not re-registered within the grace window and whose
+/// runner PID is gone becomes `stopped`").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_restart_keeps_live_sessions_running() {
+    let mut log = TestLog::new("recorder-alive");
+    let host = Host::new().await;
+    let session_id = "sess-recorder-alive";
+    host.previous_daemon_left(session_id, &[]).await;
+    // The recorder the previous daemon saw register: a process that runs on.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(
+        &host.recordings,
+        session_id,
+        recorder.0.id(),
+    )
+    .unwrap();
+
+    let _daemon = host.restart_daemon(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!(
+        "while the recorder lives: statuses={statuses:?} row={row:?}"
+    ));
+    assert_eq!(
+        statuses,
+        vec![SessionStatus::Running],
+        "a live recorder's session is not stopped"
+    );
+    assert_eq!(row, ("running".to_string(), None));
+
+    // The recorder exits without reconnecting: now the session is stopped.
+    recorder.0.kill().unwrap();
+    recorder.0.wait().unwrap();
+    let stopped = wait_until(Duration::from_secs(15), || async {
+        host.row(session_id).await.0 == "stopped"
+    })
+    .await;
+    let statuses = host.statuses(session_id);
+    log.write(format!("after the recorder exited: statuses={statuses:?}"));
+    assert!(stopped, "a session whose recorder is gone is stopped");
+    assert_eq!(statuses.last(), Some(&SessionStatus::Stopped));
+}

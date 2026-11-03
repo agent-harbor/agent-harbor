@@ -94,8 +94,8 @@
 
 ** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session (parallel), or this session after LU-M1
+   :status: in_progress
+   :implementer: the live-upgrades worker session on nixos-ci-bare-003
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M1
    :depends_on: LU-M1
@@ -108,28 +108,59 @@
    § Who starts the runner; OD-5, OD-6, OD-18 (all decided).
 
 *** Deliverables
-    - [ ] Startup marks =running= rows =reconnecting= (a new state, never
-      shown as =stopped=, OD-5) and stops only sessions
-      whose runner did not re-register in the grace window and whose runner
-      PID is gone; a re-registering runner restores =running=.
-    - [ ] The PID file publishes =activation_version=; "current" is defined
-      with and without an activation store.
-    - [ ] A client never replaces the current daemon; recorders spawn a
-      missing daemon from the current launcher, not their own build.
-    - [ ] A daemon spawn from inside a supervised agent tree goes through
-      the session's runner (OD-6); a legacy session's command fails naming
-      =ah server autostart=.
-    - [ ] OD-18: the successor inherits the predecessor's =PATH=, and strict
-      clients accept runtime-tool drift from the current daemon.
+    - [X] A restart stops only sessions whose runner did not re-register in
+      the grace window and whose recorded recorder process is gone; a
+      re-registering runner restores =running= (grace, mark and revival from
+      issue 2026-10-31, the recorder-process record from LU-M2). The visible
+      =reconnecting= state (OD-5) moved to LU-M7 with the rest of § Display.
+    - [X] "Current" is the activation store's current root, applied only to
+      the daemon the activation recorded; no store, no current build.
+    - [X] A client never replaces the current daemon; every spawn of a
+      governed daemon (recorders included) runs the current build.
+    - [X] A daemon spawn from inside a supervised agent tree goes through
+      the session's recorder (OD-6), legacy foreground sessions included;
+      an unreachable route fails naming =ah server autostart=.
+    - [X] OD-18: the successor inherits the predecessor's =PATH= on Linux,
+      and a strict client never replaces a current daemon over host-tool
+      drift.
+    - [X] The Home Manager module's activation no longer aborts a switch
+      when a hand-over fails.
+    - [X] A launch no longer pins its agent to its own store path when
+      =PATH= already reaches the same =ah= through the profile link (issue
+      2026-11-02).
+    - [ ] dotfiles: import the Home Manager module so =home-switch= hands the
+      per-user daemon over (branch =lu-m2-per-user-daemon-activation=, 30da928);
+      merge after the fleet pin carries LU-M1 and LU-M2.
 
 *** Verification
-    - =strict_launch_after_handover_keeps_the_successor=,
-    - =daemon_restart_keeps_live_sessions_running=,
-      =older_client_does_not_downgrade_the_current_daemon=,
-      =daemon_spawned_in_an_agent_tree_outlives_the_session=,
-      =successor_inherits_the_predecessors_path=,
-      =strict_client_tolerates_tool_drift_from_the_current_daemon=
-      (Live-Upgrades.md § Tests).
+    - test_name: older_client_does_not_downgrade_the_current_daemon
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A strict client of an older build uses the current daemon instead of replacing it.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: current_client_replaces_an_older_daemon
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A daemon of an older build is replaced by the current build, started from its launcher without the spawning build runtime environment.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: daemon_spawned_in_an_agent_tree_outlives_the_session
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A daemon an ah command inside a supervised agent tree starts survives the end of that tree.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: successor_inherits_the_predecessors_path
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: The hand-over successor resolves host tools from the predecessor daemon PATH, not the coordinator one.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: daemon_restart_keeps_live_sessions_running
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: A session whose recorder process lives is not stopped after the startup grace, and is stopped once it exits.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: an_older_client_never_replaces_the_current_daemon
+      file: crates/ah-server/src/current_build.rs
+      description: The replacement decision keeps a current daemon for an older client and for host-tool drift (OD-18).
+      status: passing (2026-11-03)
+    - test_name: agent_path_reaches_ah_through_the_profile_not_a_pinned_store_path
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Under the Nix layout, the agent keeps the profile route to ah and loses the store directory that pins the launching build.
+      status: passing (failed with the fix disabled, 2026-11-03)
 
 ** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
    :PROPERTIES:
@@ -195,8 +226,8 @@
 
 ** LU-M5: The activity record, safe checkpoints and the restart capture
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session (parallel)
+   :status: in_progress
+   :implementer: worker session nixos-ci-bare-001:lu-m5
    :reviewer: a separate adversarial reviewer session
    :parallel: yes
    :depends_on:
@@ -206,9 +237,31 @@
    (LU-AREQ8, LU-AREQ9, LU-AREQ10), § Versions no declaration covers; OD-4,
    OD-15, OD-17, OD-19, OD-20 (all decided).
 
+   Progress (eaed370e8): the tracker for live signals, the per-agent
+   declarations, the version probe decision, the capture field names, and
+   the appended =SessionActivityObservation= event for
+   =session.restart.capture= and =session.activity.discrepancy= landed.
+   =resume_behavior= measured on the lab mock: claude-code, codex, grok and
+   opencode start no turn by themselves after a checkpoint or a mid-turn
+   stop; agy and amp are unmeasured (blocked in the lab). Open: the recorder
+   feeding the tracker, a restart path writing the capture, and the probe
+   runner that starts a real executable (lab only so far).
+
+   The SSZ rules of 5d966fd91 (=SessionAwaitingInput= keeps its pre-LU-M5
+   layout; the kind travels as the appended =SessionAwaitingInputKind=
+   variant) are in specs/Session-Events.md, marked for operator
+   confirmation.
+
 *** Deliverables
-    - [ ] The awaiting-input event carries a kind (turn finished, question
-      pending), so the detector never reads the =claude-stop-hook= label.
+    - [X] The awaiting-input event carries a kind (turn finished, question
+      pending, unknown), so the detector never reads the =claude-stop-hook=
+      label (38a57e490, wire layout 5d966fd91).
+    - [X] The =ah-agent-activity= crate: the activity record, the safe
+      checkpoint predicate with the 5 s quiet period (menus, dialogs,
+      questions and unobservable fields block; watchers, background work and
+      schedules do not), the restart capture with redaction and draft
+      exclusion, and the discrepancy rules (38a57e490). Fed by live signals
+      in the items below.
     - [ ] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).
@@ -221,8 +274,10 @@
     - [ ] =session.restart.capture= before every restart, the activity record
       in the manifest for unplanned ones, redaction through secret shielding,
       =session.activity.discrepancy= events.
-    - [ ] The draft capture (screen region or draft store, OD-4), kept out
-      of the uploaded capture.
+    - [X] The draft capture (OD-4): read from the input line at the idle
+      prompt, a collapsed paste counted unreadable, kept in a 0600
+      per-session file outside the capture, restored by bracketed paste
+      without submitting (c39f0ea53).
     - [ ] The =resume_behavior= and =rearm= measurements per agent and
       version, after a checkpoint stop and after a mid-turn stop (OD-17).
     - [ ] The Live-upgrade declarations verified per agent and version, with
@@ -303,6 +358,9 @@
    =2026-11-03-home-switch-never-hands-the-per-user-daemon-over=.
 
 *** Deliverables
+    - [ ] The =reconnecting= display state (OD-5), an additive field of the
+      session view: shown for a =running= session whose recorder has not
+      reconnected since the daemon started (moved here from LU-M2).
     - [ ] =ah upgrade status=, =ah upgrade apply= and =ah upgrade <agent>…
       [--asap | --now] [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and
       hub fields.
@@ -377,3 +435,33 @@
 *** Verification
     - =eager_upgrade_resumes_conversation_<agent>_windows=,
       =checkpoint_not_blocked_by_watcher_windows=.
+
+** LU-M8: The remote LLM proxy upgrades without dropping streams
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md § Remote LLM Proxy Upgrades (proposed, awaiting
+   operator approval; LU-AREQ11). Recorded 2026-11-03 at the fleet manager's
+   request, after a =home-switch= restarted the hub's
+   =agent-harbor-llm-proxy= unit and every session's in-flight requests
+   failed. Starts only once the operator approves the section.
+
+*** Deliverables
+    - [ ] Listener hand-over for =llm-api-proxy serve-remote= (=--upgrade-from=),
+      the predecessor's bounded drain of in-flight streams, and the state the
+      successor must take over.
+    - [ ] Session relays retry a request cut before its first byte.
+    - [ ] dotfiles: =X-RestartIfChanged=false= on =agent-harbor-llm-proxy= and an
+      explicit upgrade step in activation, once the hand-over exists.
+
+*** Verification
+    - =proxy_upgrade_keeps_an_inflight_stream=, =proxy_upgrade_refuses_no_connection=,
+      =relay_retries_a_request_cut_before_its_first_byte=,
+      =proxy_drain_bound_cuts_and_logs= (Live-Upgrades.md § Remote LLM Proxy
+      Upgrades).
+

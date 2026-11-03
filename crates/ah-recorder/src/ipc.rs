@@ -45,6 +45,12 @@ pub enum Request {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`. The recorder accepts
     /// one per recording.
     TuiInjection(Vec<u8>),
+    /// Start the per-user daemon on behalf of a process in this recorder's
+    /// session tree (`specs/Live-Upgrades.md` OD-6). The payload is reserved
+    /// and must be 0. Answered by the server's [`DaemonSpawner`], not by the
+    /// recorder loop; [`Response::Success`] means a daemon was spawned (the
+    /// caller waits for it to be ready).
+    EnsureDaemon(u8),
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -161,11 +167,25 @@ pub enum IpcCommand {
     Shutdown,
 }
 
+/// Starts the per-user daemon for [`Request::EnsureDaemon`]: the recorder's
+/// own daemon spawn, so a process in the session chooses when a daemon starts
+/// but not what runs. Returns an error message on failure.
+#[derive(Clone)]
+pub struct DaemonSpawner(pub Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for DaemonSpawner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DaemonSpawner(..)")
+    }
+}
+
 /// IPC server configuration
 #[derive(Debug, Clone)]
 pub struct IpcServerConfig {
     /// Path to Unix domain socket (required on Unix platforms)
     pub socket_path: PathBuf,
+    /// Answers [`Request::EnsureDaemon`]; without one the request is refused.
+    pub daemon_spawner: Option<DaemonSpawner>,
 }
 
 /// IPC server handle
@@ -231,8 +251,9 @@ impl IpcServer {
                     Ok(stream) => {
                         debug!("IPC server accepted connection");
                         let tx = command_tx.clone();
+                        let daemon_spawner = config.daemon_spawner.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, tx).await {
+                            if let Err(e) = handle_connection(stream, tx, daemon_spawner).await {
                                 error!("Error handling IPC connection: {}", e);
                             }
                         });
@@ -299,6 +320,7 @@ fn restrict_ipc_socket_parent_permissions(_path: &std::path::Path) -> io::Result
 async fn handle_connection(
     stream: BoxedIpcStream,
     command_tx: mpsc::UnboundedSender<IpcCommand>,
+    daemon_spawner: Option<DaemonSpawner>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
 
@@ -328,6 +350,20 @@ async fn handle_connection(
         )
     })?;
 
+    if let Request::EnsureDaemon(_) = request {
+        let response = match daemon_spawner {
+            Some(DaemonSpawner(spawn)) => {
+                match tokio::task::spawn_blocking(move || spawn()).await {
+                    Ok(Ok(())) => Response::success(0, 0, 0),
+                    Ok(Err(message)) => Response::error(message),
+                    Err(error) => Response::error(format!("daemon spawn task failed: {error}")),
+                }
+            }
+            None => Response::error("this recorder does not start daemons".to_string()),
+        };
+        return write_response(reader.into_inner(), &response).await;
+    }
+
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let command = match request {
         Request::Snapshot((snapshot_id, label)) => IpcCommand::Snapshot {
@@ -350,6 +386,7 @@ async fn handle_connection(
             decision,
             response_tx,
         },
+        Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
         .send(command)
@@ -358,18 +395,53 @@ async fn handle_connection(
     // Wait for recorder to process snapshot and respond
     let response = response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
 
-    // Send length-prefixed response
+    write_response(reader.into_inner(), &response).await
+}
+
+/// Send one length-prefixed response.
+async fn write_response(mut stream: BoxedIpcStream, response: &Response) -> io::Result<()> {
     let response_bytes = response.as_ssz_bytes();
     let response_len = response_bytes.len() as u32;
-
-    let mut stream = reader.into_inner();
     stream.write_all(&response_len.to_le_bytes()).await?;
     stream.write_all(&response_bytes).await?;
     stream.flush().await?;
-
-    debug!("Sent snapshot response: success={}", response.is_success());
-
+    debug!("Sent IPC response: success={}", response.is_success());
     Ok(())
+}
+
+/// Send [`Request::EnsureDaemon`] to the recorder at `socket_path` and wait
+/// up to `timeout` for its answer, blocking. For a daemon spawner, which runs
+/// inside a synchronous spawn hook (`ah_server::daemon_spawn_route`).
+#[cfg(unix)]
+pub fn request_daemon_spawn_blocking(
+    socket_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> io::Result<Response> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let request = Request::EnsureDaemon(0).as_ssz_bytes();
+    stream.write_all(&(request.len() as u32).to_le_bytes())?;
+    stream.write_all(&request)?;
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC answer of {len} bytes exceeds {MAX_REQUEST_BYTES}"),
+        ));
+    }
+    let mut answer = vec![0u8; len];
+    stream.read_exact(&mut answer)?;
+    Response::from_ssz_bytes(&answer).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("undecodable IPC answer: {error:?}"),
+        )
+    })
 }
 
 /// IPC client for sending snapshot notifications
@@ -553,6 +625,7 @@ mod tests {
         let current_byte_offset = Arc::new(AtomicU64::new(0));
         let config = IpcServerConfig {
             socket_path: socket_path.clone(),
+            daemon_spawner: None,
         };
         let (server, _rx) =
             IpcServer::start(config, current_byte_offset).await.expect("start ipc server");

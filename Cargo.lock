@@ -4063,6 +4063,7 @@ dependencies = [
 name = "ah-server"
 version = "0.6.16"
 dependencies = [
+ "ah-activation-store",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
