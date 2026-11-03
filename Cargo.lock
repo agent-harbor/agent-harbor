@@ -866,6 +866,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-agent-activity"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-agents"
 version = "0.6.16"
 dependencies = [

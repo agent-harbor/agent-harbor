@@ -4581,6 +4581,15 @@
           }
         }
       },
+      "AwaitingInputKind": {
+        "type": "string",
+        "description": "Why a session awaits input (Live-Upgrades.md § Safe checkpoint).\n\n`TurnEnded` is the agent's own turn-finished signal (its hook, notify or\nrollout record). `QuestionPending` is a question or permission prompt the\nagent is blocked on, which the checkpoint detector counts as a pending tool\nexecution (OD-19). `Unknown` is a park whose producer names no kind; a\ncheckpoint never reads it as a turn end.",
+        "enum": [
+          "turn_ended",
+          "question_pending",
+          "unknown"
+        ]
+      },
       "BatchFailure": {
         "type": "object",
         "description": "One failed entry in a batch resolve.",
@@ -15647,6 +15656,10 @@
           "timestamp"
         ],
         "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "What the wait is for (LU-M5). Readers decide on this field, never on\n`request`, which is a producer's label. `Unknown` for events written\nbefore the field existed."
+          },
           "request": {
             "type": "array",
             "items": {

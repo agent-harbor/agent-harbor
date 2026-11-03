@@ -5286,6 +5286,38 @@ pub struct SessionStartedEvent {
     pub timestamp: u64,
 }
 
+/// Why a session awaits input (Live-Upgrades.md § Safe checkpoint).
+///
+/// `TurnEnded` is the agent's own turn-finished signal (its hook, notify or
+/// rollout record). `QuestionPending` is a question or permission prompt the
+/// agent is blocked on, which the checkpoint detector counts as a pending tool
+/// execution (OD-19). `Unknown` is a park whose producer names no kind; a
+/// checkpoint never reads it as a turn end.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum AwaitingInputKind {
+    /// The agent finished its turn and is back at its prompt.
+    TurnEnded,
+    /// The agent is blocked on a question, menu or permission prompt.
+    QuestionPending,
+    /// No kind was recorded for this wait.
+    #[default]
+    Unknown,
+}
+
 /// Session-lifecycle event: the session requested input and parked, going
 /// `Dormant` waiting on a human/Manager reply.
 ///
@@ -5305,6 +5337,11 @@ pub struct SessionAwaitingInputEvent {
     pub request: Vec<u8>,
     /// Unix timestamp.
     pub timestamp: u64,
+    /// What the wait is for (LU-M5). Readers decide on this field, never on
+    /// `request`, which is a producer's label. `Unknown` for events written
+    /// before the field existed.
+    #[serde(default)]
+    pub kind: AwaitingInputKind,
 }
 
 /// Session-lifecycle event: a queued/delivered message caused the session to
@@ -6838,9 +6875,20 @@ impl SessionEvent {
     /// Create a `SessionAwaitingInput` lifecycle event, carrying the opening
     /// `request` (e.g. a feedback-request id) that the session parked on.
     pub fn session_awaiting_input(request: impl Into<String>, timestamp: u64) -> Self {
+        Self::session_awaiting_input_of(request, AwaitingInputKind::Unknown, timestamp)
+    }
+
+    /// Create a `SessionAwaitingInput` event that names what the wait is for
+    /// ([`AwaitingInputKind`], LU-M5).
+    pub fn session_awaiting_input_of(
+        request: impl Into<String>,
+        kind: AwaitingInputKind,
+        timestamp: u64,
+    ) -> Self {
         Self::SessionAwaitingInput(SessionAwaitingInputEvent {
             request: request.into().into_bytes(),
             timestamp,
+            kind,
         })
     }
 
