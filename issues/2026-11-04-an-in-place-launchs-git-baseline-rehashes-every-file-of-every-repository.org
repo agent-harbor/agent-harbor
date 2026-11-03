@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (gpu-server-001:fix-an-in-place-launchs-git-baseline-rehashe)
   :recorded: 2026-11-04
   :observed_in: agent-harbor @ d1cc792b
   :area: crates/ah-rest-server/src/session_git.rs, crates/ah-cli/src/run_sessions.rs
