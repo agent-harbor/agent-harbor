@@ -1099,11 +1099,8 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                // The ids of the whole page, so each row's short id is
-                // unambiguous among the rows the user sees.
-                let listed: Vec<&str> = response.items.iter().map(|s| s.id.as_str()).collect();
-                for session in &response.items {
-                    write_stdout_line(format_session_list_row(session, &listed))?;
+                for line in session_list_lines(&response.items) {
+                    write_stdout_line(line)?;
                 }
                 Ok(())
             }
@@ -1201,7 +1198,7 @@ pub async fn handle_session_command(
         }
         // Reads the report the run assembled on the caller's side, so it
         // answers after every worker workspace is gone.
-        SessionCommands::Report(args) => crate::session_report::run(args, json),
+        SessionCommands::Report(args) => crate::session_report::run(args, json).await,
         SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
@@ -1911,11 +1908,16 @@ fn session_id_slots(
             slots.push(same(&a.rest, &mut a.session_id));
         }
         SessionCommands::Report(a) => slots.push((RestTargetArgs::default(), Report, &mut a.id)),
-        // Each pane runs `ah session logs --follow <id>`; resolving here means
-        // an ambiguity is reported once, up front, instead of in every pane.
+        // Each pane runs `ah session logs --follow [--server <s>] <id>`;
+        // resolving here means an ambiguity is reported once, up front, instead
+        // of in every pane, and on the server the panes will ask.
         SessionCommands::Watch(a) => {
+            let target = RestTargetArgs {
+                server: a.server.clone(),
+                ..RestTargetArgs::default()
+            };
             for id in &mut a.session_ids {
-                slots.push((RestTargetArgs::default(), Rest { spawn: false }, id));
+                slots.push((target.clone(), Rest { spawn: false }, id));
             }
         }
         SessionCommands::Logs(a) | SessionCommands::Tail(a) => {
@@ -3144,7 +3146,20 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         }
     }
 
-    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
+    // The Agent Activity view's sources (`specs/ah-agent-record.md` §6.0.2):
+    // the session's agent, from its record, and its structured events, caught
+    // up from history and then followed live. Both come from the REST server
+    // the follower already talks to, and both are best effort — the terminal
+    // view does not depend on them.
+    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let event_feed = tokio::spawn(feed_session_view_events(
+        client.as_ref().clone(),
+        args.session_id.clone(),
+        event_tx,
+    ));
+
+    let mut deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
         args.session_id.clone(),
         pty_rx,
@@ -3153,11 +3168,66 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         recording_seek_rpc,
         backlog_floor_rx,
     );
+    deps.agent_display_name = agent_display_name;
+    deps.live_session_event_rx = Some(event_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The event stream follows a live session indefinitely; the viewer is gone.
+    event_feed.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
     result
+}
+
+/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
+/// session record — the form the recorder's own viewer names it in
+/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
+async fn session_agent_display_name(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Option<String> {
+    match client.get_session(session_id).await {
+        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Err(error) => {
+            tracing::debug!(%error, "session view: the session record names no agent");
+            None
+        }
+    }
+}
+
+/// Feed `ah session view`'s Agent Activity view: the session's event stream
+/// (`GET /api/v1/sessions/{id}/events` from cursor 0), which replays the
+/// recorded history and then follows live — the catch-up path the WebUI and
+/// `ah session join` take — converted to the viewer's `ah_core` events. Ends
+/// when the stream does or the viewer is gone; a server that cannot stream the
+/// session leaves the Activity view empty, never the terminal view.
+pub async fn feed_session_view_events(
+    client: ah_rest_client::RestClient,
+    session_id: String,
+    events: crossbeam_channel::Sender<ah_core::SessionEvent>,
+) {
+    use futures_util::StreamExt;
+
+    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(%error, "session view: cannot stream the session's events");
+            return;
+        }
+    };
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                if events.send(ah_core::session_event_from_contract(event)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "session view: the session's event stream ended");
+                return;
+            }
+        }
+    }
 }
 
 /// Resolve the transport stream to the recorder session socket and drive the
@@ -3900,7 +3970,10 @@ async fn get_session_raw(target: &RestTarget, path: &str) -> Result<RawDocument>
     {
         return Err(busy);
     }
-    bail!("REST request failed with HTTP {}: {text}", document.status)
+    bail!(
+        "{}",
+        crate::rest_cli::describe_refusal(document.status, &text)
+    )
 }
 
 async fn fetch_session_files(
@@ -5011,6 +5084,70 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
     url
 }
 
+/// The text lines of an `ah session list` page: each session's
+/// [`format_session_list_row`] in [`fold_session_list`]'s order, behind two
+/// spaces per level of its depth. The row itself is unchanged, so a reader
+/// that splits on whitespace reads the same fields at any depth.
+fn session_list_lines(sessions: &[Session]) -> Vec<String> {
+    // The ids of the whole page, so each row's short id is unambiguous among
+    // the rows the user sees.
+    let listed: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    fold_session_list(sessions)
+        .into_iter()
+        .map(|(depth, session)| {
+            format!(
+                "{}{}",
+                "  ".repeat(depth),
+                format_session_list_row(session, &listed)
+            )
+        })
+        .collect()
+}
+
+/// The sessions of an `ah session list` page in print order, each with its
+/// depth under the listed session it is folded under (`specs/CLI/session.md`
+/// § "ah session list", "Sub-sessions fold under their parent").
+///
+/// A session whose `parent_session_ids` names a listed session other than
+/// itself follows the first such parent, one level deeper; any other session is
+/// at depth 0 at its own place. Siblings keep the page's order. Every session
+/// is returned exactly once: a parentage cycle, which no root reaches, is
+/// entered at its first session in the page's order, printed at depth 0.
+fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
+    let position: std::collections::HashMap<&str, usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| (session.id.as_str(), index))
+        .collect();
+    let mut children = vec![Vec::new(); sessions.len()];
+    let mut roots = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let parent = session
+            .parent_session_ids
+            .iter()
+            .filter_map(|parent| position.get(parent.as_str()).copied())
+            .find(|&parent| parent != index);
+        match parent {
+            Some(parent) => children[parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    let mut printed = vec![false; sessions.len()];
+    let mut rows = Vec::with_capacity(sessions.len());
+    let starts = roots.into_iter().chain(0..sessions.len());
+    for start in starts {
+        let mut stack = vec![(start, 0)];
+        while let Some((index, depth)) = stack.pop() {
+            if std::mem::replace(&mut printed[index], true) {
+                continue;
+            }
+            rows.push((depth, &sessions[index]));
+            stack.extend(children[index].iter().rev().map(|&child| (child, depth + 1)));
+        }
+    }
+    rows
+}
+
 /// One `ah session list` row: id, status, the agent's reported `outcome:`
 /// once its report states one, and whether it awaits input.
 ///
@@ -5030,7 +5167,7 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{}{}{}",
+        "{}\t{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         session
@@ -5041,8 +5178,92 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
             .unwrap_or_default(),
         format_awaiting_input(session)
             .map(|phrase| format!("\t{phrase}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        format_session_identity_columns(session),
     )
+}
+
+/// The trailing `ah session list` columns that tell sessions apart: the host
+/// the session runs on (`host: <name>`) when the server names one, then the
+/// operator's `--description`. Both are text another machine supplied, so
+/// they are printed inert.
+fn format_session_identity_columns(session: &Session) -> String {
+    let mut columns = String::new();
+    if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
+        columns.push_str(&format!(
+            "\thost: {}",
+            crate::session_report::inert_text(host)
+        ));
+    }
+    if let Some(description) = session.description.as_deref() {
+        columns.push_str(&format!(
+            "\t{}",
+            crate::session_report::inert_text(description)
+        ));
+    }
+    columns
+}
+
+/// `value` as `show` prints an agent version or model: `not reported` when
+/// the session's record has none (empty, or the `unknown` a server wrote
+/// before its machine reported one), rather than an empty or invented value.
+fn shown_agent_detail(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("unknown") {
+        "not reported"
+    } else {
+        value
+    }
+}
+
+/// `show`'s `Agent:` line value: the agent, its version and its model, each
+/// unreported one said to be so.
+fn format_session_agent(session: &Session) -> String {
+    let version = shown_agent_detail(&session.agent.agent.version);
+    let software = &session.agent.agent.software;
+    let agent = if version == "not reported" {
+        format!("{software}, version not reported")
+    } else {
+        format!("{software} {version}")
+    };
+    format!(
+        "{agent} (model: {}, count: {})",
+        shown_agent_detail(&session.agent.model),
+        session.agent.count
+    )
+}
+
+/// `show`'s `Workspace:` line value. A working directory the session's
+/// machine withholds is said to be withheld, with the host it runs on,
+/// instead of a path; the provider is printed only when known.
+fn format_session_workspace(session: &Session) -> String {
+    let provider = Some(session.workspace.snapshot_provider.trim()).filter(|p| !p.is_empty());
+    if session.withholds(ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE) {
+        let mut details = Vec::new();
+        if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
+            details.push(format!(
+                "runs on {}",
+                crate::session_report::inert_text(host)
+            ));
+        }
+        if let Some(provider) = provider {
+            details.push(format!("provider: {provider}"));
+        }
+        let mut line = "not disclosed by its host".to_string();
+        if !details.is_empty() {
+            line.push_str(&format!(" ({})", details.join(", ")));
+        }
+        return line;
+    }
+    match provider {
+        // An unrecorded provider is not a confirmed in-place run.
+        Some(ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER) => format!(
+            "{} (provider: unrecorded; not a confirmed in-place run)",
+            session.workspace.mount_path
+        ),
+        Some(provider) => format!("{} (provider: {provider})", session.workspace.mount_path),
+        None => session.workspace.mount_path.clone(),
+    }
 }
 
 /// The id `ah session list` prints for `id` when the listing holds `listed`:
@@ -5176,20 +5397,34 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(project) = &session.project_id {
         out.push_str(&format!("Project:   {}\n", project));
     }
-    out.push_str(&format!(
-        "Agent:     {} {} (model: {}, count: {})\n",
-        session.agent.agent.software,
-        session.agent.agent.version,
-        session.agent.model,
-        session.agent.count,
-    ));
+    if let Some(description) = &session.description {
+        out.push_str(&format!(
+            "Description: {}\n",
+            crate::session_report::inert_text(description)
+        ));
+    }
+    out.push_str(&format!("Agent:     {}\n", format_session_agent(session)));
     out.push_str(&format!("Runtime:   {:?}\n", session.runtime.runtime_type));
+    // Render an unrecorded provider distinctly from a confirmed in-place run,
+    // and surface a bound home clone, so a safe isolated run (a snapshot clone
+    // mounted over the canonical path) is not read as one editing the host
+    // checkout. See specs/CLI/session.md and
+    // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
     out.push_str(&format!(
-        "Workspace: {} (provider: {})\n",
-        session.workspace.mount_path, session.workspace.snapshot_provider,
+        "Workspace: {}\n",
+        format_session_workspace(session)
     ));
+    if let Some(clone) = &session.workspace.bound_clone {
+        out.push_str(&format!(
+            "Isolated:  {} clone {} at {}, bound over the workspace path\n",
+            session.workspace.snapshot_provider, clone.dataset, clone.clone_path,
+        ));
+    }
     if let Some(host) = &session.workspace.host {
-        out.push_str(&format!("Host:      {}\n", host));
+        out.push_str(&format!(
+            "Host:      {}\n",
+            crate::session_report::inert_text(host)
+        ));
     }
     if let Some(repo) = &session.vcs.repo_url {
         out.push_str(&format!("Repo:      {}\n", repo));
@@ -5200,7 +5435,11 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(commit) = &session.vcs.commit {
         out.push_str(&format!("Commit:    {}\n", commit));
     }
-    if !session.task.prompt.is_empty() {
+    if session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT)
+        && session.task.prompt.is_empty()
+    {
+        out.push_str("Prompt:    not disclosed by its host\n");
+    } else if !session.task.prompt.is_empty() {
         out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
     }
     // `createdAt`/`updatedAt` are part of the standard session object per the
@@ -5325,6 +5564,38 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
         ));
     }
     out
+}
+
+/// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
+/// resolved on the server `ah session watch --server` names, the one its
+/// panes will follow them on.
+#[cfg(test)]
+mod watch_server_slot_tests {
+    use super::*;
+
+    #[test]
+    fn watch_resolves_its_session_ids_on_the_server_it_was_given() {
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string(), "c3d4".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: Some("lab".to_string()),
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots.len(), 2);
+        for (rest, _, _) in &slots {
+            assert_eq!(rest.server.as_deref(), Some("lab"));
+        }
+
+        let mut cmd = SessionCommands::Watch(crate::session_watch::SessionWatchArgs {
+            session_ids: vec!["a1b2".to_string()],
+            title: "ah-sessions".to_string(),
+            multiplexer: None,
+            server: None,
+        });
+        let slots = session_id_slots(&mut cmd);
+        assert_eq!(slots[0].0.server, None);
+    }
 }
 
 #[cfg(test)]
@@ -5814,6 +6085,8 @@ mod tests {
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: Some("https://github.com/demo/repo".to_string()),
@@ -5836,6 +6109,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
@@ -5862,9 +6137,96 @@ mod tests {
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
             format_session_list_row(&session, &[]),
-            "demo-repo/feature\trunning\toutcome: partial"
+            "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// A session another machine registered with the server (its working
+    /// directory, prompt and repository withheld) is shown and listed by its
+    /// host and description, with the withheld fields said to be withheld and
+    /// an unreported model said to be unreported — never a placeholder
+    /// (`specs/CLI/session.md` § "ah session list/show/logs/prompt").
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_withheld_session_is_shown_by_host_and_description_without_placeholders() {
+        fn write_session_test_log(name: &str, contents: &str) -> std::path::PathBuf {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-cli-session-cmd");
+            std::fs::create_dir_all(&dir).expect("create the test log directory");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            std::fs::write(&path, contents).expect("write the test log");
+            path
+        }
+        fn log_hint(path: &std::path::Path) -> String {
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            format!("test log: {} ({size} bytes)", path.display())
+        }
+        let log = write_session_test_log(
+            "withheld-session-show",
+            "verifies show/list of a direct session registered by another machine\n",
+        );
+        let mut session = sample_session();
+        session.task.prompt = String::new();
+        session.workspace.mount_path = String::new();
+        session.workspace.snapshot_provider = String::new();
+        session.workspace.host = Some("build-07".to_string());
+        session.vcs = VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        };
+        session.agent.agent.version = "1.2.3".to_string();
+        session.agent.model = String::new();
+        session.description = Some("nightly flaky-test triage".to_string());
+        session.withheld = vec![
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_VCS.to_string(),
+        ];
+        let detail = format_session_detail(&session);
+        for line in [
+            "Description: nightly flaky-test triage\n",
+            "Agent:     claude 1.2.3 (model: not reported, count: 1)\n",
+            "Workspace: not disclosed by its host (runs on build-07)\n",
+            "Host:      build-07\n",
+            "Prompt:    not disclosed by its host\n",
+        ] {
+            assert!(
+                detail.contains(line),
+                "{line:?} in:\n{detail}\n{}",
+                log_hint(&log)
+            );
+        }
+        assert!(!detail.contains("Repo:"), "{detail}\n{}", log_hint(&log));
+        assert_eq!(
+            format_session_list_row(&session, &[]),
+            "demo-repo/feature\trunning\thost: build-07\tnightly flaky-test triage",
+            "{}",
+            log_hint(&log)
+        );
+        // The provider is printed once the session's own metadata names it,
+        // and a version nobody reported is said to be unreported.
+        session.workspace.snapshot_provider = "git_worktree".to_string();
+        session.agent.agent.version = "unknown".to_string();
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains(
+                "Workspace: not disclosed by its host (runs on build-07, provider: git_worktree)\n"
+            ) && detail.contains("Agent:     claude, version not reported (model: not reported"),
+            "{detail}\n{}",
+            log_hint(&log)
+        );
+        // A session this machine runs shows its own path and prompt.
+        let local = sample_session();
+        let detail = format_session_detail(&local);
+        assert!(
+            detail.contains("Workspace: /var/ah/workspaces/demo (provider: agentharborfs)\n")
+                && detail.contains("Prompt:    refactor the parser\n")
+                && !detail.contains("Description:"),
+            "{detail}\n{}",
+            log_hint(&log)
+        );
     }
 
     /// `ah session list` prints an id a reader can type back: the eight
@@ -6114,6 +6476,66 @@ mod tests {
         assert!(
             rendered.contains("2023-11-14"),
             "started_at should render as rfc3339: {rendered}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_tells_isolated_from_in_place_from_unrecorded() {
+        // An isolated run: a ZFS clone bound over the workspace path. It must
+        // render its provider AND the clone's dataset, distinctly from a true
+        // in-place run. (The defect:
+        // issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.)
+        let mut isolated = sample_session();
+        isolated.workspace.snapshot_provider = "zfs".to_string();
+        isolated.workspace.mount_path = "/home/op/agent-harbor".to_string();
+        isolated.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/home/op/agent-harbor".to_string(),
+            dataset: "zfs_root/root/home-ah_branch_branch-2055a31f".to_string(),
+        });
+        let rendered = format_session_detail(&isolated);
+        assert!(
+            rendered.contains("(provider: zfs)"),
+            "isolated run shows its resolved provider: {rendered}"
+        );
+        assert!(
+            rendered.contains("Isolated:")
+                && rendered.contains("zfs_root/root/home-ah_branch_branch-2055a31f"),
+            "isolated run surfaces the bound clone's dataset: {rendered}"
+        );
+        assert!(
+            !rendered.contains("provider: in_place"),
+            "an isolated run must never read as confirmed in-place: {rendered}"
+        );
+
+        // A true in-place run: `(provider: in_place)`, and no `Isolated:` line.
+        let mut in_place = sample_session();
+        in_place.workspace.snapshot_provider = "in_place".to_string();
+        in_place.workspace.bound_clone = None;
+        let rendered = format_session_detail(&in_place);
+        assert!(
+            rendered.contains("(provider: in_place)"),
+            "a confirmed in-place run still reads as in_place: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Isolated:"),
+            "an in-place run has no bound clone to surface: {rendered}"
+        );
+
+        // An unrecorded provider must read distinctly from a confirmed
+        // in-place run — this is the whole point of the fix.
+        let mut unrecorded = sample_session();
+        unrecorded.workspace.snapshot_provider =
+            ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER.to_string();
+        unrecorded.workspace.bound_clone = None;
+        let rendered = format_session_detail(&unrecorded);
+        assert!(
+            rendered.contains("unrecorded; not a confirmed in-place run"),
+            "an unrecorded provider is labelled as such: {rendered}"
+        );
+        assert!(
+            !rendered.contains("(provider: in_place)"),
+            "an unrecorded provider must not be shown as confirmed in-place: {rendered}"
         );
     }
 
@@ -6596,6 +7018,73 @@ mod tests {
             parent_session_ids: parents.iter().map(|parent| parent.to_string()).collect(),
             ..sample_session()
         }
+    }
+
+    /// `ah session list` folds a sub-session under its listed parent
+    /// (`specs/CLI/session.md` § "ah session list"): children follow their
+    /// parent in the page's order, a grandchild one level deeper, a merge node
+    /// under its first listed parent, and a session whose parent is not on the
+    /// page at its own place at top level. A cycle is entered once, and no
+    /// session is dropped or printed twice. The printed row is the unchanged
+    /// row behind two spaces per level.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_folds_sub_sessions_under_their_listed_parent() {
+        use SessionStatus::Completed;
+        let page = [
+            child_of("late-child", &["root"], Completed),
+            child_of("root", &[], Completed),
+            child_of("orphan", &["not-on-this-page"], Completed),
+            child_of("grandchild", &["early-child"], Completed),
+            child_of("early-child", &["root"], Completed),
+            child_of(
+                "merge",
+                &["not-on-this-page", "other-root", "root"],
+                Completed,
+            ),
+            child_of("other-root", &[], Completed),
+            child_of("self", &["self"], Completed),
+            child_of("cycle-a", &["cycle-b"], Completed),
+            child_of("cycle-b", &["cycle-a"], Completed),
+        ];
+        let folded: Vec<(usize, &str)> = fold_session_list(&page)
+            .into_iter()
+            .map(|(depth, session)| (depth, session.id.as_str()))
+            .collect();
+        assert_eq!(
+            folded,
+            [
+                (0, "root"),
+                (1, "late-child"),
+                (1, "early-child"),
+                (2, "grandchild"),
+                (0, "orphan"),
+                (0, "other-root"),
+                (1, "merge"),
+                (0, "self"),
+                (0, "cycle-a"),
+                (1, "cycle-b"),
+            ]
+        );
+        assert!(fold_session_list(&[]).is_empty());
+
+        // The printed lines: the unchanged row behind two spaces per level, so
+        // whitespace splitting reads the same fields at any depth.
+        let listed: Vec<&str> = page.iter().map(|session| session.id.as_str()).collect();
+        let lines = session_list_lines(&page);
+        assert_eq!(lines.len(), page.len(), "{lines:#?}");
+        let row = format_session_list_row(&page[3], &listed);
+        assert_eq!(
+            lines[3],
+            format!("    {row}"),
+            "the grandchild, two levels deep"
+        );
+        assert_eq!(lines[0], format_session_list_row(&page[1], &listed));
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            row.split_whitespace().collect::<Vec<_>>()
+        );
+        assert_eq!(lines[3].trim_start().split('\t').next(), Some("grandchild"));
     }
 
     /// A session that is a *branch* of `parent` — the other DAG — and no child

@@ -12,8 +12,9 @@
 //! (FC4 UXFIX, HL15, HL7 and HL22 of
 //! `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`).
 //! Esc is the agent's on every press while the agent runs; the recorder
-//! closes on `keys:close-session-to-dashboard` (F10) instead
-//! (`specs/ah-agent-record.md` § "Keys in the live recorder").
+//! closes on the leader followed by `keys:close-session-to-dashboard`
+//! (`Ctrl+^ F10`) instead (`specs/ah-agent-record.md` § "Keys in the live
+//! recorder" and §6.0.5).
 //!
 //! The launch runs in a real pseudo-terminal: a pane of a private tmux server
 //! (`tmux -L <unique> -f /dev/null` under its own `TMUX_TMPDIR`, killed when
@@ -27,12 +28,24 @@
 //!   paste) receives Esc as the session's first key and a second Esc right
 //!   after it (neither ends the session nor shows a prompt of the
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
-//!   multi-line paste; F10 ends the session and is not written to the agent.
+//!   multi-line paste; leader F10 ends the session and neither key is
+//!   written to the agent.
 //! * `recorder_live_view_switches_to_agent_activity_and_back`: the live
-//!   viewer's status row offers " F4 Switch to AH TUI "; F4 flips to the
-//!   Agent Activity view (" F4 Switch to Claude TUI ") and back to the
-//!   agent's terminal, which kept everything the agent printed meanwhile
-//!   (`specs/ah-agent-record.md` §6.0.2).
+//!   viewer's status row offers "Switch to AH TUI" and names the leader;
+//!   leader F4 flips to the Agent Activity view (" F4 Switch to Claude TUI ")
+//!   and back to the agent's terminal, which kept everything the agent
+//!   printed meanwhile (`specs/ah-agent-record.md` §6.0.2, §6.0.5).
+//! * `recorder_question_mark_mid_prompt_reaches_the_agent`,
+//!   `recorder_leader_palette_switches_views_and_bare_f4_is_the_agents`,
+//!   `recorder_forwards_wheel_to_a_mouse_tracking_agent` and
+//!   `recorder_leaves_wheel_to_tmux_when_the_agent_tracks_no_mouse`: the
+//!   leader key, the command palette and the mouse (§6.0.5 LRK-AREQ1..8).
+//!   The mouse tests attach a tmux client from a pseudo-terminal of their
+//!   own and type an SGR wheel event into it, which tmux handles as a real
+//!   one (`mouse on`).
+//! * `recorder_gives_the_agent_the_whole_pane`: the agent's terminal gets
+//!   every column of the pane and every row but the status bar's, at the
+//!   start and after a resize, and nothing is drawn beside its output.
 //! * `headless_mirror_leaves_no_alternate_screen_banner_in_the_pane`: with
 //!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
 //!   a stand-in's leave from the alternate screen redraws the main screen
@@ -84,7 +97,7 @@ use std::{
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
 
-use private_tmux::{PrivateTmux, tmux_available};
+use private_tmux::{PrivateTmux, server_command, tmux_available};
 
 /// How long a screen may take to appear. A debug `ah <agent>` launch starts its
 /// daemon first, which took over a minute on a heavily loaded host.
@@ -193,9 +206,22 @@ impl TmuxServer {
         key: &str,
         done: impl Fn(&str) -> bool,
     ) -> String {
+        self.press_keys_until(log, what, &[key], done)
+    }
+
+    /// [`Self::press_until`] for a key sequence typed as one press (the
+    /// leader and its follower, `["C-^", "F4"]`).
+    fn press_keys_until(
+        &self,
+        log: &mut TestLog,
+        what: &str,
+        keys: &[&str],
+        done: impl Fn(&str) -> bool,
+    ) -> String {
+        let key = keys.join(" ");
         std::thread::sleep(Duration::from_millis(800));
         for attempt in 1..=3 {
-            self.keys(&[key]);
+            self.keys(keys);
             let deadline = Instant::now() + Duration::from_secs(8);
             while Instant::now() < deadline {
                 let screen = self.screen();
@@ -353,6 +379,12 @@ impl World {
 /// The `--ah-lite` composition's isolation flag, for the caller's HOME.
 const HOST_HOME: &[&str] = &["--home-isolation", "host"];
 
+/// `keys:ah-leader`'s default, as a tmux key name: `C-^` sends 0x1E
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+const LEADER: &str = "C-^";
+/// The native status row's leader caption (LRK-AREQ5).
+const LEADER_CAPTION: &str = "Ctrl+^ to execute AH commands";
+
 /// A stand-in agent: enables bracketed paste, puts its terminal in raw mode
 /// and appends every byte it reads, as two hex digits, to `$UXFIX_BYTES`.
 const BYTE_LOGGER: &str = r#"#!/usr/bin/env bash
@@ -446,9 +478,11 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         !screen.contains("AH-EXITED") && !screen.contains("Press ESC again"),
         "a double Esc must stay the agent's, with no prompt of the recorder's; screen:\n{screen}"
     );
+    // `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the status row names the
+    // leader (the close key is one of its followers).
     assert!(
-        screen.contains("F10 Close session"),
-        "the status row names the key that closes the session; screen:\n{screen}"
+        screen.contains(LEADER_CAPTION),
+        "the status row names the leader; screen:\n{screen}"
     );
     expect(
         &mut log,
@@ -480,20 +514,20 @@ fn recorder_delivers_keys_to_the_agent_pty() {
         log.path.display()
     );
 
-    // `keys:close-session-to-dashboard` (F10) closes the recorder and is not
-    // written to the agent.
+    // The leader, then `keys:close-session-to-dashboard` (F10), closes the
+    // recorder; neither key is written to the agent (§6.0.5 LRK-AREQ3).
     assert!(
         !tmux.screen().contains("AH-EXITED"),
-        "the session ended before F10"
+        "the session ended before leader F10"
     );
-    tmux.keys(&["F10"]);
-    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
     });
     assert_eq!(
         read_bytes(&bytes),
         after_paste,
-        "F10 is the recorder's, never the agent's; log: {}",
+        "leader F10 is the recorder's, never the agent's; log: {}",
         log.path.display()
     );
 }
@@ -568,22 +602,24 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         log.path.display()
     );
 
-    // The native view advertises the switch with the resolved key.
+    // The native view advertises the switch (a click target; its key is a
+    // follower of the leader, which the status row names: §6.0.5 LRK-AREQ5).
     let screen = tmux.wait_for(
         &mut log,
         "the native status row offers the switch",
-        |screen| screen.contains("F4 Switch to AH TUI"),
+        |screen| screen.contains("Switch to AH TUI"),
     );
     assert!(
-        screen.contains("F10 Close session"),
-        "the status row still names the close key; screen:\n{screen}"
+        screen.contains(LEADER_CAPTION),
+        "the status row names the leader; screen:\n{screen}"
     );
 
-    // F4 flips to the Agent Activity view, whose affordance names the agent.
-    tmux.press_until(
+    // Leader F4 flips to the Agent Activity view, whose affordance names the
+    // agent.
+    tmux.press_keys_until(
         &mut log,
-        "F4 shows the Agent Activity view",
-        "F4",
+        "leader F4 shows the Agent Activity view",
+        &[LEADER, "F4"],
         |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains("Switch to AH TUI"),
     );
 
@@ -609,32 +645,122 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         log.path.display()
     );
 
-    // F4 flips back: the native terminal shows what it showed before and what
-    // the agent printed meanwhile.
-    tmux.press_until(
+    // Leader F4 flips back: the native terminal shows what it showed before
+    // and what the agent printed meanwhile.
+    tmux.press_keys_until(
         &mut log,
-        "F4 returns to the agent's terminal",
-        "F4",
+        "leader F4 returns to the agent's terminal",
+        &[LEADER, "F4"],
         |screen| {
-            screen.contains("F4 Switch to AH TUI")
+            screen.contains("Switch to AH TUI")
                 && screen.contains("LIVE-SWITCH-START")
                 && screen.contains("PRINTED-WHILE-ACTIVITY-SHOWN")
         },
     );
 
-    // Typing on the agent's terminal still reaches the agent, and neither F4
-    // press did: the toggle key is the recorder's, never the agent's.
+    // Typing on the agent's terminal still reaches the agent, and neither
+    // leader F4 press did: a follower is the recorder's, never the agent's.
     let screen = tmux.press_until(&mut log, "x reaches the agent", "x", |screen| {
         screen.contains("GOT-KEY[x]")
     });
     assert_eq!(
         screen.matches("GOT-KEY[").count(),
         screen.matches("GOT-KEY[x]").count(),
-        "only the typed x reached the agent, not the F4 presses; screen:\n{screen}"
+        "only the typed x reached the agent, not the leader F4 presses; screen:\n{screen}"
     );
 
-    tmux.keys(&["F10"]);
-    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent that reports the size of its terminal (`stty size`: rows,
+/// then columns) when it starts and on every SIGWINCH, under a line that
+/// starts with a marker, and runs until it is ended.
+const SIZE_AGENT: &str = r#"#!/usr/bin/env bash
+report() { printf 'AGENT-SIZE %s\r\n' "$(stty size)"; }
+trap report WINCH
+printf 'COLUMN-ZERO-PROBE\r\n'
+report
+while true; do sleep 0.2; done
+"#;
+
+/// The `AGENT-SIZE <rows> <cols>` reports on `screen`, in order.
+fn agent_size_reports(screen: &str) -> Vec<String> {
+    screen
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("AGENT-SIZE "))
+        .map(|size| size.trim().to_owned())
+        .collect()
+}
+
+/// The live viewer gives the agent's terminal the whole pane: every column,
+/// and every row but the status bar's, at the start and after the pane is
+/// resized. Nothing is drawn beside the agent's output, so its lines start at
+/// the pane's first column. The snapshot-indicator gutter that took two
+/// columns (and four more of padding nothing drew) is retired
+/// (`issues/2026-10-31-the-session-viewer-reserves-a-gutter-column-for-retired-snapshot-indicators.org`,
+/// `specs/ah-agent-record.md` §3 and §6). Fails before that change: the
+/// agent's PTY was 134 columns wide in a 140-column pane, its lines started
+/// at the third column, and a resize gave it the status bar's row too.
+#[test]
+fn recorder_gives_the_agent_the_whole_pane() {
+    let name = "recorder_gives_the_agent_the_whole_pane";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("size-agent");
+    std::fs::write(&agent, SIZE_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[("AH_CLAUDE_BINARY", agent.display().to_string())],
+    );
+    // A 140x40 pane (`TmuxServer::start`).
+    let tmux = TmuxServer::start(world.root.path(), "size", &script);
+    let screen = tmux.wait_for(&mut log, "the stand-in reported its size", |screen| {
+        !agent_size_reports(screen).is_empty() || screen.contains("AH-EXITED")
+    });
+    assert_eq!(
+        agent_size_reports(&screen),
+        ["39 140"],
+        "the agent's PTY is the pane's width, and its height but the status bar's row; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.lines().any(|line| line.starts_with("COLUMN-ZERO-PROBE")),
+        "the agent's output starts at the pane's first column, with no column beside it; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+
+    let status = tmux
+        .command()
+        .args(["resize-window", "-t", "t", "-x", "120", "-y", "30"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success(), "tmux resize-window");
+    let screen = tmux.wait_for(&mut log, "the stand-in reported its new size", |screen| {
+        agent_size_reports(screen).len() >= 2 || screen.contains("AH-EXITED")
+    });
+    assert_eq!(
+        agent_size_reports(&screen).last().map(String::as_str),
+        Some("29 120"),
+        "a resized pane resizes the agent's PTY to the same area: its width, and its \
+         height but the status bar's row; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
         screen.contains("AH-EXITED")
     });
 }
@@ -1190,13 +1316,409 @@ fn real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes() {
         log.path.display()
     );
     assert!(
-        screen.contains("F10 Close session"),
-        "the status row names the key that closes the session; screen:\n{screen}"
+        screen.contains(LEADER_CAPTION),
+        "the status row names the leader (§6.0.5 LRK-AREQ5); screen:\n{screen}"
     );
 
-    // F10 closes the session and returns to the dashboard.
-    tmux.keys(&["F10"]);
-    tmux.wait_for(&mut log, "F10 closes the recorder", |screen| {
+    // Leader F10 closes the session and returns to the dashboard.
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The leader key, the command palette and the mouse in the live recorder
+// (`specs/ah-agent-record.md` §6.0.5, LRK-AREQ1..8)
+// ---------------------------------------------------------------------------
+
+/// [`BYTE_LOGGER`] that also enables mouse tracking (press/release, SGR), as
+/// Claude Code does, before it reports ready.
+const MOUSE_BYTE_LOGGER: &str = r#"#!/usr/bin/env bash
+printf '\033[?2004h\033[?1000h\033[?1006h'
+echo "BYTE-LOGGER READY"
+stty raw -echo
+while true; do
+  b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ -n "$b" ] || break
+  printf '%s ' "$b" >> "$UXFIX_BYTES"
+  printf 'got %s\r\n' "$b"
+done
+"#;
+
+/// A launch of the `--ah-lite` composition with the byte-logging stand-in
+/// `agent_script` as Claude, in a private tmux server, waited until the
+/// stand-in is ready. Returns the server and the stand-in's byte log.
+fn launch_byte_logger(
+    world: &World,
+    log: &mut TestLog,
+    label: &str,
+    agent_script: &str,
+) -> (TmuxServer, PathBuf) {
+    let agent = world.root.path().join("byte-logger");
+    std::fs::write(&agent, agent_script).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let bytes = world.root.path().join("bytes");
+    std::fs::write(&bytes, "").expect("bytes file");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("UXFIX_BYTES", bytes.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), label, &script);
+    tmux.wait_for(log, "the stand-in is ready", |screen| {
+        screen.contains("BYTE-LOGGER READY") || screen.contains("AH-EXITED")
+    });
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "ah ended before any key; log: {}",
+        log.path.display()
+    );
+    // Let the recorder draw its status row and process the stand-in's modes.
+    std::thread::sleep(Duration::from_millis(800));
+    (tmux, bytes)
+}
+
+/// LRK-AREQ1: a `?` typed in the middle of a prompt is the agent's. Before
+/// §6.0.5 the live viewer took it as `keys:show-help` and opened Agent
+/// Harbor's shortcut screen over the agent.
+///
+/// Stand-in, and why: the byte log shows exactly what reached the agent's PTY.
+#[test]
+fn recorder_question_mark_mid_prompt_reaches_the_agent() {
+    let name = "recorder_question_mark_mid_prompt_reaches_the_agent";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, bytes) = launch_byte_logger(&world, &mut log, "qmark", BYTE_LOGGER);
+
+    // The screen is read between `?` and `c`: the next key dismisses the help
+    // of before §6.0.5, so it would be gone after `c`.
+    tmux.keys(&["a", "b", "?"]);
+    wait_for_bytes(&bytes, &mut log, "a b ?", "61 62 3f ");
+    std::thread::sleep(Duration::from_millis(800));
+    let screen = tmux.screen();
+    log.line(format!("== after a b ?\n{screen}"));
+    assert!(
+        !screen.contains("Keyboard Shortcuts"),
+        "a bare ? must not open Agent Harbor's shortcut help (LRK-AREQ1); screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    tmux.keys(&["c"]);
+    wait_for_bytes(&bytes, &mut log, "a b ? c", "61 62 3f 63 ");
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// LRK-AREQ1/3/4/5/6 in the real terminal: a bare F4 is written to the agent
+/// and switches nothing; the status row names the leader; leader ? opens the
+/// command palette, `activity` + Enter runs the view toggle (the Agent
+/// Activity view shows); leader F4 returns; leader leader writes one 0x1E;
+/// leader F10 closes the session. The operator's build (fleet 0.6.16,
+/// agent-harbor 4ee2688b) dropped a bare F4 (`resolves_key` claimed it and
+/// `record.rs` neither wrote nor acted on it); 6075d0b5a made it toggle.
+///
+/// Stand-in, and why: the byte log shows exactly which keys reached the
+/// agent's PTY; the views are the recorder's.
+#[test]
+fn recorder_leader_palette_switches_views_and_bare_f4_is_the_agents() {
+    let name = "recorder_leader_palette_switches_views_and_bare_f4_is_the_agents";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, bytes) = launch_byte_logger(&world, &mut log, "leader", BYTE_LOGGER);
+
+    // A bare F4 is the agent's (tmux sends ESC O S; the recorder re-encodes
+    // F4 as ESC [ 1 4 ~), and the agent's terminal stays shown.
+    tmux.keys(&["F4"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let got = loop {
+        let got = read_bytes(&bytes);
+        if got.contains("1b 5b 31 34 7e ") || got.contains("1b 4f 53 ") {
+            break got;
+        }
+        if Instant::now() > deadline {
+            let screen = tmux.screen();
+            log.line(format!("bare F4: MISSING in {got:?}\n{screen}"));
+            panic!(
+                "a bare F4 must be written to the agent (LRK-AREQ1/6); it received {got:?}; \
+                 screen:\n{screen}\nlog: {}",
+                log.path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    log.line(format!("bare F4: ok ({got})"));
+    let screen = tmux.screen();
+    assert!(
+        !screen.contains("Switch to Claude TUI"),
+        "a bare F4 must not switch views; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    let screen = tmux.wait_for(&mut log, "the status row names the leader", |screen| {
+        screen.contains(LEADER_CAPTION)
+    });
+    assert!(
+        !screen.contains("F4 Switch to AH TUI") && !screen.contains("F10 Close session"),
+        "the bare-key hints are gone (LRK-AREQ5); screen:\n{screen}"
+    );
+
+    // Leader ? opens the command palette, listing the toggle with its keys.
+    let before = read_bytes(&bytes);
+    tmux.press_keys_until(
+        &mut log,
+        "leader ? opens the palette",
+        &[LEADER, "?"],
+        |screen| screen.contains("Ctrl+^ F4"),
+    );
+    tmux.type_text("activity");
+    tmux.wait_for(&mut log, "the palette narrows to the toggle", |screen| {
+        screen.contains("activity")
+            && screen.contains("Ctrl+^ F4")
+            && !screen.contains("Ctrl+^ F10")
+    });
+    tmux.keys(&["Enter"]);
+    tmux.wait_for(&mut log, "Enter runs the toggle", |screen| {
+        screen.contains("Switch to Claude TUI")
+    });
+    assert_eq!(
+        read_bytes(&bytes),
+        before,
+        "nothing typed into the palette reaches the agent (LRK-AREQ4); log: {}",
+        log.path.display()
+    );
+
+    // Leader F4 returns to the agent's terminal.
+    tmux.press_keys_until(
+        &mut log,
+        "leader F4 returns to the agent's terminal",
+        &[LEADER, "F4"],
+        |screen| screen.contains(LEADER_CAPTION) && !screen.contains("Switch to Claude TUI"),
+    );
+    assert_eq!(read_bytes(&bytes), before, "leader F4 is not the agent's");
+
+    // Leader leader writes one leader.
+    tmux.keys(&[LEADER, LEADER]);
+    wait_for_bytes(&bytes, &mut log, "leader leader", &format!("{before}1e "));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        read_bytes(&bytes),
+        format!("{before}1e "),
+        "exactly one 0x1E"
+    );
+
+    let before = read_bytes(&bytes);
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+    assert_eq!(read_bytes(&bytes), before, "leader F10 is not the agent's");
+}
+
+/// A tmux client attached to the private server from a pseudo-terminal this
+/// test owns, so the test can type into the client's input what a terminal
+/// emulator sends for a mouse event: tmux then handles it as a real one
+/// (`mouse on`: copy mode, or forwarding to a pane that tracks the mouse).
+/// `tmux send-keys` cannot synthesize a wheel event.
+struct AttachedClient {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn std::io::Write + Send>,
+}
+
+impl AttachedClient {
+    fn attach(tmux_dir: &Path, socket: &str, log: &mut TestLog) -> Self {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 41,
+                cols: 140,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut command = CommandBuilder::new("tmux");
+        command.args(["-L", socket, "-f", "/dev/null", "attach", "-t", "t"]);
+        command.env("TMUX_TMPDIR", tmux_dir);
+        command.env("TERM", "xterm-256color");
+        command.env_remove("TMUX");
+        command.env_remove("TMUX_PANE");
+        let child = pair.slave.spawn_command(command).expect("spawn tmux attach");
+        drop(pair.slave);
+        // Drain the client's output so tmux never blocks writing to it.
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        std::thread::spawn(move || {
+            let mut sink = [0_u8; 8192];
+            while matches!(std::io::Read::read(&mut reader, &mut sink), Ok(n) if n > 0) {}
+        });
+        let writer = pair.master.take_writer().expect("pty writer");
+        // Keep the master alive as long as the reader and writer are.
+        std::mem::forget(pair.master);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = server_command(tmux_dir, socket).arg("list-clients").output();
+            if out.is_ok_and(|o| !o.stdout.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the tmux client never attached; log: {}",
+                log.path.display()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        log.line("client attached");
+        Self { child, writer }
+    }
+
+    /// Type raw bytes into the client, as its terminal emulator would.
+    fn send(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).expect("write to the tmux client");
+        self.writer.flush().expect("flush the tmux client");
+    }
+}
+
+impl Drop for AttachedClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+fn pane_format(tmux: &TmuxServer, format: &str) -> String {
+    let output = tmux
+        .command()
+        .args(["display-message", "-p", "-t", "t", format])
+        .output()
+        .expect("tmux display-message");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// An SGR wheel-up at client cell (10, 5), well inside the pane.
+const WHEEL_UP: &[u8] = b"\x1b[<64;10;5M";
+
+/// LRK-AREQ8: the recorder mirrors the agent's mouse tracking onto its pane,
+/// so under tmux with `mouse on` a wheel event reaches the agent (in SGR,
+/// buttons 64/65) and tmux does not enter copy mode. Before §6.0.5 the live
+/// recorder enabled no mouse mode: the wheel started tmux's copy mode and
+/// Claude Code, which scrolls its own UI on wheel events, never saw it.
+///
+/// Stand-in, and why: the byte log shows exactly what reached the agent's
+/// PTY. tmux and its mouse handling are real; the wheel event is typed into
+/// a real tmux client's terminal.
+#[test]
+fn recorder_forwards_wheel_to_a_mouse_tracking_agent() {
+    let name = "recorder_forwards_wheel_to_a_mouse_tracking_agent";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, bytes) = launch_byte_logger(&world, &mut log, "wheel", MOUSE_BYTE_LOGGER);
+    let status = tmux.command().args(["set", "-g", "mouse", "on"]).status().expect("tmux set");
+    assert!(status.success(), "tmux set -g mouse on");
+    let mut client =
+        AttachedClient::attach(&world.root.path().join("tmux"), tmux.socket(), &mut log);
+
+    let flags = pane_format(&tmux, "#{mouse_any_flag} #{mouse_sgr_flag}");
+    log.line(format!("pane mouse flags (any sgr): {flags}"));
+    client.send(WHEEL_UP);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !read_bytes(&bytes).contains("1b 5b 3c 36 34 3b ") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let got = read_bytes(&bytes);
+    let in_mode = pane_format(&tmux, "#{pane_in_mode}");
+    log.line(format!(
+        "after the wheel: bytes {got:?}, pane_in_mode {in_mode}\n{}",
+        tmux.screen()
+    ));
+    assert!(
+        got.contains("1b 5b 3c 36 34 3b "),
+        "the wheel must reach the mouse-tracking agent as SGR button 64 (LRK-AREQ8); it \
+         received {got:?}; the recorder's pane tracks (any sgr) = {flags}, pane_in_mode = \
+         {in_mode}; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        in_mode,
+        "0",
+        "tmux must not enter copy mode on a wheel event the agent takes; log: {}",
+        log.path.display()
+    );
+    drop(client);
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// LRK-AREQ8, control case: an agent that tracks no mouse mode leaves the
+/// wheel to the outer terminal. The recorder enables none, so tmux enters
+/// copy mode and nothing reaches the agent. This holds before §6.0.5 too; it
+/// proves the harness types a real wheel event that tmux acts on.
+#[test]
+fn recorder_leaves_wheel_to_tmux_when_the_agent_tracks_no_mouse() {
+    let name = "recorder_leaves_wheel_to_tmux_when_the_agent_tracks_no_mouse";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, bytes) = launch_byte_logger(&world, &mut log, "nowheel", BYTE_LOGGER);
+    let status = tmux.command().args(["set", "-g", "mouse", "on"]).status().expect("tmux set");
+    assert!(status.success(), "tmux set -g mouse on");
+    let mut client =
+        AttachedClient::attach(&world.root.path().join("tmux"), tmux.socket(), &mut log);
+
+    let flags = pane_format(&tmux, "#{mouse_any_flag}");
+    assert_eq!(
+        flags,
+        "0",
+        "the recorder must not track the mouse for an agent that does not; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        pane_format(&tmux, "#{pane_in_mode}"),
+        "0",
+        "not in copy mode yet"
+    );
+    client.send(WHEEL_UP);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pane_format(&tmux, "#{pane_in_mode}") != "1" {
+        assert!(
+            Instant::now() < deadline,
+            "the wheel must put tmux in copy mode; log: {}",
+            log.path.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        read_bytes(&bytes),
+        "",
+        "nothing reaches an agent that tracks no mouse; log: {}",
+        log.path.display()
+    );
+    // Leave copy mode, then close the session.
+    tmux.keys(&["-X", "cancel"]);
+    drop(client);
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
     });
 }

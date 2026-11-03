@@ -3194,7 +3194,39 @@ pub struct Session {
     /// that omits it reads as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The one-line label the operator gave the launch (`--description`,
+    /// `specs/CLI/session.md`), shown by `ah session list` and `show`. For a
+    /// session another machine registered it is what identifies the session
+    /// in place of the working directory this server never learns
+    /// (`specs/Auto-Daemonization.md` AD-AREQ6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The fields this server does not know because the machine running the
+    /// session withholds them ([`SESSION_WITHHELD_WORKSPACE`],
+    /// [`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld
+    /// field is empty (`workspace.mountPath`, `task.prompt`) or `null`
+    /// (`vcs`), never a placeholder; clients show it as withheld. Strings
+    /// rather than an enum so a client reads a server that withholds more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
     pub links: SessionLinks,
+}
+
+/// [`Session::withheld`]: the session's working directory
+/// (`workspace.mountPath`).
+pub const SESSION_WITHHELD_WORKSPACE: &str = "workspace";
+/// [`Session::withheld`]: the session's prompt (`task.prompt`).
+pub const SESSION_WITHHELD_PROMPT: &str = "prompt";
+/// [`Session::withheld`]: the session's repository, branch and commit (`vcs`).
+pub const SESSION_WITHHELD_VCS: &str = "vcs";
+
+impl Session {
+    /// Whether the machine running this session withholds `field` from the
+    /// server that answered ([`Session::withheld`]).
+    #[must_use]
+    pub fn withholds(&self, field: &str) -> bool {
+        self.withheld.iter().any(|withheld| withheld == field)
+    }
 }
 
 /// Event-derived session metadata shared by show, list and REST clients.
@@ -3518,6 +3550,45 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub devcontainer_details: Option<DevcontainerInfo>,
+    /// The namespaced home clone this session's agent runs inside, when
+    /// isolation is via a clone of `/home` mounted over the canonical workspace
+    /// path (`--home-isolation`/`--working-copy auto` resolving to a snapshot
+    /// provider). Present only when a clone was actually bound: its absence,
+    /// together with `snapshot_provider == UNRECORDED_PROVIDER`, is what tells
+    /// an operator a run's isolation was never recorded rather than confirmed
+    /// in-place. See `specs/CLI/README.md` ("Session Workspace Recording") and
+    /// `specs/CLI/session.md`.
+    #[serde(
+        rename = "boundClone",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bound_clone: Option<BoundClone>,
+}
+
+impl WorkspaceInfo {
+    /// The `snapshot_provider` value that means "no provider was recorded for
+    /// this run" — distinct from a confirmed `"in_place"`. Only an explicit
+    /// `--working-copy in-place` launch records `in_place`; a launch whose
+    /// provider was never written back reads as this instead, so a safe
+    /// isolated run that failed to record is never shown as a confirmed
+    /// in-place run.
+    pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+}
+
+/// A namespaced home clone bound over a session's workspace path
+/// ([`WorkspaceInfo::bound_clone`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct BoundClone {
+    /// The snapshot clone's own path (its dataset mountpoint / clone root),
+    /// before it is bound over the canonical workspace path.
+    #[serde(rename = "clonePath")]
+    pub clone_path: String,
+    /// The underlying dataset identifier (e.g. the ZFS
+    /// `zfs_root/root/home-ah_branch_branch-<id>` dataset), parsed from the
+    /// provider's clone path/cleanup token. Empty when it could not be parsed.
+    pub dataset: String,
 }
 
 /// Devcontainer information

@@ -91,9 +91,7 @@ impl LocalSessions for RunningSessions {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
         Some(DirectSessionRegistration {
             agent: Some("codex".to_string()),
-            status: SessionStatus::Running,
-            started_at: None,
-            ended_at: None,
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
         })
     }
     async fn diff(&self, _session_id: &str) -> DaemonDiffAnswer {
@@ -615,6 +613,179 @@ async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
     assert!(wait_until(Duration::from_secs(10), || hub.registrations() >= 1).await);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(hub.opens(), 0, "no reverse stream is opened");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A running session whose model becomes known after its first registration,
+/// as when the agent reports the model it selected.
+struct LearningSessions {
+    model: Mutex<String>,
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for LearningSessions {
+    async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        Some(DirectSessionRegistration {
+            agent: Some("claude".to_string()),
+            agent_version: Some("1.4.0".to_string()),
+            model: Some(self.model.lock().unwrap().clone()),
+            host: Some("build-07".to_string()),
+            description: Some("  nightly triage  ".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+}
+
+/// A stand-in server that keeps the body of every registration.
+async fn start_recording_server(bodies: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+    let idle_sse = || async {
+        let stream = futures_util::stream::pending::<Result<Event, Infallible>>();
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
+    };
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let bodies = bodies.clone();
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The registration names the session's host, agent version and trimmed
+/// description, and leaves out a launch-time stand-in model (`default`); once
+/// the model is known the daemon registers the session again with it — an
+/// identity change re-registers, not only a status change — and an unchanged
+/// session is not registered again (`specs/Auto-Daemonization.md` § AHR
+/// streaming upstream, step 0; AD-AREQ6).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_is_registered_again_when_its_identity_changes() {
+    let _log = TestLog::new("identity-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let local = Arc::new(LearningSessions {
+        model: Mutex::new("default".to_string()),
+    });
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        local.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-identity");
+    assert!(
+        wait_until(Duration::from_secs(20), || !bodies
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "the session is registered"
+    );
+    let first = bodies.lock().unwrap()[0].clone();
+    assert_eq!(first["host"], "build-07", "{first}");
+    assert_eq!(first["agentVersion"], "1.4.0", "{first}");
+    assert_eq!(first["description"], "nightly triage", "{first}");
+    assert!(
+        first.get("model").is_none(),
+        "a stand-in model is not sent: {first}"
+    );
+
+    // Unchanged: no second registration.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        1,
+        "an unchanged session is not registered again"
+    );
+
+    *local.model.lock().unwrap() = "opus".to_string();
+    assert!(
+        wait_until(Duration::from_secs(20), || bodies.lock().unwrap().len()
+            >= 2)
+        .await,
+        "a model learned later registers the session again"
+    );
+    let second = bodies.lock().unwrap()[1].clone();
+    assert_eq!(second["model"], "opus", "{second}");
+    assert_eq!(second["host"], "build-07", "{second}");
     upstream.shutdown();
     pool.shutdown();
 }

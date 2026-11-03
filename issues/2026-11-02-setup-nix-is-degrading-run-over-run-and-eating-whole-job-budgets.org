@@ -85,3 +85,36 @@
   - `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`
     -- the reprobuild cache instance of the same shape, with its own operator
     action (`caches.conf` on the Windows runner image).
+
+* 2026-11-03: an earlier instance of the same shape, on =dev=, five days before this was filed
+
+  Added because it predates every run above and is on the mainline rather than
+  a pull request, so it dates the pattern earlier than 2026-11-02.
+
+  Run 40530772341 (=Nix CI=, branch =dev=, head =d99fdcbdc64=), started
+  2026-10-27T15:25:09Z — the first run after PR #658 merged. One job failed:
+  =Build package | x86_64-linux (NixOS, self-hosted)=. Read off the jobs API:
+
+  | step | name                                        | started              | ended                |
+  |------+---------------------------------------------+----------------------+----------------------|
+  |   11 | Verify ah-migrate reproducibility           | 2026-10-27T15:27:17Z | 2026-10-27T16:16:32Z |
+  |   12 | Upload ah-migrate reproducibility log       | 2026-10-27T16:16:32Z | 2026-10-27T16:16:37Z |
+  |   13 | Build, push to Attic, and collect metadata  | 2026-10-27T16:16:37Z | never                |
+
+  The job was killed at 2026-10-27T17:52:41Z, 96 minutes into step 13, with
+  the step's =conclusion= still null and steps 14 onward never started. Step
+  13 emitted no log line at all, so *this evidence does not distinguish a slow
+  build from a slow push* — the step does both, and a step that never returns
+  prints nothing. What it does establish is the shape this file describes: an
+  unbounded step against the Attic endpoint, ended by the job's budget rather
+  than by a verdict, and a =Verify ah-migrate reproducibility= step that
+  itself took 49 minutes in the same job.
+
+  It bears on question 1 above — whether =cache.metacraft-labs.com= is serving,
+  and at what rate, from =agent-harbor-002= — and it suggests the same
+  measurement be taken for a *write*, since step 13 pushes. If the endpoint is
+  degraded in both directions, a push stalling for 96 minutes and a
+  =Setup Nix= stalling for 39 are one fault, not two.
+
+  Not recorded anywhere before this entry: =git log -i -S'40530772341' -- issues/=
+  and =-S'push to Attic'= both return nothing.

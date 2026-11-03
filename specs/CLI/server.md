@@ -2737,7 +2737,6 @@ OPTIONS
   --rows <N>                 Terminal rows (attempts to resize; default: current size)
   --cols <N>                 Terminal columns (attempts to resize; default: current size)
   --brotli-q <0-11>          Brotli compression quality (default: 4)
-  --gutter <left|right|none> Position of snapshot indicator gutter (default: left)
   --headless                 Run without live viewer UI
   --env <KEY=VALUE>          Environment variable to set (repeatable)
   --task-manager-socket <PATH> Path to task manager socket for event streaming/coordination
@@ -2746,6 +2745,14 @@ ARGUMENTS
   COMMAND                    Command to execute and record
   ARGS                       Arguments for the command
 ```
+
+The live viewer gives the recorded command's terminal its whole width and
+draws nothing beside it. `--gutter <left|right|none>` and `--line-numbers`,
+which placed a column of snapshot indicators there, are retired: they are
+still accepted, so existing launch lines keep parsing, and are ignored, and
+the help no longer lists them. A moment is reached by navigating to it, which
+shows the agent's screen as it was then
+([`ah-agent-record.md`](../ah-agent-record.md) §3, §6.0.1).
 
 `record export` and `record import` are compatibility subcommands recognized
 before launching the historical `record <COMMAND>` path. A command literally
@@ -3137,14 +3144,21 @@ The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable
 ah agent fs snapshot [OPTIONS]
 
 DESCRIPTION
-  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC.
+  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC. This is the command agent snapshot hooks run; it takes a snapshot only when snapshots were opted into.
 
 OPTIONS
   --recorder-socket <PATH>    IPC socket path for recorder notification (optional)
+  --fs-snapshots <PROVIDER>   (global) Take a snapshot with this provider;
+                              `disable` takes none
+  --label <LABEL>             User-visible snapshot label (optional)
+  --activity <awaiting-input|resumed>
+                              Only notify the recorder of a turn boundary;
+                              never snapshots
 ```
 
 Behavior:
 
+- **Opt-in**: Continuous snapshots are off by default. The command takes a snapshot only when its own `--fs-snapshots` names a value other than `disable`; otherwise when the launch's `AH_CONTINUOUS_SNAPSHOTS` is `on` (`off` takes nothing, whatever else is set); otherwise when a sandbox context, a branch's `AH_SNAPSHOT_PROVIDER` or the `fs-snapshots` configuration key names a provider. Otherwise it takes nothing, says why on stderr, and exits 0 ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in))
 - **Repository Selection**: Uses standard [Repository Selection](../CLI-Repository-Selection.md) logic
 - **Provider Selection**: Applies [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm
 - **Snapshot Creation**: Creates filesystem snapshot using the selected provider
@@ -3158,8 +3172,8 @@ Implementation notes:
 Examples:
 
 ```bash
-# Create a snapshot with default settings
-ah agent fs snapshot
+# Create a snapshot with an explicitly named provider
+ah agent fs snapshot --fs-snapshots git
 
 # Create snapshot for recorder coordination during agent recording
 ah agent fs snapshot --recorder-socket /tmp/recorder.sock

@@ -1,0 +1,45 @@
+#+TITLE: A sub-agent imported before its recorded parent reaches the server, or before 54db5e6163, stays an unlinked session for good
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 54db5e6163 (agents; code reading and review)
+  :area: crates/ah-cli/src/session_import_upload/mod.rs (process_job, the per-file import state), crates/ah-rest-server/src/handlers/session_import.rs, crates/ah-local-db/src/imported_sessions.rs (link_to_session, resolve_links), specs/Fleet-Session-Archive.md § 3 (Sub-agents and forks; Exclusions)
+  :END:
+
+* Observed
+
+  Since 54db5e6163 =ah session import --upload= sends a sub-agent of an
+  Agent Harbor-recorded session with the recording's session id
+  (=parent_session_id=), and the server links it when that session exists
+  in the caller's tenant. Otherwise it registers the sub-agent unlinked and
+  logs it. Several cases leave a sub-agent unlinked with no later chance to
+  link it:
+
+  - *Imported before the fix.* The per-file import state says the server
+    already holds the sub-agent as it is, so the import never registers it
+    again. Only a changed file or a converter bump does. The server cannot
+    link it without the host's ledger. On a hub that already holds such
+    sub-agents, they keep heading =ah session list --server=.
+  - *Parent not on the server yet.* A sub-agent imported while the
+    recording's own registration has not reached that server (the daemon's
+    upload is behind or the server was offline) is registered unlinked. The
+    per-file state then records it as held, so it is never sent again.
+  - *Recorded more than once.* When several ledger lines list the same
+    native session (a transcript installed from an archive and recorded
+    again), the last line's session is the parent. A sub-agent spawned
+    during an earlier recording is then linked to the latest one.
+  - *Ledger lost.* If the parent's transcript is later imported (for
+    example after the ledger is lost), =resolve_links= replaces the
+    recorded-parent link with the imported parent.
+
+* Decisions needed (not made here)
+
+  1. Should the import register a session again when its ledger-named
+     parent was not linked (a client-side rule that remembers, in the
+     per-file state, whether the link was made)? Or should there be a
+     one-off re-registration pass for hubs that already hold orphans? Or
+     neither?
+  2. Should the server tell the client that a named parent was not linked,
+     so the client can retry? Today the response is the same either way.

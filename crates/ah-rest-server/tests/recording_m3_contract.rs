@@ -770,6 +770,23 @@ async fn recording_finalize_updates_index_row_and_blocks_further_appends() {
 
     // Capture file state for the post-finalize append check.
     let events_path = events_ahr_path(&harness.recordings_dir, "s-final");
+
+    // Auto-Daemonization.md § "Event writer lifetime": the finalize
+    // closes the session's cached events writer. The server runs in this
+    // process, so its descriptors are this process's.
+    #[cfg(target_os = "linux")]
+    {
+        let target = events_path.canonicalize().expect("canonicalize events.ahr");
+        let open = std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .flatten()
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+            .count();
+        assert_eq!(
+            open, 0,
+            "a finalized recording keeps no events.ahr descriptor open"
+        );
+    }
     let pre_size = std::fs::metadata(&events_path).unwrap().len();
     let pre_seqs = read_agent_event_indices(&events_path);
 

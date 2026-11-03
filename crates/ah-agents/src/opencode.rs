@@ -1092,6 +1092,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: Some("openai/gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,

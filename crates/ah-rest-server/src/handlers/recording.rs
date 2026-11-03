@@ -615,7 +615,8 @@ pub async fn finalize_recording(
                 ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
             })?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            let response = finalize_checked(&state, &session_id, &body, || guard.flush()).await?;
+            let response =
+                finalize_checked(&state, &session_id, &body, || guard.finalize()).await?;
             session_index::index_finalized_recording(
                 &state,
                 tenant_ctx.org_id().as_str(),
@@ -644,7 +645,7 @@ pub async fn finalize_recording(
         (None, _) => {
             let response = finalize_checked(&state, &session_id, &body, || {
                 if let Some(registry) = registry {
-                    registry.flush_session(&session_id);
+                    registry.finalize_session(&session_id);
                 }
             })
             .await?;
@@ -660,13 +661,15 @@ pub async fn finalize_recording(
     }
 }
 
-/// The finalize itself, after the route's checks: `flush` flushes the
-/// session's buffered events before the finalization is recorded.
+/// The finalize itself, after the route's checks: `close` flushes the
+/// session's buffered events and closes its cached writer before the
+/// finalization is recorded (Auto-Daemonization.md § "Event writer
+/// lifetime": a finalized recording keeps no descriptor open).
 async fn finalize_checked(
     state: &AppState,
     session_id: &str,
     body: &RecordingFinalizeRequest,
-    flush: impl FnOnce(),
+    close: impl FnOnce(),
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
     let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
@@ -701,10 +704,10 @@ async fn finalize_checked(
         return Err((StatusCode::CONFLICT, Json(problem)).into_response());
     }
 
-    // Flush any buffered events to disk before recording the
-    // finalization timestamp; readers that hit the index row should
-    // see a fully-flushed file.
-    flush();
+    // Flush any buffered events to disk and close the writer before
+    // recording the finalization timestamp; readers that hit the index row
+    // should see a fully-flushed file.
+    close();
 
     let now = chrono::Utc::now().to_rfc3339();
     let store = RecordingsIndexStore::new(state.db.pool());

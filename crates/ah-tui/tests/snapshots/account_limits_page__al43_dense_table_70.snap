@@ -39,10 +39,10 @@ expression: text
 │                                                                    │
 │  opencode:mm   ░░░│░░ ?     -            5h 2h     -               │
 │                                          wk -                      │
-│  claude:v06    ████│█ full  -            5h 1h     —               │
-│                limited                   wk -                      │
 │  claude:v07    ▋░░░│░ under ████│█ full  5h 1h     —               │
 │                ok           limited      wk 2d                     │
+│  claude:v06    ████│█ full  -            5h 1h     —               │
+│                limited                   wk -                      │
 │                                                                    │
 │                                                                    │
 │                                                                    │

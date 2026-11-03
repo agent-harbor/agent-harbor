@@ -57,6 +57,7 @@ pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
+pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
 
@@ -65,11 +66,12 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AMP_AUTH_HOST,
-    REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_CLAUDE_AUTH_HOST,
-    REMOTE_PROXY_DASHSCOPE_HOSTS, REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS,
-    REMOTE_PROXY_OPENROUTER_HOST, REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
-    remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
+    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AGY_UNLEASH_HOST,
+    REMOTE_PROXY_AMP_AUTH_HOST, REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS,
+    REMOTE_PROXY_CLAUDE_AUTH_HOST, REMOTE_PROXY_DASHSCOPE_HOSTS, REMOTE_PROXY_GITHUB_COPILOT_HOST,
+    REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_OPENROUTER_HOST, REMOTE_PROXY_SESSION_SCOPED_HOSTS,
+    remote_proxy_all_routed_hosts, remote_proxy_intercept_hosts, remote_proxy_optional_ca_hosts,
+    remote_proxy_provider_hosts, remote_proxy_relay_hosts, remote_proxy_second_ca_hosts,
 };
 pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
@@ -128,10 +130,13 @@ pub use task::{
 
 // Re-export workspace utilities
 pub use workspace::{
-    DaemonPaths, ah_run_dir, ah_state_base_dir, detect_workspace_root,
+    DaemonPaths, LINUX_SYSTEM_SOCKET_DIR, ah_run_dir, ah_state_base_dir, detect_workspace_root,
     get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
     get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
     zfs_clone_mount_component,
 };
+// Only Linux resolves the machine-wide socket, so the selector is Linux-only;
+// the directory it selects from is not (see `LINUX_SYSTEM_SOCKET_DIR`: every
+// platform must be able to *recognise* and refuse that socket).
 #[cfg(target_os = "linux")]
-pub use workspace::{LINUX_SYSTEM_SOCKET_DIR, select_linux_production_socket};
+pub use workspace::select_linux_production_socket;

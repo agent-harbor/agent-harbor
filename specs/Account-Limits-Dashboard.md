@@ -108,13 +108,16 @@ wait-out, which today read the merged snapshot.
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. Open: the element the operator questioned (Open Question 23) and the NEEDS-LIVE check                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| WebUI polish, the ETA to a limit, "Refresh all" per row | ⚠     | AL44 (AL-WEBUI-POLISH, operator request 2026-10-30) implemented: `ah_account_limits::limit_eta` / `limit_etas` beside `pacing`, served as `limit_eta`; the WebUI's provider icons, the "Resets" column, no percentages beside the bars, the ETA under each bar, friendly local times and the table restyle; an accepted manual refresh waits for the per-host cap instead of ending `host_cap`, the merge rule's idle instance lets an idle reading replace a rolled-over row, and every account "Refresh all" does not refresh says why in its row. The addendum of 2026-11-02 makes the dense table the one adaptive layout of every data state ([One adaptive layout](#one-adaptive-layout-operator-principle-2026-11-02)). Open: the element the operator questioned (Open Question 23) and the NEEDS-LIVE checks                                                                                                                                                                                                                                                                                                |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Hub view completeness (facts, roster, device status)    | ⚠     | AL39 implemented (operator decision 2026-10-30): the batch's `facts`, `roster` and `device_status` and the acknowledgement's `accepted` (`hub_partial` against an older hub), executor facts, push on every local write (debounced 250 ms), the hub's tables (migration `20261031000100_account_limit_hub_view`), its roster-union listing and `device_id` on device-local fields, `device_status_updated`. The `just` recipe leg and the live steps have not run yet. See [Push: every collection point to the hub](#push-every-collection-point-to-the-hub)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Hub-view reader, daemon relay and the local fallback    | ⚠     | AL40 implemented: `crates/ah-account-limits-hub` (`HubViewReader` with `list`, `account`, `history` and `events`, the `LocalCopy` trait, answers that are `Viewed` values and so always carry their `view`, the per-hub outage state with a background re-probe 1 s doubling to 30 s, `hub-timeout` per request, 45 s of stream silence as a timeout, the 8 MiB answer bound, `own_device` past `fallback-max-age`); the device daemon's relay of the four read routes (`ah_rest_server::account_limits::relay`: its own catalog credential, the typed query re-encoded, `?view=local` kept local, one upstream stream per distinct query fanned out, its own refresh and sync events merged in); the `view` object on the list, the one-account and history answers and the `snapshot`, and the `view` and `refresh_pushed` events; a hub marks its own answers `{origin: hub, as_of_ms}`; `credentials.account-limits.hub-timeout` and `fallback-max-age`. The just-recipe leg and the NEEDS-LIVE steps are pending. See [As implemented (AL40)](#as-implemented-al40)                                             |
 | WebUI and Electron on the hub view                      | ⚠     | AL41 implemented: the view model's `toViewLine` (a quiet line for `hub` and `local_only`, a warning banner for `local_fallback` and `local` naming the hub and the copy's time), `applyView`, `applyDeviceStatus` (the named accounts re-read) and `applyRefreshPushed`; the page's `role="status"` view region, the AL16 line only while this device's push fails, refresh lines naming the device, a Refresh outcome that waits for `refresh_pushed`; the Electron notifier treating the snapshot after an origin change, and a reconnected stream's first, as a baseline. See [As implemented (AL41)](#as-implemented-al41). The `just` legs and the live steps have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | CLI `ah account-limits` on the hub view                 | ⚠     | AL42 implemented: `ah account-limits` and `ah credentials status` read the hub through `HubViewReader` (`ah_cli::credentials::hub_view`: the `--hub`, `--local`, `--no-fallback` and `--hub-timeout` options, the CLI's local copy over a running daemon's `?view=local` routes or the database read-only, the view line, exit statuses 0 to 4), `ah account-limits`'s dense table in the WebUI's columns and orders (`credentials::dense_table`), `--watch` over the reader's stream; [As implemented (AL42)](#as-implemented-al42). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | TUI limits page                                         | ⚠     | AL43 implemented: the page `ah_tui::account_limits` (Model, ViewModel, View) reachable from the "Limits" header button and `keys:open-account-limits` (`F7`), its `AccountLimitsApi` over the hub-view reader `ah account-limits` uses (`HubAccountLimitsApi`, `hub_view::display_reader`), the stream applied in place, the WebUI dense table with the rules shared through `ah_account_limits_hub::dense`, the view line, the sort kept in `tui-state.toml`; [As implemented (AL43)](#as-implemented-al43). Its tests pass; the `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Depleted groups and the by-provider order               | ⚠     | AL45 (operator request 2026-11-02) implemented: within the depleted accounts, weekly-depleted first by the weekly reset (none last), then 5h-depleted by the 5-hour reset, in the default order; by provider, each provider's weekly-depleted, then 5h-depleted, then the rest by weekly remaining share descending (`ah_account_limits::depletion_key`, `depleted_order`, `provider_member_order`; `dense::sort_accounts` for the CLI, the TUI and REST `sort=provider`; the WebUI view model; shared `order_vectors.json`). See [Pacing and the underutilization score](#pacing-and-the-underutilization-score). The `just` legs and the live check have not run yet; the manager's reading of the request awaits the operator (Open Question 24)                                                                                                                                                                                                                                                                                                                                                                  |
+| Electron deep link and top-bar entry                    | ⚠     | AL46 implemented: `agent-harbor://account-limits` opens the dashboard whether the app is running or not (a launch link waits for the first WebUI page instead of being replaced by it, `electron-app/src/main/deep-link-navigation.ts`), on the launch command line, a second instance's argv and macOS `open-url`; the tasks view's top bar has a data-driven "Portal" group holding "Account limits". See [As implemented (AL46)](#as-implemented-al46). Its unit and Electron tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Every portal page from the home screen                  | ⚠     | AL47 implemented (operator request 2026-11-02; app-wide navigation done in this campaign, open to reassignment): the tasks view's top bar has a "Portal pages" menu listing every portal page the portal sidebar shows for the deployment, derived from the one nav registry; see [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen). Its unit and Playwright tests pass; the live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## Goals `[status:proposed]`
 
@@ -1044,9 +1047,22 @@ expected_fraction (e, as the score divides by it, so score = u / e exactly), dep
 nearest_reset_at_ms}`. JSON has no infinity, so a depleted account's score is `null` and its
   `state` says why.
 
-**Order.** `paced` by score ascending, then `unknown`, then `depleted`, each tie broken by
-`account_id` in byte order (`pacing_order`, then the id). The order is total and deterministic on
-every surface.
+**Order.** `paced` by score ascending, then `unknown`, then `depleted`. The depleted accounts are
+ordered by their **depleted group** (milestone AL45, operator request 2026-11-02, as the manager
+read it; pending the operator's confirmation, [Open Question 24](#open-questions)):
+
+1. **weekly-depleted** accounts first: the account-wide `weekly` window is depleted (`limited`, or at
+   least 100 % used), whatever the 5-hour window reads. They are ordered by the weekly window's
+   `reset_at`, soonest first, the ones whose provider states no weekly reset last;
+2. then **5h-depleted** accounts: the account-wide `rolling_5h` window is depleted and the weekly
+   is not. They are ordered by the 5-hour window's `reset_at`, soonest first, no stated reset last.
+
+The group is not `depleted_window`, which names `rolling_5h` when both windows are: an account
+whose weekly window is depleted cannot be used until the weekly reset, whatever its 5-hour window
+does, so that reset is the one it waits for. Every remaining tie, in every class, is broken by
+`account_id` in byte order (`pacing_order`, then `depleted_order`, then the id). The order is total
+and deterministic on every surface. The windows are read as served at `now`, so a weekly window
+that rolls over leaves the group at its reset, without a new reading.
 
 **The ideal-burn marker.** The dense table draws, on the 5-hour and the weekly bar, a line at
 `expected_pct = elapsed / L × 100` (`expected_fraction` without the one-minute floor, clamped to
@@ -1064,12 +1080,47 @@ window's start is not known.
 - **Account age**: by the registry account's creation time (`created_at_ms`, from `accounts.toml`
   `created`), oldest first. An account the server knows only from stored observations has no age
   and goes last.
-- **Soonest available** (AL5, [Availability](#availability)) and **by provider** (grouped, then by
-  account id), as before.
+- **Soonest available** (AL5, [Availability](#availability)), as before.
+- **By provider** (AL5; the order within a provider is AL45's, operator request 2026-11-02, as the
+  manager read it, pending [Open Question 24](#open-questions)): the accounts are grouped by limit
+  provider, and within a provider they are listed in three tiers:
+  1. the weekly-depleted accounts, by the weekly reset, soonest first, no stated reset last;
+  2. the 5h-depleted accounts, by the 5-hour reset, soonest first, no stated reset last (the two
+     depleted groups and their order are the default order's, above);
+  3. every other account, by the **weekly remaining share** (`100 - used_percent` of the
+     account-wide weekly window as shown at `now`, a rolled-over window's presumed 0 % included,
+     a negative reading counting as 0 used), most remaining first. An account with no weekly
+     share (no weekly window, or one without `used_percent`) goes last.
+
+  The groups are ordered by the limit provider's id on the terminal surfaces and on REST
+  (`sort=provider`), and by its label on the WebUI, which heads each group with the label. Before
+  AL45 a provider's accounts were ordered by account id.
 
 Ties fall to `account_id` in every order. The chosen order is a per-browser preference, kept in
 `localStorage` under `agent-harbor.account-limits.sort` like the WebUI's theme. A value the page
 does not know reads as the default.
+
+**As implemented (AL45).** The rules are `ah_account_limits::depletion_key` (the group, its
+reset, the weekly remaining share, from the windows as served), `depleted_order` (applied after
+`pacing_order` in the default order) and `provider_member_order` (applied after the provider in
+the by-provider order), in `crates/ah-account-limits/src/pacing.rs`. Every Rust surface sorts
+through `ah_account_limits_hub::dense::sort_accounts`: `ah account-limits`, `ah credentials
+status`, the `ah tui` limits page, and the REST list's `sort=provider` (which `ah credentials
+status` asks for by default). The CLI evaluates `provider` again at its own clock, as it evaluates
+the other orders except `availability`, so a watched table re-orders as windows change and a hub
+that predates AL45 lists the same as a current one. The WebUI view model evaluates the same rules
+at render time (`depletionKeyOf`, `compareDepleted`, `compareProviderMembers` in
+`account-limits-vm.ts`). Shared vectors,
+`crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json`, give each case's expected
+default and by-provider orders and are checked by the tests of both. The served `pacing` is
+unchanged: the depleted group is evaluated where the order is, never stored. The request
+described a base ordering ("provider, weekly-depleted, 5h-depleted, weekly-remaining desc") that
+no spec, milestone or surface had written down; how it is applied here is the manager's reading,
+pending the operator's confirmation ([Open Question 24](#open-questions)): the default order stays
+the 5h underutilization score, whose depleted tail takes the two depleted groups so that every
+surface's default view shows the new level, and "by provider" takes the stated tiers within a
+provider. The 5h-depleted tier's order by the 5-hour reset is the manager's reading too; the
+request named the weekly-depleted level only.
 
 **The ETA to a limit (AL44, operator request 2026-10-30).** From the same inputs as the score, the
 dashboard says when a window runs out at the current burn rate. It is defined per window, for the
@@ -4496,8 +4547,10 @@ Question 22 stays open). Where the text above left a choice open, it was made so
   daemon, not a usage error.
 - **The order at the command's clock.** `underutilization`, `nearest-reset`, `alphabetical` and
   `age` are evaluated by the command at its own clock, with the presumed reset of a rolled-over
-  window applied there too; `availability` and `provider` are the server's orders. The `--json`
-  list is in the chosen order.
+  window applied there too; `availability` and `provider` are the server's orders, and since AL45
+  `provider` is evaluated again at the command's clock (its order within a provider reads the
+  windows; [Pacing and the underutilization score](#pacing-and-the-underutilization-score)). The
+  `--json` list is in the chosen order.
 - **The table.** The columns are ACCOUNT, 5H, WEEKLY, RESETS IN, RESETS, DATA: the WebUI's
   "Resets in" and "Resets" (AL44 renamed the bankable column, at the operator's request). The
   ideal-burn word compares the used share with the elapsed share of the window, without the score's floor (the
@@ -4527,7 +4580,8 @@ billing usage. Its parts:
 The page shows:
 
 - **Sorting (AL28).** A "Sort" control orders the accounts. The default is **5h
-  underutilization**, most underutilized first, with unknown and then depleted accounts last.
+  underutilization**, most underutilized first, with unknown and then depleted accounts last
+  (weekly-depleted by the weekly reset, then 5h-depleted by the 5-hour reset; AL45).
   The other orders are nearest reset, alphabetical, account age (oldest first), soonest available
   and by provider; [Pacing and the underutilization score](#pacing-and-the-underutilization-score)
   defines each. The column headers "Account", "5h limit" and "Resets in" select their orders too
@@ -4699,6 +4753,65 @@ window, label, confirmed, stale, age, source}`, or `null` when there is no readi
 - **Sign-in notice.** A WebUI that has not signed in (`401
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
+
+#### One adaptive layout (operator principle, 2026-11-02)
+
+The operator's principle, recorded with the AL44 addendum: there is **one** layout, the AL44
+dense table above, and it **adapts** to the data available (the hub's view or a local copy;
+fresh, stale or missing readings). There is no old layout beside a new one, no card list, and no
+page that drops the table for a message. The operator had seen an "old layout" only through a
+stale deploy; the code had one layout component then too, and this subsection pins it.
+
+What the layout is, in every state below: the toolbar (Sort, Provider and State filters,
+"Refresh all", the live indicator), the view line region (one `role="status"` element), and at
+least one dense table with the six column headers in their order (Account, 5h limit, Weekly
+limit, Resets in, Resets, Data). Each account is one row of a table: its provider icon badge,
+the 5-hour and weekly bars with the ideal-burn marker and the ETA line under each (no printed
+percentage), the compact reset times with the friendly clock time on hover, the Resets count and
+the Data cell; its detail is the accordion under it. **Only these may change between states**:
+the view line's words and whether it is a warning banner, the AL16 sync line under it, the error
+banner above the dashboard, the cells' contents, and the table body's **placeholder**: one row
+spanning every column, under the same headers, in the rows' place. The view model names the
+placeholder (`DashboardModel.placeholder`: `loading`, `unavailable`, `empty`, `filtered`, or
+`null` when there are rows); the component never chooses another structure from the data. The
+placeholder's words are a `role="status"` region inside its cell (the cell keeps its table
+semantics), so a change of kind, loading to empty for one, is announced in place.
+
+| State                                         | What adapts                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hub view (`view.origin: hub`)                 | The view line, quiet: "Fleet view from hub hub-a · live" ([The view line](#webui-dashboard)).                                                                                                                                                                                                                                                                                                         |
+| `local_fallback`                              | The view line becomes the warning banner (border, background, ⚠ and the words): "Hub hub-a unreachable since 13:02; showing this device's local copy as of 12:58", or the own-device form. Rows the copy lacks are absent; the table stays.                                                                                                                                                          |
+| `local_only`                                  | The view line, quiet: "This device's data only (no hub configured)".                                                                                                                                                                                                                                                                                                                                  |
+| `local`, and no `view` (a daemon before AL40) | The view line is a banner: the copy asked for, or "Showing this device's local copy; this daemon does not report a hub view"; without a `view` the AL16 sync line stays under it.                                                                                                                                                                                                                     |
+| Fresh, stale, rolled over                     | The Data cell: the freshness word and dot (stale amber, held red, "reset since" grey) with the age and source. A rolled-over window keeps the behaviour Open Question 23 holds (the presumed 0 %, its dashed bar and "not observed since" in the detail); this principle does not decide it.                                                                                                          |
+| No reading yet                                | The same row: each bar cell a dash named "No 5h limit window reported" / "No weekly limit window reported" (hover and assistive text), the reset cell a dash named "No reset time reported", the Resets dash of its kind, the Data cell "no data"; the detail says "No limit observed yet".                                                                                                           |
+| An empty list                                 | The table body's `empty` placeholder: "No accounts yet", with the hint to add an account on the Credentials page. The headers, toolbar and view line stay.                                                                                                                                                                                                                                            |
+| Every account filtered out                    | The `filtered` placeholder, "No account matches these filters.", in the one flat table (also in the "By provider" order, which has no group to draw).                                                                                                                                                                                                                                                 |
+| Loading (no answer yet)                       | The `loading` placeholder, "Loading account limits…". The view line region is drawn empty and quiet (origin `pending`: before the daemon answers, saying "local copy" would be a guess); "Refresh all" stays in place, `aria-disabled` (focusable, but a click or a key sends nothing) until a list is read.                                                                                          |
+| Error / daemon unreachable                    | Before any list: the error banner (`role="alert"`, "Could not read the account limits: …") above the dashboard, and the `unavailable` placeholder ("No account limits to show yet", "The list could not be read; the page keeps trying"), for as long as that error stands (a stream event without a list does not turn it back into `loading`). After a list: the banner above the last list's rows. |
+| An older server                               | Without `pacing`, `limit_eta` or `created_at_ms` (or `credential_summary`, `reset_credits`, `subscription`), every cell is evaluated from `windows` as before; an ETA the window cannot give (no share, reset or length) is an empty line named "No ETA" with a hover sentence. Never a throw.                                                                                                        |
+| A single account                              | One row; nothing else changes (no "N of M" count, as with every unfiltered list).                                                                                                                                                                                                                                                                                                                     |
+| Narrow screens                                | The responsive collapse of "Dense table" only, in CSS: the Data column's source, then the Data column (its dot moves into the Account cell), then the agent and plan line. The DOM is the same at every width; the table scrolls sideways inside its frame on the narrowest screens.                                                                                                                  |
+
+The **sign-in notice** is not a data state: without a signed-in window there is no data to adapt
+to, and the notice replaces the dashboard (§ WebUI dashboard, "Sign-in notice"; WebUI-PRD's
+proposed sign-in gate removes it).
+
+**The other surfaces follow the same rule.** The `ah tui` limits page (AL43) draws its header
+line and the column headers in every state and puts "Reading the account limits…", "The account
+limits could not be read: …" or "No accounts." in the body's place (`view_model::project`'s
+`notice`). `ah account-limits`'s dense table prints its header line for a list without accounts
+too, with "No accounts." under it (`dense_table::render`; before this addendum it printed the
+line alone); its narrower forms are the collapse order, not other layouts. `ah credentials
+status` keeps its own table, which is Open Question 22's subject and is not decided here. The
+Electron app renders no limits itself: its window loads this page, and its notifier
+(`account-limits-notifications.ts`) draws nothing.
+
+Verified by `webui/app/src/__tests__/account-limits-one-layout.test.tsx` (the state matrix over
+the real route and over the component, contract-typed fixtures), the view model's placeholder
+tests, the e2e spec's `expectOneLayout` (the hub's view, its fallback and an empty profile),
+`dense_table`'s `test_al44_an_empty_list_keeps_the_header_line`, and the TUI's
+`tui_al44_the_column_headers_stay_in_every_empty_state`.
 
 #### As implemented (AL41)
 
@@ -4874,6 +4987,83 @@ reconnect: switching between the hub's view and the local copy never
 notifies. The token rule is unchanged: the main process holds only the
 daemon's GUI token; the hub's credential stays in the daemon.
 
+⚠ **The deep link and the top bar (AL46).** The operator found on
+2026-11-02 that opening `agent-harbor://account-limits` with the app closed
+brought the app up on the tasks view, and that the tasks view's top bar had
+no way to the page. The route itself is the AL21 one and is specified,
+with its validation, in
+[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md) § "URL shapes" and
+§ "Delivery in the Electron app (AL46)":
+
+- **Running app.** The link (a second instance's argv on Windows and Linux,
+  `open-url` on macOS) restores, shows and focuses the main window and
+  loads `/portal/account-limits` on the app's own WebUI origin. With the app
+  running but its window closed (macOS), the window is created first.
+- **App not running.** The operating system launches the app with the link
+  (on the command line on Windows and Linux, as `open-url` before the app is
+  ready on macOS). The route waits for the window's first WebUI page and
+  then loads, so the app comes up on the dashboard and not on the tasks
+  view.
+- **Unknown or malformed links** open nothing: the window comes forward on
+  the view it shows (the tasks view at a launch), as before AL46. Only
+  `account-limits` with no path, query or fragment is accepted; there is no
+  `?account=` parameter (a notification's click marks an account with
+  `#<account_id>`, which only the app itself produces).
+- **The top bar.** The tasks view's top bar (`Navbar`, the primary
+  navigation) has a "Portal" group of links beside Analytics and Settings,
+  holding "Account limits" (`/portal/account-limits`). Each link has an
+  accessible name that does not depend on its label, which hides on narrow
+  screens. The group is data: the nav registry's `getHomePortalNavItems`
+  picks the listed pages from the portal navigation's own items (name, icon
+  and capability gates), so a further portal page is one more `href` in its
+  list (the follow-up that links every portal page from the home screen
+  extends it). The portal's own side navigation has had the entry since
+  AL5, and the application menu since AL21.
+
+The generic `agent-harbor://portal/<page>` form, the `surface=app|tui`
+parameter and the TUI focus are the proposed design in
+[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md) § "Portal pages and
+target surfaces", owned by the credential campaign; AL46 implements none of
+it, and that design keeps `account-limits` as an alias of
+`portal/account-limits` (its decision L3).
+
+#### As implemented (AL46)
+
+- `electron-app/src/main/deep-link-navigation.ts`: `DeepLinkNavigator`
+  decides when and where a route loads (waits before `ready`, creates a
+  missing window, waits for the first WebUI page, loads on the origin of the
+  WebUI the app loaded, the newest waiting route wins); `isSafeWebuiRoute`
+  refuses a route that is not one absolute path (`//`, a backslash,
+  whitespace, a control character, a `.` or `..` segment, plain or
+  percent-encoded); `findDeepLinkInArgv` takes the first
+  argument that starts with the scheme. `index.ts` sends the launch argv,
+  `second-instance` and `open-url` through it, and the menu entry and
+  notification and feedback clicks too. The `second-instance` listener is
+  registered in test mode as well (the lock is still not taken there), so
+  the Electron test can deliver a second instance's argv.
+- `webui/app/src/lib/nav-registry.ts`: `getHomePortalNavItems` over
+  `HOME_PORTAL_HREFS` (`['/portal/account-limits']`);
+  `webui/app/src/components/layout/Navbar.tsx` renders them as the "Portal"
+  group (`role="group"`, test ids `nav-portal-<page>`).
+- Tests: `electron-app/src/main/__tests__/deep-link-navigation.test.ts`,
+  `webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx`,
+  `webui/app/src/lib/__tests__/nav-registry.test.ts` and the "Account limits deep link (AL46)" tests of
+  `electron-app/tests/account-limits.spec.ts` (before the fix, the launch
+  test landed on `/`).
+
+⚠ **Every portal page from the home screen (AL47).** The operator found on
+2026-11-02 that the account limits page and the other portal pages were not
+discoverable from the app's home screen. The top bar's "Portal" group now
+holds, beside the pinned "Account limits" link, a "Portal pages" menu that
+lists every portal page the portal's side navigation shows for the
+deployment, derived from the same nav registry entries (no hand-kept list),
+with keyboard and screen-reader support. The rules (gating, the single
+registry and its completeness test, presentation, keyboard) are app-wide and
+live in [WebUI-PRD.md § Portal navigation from the home screen](WebUI-PRD.md#portal-navigation-from-the-home-screen)
+and [Agent-Harbor-GUI.md § App Navigation](Agent-Harbor-GUI.md#app-navigation).
+This is portal-wide navigation done in this campaign at the operator's
+request; it may be reassigned to the WebUI shell's owner.
+
 ### TUI limits page
 
 ⚠ Implemented (AL43, operator decision of 2026-10-30); the side-by-side
@@ -5045,6 +5235,25 @@ build for every other package's tests (`just build-rust-test-binaries`) is
 built with ah-cli's `account-limits-test-support` feature (AL25 review), so
 a harness daemon there never sees the real origins. A release or Nix build
 never enables it and calls the providers' origins.
+
+**No test daemon reaches a real provider; enforced at run time, not only
+at build time.** The compile-time gate is a property of the binary, and a
+test runs whatever `ah` is at its path when it spawns a daemon:
+`CARGO_BIN_EXE_ah` names the shared `target/debug/ah`, which a plain
+`cargo build -p ah-cli` in the same target directory replaces with a build
+that calls the real origins (an AL39 run did exactly that). So every build
+also honours `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+(`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`): each provider
+collector whose base URL is not loopback calls the discard port instead, and
+the daemon leaves out the agent-screen and browser collectors, which reach
+the provider through a program it cannot confine. The variable only takes
+calls away from a provider, never redirects a credential, so a shipped
+daemon may honour it. Every test daemon harness sets it
+(`crates/ah-cli/tests/common/private_daemon.rs`), the fleet harness
+(`account_limits_fleet.rs`) fails a device daemon that does not log that it
+honours it, and points every base-URL override at a loopback sink that
+records each request line, so a test can assert where a stale account's
+refresh went.
 
 The agent-screen collector (AL19) has two kinds of fixture. **Screen
 fixtures** are terminal snapshots (the emulator's text grid) of each known
@@ -5425,6 +5634,25 @@ status` keeps its table and badges as the credential-centric view;
       that "Refresh all" re-reads stops being presumed, whether the provider answers with a new
       window or with an idle one.
 
+24. **Open (AL45, the operator, 2026-11-02): base ordering as stated by operator vs as
+    interpreted; 5h-depleted sub-order.** The operator asked: "add a sort level — within the
+    weekly-DEPLETED group, order accounts by their weekly reset time, soonest-to-reset first. Keep
+    the existing spec ordering otherwise (provider, weekly-depleted, 5h-depleted, weekly-remaining
+    desc); this new level sits inside the weekly-depleted group. Applies to WebUI + TUI +
+    `ah credentials status`." No spec, milestone or surface had that base ordering: "by
+    provider" was grouped, then by account id (AL5), and the default order is the 5h
+    underutilization score (AL28), its depleted tail tied by account id. AL45 implements the
+    manager's reading, pending the operator's confirmation; this is not a blocker.
+    - Option A (implemented): the default order stays the 5h underutilization score, and its
+      depleted tail is weekly-depleted by the weekly reset (none stated last), then 5h-depleted
+      by the 5-hour reset; "by provider" lists, within a provider, the weekly-depleted, then the
+      5h-depleted in the same reset order, then the rest by weekly remaining share, most first
+      ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)).
+    - Option B: the stated ordering is the default on every surface (grouped by provider, then the
+      three tiers), replacing the 5h underutilization default, which stays selectable.
+    - The 5h-depleted sub-order, which the request did not state: by the 5-hour reset, soonest
+      first (implemented), or by account id, as before AL45.
+
 ## Planned Changes
 
 All of this document is planned work. Milestones AL1-AL43 in
@@ -5477,6 +5705,14 @@ the collectors follow:
    refreshes every account it accepts and says per row why it skipped the
    others ([Refresh scheduler](#refresh-scheduler)); the element the
    operator questioned waits for Open Question 23.
+9. **The depleted groups (AL45, operator request 2026-11-02).** Within
+   the depleted accounts, weekly-depleted ones by their weekly reset,
+   soonest first, then 5h-depleted ones by their 5-hour reset, in the
+   default order and within each provider of the by-provider order, whose
+   other accounts go by weekly remaining share, most first; on the WebUI,
+   the TUI, `ah account-limits` and `ah credentials status`
+   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)); the
+   reading of the request awaits Open Question 24.
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

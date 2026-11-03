@@ -3093,8 +3093,9 @@ Flag and ENV mapping:
 Behavior:
 
 - `auto` selects the highest‑score provider for the repo and platform. Users can pin to `git` (or any provider) even if CoW is available.
+- Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
-- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
 ### Static syscall interception
 

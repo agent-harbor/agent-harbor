@@ -9352,6 +9352,839 @@
     - =crates/ah-rest-server/src/account_limits/manual.rs= (=run_within_host_cap=), =scheduler.rs= (=SchedulerClock::wait_until=); =handlers/account_limits.rs= (=limit_eta_view=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=limitEtaOf=, =providerMark=, =formatClockTime=, =toRowRefreshNote=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=ProviderIcon=, =LimitBar=, =LivenessCell=).
 
+*** Addendum (2026-11-02): one adaptive layout
+    The operator's principle, verbatim: "there must be ONE latest layout
+    that ADAPTS to the data available — hub vs local, fresh vs stale vs
+    missing — NOT an old layout vs a new layout. The enhanced layout
+    (icons, Resets, no-%, ETA, human-times, stale-fix) is the single
+    layout; it renders gracefully whether showing hub-synced data,
+    local-only data (with the fallback banner), or empty. Fold this into
+    the AL44 landing + the spec (one adaptive layout)." The "old layout"
+    the operator saw came from a stale app deploy. Spec § WebUI dashboard,
+    "One adaptive layout (operator principle, 2026-11-02)", holds the
+    state matrix; Open Questions 22, 23 and 24 are not decided by it.
+
+    *Findings.* The WebUI had one layout component
+    (=AccountLimitsDashboard.tsx=, the AL44 dense table); no card list, no
+    legacy component, and the Electron renderer draws no limits (its
+    window loads this page; =account-limits-notifications.ts= draws
+    nothing). It did have three states that dropped the table chrome, now
+    removed:
+    1. the empty list rendered a bare "No accounts yet" card instead of
+       the table (=AccountLimitsDashboard.tsx=, the =totalAccounts > 0=
+       fallback);
+    2. every account filtered out rendered a bare paragraph
+       (the =shownAccounts > 0= fallback);
+    3. the route rendered no dashboard at all before the first list
+       (a separate "Loading account limits…" paragraph) and after a failed
+       first read (only the error banner).
+    The TUI (AL43) already followed the rule (header and column headers
+    always, a body =notice=). =ah account-limits= printed "No accounts."
+    without its header line; it now prints the header line with the
+    placeholder under it. =ah credentials status='s own table is Open
+    Question 22's and was not touched.
+
+**** Deliverables
+    - [X] Spec: § WebUI dashboard, "One adaptive layout (operator
+      principle, 2026-11-02)" (the state matrix, the TUI and CLI rule),
+      the AL44 row of Implementation Status; =specs/WebUI-PRD.md= § Account
+      Limits Page cross-references it; =specs/CLI/account-limits.md= § The
+      table (the empty list).
+    - [X] View model: =DashboardModel.placeholder= (=TablePlaceholderKind=
+      =loading= / =unavailable= / =empty= / =filtered=, =tablePlaceholder=),
+      =toPendingDashboardModel= (the page before a list: an empty, quiet
+      view line of origin =pending=, never a guessed "local copy").
+    - [X] Component: one table in every state; =TableHead= shared, the
+      =PlaceholderBody= row (=colSpan= 6) in the body under the headers,
+      keeping the AL5 test ids (=account-limits-loading=,
+      =account-limits-empty=, =account-limits-filtered-empty=, new
+      =account-limits-unavailable=); no "By provider" group heading over
+      a placeholder. Named placeholders for missing fields: a bar cell's
+      dash ("No 5h limit window reported", hover and assistive text), the
+      reset cell's dash ("No reset time reported"), the unknown ETA ("No
+      ETA", with a hover sentence).
+    - [X] Route: the dashboard drawn whenever the window is signed in
+      (loading and an unreadable list included; "Refresh all" stays,
+      =aria-disabled=, until a list is read); the sign-in notice stays the
+      page's gate.
+    - [X] CLI: =dense_table::render= keeps the header line for a list
+      without accounts (=NO_ACCOUNTS_LINE=).
+    - [X] Tests (below), each with a falsifying mutation run red and
+      restored (=cmp=).
+    - [X] Review fixes (2026-11-02, below): the =unavailable= placeholder
+      keyed on the standing error, the placeholder's words a status
+      region, the named dashes' assistive text pinned, the transitions and
+      the TUI's empty states under test.
+    - [ ] The NEEDS-LIVE step below.
+
+**** Verification
+    WebUI runs inside =scripts/nix-env.sh=, 2026-11-02: app =tsc -b
+    --noEmit=, shared =tsc -p tsconfig.json --noEmit=, eslint (the
+    changed app files, the shared view model, the e2e spec) and prettier
+    clean. App vitest, full suite: 269 files, 6905 passed, 7 failed (the
+    pre-existing SHF M14 failures, =ssr-rendering= ×6 and
+    =local-mode-shell= ×1, already filed; nothing else). Shared vitest: 21
+    files, 153 passed. The account-limits files (one-layout, page,
+    component, view model, nav): 188 of 188. Playwright (=just webui-test
+    tests/portal/e2e_webui_account_limits_dashboard.spec.ts=, disk 2718 GB
+    free at launch): 8 of 8. Rust: =AH_TEST_RESOURCE_GUARD=1 cargo nextest
+    run -p ah-cli --lib dense_table= 6 of 6; =rustfmt --check= and =cargo
+    clippy -p ah-cli --lib -- -D warnings= clean.
+
+    - test_name: one adaptive layout: the page in every data state
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: Table-driven over the real route (faked =fetch= and a silent =EventSource=, justified in the header), contract-typed invented fixtures: hub view, local_fallback, local_only, no =view= (pre-AL40), fresh / stale / rolled-over with an unread account, an empty list, loading, a 503, an older server (no =pacing=, =limit_eta=, =created_at_ms=), a single account; plus every account filtered out, and loading turning into rows in the same table element. Each asserts the same structure (one dashboard, the toolbar, the =role="status"= view region, the six headers in order in every table, every account a =<tbody>=, six cells per row, a named provider icon, no % in a row, an ETA line or a named placeholder under each bar, compact resets with a friendly clock time on hover, the Resets and Data cells, no ISO timestamp) and its own line, banner or placeholder. 12 tests.
+      status: passing
+      falsifying_mutation: a card list instead of the table when =view= is =local_only=: red (=local_only=). The old separate loading paragraph with no dashboard before a list: red (loading, error, loading-to-rows).
+    - test_name: one adaptive layout: the component
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: The placeholder of each empty state (loading, unavailable, empty, filtered) in one flat table, in the 5h underutilization and the "By provider" orders, with no group heading; the same DOM at 375 px and 1280 px (the collapse is CSS only, its classes asserted); an older server's account renders without throwing. 4 tests.
+      status: passing
+      falsifying_mutation: a bare "No accounts yet" paragraph without the table when the list is empty: red (the empty page state and both component orders). The unknown ETA's placeholder dropped (a missing ETA dereferenced): red (both older-server tests). The no-window placeholder dropped (a missing window dereferenced): red, 45 tests in the one-layout, component and page files.
+    - test_name: the table placeholder (one adaptive layout)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: =placeholder= is null with rows, =empty= without accounts, =filtered= when the filters hide all (both orders); =toPendingDashboardModel= gives an empty quiet view line of origin =pending= and the phase's placeholder. 2 tests.
+      status: passing
+    - test_name: e2e_webui_account_limits_empty_keeps_the_one_layout
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: A signed-in profile with no account shows the =empty= placeholder inside =account-limits-table-all= under the six headers, with a view line that is not =pending=; =expectOneLayout= in the AL41 hub test asserts the same structure on the hub's view (2 rows) and on its local fallback (1 row).
+      status: passing (8 of 8 through =just webui-test=)
+    - test_name: test_al44_an_empty_list_keeps_the_header_line
+      file: crates/ah-cli/src/credentials/dense_table.rs
+      description: A list without accounts prints the header line and "No accounts." whole and at 40 columns (the collapse order applies to the header).
+      status: passing
+      falsifying_mutation: the former early return of "No accounts." alone: red.
+
+**** Review (2026-11-02)
+    An independent review re-ran every leg and mutated the code again.
+    Defects found and fixed, each with a test that failed before the fix:
+    1. After a failed first read, a stream event that carries no list (a
+       =view= change) set the load status to =ready=, so the placeholder
+       turned back into "Loading account limits…" under the standing
+       "Could not read" banner. The route now keys =unavailable= on the
+       error itself (=error() !== undefined=), not on the status.
+    2. The placeholder row was not announced: its words were plain
+       paragraphs in a cell. They are now a =role="status"= region inside
+       the cell (the cell keeps its table semantics), which stays mounted
+       while the kind changes, so loading to empty or unavailable is
+       announced in place.
+    3. Coverage gaps, not defects: nothing asserted the named dashes'
+       visually hidden text (a mutation removing it stayed green), that an
+       =aria-disabled= "Refresh all" sends nothing on a click or a key and
+       becomes usable once the list is read, that a failed later read keeps
+       the last rows, or that the TUI keeps its column headers over its
+       notices (only =project='s =notice= was tested).
+    Left as they are, by the spec: the sign-in notice replaces the
+    dashboard (a gate, not a data state); =ah credentials status='s own
+    "No accounts." (Open Question 22).
+
+    Verification, inside =scripts/nix-env.sh=, 2026-11-02: app =tsc -b
+    --noEmit=, shared =tsc --noEmit=, eslint (app, shared, e2e files),
+    prettier (code and the three specs) clean. App vitest, full suite: 269
+    files, 6908 passed, 7 failed (the same pre-existing SHF M14 failures,
+    =ssr-rendering= ×6 and =local-mode-shell= ×1). Shared vitest: 21 files,
+    153 passed. The account-limits files: 191 of 191; the one-layout file
+    19 of 19 in five consecutive runs. Playwright (=just webui-test
+    tests/portal/e2e_webui_account_limits_dashboard.spec.ts=, 2669 GB free
+    at launch): 8 of 8. Rust (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run
+    -p ah-cli -p ah-tui=, the =dense_table= tests and the
+    =account_limits_cli_hub=, =credentials_status=, =account_limits_page=
+    and =account_limits_view_tests= binaries): 45 of 45 (6, 6, 18, 4, 11);
+    nothing expected the former bare "No accounts." of the dense table.
+    =cargo fmt --check= and =cargo clippy -p ah-cli -p ah-tui --all-targets
+    -- -D warnings= clean. Snapshot-backed suites were not run: this
+    worktree's snapshot daemon needs the operator's sudo to start, and none
+    of the legs above uses it.
+
+    Mutations re-run by the review (the one-layout, page and view-model
+    files, 161 tests; each restored): no table in the empty states (6
+    red); the placeholder's =colSpan= 1 (8); no click guard on an
+    =aria-disabled= "Refresh all" (1); "Refresh all" usable before a list
+    (2); no =filtered= placeholder (4); a bar's dash without its hidden
+    name (8, green before the review); the reset dash without it (8); the
+    unknown ETA without its hover sentence (2); a "By provider" heading
+    over the placeholder (1); the old "no dashboard before a list" gate
+    (5); the placeholder not a status region (8); the =unavailable= kind
+    keyed on the status again (1). Rust: the former early return (red);
+    the TUI header line dropped while a notice shows (red).
+
+    - test_name: one adaptive layout: the transitions between states
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: "Refresh all" is focusable, =aria-disabled= and sends no POST on a click or a key before the list arrives, then the same element is usable and POSTs =/api/v1/account-limits/refresh=; a stream drop and a failed poll keep the last four rows under the error banner; after a failed first read, a =view= event without a list keeps the =unavailable= placeholder. 3 tests.
+      status: passing
+      falsifying_mutation: the =unavailable= kind keyed on =status() === 'error'=: red (the third test); the click guard removed: red (the first).
+    - test_name: tui_al44_the_column_headers_stay_in_every_empty_state
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Loading, an unreadable list and a list without accounts each render the column headers with the state's notice under them, at 160, 100 and 70 columns.
+      status: passing
+      falsifying_mutation: the header line not drawn while a notice shows: red.
+
+**** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries this addendum;
+    reported by state only, never an account name, id or token): open
+    =/portal/account-limits= (=ah webui --open=, then Account limits)
+    1. with the hub up: the dense table (icons, "Resets", no %, ETAs,
+       friendly times) under the quiet line "Fleet view from hub <name> ·
+       live";
+    2. with the hub down (stop it, or point the catalog entry at a closed
+       port): the same table, the same columns, under the warning banner
+       "Hub <name> unreachable since …; showing this device's …";
+    3. on a fresh profile with no accounts: the same toolbar and the same
+       table headers, "No accounts yet" in the table's body.
+    Success: one layout in all three; nothing else changes than the line or
+    banner and the table's body.
+
+** AL45: Weekly-depleted accounts by their weekly reset, and the by-provider order within a provider
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL28 AL42 AL43
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's request of 2026-11-02, verbatim: "add a sort level —
+    within the weekly-DEPLETED group, order accounts by their weekly reset
+    time, soonest-to-reset first. Keep the existing spec ordering otherwise
+    (provider, weekly-depleted, 5h-depleted, weekly-remaining desc); this new
+    level sits inside the weekly-depleted group. Applies to WebUI + TUI +
+    `ah credentials status`."
+
+    The base ordering the request names was not written anywhere: searched
+    =specs/= (=Account-Limits-Dashboard.md=, =CLI/account-limits.md=,
+    =CLI/credentials.md=, =REST-Service/API.md=), =milestones/=, the TUI,
+    CLI and WebUI code and =../platform/specs=. The spec's "by provider"
+    was grouped, then by account id (AL5), and the default underutilization
+    order's depleted tail tied by account id (AL28). The manager's
+    interpretation, implemented here and recorded in spec § "Pacing and the
+    underutilization score" ("Order", "The other orders", "As implemented
+    (AL45)"):
+    - (a) *by provider*: grouped by limit provider; within a provider the
+      weekly-depleted accounts (weekly window =limited= or at least 100 %,
+      whatever the 5-hour window reads) by the weekly reset, soonest first,
+      none stated last; then the 5h-depleted (5-hour depleted, weekly not)
+      by the 5-hour reset, soonest first, none stated last; then the rest by
+      weekly remaining share (=100 - used_percent=) descending, no weekly
+      reading last; ties by account id;
+    - (b) *the default underutilization order*: paced and unknown accounts
+      unchanged; the depleted tail gets the same two groups and the same
+      reset order, so every surface's default view shows the new level;
+    - (c) nearest reset, alphabetical, account age and soonest available are
+      unchanged.
+
+*** Status
+    Partially completed (2026-11-02). Everything is implemented and its
+    automated verification passes, clippy, the Playwright leg and mutation
+    R6 included (the review, below); the just-recipe legs and the
+    NEEDS-LIVE step have not run, and the manager's reading of the request
+    awaits the operator (spec Open Question 24).
+
+    *Review (2026-11-02, on =agents= after AL46, over 2800 GB free on =/home=)*:
+    - Rust, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
+      =scripts/nix-env.sh=: ah-account-limits with ah-account-limits-hub
+      187 of 187; ah-tui =account_limits_page=, =account_limits_view_tests=
+      and =account_limits_page_hub= 15 of 15, its =account_limits= lib test
+      1 of 1; ah-rest-server lib (=account_limits=) with the
+      =account_limits_api=, =_agent_output=, =_auto_refresh=,
+      =_banked_resets=, =_breakage=, =_fallback_chain=, =_hub_relay= and
+      =_scheduler= binaries 119 of 119, and =account_limits_executor_report=
+      through =scripts/with-ephemeral-postgres.sh= 7 of 7; ah-cli
+      (=account-limits-test-support=) =credentials::= lib tests 182 of 182,
+      and its eight account-limits binaries with =credentials_status=
+      58 of 61. The three failures are not AL45's:
+      =account_limits_capture_launch= (the open
+      =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=)
+      and two of =account_limits_hub_view=, whose
+      =e2e_al40_relayed_and_fallback_answers_carry_no_secret= fails on the
+      clean =48663b2328c= too
+      (=issues/2026-11-02-the-al40-relay-secret-test-fails-on-agents-and-an-al39-hub-push-test-is-flaky.org=).
+    - =cargo clippy --all-targets -- -D warnings= on ah-account-limits,
+      ah-account-limits-hub, ah-rest-api-contract, ah-rest-server, ah-tui and
+      ah-cli (=account-limits-test-support=): clean. =rustfmt --check= on
+      every touched Rust file: clean.
+    - WebUI: the two focused files 151 of 151; =webui/app= vitest 6887 of
+      6894, the 7 failures the SHF M14 issue records (ssr-rendering 6,
+      local-mode-shell 1); =webui/shared= vitest 153 of 153; =tsc --noEmit=
+      in =webui/shared= clean after rebuilding =js-libs/rest-client=, and
+      =tsc -b --noEmit= in =webui/app= clean.
+    - =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts=:
+      7 of 7.
+    - The new and changed tests, five runs each: no failure.
+    - A fourth shared order vector: an unknown limit provider, two
+      5h-depleted accounts with equal resets, a 5-hour reset already passed
+      (rolled over, so not depleted and paced at 0) and a weekly window
+      depleted by its =limited= status with no used share. Rust and the view
+      model agree on it.
+    - Mutations, rerun one at a time with every test above that reads the
+      order: R1 red (5 tests), R2 red (7), R3 red (3), R4 red (1), R5 red (2:
+      the REST list test and the AL45 hub e2e), R6 red (3: the group test,
+      the shared vectors through =dense=, the AL45 hub e2e). The view model:
+      the four below each red (2 to 3 tests), and the 5-hour window deciding
+      the group first red (2). Every source restored byte for byte.
+
+    Runs (2026-11-02, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside
+    =scripts/nix-env.sh=, 463 GB free on =/home=): ah-account-limits and
+    ah-account-limits-hub complete with the ah-tui =account_limits_page=
+    and =account_limits_view_tests= binaries and its =account_limits= lib
+    tests, 202 of 202 after the golden update; ah-rest-server
+    =account_limits_api= with its =account_limits= lib tests, and ah-cli
+    (=account-limits-test-support=) =account_limits_cli_hub=,
+    =credentials_status= and the =credentials::= lib tests, 269 of 269
+    after one test update (below); the new and changed tests again with
+    =--status-level pass=, 41 of 41. WebUI: =account-limits-vm.test.ts=
+    and =AccountLimitsDashboard.test.tsx= 151 of 151; =tsc -b --noEmit=
+    (app) clean; eslint clean on the changed files; prettier clean after
+    =--write= on the view model. =yarn tsc --noEmit= in =webui/shared=
+    reports 5 errors, all in =src/components/task-feed/draft/= (files AL45
+    does not touch), none in the account-limits view model.
+
+    Falsifying mutations (Rust, one script; each applied, the AL45 set,
+    the =account_limits_page= binary, the REST list test and the vector
+    test of =dense_table.rs= run, 12 tests): R1, the depleted groups tied
+    by id instead of by reset: 5 red (both dense tests, the pacing order
+    test, the CLI provider test, the e2e); R2, the default order without
+    the groups: 6 red (both dense tests, both TUI golden tests, the CLI
+    vector test, the e2e); R3, no weekly-remaining level: 3 red; R4, the
+    CLI keeping =provider= as served: 1 red (the CLI provider test); R5,
+    the server's =sort=provider= by provider then id: 2 red (the REST list
+    test and the e2e's hub list). R6 (the 5-hour window deciding the group
+    first) was applied but its run was cut off when =/home= filled (10 GB
+    free, not by this campaign), and the script's restore copies left the
+    four mutated sources empty; they were restored from the copies taken
+    before the first mutation (sizes and the AL45 text checked, =cargo fmt
+    --check= clean); the review found every AL45 file identical to the
+    pre-mutation patch and ran R6: red (above). View-model mutations (vitest):
+    the groups tied by id, the default order without =compareDepleted=,
+    =compareProviderMembers= returning 0, and weekly remaining ascending:
+    each red (2 to 3 tests each). Every mutation restored.
+
+    Not run by the implementer: the Playwright spec and clippy, because
+    =/home= had 10 GB free when they were due (AL45 BLOCKED: disk); the
+    review ran both (above).
+
+    *Changed expectations, each the order legitimately changing*:
+    - The four AL43 golden frames
+      (=crates/ah-tui/tests/snapshots/account_limits_page__al43_dense_table_{160,100,70}.snap=,
+      =..._al43_fallback_detail_100.snap=): the shared pacing vectors' two
+      depleted accounts swap. =claude:v07= ("depleted weekly window
+      overrides a light five-hour window") now comes before =claude:v06=
+      ("depleted five-hour window"), weekly-depleted before 5h-depleted; in
+      the fallback-detail frame, which shows only the table's last visible
+      row, that row is now =claude:v07=. No other line changed.
+    - The expected-order helpers that rank the shared pacing vectors
+      (=expected_vector_order= in =crates/ah-tui/tests/account_limits_page.rs=,
+      the AL42 table test in =crates/ah-cli/tests/account_limits_cli_hub.rs=
+      and =the_default_order_is_the_shared_vectors_underutilization_order=
+      in =crates/ah-cli/src/credentials/dense_table.rs=) rank weekly-depleted
+      before 5h-depleted (each vector has one depleted window, so
+      =depleted_window= names its group).
+    - =e2e_account_limits_list_and_account_over_rest=
+      (=crates/ah-rest-server/tests/account_limits_api.rs=): =sort=provider=
+      now lists =claude:work-a= (weekly held until tomorrow) before
+      =claude:idle= (no weekly reading); the Codex pair has no weekly
+      reading and stays by id.
+    - The view model's "orders finite scores, then unknown, then depleted"
+      test: =claude:weekly-out= before =claude:depleted-5h=, and the
+      "depleted (weekly)" card is the seventh, not the eighth.
+
+    *Design decisions* (recorded in the spec):
+    - The depleted group is not =pacing.depleted_window=, which names
+      =rolling_5h= when both windows are: a weekly-depleted account waits
+      for its weekly reset whatever its 5-hour window does. The served
+      =pacing= is unchanged; the group is evaluated where the order is.
+    - One comparator set in =ah_account_limits= (=depletion_key=,
+      =depleted_order=, =provider_member_order=), sorted through
+      =ah_account_limits_hub::dense::sort_accounts= on every Rust surface,
+      the REST list's =sort=provider= included (ah-rest-server already
+      depends on the hub crate).
+    - The CLI now evaluates =provider= at its own clock too (it asked the
+      server and kept its order before): a watched =ah credentials status=
+      re-orders as windows change, and a hub that predates AL45 prints the
+      same order as a current one.
+    - The 5h-depleted tier's reset order is the manager's reading ("keep it
+      simple and deterministic"); the request named the weekly level only.
+    - The WebUI's groups stay ordered by provider label (the terminal
+      surfaces and REST by provider id, AL43's recorded difference); the
+      order within a group is the same everywhere.
+
+*** Deliverables
+    - [X] Spec: =specs/Account-Limits-Dashboard.md= § "Pacing and the underutilization score" ("Order": the depleted groups; "The other orders": by provider; "As implemented (AL45)"), § CLI ("The order at the command's clock"), § WebUI dashboard ("Sorting"), Implementation Status, Planned Changes; =specs/CLI/account-limits.md= § The table; =specs/CLI/credentials.md= (=--sort=); =specs/REST-Service/API.md= (=sort=provider=).
+    - [X] Data layer: =ah_account_limits::{DepletedGroup, DepletionKey, depletion_key, depleted_order, provider_member_order}= in =pacing.rs=, re-exported.
+    - [X] Shared vectors: =crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json= (three vectors: four weekly-depleted accounts with different resets and one with none, a weekly-depleted account whose 5-hour window is depleted too, two 5h-depleted, paced, unknown and weekly-only accounts; two providers with weekly remaining descending, a negative share, a rolled-over weekly window and a 5h-depleted Codex; equal weekly resets falling to the id; added in review, an unknown limit provider, equal 5-hour resets, a 5-hour reset already passed and a status-only weekly depletion).
+    - [X] Terminal surfaces and REST: =dense::sort_accounts= (underutilization and provider) and =dense::depletion_key_at=; =ah_cli::credentials::dense_table::sort_accounts= evaluates =provider= locally; the REST list's =sort=provider= sorts through =dense::sort_accounts=; the =AccountLimitsSort::Provider=, =StatusSort::Provider= and =LimitsSort::Provider= docs (=--help=).
+    - [X] WebUI view model: =depletionKeyOf=, =compareDepleted=, =compareProviderMembers=; =compareAccounts= (underutilization and provider), =toDashboardModel='s provider groups in the =provider= order.
+    - [X] Run clippy =-D warnings= on the touched crates and the Playwright spec once =/home= has more than 60 GB free (the review, 2026-11-02).
+    - [ ] The operator confirms the reading of the request (spec Open Question 24); not a blocker.
+    - [ ] Run =just test-rust-package ah-account-limits=, =just test-rust-package ah-account-limits-hub= and =just test-rust-package ah-tui account_limits= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: test_al45_the_depleted_group_is_weekly_whatever_the_five_hour_window_reads
+      file: crates/ah-account-limits/src/pacing.rs
+      description: A depleted weekly window with a light, an unused or a depleted 5-hour window is the weekly group with the weekly reset; only the 5-hour depleted is the 5-hour group with its reset and the weekly remaining share; not depleted has no group; a negative weekly share counts as 0 used; a scoped weekly window is not the account's.
+      status: passing
+      falsifying_mutation: the 5-hour window deciding the group first (R6): red (also red on the shared vectors through =dense= and the AL45 hub e2e).
+    - test_name: test_al45_weekly_depleted_accounts_order_by_weekly_reset_then_five_hour_depleted
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Seven depleted accounts: weekly by reset (equal resets by id), none last, then 5-hour by reset, none last; two accounts that are not depleted compare equal and after the depleted.
+      status: passing
+      falsifying_mutation: the groups tying by id instead of by reset (R1): red.
+    - test_name: test_al45_a_providers_rest_orders_by_weekly_remaining_descending
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Within one provider: weekly-depleted, 5h-depleted, then weekly remaining 95, 60, 60 (by id), 20, and no weekly reading last.
+      status: passing
+      falsifying_mutation: no weekly-remaining level (R3): red.
+    - test_name: test_al45_the_shared_order_vectors_hold_for_the_dense_orders
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: Every vector of =order_vectors.json=, through =dense::sort_accounts=, gives its expected underutilization order and its by-provider order (the groups flattened in provider id order). The WebUI view model's test reads the same file.
+      status: passing
+      falsifying_mutation: R1, R2 (the default order without the groups) and R3: red.
+    - test_name: test_al45_a_weekly_reset_that_passes_leaves_the_weekly_depleted_group
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: Two weekly-depleted accounts and a 5h-depleted one in reset order; two minutes on, the soonest one's weekly window has rolled over, so it is no longer depleted and the by-provider order moves it after the depleted (the most weekly remaining).
+      status: passing
+      falsifying_mutation: R1: red.
+    - test_name: test_al45_the_provider_order_is_evaluated_at_the_commands_clock
+      file: crates/ah-cli/src/credentials/dense_table.rs
+      description: A list as a pre-AL45 hub serves it (by provider, then id) prints each provider's weekly-depleted accounts first by reset, then the rest by weekly remaining; =availability= keeps the server's order.
+      status: passing
+      falsifying_mutation: the CLI keeping =provider= as served (R4): red.
+    - test_name: e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: The first order vector's nine accounts with windows recorded on a workstation that syncs to a real hub (=ah server start=, SQLite), times moved to now. The hub's own =GET /api/v1/account-limits?sort=provider=, =ah account-limits=, =ah account-limits --sort provider=, =ah credentials status= and =ah credentials status --json= list the four weekly-depleted accounts in weekly reset order (none last), then the 5h-depleted ones by their reset, in the vector's orders.
+      status: passing
+      falsifying_mutation: R1, R2, R5 (the server's =sort=provider= by provider, then id; red on the hub's own list): red.
+    - test_name: e2e_account_limits_list_and_account_over_rest (AL45 update)
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: (Updated.) =sort=provider= lists the weekly-depleted =claude:work-a= before =claude:idle=.
+      status: passing
+      falsifying_mutation: R5: red.
+    - test_name: tui_al43_limits_page_renders_the_dense_table_in_pacing_order and tui_al43_the_fallback_header_and_the_open_detail_render (AL45 update)
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: (Updated.) The golden frames and =expected_vector_order= put the weekly-depleted =claude:v07= before the 5h-depleted =claude:v06=; see Status.
+      status: passing
+      falsifying_mutation: R2: red.
+    - test_name: account-limits view model orders the depleted groups (AL45)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Two tests and one update. "agrees with the terminal surfaces on every shared order vector (AL45)": every vector's underutilization order, its flat =provider= order and the page's provider groups (laid out by label) with their members in order. "puts weekly-depleted accounts first by weekly reset, whatever the 5-hour window reads (AL45)": the keys, =compareDepleted=, and a weekly window rolling over while the page is open moving its account. "orders finite scores, then unknown, then depleted (weekly first, AL45), ties by account id" (updated).
+      status: passing
+      falsifying_mutation: in =account-limits-vm.ts=, the groups tying by id instead of by reset; the default order without =compareDepleted=; =compareProviderMembers= returning 0 (by id); weekly remaining ascending: each red.
+    - test_name: lists weekly-depleted rows by weekly reset, before 5h-depleted ones, in both orders (AL45)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The rendered rows of six accounts in the default order (paced, then the weekly-depleted by reset with none last, then the 5h-depleted) and in "By provider" (the depleted, then weekly remaining descending).
+      status: passing
+      falsifying_mutation: the same four view-model mutations: each red.
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts (AL45 addition)
+      description: In "By provider" the Claude group lists the weekly-depleted =claude:work-b= before =claude:work-a=.
+      status: passing (2026-11-02, the review: 7 of 7 through =just webui-test=)
+    - test_name: just test-rust-package ah-account-limits / ah-account-limits-hub / ah-tui account_limits
+      description: The new tests through the just recipe.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries AL45, with several weekly-depleted accounts; reported by account kind and provider only, never an account name, id or token):
+
+    1. Open =/portal/account-limits= in the default order ("5h underutilization"). Success: the depleted accounts are last; among them the weekly-depleted ones come first, the one whose weekly reset is soonest at the top (hover the "wk" reset time to compare), any without a weekly reset after them, then the 5h-depleted ones by their 5-hour reset.
+    2. Choose "By provider". Success: in each provider's table the weekly-depleted accounts lead in the same weekly reset order, then the 5h-depleted, then the rest with the emptiest weekly bar first.
+    3. In =ah tui=, open the limits page (=F7=). Success: the same order as step 1; press =s= until "By provider": the same as step 2.
+    4. Run =ah credentials status= (its default is by provider). Success: the same order within each provider as step 2; =ah account-limits= shows step 1's order.
+    5. Wait past a weekly reset, or refresh an account whose weekly window reset. Success: it leaves the weekly-depleted group on every surface without a reload.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/pacing.rs= (=depletion_key=, =depleted_order=, =provider_member_order=); =tests/fixtures/pacing/order_vectors.json=.
+    - =crates/ah-account-limits-hub/src/dense.rs= (=sort_accounts=, =depletion_key_at=); =crates/ah-cli/src/credentials/dense_table.rs= (=sort_accounts=); =crates/ah-rest-server/src/handlers/account_limits.rs= (=list_view=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=depletionKeyOf=, =compareDepleted=, =compareProviderMembers=, =compareAccounts=, =toDashboardModel=).
+
+** AL46: The agent-harbor://account-limits deep link reaches the dashboard, and the top bar links it
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL21
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's finding of 2026-11-02: opening =agent-harbor://account-limits=
+    brings the app forward on the tasks view, and the tasks view's top bar
+    (no executors, Analytics, Settings) has no way to the limits page.
+    Spec § Electron app, "The deep link and the top bar (AL46)", and
+    =specs/Handling-AH-URL-Scheme.md= § "Delivery in the Electron app (AL46)":
+    - (a) the link opens =/portal/account-limits= with the app running
+      (focus and navigate) and not running (launch, then navigate), on every
+      delivery path: the launch command line and a second instance's argv
+      (Windows, Linux) and =open-url= (macOS, before and after =ready=);
+    - (b) unknown and malformed links open nothing, as before; only routes
+      built from the parser's fixed forms are loaded, on the app's own WebUI
+      origin;
+    - (c) the tasks view's top bar links the page, as one entry of a
+      data-driven "Portal" group the follow-up (every portal page from the
+      home screen, planned as AL47) extends without rework.
+    Out of scope: the generic =portal/<page>= form, =surface=app|tui=, the
+    primary TUI dashboard and host-window focus, proposed in
+    =specs/Handling-AH-URL-Scheme.md= § "Portal pages and target surfaces"
+    and owned by the credential campaign. AL46 adds no URL form.
+
+*** Status
+    Partially completed (2026-11-02). Every deliverable is implemented and
+    its automated verification passes; the NEEDS-LIVE step is open.
+
+    *Root cause* (evidence: the Electron launch test below, red on
+    =d2bdebb41d= before the fix, the window on =http://localhost:<port>/=).
+    The route was already parsed (AL21). At a launch, =handleDeepLink= ran
+    while the window was loading its first WebUI page; =navigateToRoute=
+    either loaded the route at once (the origin known from =WEBUI_URL=, or
+    from the page being loaded), and the window's own first load of the
+    WebUI root then replaced it, or saw no page yet and queued it. Which
+    one happened depended on timing; the operator saw the first. A link
+    received with the app running but its window closed (macOS) was queued
+    and never loaded. The second-instance listener was not registered in
+    test mode, so no test could deliver a second instance's link.
+
+    *Design decisions* (recorded in the spec):
+    - =DeepLinkNavigator= (=electron-app/src/main/deep-link-navigation.ts=)
+      owns when and where a route loads: before =ready= and before the first
+      WebUI page has loaded it waits, the newest route winning; with no
+      window it creates one; the origin is the one of the WebUI the app
+      itself loaded, never one from the link or the current page. The menu
+      entry, notification and feedback clicks go through it too.
+    - A second line of validation, =isSafeWebuiRoute=: only one absolute
+      path (no =//=, backslash, whitespace or control character, and no =.=
+      or =..= segment, plain or percent-encoded) is loaded.
+    - No =?account== parameter: the AL21 refusal of a query or fragment
+      stands (a notification's =#<account_id>= is produced by the app only).
+    - The =second-instance= listener is registered in test mode as well; the
+      single-instance lock is still taken only outside it.
+    - The top-bar entry is data: =getHomePortalNavItems= in the nav registry
+      selects the =HOME_PORTAL_HREFS= pages from the portal navigation's own
+      items, so names, icons and capability gates cannot drift; the Navbar
+      renders them as a "Portal" group.
+
+    Runs (2026-11-02, inside the repo's direnv environment): Electron
+    =tsc --noEmit= only the 2 pre-existing =chat-history-gemini.test.ts=
+    errors; the Electron unit project 1091 passed, 2 failed (the
+    pre-existing =automation-rpc.test.ts= cookie tests); the Electron spec
+    =tests/account-limits.spec.ts= 5 of 5 under =scripts/xvfb-run-test.sh=
+    after =just electron-build-webui= and =vite build=, and the AL46 tests
+    with =tests/shortcuts-and-protocol.spec.ts=, =--repeat-each=3=, 60 of
+    60; WebUI =tsc -b --noEmit= clean; the WebUI app vitest suite 6884
+    passed, 7 failed (=src/test/ssr-rendering.test.tsx= 6,
+    =src/routes/__tests__/local-mode-shell.test.tsx= 1; the same 7 fail with
+    the Navbar and nav registry at =HEAD=); eslint (=--max-warnings 0=, the
+    Electron coverage contract) and prettier clean on every touched file.
+
+    Falsifying mutations, each run red and restored (=cmp=): the first
+    WebUI load not releasing the waiting route (Electron launch test red;
+    unit: four tests red); the navigator loading
+    before the WebUI loaded (three unit tests red); =isSafeWebuiRoute=
+    accepting =//= (unit red); no window created when none exists (unit
+    red); the parser mapping =account-limits= to =/= (seven navigator tests
+    and the AL21 parser test red);
+    =findDeepLinkInArgv= accepting any argument containing the scheme (unit
+    red); the =second-instance= handler ignoring the link (Electron
+    running-app test red); =HOME_PORTAL_HREFS= empty, and the Navbar entry
+    removed or pointed elsewhere (the Navbar and nav-registry tests red).
+    The Electron top-bar test was red against the bundle built before the
+    entry existed.
+
+    *Review* (2026-11-02). One defect fixed: =isSafeWebuiRoute= let a =.= or
+    =..= path segment through (=/tasks/../portal/settings=,
+    =/tasks/%2e%2e/admin=), which the browser resolves to another page on
+    the same origin; it is refused now (a unit test red before the fix). Two
+    navigator tests added: the newest link wins before =ready= (keeping the
+    oldest survived every test before), and two links with no window create
+    one window. Re-run by the reviewer: the Electron unit project 1093
+    passed, 2 failed (the same =automation-rpc.test.ts= cookie tests); the
+    deep-link and protocol-handler unit tests 5 times each, green; the
+    Electron specs =account-limits=, =shortcuts-and-protocol=,
+    =static-integration=, =basic= and =webui-loading= under
+    =scripts/xvfb-run-test.sh=, 37 passed, 1 skipped; the AL46 Electron tests
+    with =--repeat-each=5=, 15 of 15; the Navbar and nav-registry suites 5
+    times, 20 of 20 each; the WebUI app suite 6884 passed, the same 7
+    failed. Those 7 fail identically on =origin/agents= (=bfbb39a9283=, a
+    scratch worktree) and first fail at =cb9e9b274d9= (Self-Hosted-Fleet
+    M14), not AL46; recorded in
+    =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=.
+
+*** Deliverables
+    - [X] Spec: =specs/Handling-AH-URL-Scheme.md= § "Delivery in the Electron app (AL46)" (append-only; the credential campaign's proposed § "Portal pages and target surfaces" untouched) and a pointer from the =account-limits= URL shape; =specs/Account-Limits-Dashboard.md= § Electron app, "The deep link and the top bar (AL46)" with "As implemented (AL46)", and an Implementation Status row.
+    - [X] Electron routing: =electron-app/src/main/deep-link-navigation.ts= (=DeepLinkNavigator=, =isSafeWebuiRoute=, =findDeepLinkInArgv=); =index.ts= sends the launch argv, =second-instance=, =open-url=, the menu entry and the notification and feedback clicks through it, and releases the waiting route when the first WebUI page has loaded.
+    - [X] Top bar: =getHomePortalNavItems= and =HOME_PORTAL_HREFS= in =webui/app/src/lib/nav-registry.ts=; the "Portal" group in =webui/app/src/components/layout/Navbar.tsx=.
+    - [X] Tests: the unit, WebUI and Electron tests below.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Electron unit tests run in the Playwright =unit= project; the Electron spec under =scripts/xvfb-run-test.sh= with the mock server and the CSR WebUI bundle (=just electron-build-mock-server=, =just electron-build-webui=, then =vite build= in =electron-app=); WebUI tests with the app's vitest. Invented fixtures only.
+
+    - test_name: DeepLinkNavigator (AL46), twelve tests
+      file: electron-app/src/main/__tests__/deep-link-navigation.test.ts
+      description: A recording fake window host (justified in the file header) over the real parser: the running app navigates at once on the loaded origin; a link during the first load waits and loads once; a link before =ready= waits and creates no window; with no window one is created, then navigated; the newest waiting link wins, before =ready= too, and two links with no window create one window; the origin drops the loaded page's path and query; a non-http page sets no origin; unknown links (=nonsense=, the proposed =portal/account-limits=, =create=, an https URL) and seventeen hostile =account-limits= links open nothing and reveal no window; routes that could leave the origin are refused, and so are routes with a =.= or =..= path segment, plain or =%2e=-encoded (dots inside a segment, in the query or in the fragment are not segments).
+      status: passing
+      falsifying_mutation: =webuiLoaded= dropping the waiting route (four red); navigating before the WebUI loaded (three red); =isSafeWebuiRoute= accepting =//= (red); the dot-segment check removed, or made case-sensitive (red); no window created (red); a second window created while the first loads (red); the oldest route kept before =ready= (red); the =account-limits= route mapped to =/= (seven red, and the AL21 parser test).
+    - test_name: findDeepLinkInArgv (AL46), two tests
+      file: electron-app/src/main/__tests__/deep-link-navigation.test.ts
+      description: The link is found in a launch and a second-instance command line (scheme in any case, after =--=); an argument that only contains the scheme (=--open=agent-harbor://…=, =xagent-harbor://…=) is not a link.
+      status: passing
+      falsifying_mutation: matching any argument that contains the scheme: red.
+    - test_name: Navbar Account limits entry (AL46), two tests
+      file: webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx
+      description: The real Navbar in the real =MemoryRouter= (=ExecutorSummary= stubbed, justified in the header): "Account limits" is a named link in the "Portal" group of the primary navigation, to =/portal/account-limits=, test id =nav-portal-account-limits=; clicking it routes there and marks it =aria-current="page"=.
+      status: passing
+      falsifying_mutation: the entry removed, or its =href= changed: both red; =HOME_PORTAL_HREFS= empty: both red.
+    - test_name: getHomePortalNavItems (AL46), two tests
+      file: webui/app/src/lib/__tests__/nav-registry.test.ts
+      description: The home screen links the account limits page under every capability set, and each item is the portal navigation's own item.
+      status: passing
+      falsifying_mutation: =HOME_PORTAL_HREFS= empty: red.
+    - test_name: Account limits deep link (AL46), three tests
+      file: electron-app/tests/account-limits.spec.ts
+      description: The real app over the mock server and the fake =ah= of AL21: launched with =agent-harbor://account-limits= on its command line it shows the dashboard with the seeded accounts and stays there; running, three unknown or hostile links delivered as a second instance's argv leave it on =/=, then the link as a second instance's argv and as =open-url= (emitted on the app's =app= object, justified in the describe's comment) each show the dashboard; the top bar's "Account limits" link opens it.
+      status: passing (2026-11-02, 3 of 3, 9 of 9 with =--repeat-each=3=, and 15 of 15 with =--repeat-each=5= at review)
+      falsifying_mutation: before the fix: the launch test red (the window on =/=); the first WebUI load not releasing the waiting route: the launch test red; the =second-instance= handler ignoring its link: the running-app test red; the top-bar test red against a bundle without the entry.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on a build that carries AL46 and is registered as the =agent-harbor= handler: an installed package, not a development run):
+
+    1. Quit the app. Open the link: =xdg-open agent-harbor://account-limits= on Linux, =open agent-harbor://account-limits= on macOS, =start agent-harbor://account-limits= on Windows. Success: the app starts and shows the account limits page (it may show the tasks view for a moment first), not the tasks view.
+    2. With the app running on the tasks view, minimised or behind another window, open the same link. Success: the window comes to the front on the account limits page.
+    3. macOS only: close the window (the app keeps running), open the link. Success: a window opens on the account limits page.
+    4. Open =agent-harbor://nonsense=. Success: nothing navigates (the app may come forward on the view it shows).
+    5. On the tasks view, the top bar shows "Account limits" beside Analytics and Settings (on a narrow window, its icon, named on hover). Success: clicking it opens the account limits page.
+
+*** Modules to Study & Entry Points
+    - =electron-app/src/main/deep-link-navigation.ts=, =protocol-handler.ts= (=parseAgentHarborUrl=, =getWebuiRoute=), =index.ts= (the =second-instance= and =open-url= listeners, =handleDeepLink=, =navigateToRoute=, =loadWebUI=).
+    - =webui/app/src/lib/nav-registry.ts= (=getHomePortalNavItems=), =webui/app/src/components/layout/Navbar.tsx=.
+
+** AL47: Every portal page is reachable from the app home screen
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL46
+   :external_prereqs: none
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator's request of 2026-11-02, verbatim: "the account-limits page
+    AND the rest of the PORTAL pages are NOT discoverable from the app HOME
+    screen. The home/tasks view top nav (No executors / Analytics / Settings)
+    does not surface the portal pages at all — this is a problem on its own.
+    Spec amendment: WebUI-PRD.md (+ the app-navigation spec) must require the
+    app home screen to surface navigation to ALL portal pages (account-limits
+    + the others). Then implement the nav so every portal page is reachable
+    from home. This is broader than, and complements, the account-limits
+    deep-link task. If portal-wide app navigation is outside the
+    account-limits campaign remit, flag it for reassignment."
+    Spec: =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" and
+    =specs/Agent-Harbor-GUI.md= § "App Navigation":
+    - (a) the tasks view's top bar reaches every portal page the deployment
+      offers, from a "Portal pages" menu beside the pinned AL46 "Account
+      limits" link;
+    - (b) gating: a page is listed exactly when the portal sidebar shows it
+      (hosted-only pages only in hosted mode, capability-gated pages only with
+      the capability): no dead link, and a hidden page stays hidden;
+    - (c) one source of truth: the home list is derived from the sidebar's
+      registry entries, and a test fails when a portal route is in neither
+      the registry nor the justified exclusion list;
+    - (d) keyboard, screen-reader and narrow-screen behaviour as specified.
+    *Remit:* portal-wide app navigation, done in this campaign at the
+    operator's request; the manager flagged the remit question to the
+    operator. It may be reassigned to the WebUI shell's owner.
+
+*** Status
+    Partially completed (2026-11-02). Every deliverable is implemented and its
+    automated verification passes; the NEEDS-LIVE step is open.
+
+    *Before* (=d5bc2ea6334=): the top bar's "Portal" group held one link,
+    =HOME_PORTAL_HREFS = ['/portal/account-limits']=; the fourteen other
+    portal pages were reachable only through the portal sidebar, itself
+    reached only by typing a =/portal= URL or through Account limits.
+
+    *Design decisions* (recorded in the spec):
+    - The sidebar already read =getPortalNavSections= from
+      =webui/app/src/lib/nav-registry.ts=, so the registry was already one
+      list for the sidebar; AL47 makes the home list a derivation of it
+      (=getHomePortalNavSections=: the sidebar's filtered sections minus
+      =HOME_PORTAL_EXCLUDED_HREFS=) instead of a hand-kept href list, and
+      names the section list =PORTAL_SECTIONS= so both read the same array.
+    - No exclusion: every portal page is suitable for the home screen; the
+      exclusion list is empty and an entry needs a reason in the spec.
+    - Presentation: up to fifteen entries, so a disclosure menu ("Portal
+      pages") with the sidebar's sections and titles, not a row of links; the
+      AL46 "Account limits" link stays pinned (=getHomePinnedPortalNavItems=,
+      gated through the same derivation).
+    - The WAI-ARIA disclosure navigation pattern (entries stay links) with a
+      menu button's arrow keys, Home/End and Escape; focus leaving the menu,
+      an outside pointer press or following an entry closes it.
+    - The Electron application menu and tray keep their single "Account
+      limits" entry: the main process cannot gate on the deployment's
+      capabilities.
+
+    *Defect found and fixed on the way* (the Playwright local-mode test, red
+    on the first run): the top bar's =backdrop-blur= makes the header a
+    stacking context with no z-index, so the page content after it painted
+    over any dropdown that reaches below the header; a click on
+    "Documentation" landed on the draft task text area. The header is now
+    =relative z-30=. The workspace switcher's dropdown had the same latent
+    defect.
+
+    Runs (2026-11-02, inside the repo's direnv environment, over 2600 GB free
+    on =/home=): the WebUI app vitest suite 6923 passed, 7 failed (the
+    pre-existing =ssr-rendering= 6 and =local-mode-shell= 1 of the SHF M14
+    issue); =webui/shared= vitest 153 of 153 and =tsc --noEmit= clean;
+    =webui/app= =tsc -b --noEmit= clean; eslint (=--max-warnings 0=) and
+    prettier clean on every touched file;
+    =just webui-test tests/portal/e2e_webui_portal_nav_from_home.spec.ts=
+    (inside =scripts/nix-env.sh=) 4 of 4; the Electron spec
+    =tests/account-limits.spec.ts= 6 of 6 under =scripts/xvfb-run-test.sh=
+    after =just electron-build-webui=, =just electron-build-mock-server= and
+    =vite build=, and the two top-bar tests with =--repeat-each=3=, 6 of 6;
+    Electron =tsc --noEmit= only the 2 pre-existing
+    =chat-history-gemini.test.ts= errors.
+
+    Falsifying mutations, each run against the four vitest files below (27
+    tests) and restored (=cmp=):
+    - M1, the Support entry removed from the registry: 4 red (completeness 2,
+      registry 1, Navbar menu 1).
+    - M2, sidebar and home desynced (the home list drops items with a
+      =requires= gate): 7 red (the 96-set equality, completeness, Navbar
+      hosted and navigation tests among them).
+    - M3, a gated page shown (hosted-only pages shown whenever the mode is
+      not local): 2 red; M3b, the home list built from the unfiltered
+      sections: 7 red.
+    - M4, keyboard opening broken (ArrowDown on the button does not open):
+      the keyboard test red.
+    - M5, a new route file =routes/portal/al47-mutation.tsx= with neither a
+      registry entry nor an exclusion: 3 red (completeness).
+    - M6, an exclusion naming no route: 1 red.
+    - Playwright: before the header fix the local-mode test was red (the
+      click intercepted); with M2 live in the dev server the hosted test was
+      red (the menu missing the seven gated entries).
+
+*** Review (2026-11-02)
+    Re-verified the implementation and every claim above against the code.
+    Gating is unchanged from =origin/agents= (the item and section gates in
+    =nav-registry.ts= are byte-identical; only the section list became the
+    shared =PORTAL_SECTIONS=), so Self-Hosted-Fleet M14's hosted-only set
+    stands. The completeness test walks =routes/portal/= on disk (15 page
+    files, =__tests__= skipped, =index=, =(group)= and =[param]= mapped). The
+    header's =relative z-30= sits below every modal, toast, command palette
+    and notification layer the app uses (=z-40=, =z-50=, the =<dialog>= top
+    layer) and above the page content's resting layers (=z-10=, =z-20=);
+    a content popover open with its own =z-40= backdrop (the filter bar, the
+    session breadcrumbs) still covers the top bar, as before. The header's
+    own popovers (workspace switcher, executor summary, this menu) now paint
+    over the content as intended.
+
+    *Fixed in review:*
+    - The menu stayed open across a route change it did not cause (browser
+      Back, a redirect): the =(app)= layout keeps one top bar mounted across
+      =/=, =/analytics= and =/settings=. =PortalMenu= now closes on any
+      change of =location.pathname=; the new test "closes when the route
+      changes under a top bar that stays mounted" was red before the fix.
+      The spec's keyboard list says so.
+    - =e2e_webui_account_limits_refresh_button_shows_backoff= (AL11b, the
+      account-limits Playwright spec, which shares the top bar) failed from
+      22:00 local time: its expected text was the bare clock, while the page
+      shows the AL44 friendly time, which adds the weekday once the backoff
+      two hours ahead is on the next day ("Backing off until Tue 00:21").
+      The expectation now follows that rule; red at 22:21 on three attempts
+      before the change, green at 22:23 after it.
+    - A stale comment in =Navbar-account-limits.test.tsx= named the retired
+      single-list function.
+    - This section failed the milestone linter: its re-run AL46 test entry
+      repeated the AL46 entry's =test_name= ("Duplicate test name"); it is
+      now named as the AL47 re-run.
+
+    *Issues recorded:*
+    - =issues/2026-11-02-the-portal-layouts-open-menu-button-does-nothing-so-below-the-md-width-the-portal-has-no-navigation.org=:
+      the portal layout's "Open menu" button has no handler, so below 768 px
+      the portal shows none of its navigation.
+    - Added to =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=:
+      the Playwright =webui/e2e-tests/tests/platform-nav-items.spec.ts=
+      local-mode test still expects Dashboard and Usage (red on all three
+      attempts), the same M14 staleness.
+
+    *Review runs* (inside the repo's direnv environment, the pinned
+    =reprobuild-0.2.17= =repro= first on =PATH=, 2670 GB free on =/home=
+    before each Postgres launch): WebUI app vitest 6924 passed, 7 failed
+    (the known =ssr-rendering= 6 and =local-mode-shell= 1); =webui/shared=
+    153 of 153 and =tsc --noEmit= clean; app =tsc -b --noEmit=, eslint
+    (=--max-warnings 0=) and prettier clean on the touched files; the four
+    AL46/AL47 vitest files, 28 tests, 5 runs of 5 green;
+    =just webui-test= with the portal navigation and account-limits specs
+    12 of 12, and the portal navigation spec with =--repeat-each=5= 20 of
+    20; the Electron =tests/account-limits.spec.ts= with =--repeat-each=5=
+    30 of 30 under =scripts/xvfb-run-test.sh= after
+    =just electron-build-webui=, =electron-build-mock-server= and
+    =build:dev=; the Electron unit project 1093 passed, 2 failed (the known
+    =automation-rpc.test.ts= Chromium-cookie pair); Electron =tsc= only the
+    2 known =chat-history-gemini.test.ts= errors.
+
+    *Mutations re-run* (the four vitest files; each restored): M1 4 red, M2
+    7, M3 2, M3b 7, M4 1, M5 3, M6 1, as recorded above, and:
+    - R1, Escape closes without returning focus to the button: 1 red.
+    - R2, focus leaving the menu does not close it: 1 red.
+    - R3, =aria-expanded= stuck at =false=: 2 red.
+    - R4, an outside pointer press does not close it: 1 red.
+    - R5, a registry entry naming no route (=/portal/support= renamed): 4
+      red.
+    - R6, the header's =relative z-30= removed, in the Playwright dev
+      server: all 4 portal navigation tests red (and their retries).
+
+*** Deliverables
+    - [X] Spec: =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" (gating rule, per-page table, single registry and its test, presentation, keyboard and a11y, where it runs, remit note) and a "Portal" bullet in the Dashboard Layout header list; =specs/Agent-Harbor-GUI.md= § "App Navigation"; =specs/Account-Limits-Dashboard.md= § Electron app, "Every portal page from the home screen (AL47)", and an Implementation Status row.
+    - [X] Registry: =PORTAL_SECTIONS=, =getAllPortalNavItems=, =HOME_PORTAL_EXCLUDED_HREFS= (empty), =getHomePortalNavSections=, =getHomePortalNavItems= (derived) and =getHomePinnedPortalNavItems= in =webui/app/src/lib/nav-registry.ts=; =HOME_PORTAL_HREFS= retired.
+    - [X] Top bar: =webui/app/src/components/layout/PortalMenu.tsx= (the disclosure menu); =Navbar.tsx= renders the pinned links and the menu in the "Portal" group, and the header's stacking fix.
+    - [X] Tests: the unit, component, Playwright and Electron tests below.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    WebUI tests with the app's vitest; Playwright through =just webui-test= inside =scripts/nix-env.sh=; the Electron spec under =scripts/xvfb-run-test.sh= with the mock server and the CSR WebUI bundle. Invented fixtures only.
+
+    - test_name: portal navigation completeness (AL47), five tests
+      file: webui/app/src/lib/__tests__/portal-nav-completeness.test.ts
+      description: Reads the route files under =src/routes/portal/= (15), maps each to the path the router serves (=index=, =(group)= and =[param]= handled) and requires each to be in the registry or the exclusion list; every registry entry and exclusion names a route, and no href repeats; with every capability on, the home menu offers every route not excluded.
+      status: passing
+      falsifying_mutation: M1 (2 red here), M5 (3 red), M6 (1 red).
+    - test_name: home screen portal navigation (AL46, AL47), five tests
+      file: webui/app/src/lib/__tests__/nav-registry.test.ts
+      description: Local mode offers exactly Credentials, Account limits, Documentation; hosted with every capability every page in sidebar order; self-hosted with teams and billing the gated pages but no hosted-only one; for all 96 combinations of mode and portal capabilities the home sections equal the sidebar's, never a link the sidebar would not show; Account limits pinned under every set. (Replaces the two AL46 =getHomePortalNavItems= tests.)
+      status: passing
+      falsifying_mutation: M2, M3, M3b each red.
+    - test_name: Navbar Portal menu (AL47), eight tests
+      file: webui/app/src/components/layout/__tests__/Navbar-portal-menu.test.tsx
+      description: The real Navbar, PortalMenu, registry, =MemoryRouter= and =PlatformProvider= (capabilities served by a stubbed =fetch=, =ExecutorSummary= stubbed, both justified in the header): a collapsed disclosure button in the "Portal" group of the primary navigation; local, self-hosted-with-teams and hosted-with-everything lists equal the sidebar's, by titled section; each of the 15 entries opens its page, closes the menu and is then =aria-current="page"=; ArrowDown/ArrowUp/Home/End/Escape with wrap and focus return; a route change under a top bar that stays mounted (the =(app)= layout) closes it (review); focus leaving or an outside pointer press closes it.
+      status: passing
+      falsifying_mutation: M1, M2, M3, M3b, M4 each red; review R1 to R4 below.
+    - test_name: AL46 pinned Account limits link, re-run under AL47 (two tests)
+      file: webui/app/src/components/layout/__tests__/Navbar-account-limits.test.tsx
+      description: Unchanged; the pinned link still passes.
+      status: passing
+      falsifying_mutation: as AL46.
+    - test_name: Portal navigation from the home screen (AL47), four tests
+      file: webui/e2e-tests/tests/portal/e2e_webui_portal_nav_from_home.spec.ts
+      description: A real browser on the SSR dev server and the mock server, the mode chosen by answering =/api/v1/platform/capabilities= (justified in the header): local mode lists exactly the three local pages and each opens; hosted with every capability lists all 15 and each entry navigates to its page (a page whose data the mock refuses goes on to the hosted sign-in with that page as =next=); keyboard open, move, Escape and Enter; at 375 px the panel stays on screen.
+      status: passing (2026-11-02, 4 of 4)
+      falsifying_mutation: before the header fix the local test red; M2 in the dev server the hosted test red.
+    - test_name: the top bar Portal pages menu lists the local portal pages and opens each (AL47)
+      file: electron-app/tests/account-limits.spec.ts
+      description: The real app over the mock server (local mode): the menu lists Credentials, Account limits, Documentation and each opens its page; ArrowDown focuses the first entry and Escape returns focus to the button.
+      status: passing (2026-11-02, 6 of 6 in the file; with the AL46 top-bar test, 6 of 6 with =--repeat-each=3=)
+      falsifying_mutation: not run separately (it rebuilds the bundle); the WebUI mutations above cover the same component.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on a build that carries AL47):
+
+    1. Local mode: open the desktop app (or =ah webui= in a browser) on the tasks view. Success: the top bar shows "Account limits" and a "Portal" menu button (on a narrow window, icons named on hover).
+    2. Open the menu and follow each entry in turn: Credentials, Account limits, Documentation. Success: each opens its page; no other entry is listed.
+    3. With the keyboard: Tab to the menu button, press ArrowDown, move with the arrows, press Escape, then Enter on an entry. Success: focus moves through the entries, Escape closes the menu with focus on the button, Enter opens the page.
+    4. Hosted mode, if a hosted deployment is available: sign in, open the tasks view and the menu. Success: the list matches the portal sidebar for that account (Dashboard, API Keys, Usage and Support among them, and the Organization, Compute and Billing sections as the plan allows), and each entry opens its page.
+    5. On a phone-width window or browser: the open menu stays on screen and scrolls if long.
+
+*** Modules to Study & Entry Points
+    - =webui/app/src/lib/nav-registry.ts= (=PORTAL_SECTIONS=, =getHomePortalNavSections=, =HOME_PORTAL_EXCLUDED_HREFS=), =webui/app/src/components/layout/PortalMenu.tsx=, =webui/app/src/components/layout/Navbar.tsx=, =webui/app/src/routes/portal.tsx= (the sidebar).
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

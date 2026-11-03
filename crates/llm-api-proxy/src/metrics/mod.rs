@@ -189,8 +189,9 @@ pub struct MetricsSnapshot {
     pub failed_requests: u64,
     /// Average response time in milliseconds
     pub average_response_time_ms: f64,
-    /// Summed response time of every request, in milliseconds (the
-    /// Prometheus `ah_llm_proxy_request_duration_milliseconds_total`).
+    /// Summed response time of every completed request, in milliseconds
+    /// (the Prometheus `ah_llm_proxy_request_duration_seconds_sum`, in
+    /// seconds).
     #[serde(default)]
     pub total_response_time_ms: u64,
     /// Total prompt tokens used across all requests

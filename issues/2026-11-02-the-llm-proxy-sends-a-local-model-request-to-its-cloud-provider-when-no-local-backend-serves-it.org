@@ -1,0 +1,126 @@
+#+TITLE: The LLM proxy sends a request for a local model to its cloud provider when no local backend serves it, and a backends-only deployment cannot say otherwise
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: llm-api-proxy-portable on macbook-2012 (=llm-api-proxy.service=, built from agent-harbor @ 23960db5e, the metacraft-labs/infra =live= flake pin); code read at agent-harbor agents @ 31e67f192, unchanged in this respect since 23960db5e
+  :area: crates/llm-api-proxy/src/proxy.rs (=LlmApiProxy::handle_live_request=), crates/llm-api-proxy/src/backends/mod.rs (=BackendRouter::try_route=), crates/llm-api-proxy/src/config.rs (=ProxyConfig::validate=)
+  :END:
+
+* Observed
+
+  The fleet LLM proxy on macbook-2012 runs
+  =llm-api-proxy proxy --port 18081 --host 0.0.0.0 --backends http://gpu-server-001.local:8080,http://gpu-server-001.local:8000,http://m3.local:8080 --api-key local-backends-only ...=
+  (=systemctl cat llm-api-proxy.service=, 2026-11-02). Its only purpose is
+  to balance across the self-hosted backends; =local-backends-only= is a
+  placeholder, not a provider key.
+
+  While gpu-server-001 was rebooting (VMP-M1, 2026-11-02), no backend was
+  healthy, and a chat completion for =local-default= came back with
+  OpenAI's 401 instead of an error saying that no backend serves the model.
+  Reproduced on demand with a model no backend advertises, from m4:
+
+  #+begin_example
+  $ curl -s http://macbook-2012.home.arpa:18081/v1/chat/completions \
+      -H 'content-type: application/json' \
+      -d '{"model":"no-such-local-model","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+  {"error":{"message":"Proxy error: Provider error: openai returned 401: {\n    \"error\": {\n        \"message\": \"Incorrect API key provided: local-ba*******only. ..."type":"internal_error"}}
+  #+end_example
+
+  So the request, prompt included, was sent to =api.openai.com= with the
+  proxy's own =--api-key=. Here the key is a placeholder and OpenAI refuses
+  it. With a real key, the same request would have been answered by a cloud
+  model the client never asked for, under the operator's account. A model
+  name that exists only on the LAN (=local-default=) is not a reason for the
+  proxy to keep it there.
+
+  The path, at agents @ 31e67f192:
+
+  - =BackendRouter::try_route()= returns =None= when no backend advertises
+    the model ("No local backend advertises requested model after refresh")
+    and when every backend that does is unavailable ("All local backends for
+    requested model are unavailable"). Its doc comment: "Returns =None= if
+    no backend serves the requested model, allowing the caller to fall
+    through to cloud provider routing."
+  - =LlmApiProxy::handle_live_request()= then logs "No local backend route
+    selected; falling through to provider routing" and routes through
+    =self.router.select_provider()=, which picks
+    =routing.default_provider=.
+  - The default provider cannot be switched off. =run_proxy_server()= (main.rs) sets
+    =config.routing.default_provider= to =--provider= or ="openai"=, and
+    =ProxyConfig::validate()= refuses to start without a key for it
+    ("Default provider '{}' requires an API key. Set the {} environment
+    variable or provide --api-key"). That is why the infra module passes the
+    placeholder (metacraft-labs/infra =services/llm-api-proxy/default.nix=:
+    "Local backends don't need an API key, but the proxy requires one when
+    the default provider is 'openai'. Pass a placeholder to satisfy
+    validation."). =--provider mock= starts without a key (=validate()=
+    exempts =mock=), but it is not a backends-only mode: it names the
+    test provider of =ProxyConfig::default()=, whose =base_url= is
+    =http://mock-provider=, so the fall-through goes to whatever that name
+    resolves to (read in the code, not run).
+
+* Expected
+
+  The fall-through is documented, so this is a missing option and a
+  trade-off with a cost, not a regression.
+  =crates/llm-api-proxy/README.md= § Local Backend Routing: "If no healthy
+  backend serves the requested model, the proxy falls through to normal
+  provider routing." No spec under =specs/= covers =proxy='s local backend
+  routing. =specs/Glossary.md= "LlmApiProxy" defines the =proxy=
+  subcommand as forwarding to real providers, and
+  =specs/Remote-LLM-Proxy.md= § The =proxy= status document lists its
+  backends and their health. Neither says what happens when no backend
+  serves a request.
+
+  Not specified. Proposed:
+
+  - A deployment can declare its backends authoritative, for example
+    =--no-provider-fallback= or a =--provider none=. With it, a request no
+    healthy backend serves gets a 503 in the client's API format that names
+    the model and the backend states (=try_route()= already builds that
+    summary for its warning), and nothing is sent to a cloud provider.
+  - In that mode no default-provider key is required, so a backends-only
+    unit no longer needs a placeholder that looks like a key.
+  - Whether fall-through stays the default is a product decision. Keeping it
+    means a LAN-only model name reaching a cloud provider stays possible by
+    default.
+
+* Evidence
+
+  - The curl above, run from m4 against macbook-2012:18081 on 2026-11-02.
+    It sent "hi" to OpenAI with the placeholder key. The VMP-M1 observation
+    of =local-default= getting the same 401 during the gpu-server-001 reboot
+    is recorded in =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=
+    (VMP-M1, Implementation Details). It was not reproduced, because that
+    would mean taking every backend down.
+  - =systemctl cat llm-api-proxy.service= on macbook-2012 (read over ssh,
+    no root) for the command line.
+  - The code path: =BackendRouter::try_route()= and
+    =LlmApiProxy::handle_live_request()= (proxy.rs at 31e67f192),
+    =ProxyConfig::validate()= (config.rs, the "requires an API key" error),
+    and the startup log "Local backend routing enabled; unmatched requests
+    will fall through to provider '{}'" in main.rs.
+
+* Suggested direction
+
+  The local-only mode above is the smaller change. Another option is
+  per-model routing: models declared local are never sent upstream, and
+  other names still fall through. That keeps mixed deployments, but it needs
+  a model list that has to be kept in step with the backends. Either way,
+  the error a client gets for "no backend" has to be a real HTTP error;
+  today every proxy error is answered with 200
+  (=2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200.org=).
+
+* Related
+
+  - =2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=:
+    any client that reaches the port gets this fall-through on the proxy's
+    key. That defect is about authentication, and this one is about
+    routing.
+  - metacraft-labs/infra =services/llm-api-proxy/default.nix= (the
+    placeholder key) and =machines/server/macbook-2012/configuration.nix=
+    (=mcl.llm-api-proxy=). The infra half needs nothing until the proxy
+    gains the option. Then the module should use it and drop the
+    placeholder.

@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 /// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
-/// Used to flush buffered AHR events without sealing the recording.
+/// Used to close the session's AHR writer without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
     if let SessionEvent::Status(ref status_event) = event {
         status_event.status.is_terminal()
@@ -47,14 +47,14 @@ fn write_event_to_ahr(
             return false;
         }
 
-        // Flush (but don't finalize) the AHR writer when session reaches a
-        // terminal state. This ensures all buffered events are written to disk
-        // while still allowing late events (post-completion status transitions).
-        // The writer will be finalized when the server shuts down or the
-        // registry is dropped.
+        // Close the session's AHR writer when it reaches a terminal state, so
+        // a long-running server holds no descriptor per finished session
+        // (Auto-Daemonization.md § "Event writer lifetime"). Closing flushes
+        // every buffered event and seals nothing: a late event (a
+        // post-completion status transition) reopens the file in append mode.
         if is_terminal_status_event(event) {
-            debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
-            writers.flush_session(session_id);
+            debug!(session_id = %session_id, "Closing AHR writer on terminal status");
+            writers.finalize_session(session_id);
         }
 
         return true;
@@ -228,6 +228,37 @@ pub struct InternalSession {
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras_request: Option<StoredExtrasRequest>,
+    /// The cleanup handle of the workspace the executor provisioned for the
+    /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
+    /// Recorded together with the workspace's mount path before the agent
+    /// starts, moved with a hand-over to a continuation, and cleared once the
+    /// workspace is released, so a stop or cancel after a server restart still
+    /// releases it. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
+}
+
+/// The cleanup handle of a workspace the executor provisioned for a session
+/// (the `ah branch create --json` output), kept on the session record until a
+/// stop or cancel releases the workspace with `ah agent workspace cleanup`
+/// (`specs/REST-Service/API.md`, "Stop / Cancel"). It is the record, not the
+/// memory of the executor that provisioned the workspace, that lets the
+/// executor of a later server process release it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionedWorkspaceCleanup {
+    /// Where the workspace is (`--exec-path`).
+    pub exec_path: std::path::PathBuf,
+    /// The provider's idempotent teardown handle (`--cleanup-token`).
+    pub cleanup_token: String,
+    /// The snapshot provider that made the workspace.
+    pub provider: String,
+    /// Cache root used by providers whose cleanup token resolves paths
+    /// relative to process configuration (`AH_CACHE_HOME` for the cleanup).
+    /// AntiGravity needs this to retain the visible worktree root selected
+    /// during provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cache_home: Option<std::path::PathBuf>,
 }
 
 /// A session's stored Extensions request ([`InternalSession::extras_request`]).
@@ -410,12 +441,32 @@ struct PersistedSessionRuntimeParts {
     allowed_tools: Option<Vec<String>>,
     /// The task's Extensions request ([`InternalSession::extras_request`]).
     extras_request: Option<StoredExtrasRequest>,
+    /// The provisioned workspace's cleanup handle
+    /// ([`InternalSession::provisioned_workspace_cleanup`]).
+    provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
     /// The task's LLM provider as stored ([`persisted_llm_provider`]).
     llm_provider: Option<LlmProviderConfig>,
+    /// The launch's `--description` ([`Session::description`]).
+    description: Option<String>,
+    /// The fields the session's machine withholds ([`Session::withheld`]).
+    withheld: Vec<String>,
 }
+
+/// The key the persisted record stores a session's `--description` under
+/// ([`Session::description`]): written by the launcher that registers the
+/// session's row, and by a server for a session another machine registered.
+pub(crate) const PERSISTED_DESCRIPTION_KEY: &str = "description";
+
+/// The key the persisted record lists the fields a session's machine withholds
+/// under ([`Session::withheld`]).
+pub(crate) const PERSISTED_WITHHELD_KEY: &str = "withheld";
 
 /// The key the persisted record stores a session's LLM provider under.
 const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
+
+/// The key the persisted record stores the provisioned workspace's cleanup
+/// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
+const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -522,6 +573,18 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
         // The request itself, not the wrapper: what was stored is what a later
         // read checks. An unreadable one is kept as it was read (its raw value is
         // not known here), so it stays unreadable rather than becoming "none".
+        if let Some(description) = session.description.as_deref() {
+            map.insert(
+                PERSISTED_DESCRIPTION_KEY.to_string(),
+                serde_json::json!(description),
+            );
+        }
+        if !session.withheld.is_empty() {
+            map.insert(
+                PERSISTED_WITHHELD_KEY.to_string(),
+                serde_json::json!(session.withheld),
+            );
+        }
         match internal.extras_request.as_ref() {
             Some(StoredExtrasRequest::Request { request }) => {
                 map.insert(
@@ -536,6 +599,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 );
             }
             None => {}
+        }
+        if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
+            map.insert(
+                PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
+                serde_json::to_value(cleanup).unwrap_or(serde_json::Value::Null),
+            );
         }
     }
     serde_json::to_string(&value)
@@ -579,7 +648,37 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extras_request = persisted_extras_request(value.get("extras_request"));
+    // A handle that does not read back is logged, not dropped silently: the
+    // workspace it names stays held until an operator removes it.
+    let provisioned_workspace_cleanup = value
+        .get(PERSISTED_WORKSPACE_CLEANUP_KEY)
+        .filter(|cleanup| !cleanup.is_null())
+        .and_then(|cleanup| {
+            serde_json::from_value::<ProvisionedWorkspaceCleanup>(cleanup.clone())
+                .map_err(|error| {
+                    tracing::warn!(
+                        %error,
+                        "a session record's provisioned workspace cleanup handle cannot be read"
+                    );
+                })
+                .ok()
+        });
     let llm_provider = persisted_llm_provider(value.get(PERSISTED_LLM_PROVIDER_KEY));
+    let description = value
+        .get(PERSISTED_DESCRIPTION_KEY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| ah_rest_api_contract::normalize_session_description(text).ok());
+    let withheld = value
+        .get(PERSISTED_WITHHELD_KEY)
+        .and_then(serde_json::Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -590,7 +689,10 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         starting_point_selection,
         allowed_tools,
         extras_request,
+        provisioned_workspace_cleanup,
         llm_provider,
+        description,
+        withheld,
     }
 }
 
@@ -1424,6 +1526,8 @@ impl SessionStore for InMemorySessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: VcsInfo {
                         repo_url: request
@@ -1450,6 +1554,8 @@ impl SessionStore for InMemorySessionStore {
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -1464,6 +1570,7 @@ impl SessionStore for InMemorySessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -2735,10 +2842,19 @@ impl DatabaseSessionStore {
     }
 
     /// Convert SessionRecord to InternalSession
-    fn record_to_internal_session(
+    ///
+    /// A row with no task falls back to placeholders (`Unknown task`, an
+    /// `in_place` workspace at `/tmp/workspace`) that other code recognises
+    /// as "not known yet" — except for the fields the row says the session's
+    /// machine withholds ([`Session::withheld`]: a session another machine
+    /// registered), which read back empty: a placeholder there would be
+    /// presented as the session's own.
+    pub(crate) fn record_to_internal_session(
         record: SessionRecord,
         task: Option<TaskLaunchParamsRecord>,
     ) -> InternalSession {
+        let persisted = parse_persisted_runtime_config(record.runtime_config.as_deref());
+        let withholds = |field: &str| persisted.withheld.iter().any(|withheld| withheld == field);
         let task_info = if let Some(ref task_record) = task {
             TaskInfo {
                 prompt: task_record.prompt.clone(),
@@ -2747,20 +2863,35 @@ impl DatabaseSessionStore {
             }
         } else {
             TaskInfo {
-                prompt: "Unknown task".to_string(),
+                prompt: if withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT) {
+                    String::new()
+                } else {
+                    "Unknown task".to_string()
+                },
                 attachments: HashMap::new(),
                 labels: HashMap::new(),
             }
         };
 
-        let persisted = parse_persisted_runtime_config(record.runtime_config.as_deref());
         let runtime = persisted.runtime.clone().unwrap_or_else(default_runtime_config);
+        // An auto/isolated launch records its resolved provider and bound clone
+        // at prep time (`RunSessions::record_workspace`), so an isolated run
+        // carries a persisted `workspace` here and is no longer flattened to the
+        // `in_place` default — the defect in
+        // `issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org`.
+        // A session that recorded no provider at all still defaults to
+        // `in_place`; reclassifying that default as `unrecorded` is deferred (it
+        // needs every in-place-resolving server path to record `in_place`
+        // explicitly, or the common explicit-in-place run would read as
+        // `unrecorded`).
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
             host: None,
             devcontainer_details: None,
+
+            bound_clone: None,
         });
 
         let session_id = record.id.clone();
@@ -2894,6 +3025,8 @@ impl DatabaseSessionStore {
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
                 activity: Default::default(),
+                description: persisted.description.clone(),
+                withheld: persisted.withheld.clone(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2908,6 +3041,7 @@ impl DatabaseSessionStore {
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extras_request: persisted.extras_request,
+            provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
 
@@ -2948,6 +3082,16 @@ impl DatabaseSessionStore {
         // priority, and it is the one place a change is written
         // (`set_session_priority`).
         cached.session.priority = persisted.session.priority;
+        // Written to the row by whoever registered the session (the launcher,
+        // or another machine's daemon re-registering it), never through the
+        // cache: the row's copy is the current one.
+        if persisted.session.description.is_some() {
+            cached.session.description = persisted.session.description;
+        }
+        if !persisted.session.withheld.is_empty() {
+            cached.session.withheld = persisted.session.withheld;
+            cached.session.workspace.host = persisted.session.workspace.host;
+        }
         cached
     }
 
@@ -3996,6 +4140,7 @@ impl SessionStore for DatabaseSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    provisioned_workspace_cleanup: None,
                     session: Session {
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
@@ -4024,6 +4169,8 @@ impl SessionStore for DatabaseSessionStore {
                                 .unwrap_or_else(|| "/tmp/workspace".to_string()),
                             host: None,
                             devcontainer_details: None,
+
+                            bound_clone: None,
                         },
                         vcs: VcsInfo {
                             repo_url: request
@@ -4050,6 +4197,8 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_fallback_reason: None,
                         head_snapshot: None,
                         activity: Default::default(),
+                        description: None,
+                        withheld: Vec::new(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -5428,6 +5577,43 @@ mod tests {
                 .await?
                 .expect("session")
                 .extras_request,
+            None
+        );
+        Ok(())
+    }
+
+    /// The cleanup handle of a provisioned workspace survives the session
+    /// record: a fresh store over the same database reads it back, and a
+    /// record updated without it reads back without it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_provisioned_workspace_cleanup_handle_survives_the_session_record()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut internal = store.get_session(&id).await?.expect("session");
+        assert_eq!(internal.provisioned_workspace_cleanup, None);
+        let handle = ProvisionedWorkspaceCleanup {
+            exec_path: std::path::PathBuf::from("/scratch/cache/ah/git-worktrees/ah_1_2_0_main"),
+            cleanup_token: "git:worktree:ah_1_2_0:main".to_string(),
+            provider: "git".to_string(),
+            workspace_cache_home: Some(std::path::PathBuf::from("/scratch/cache")),
+        };
+        internal.provisioned_workspace_cleanup = Some(handle.clone());
+        store.update_session(&id, &internal).await?;
+        // A fresh store over the same database reads the record, not a cache.
+        let reread = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut internal = reread.get_session(&id).await?.expect("session");
+        assert_eq!(internal.provisioned_workspace_cleanup, Some(handle));
+        internal.provisioned_workspace_cleanup = None;
+        reread.update_session(&id, &internal).await?;
+        assert_eq!(
+            DatabaseSessionStore::new(Arc::clone(&db))
+                .get_session(&id)
+                .await?
+                .expect("session")
+                .provisioned_workspace_cleanup,
             None
         );
         Ok(())
@@ -7254,6 +7440,7 @@ mod tests {
 
         let internal = InternalSession {
             extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
@@ -7286,6 +7473,8 @@ mod tests {
                     mount_path: "/home/agent/agent-harbor".to_string(),
                     host: Some(image.to_string()),
                     devcontainer_details: None,
+
+                    bound_clone: None,
                 },
                 vcs: VcsInfo {
                     repo_url: None,
@@ -7308,6 +7497,8 @@ mod tests {
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
                 activity: Default::default(),
+                description: None,
+                withheld: Vec::new(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
@@ -7876,6 +8067,69 @@ mod tests {
             "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
         );
 
+        Ok(())
+    }
+
+    /// Auto-Daemonization.md § "Event writer lifetime": a session that
+    /// reaches a terminal status releases its cached `events.ahr` writer, so a
+    /// long-lived server does not hold one descriptor per finished session
+    /// (the fleet hub held 39 after 21 hours). A late event still lands after
+    /// the terminal status. Real in-memory SQLite and real recording files;
+    /// nothing is substituted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn terminal_status_releases_the_sessions_events_writer() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Running, 1))
+            .await?;
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id);
+        let open_descriptors = || {
+            let target = events_path.canonicalize().expect("canonicalize events.ahr");
+            std::fs::read_dir("/proc/self/fd")
+                .expect("list /proc/self/fd")
+                .flatten()
+                .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+                .count()
+        };
+        assert_eq!(
+            open_descriptors(),
+            1,
+            "a running session's writer is cached"
+        );
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Completed, 2),
+            )
+            .await?;
+        assert_eq!(
+            open_descriptors(),
+            0,
+            "a completed session keeps no events.ahr descriptor open"
+        );
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "late event".into(), None, 3),
+            )
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        let recorded = statuses(&events);
+        assert!(
+            recorded.ends_with(&[SessionStatus::Running, SessionStatus::Completed]),
+            "the statuses before the late event are intact: {recorded:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(SessionEvent::Log(log)) if log.message == b"late event"),
+            "the late event is appended after the terminal status: {events:?}"
+        );
         Ok(())
     }
 

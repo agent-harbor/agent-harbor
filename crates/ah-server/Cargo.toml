@@ -20,6 +20,7 @@ test-support = ["dep:sysinfo"]
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }

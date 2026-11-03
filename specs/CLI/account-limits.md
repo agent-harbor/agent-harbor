@@ -175,9 +175,14 @@ and defaults of `ah credentials status`. AL42 adds the sort orders other than
 `underutilization` is the 5-hour underutilization score
 (Account-Limits-Dashboard.md § "Pacing and the underutilization score"):
 accounts using their 5-hour window most slowly against linear pacing first, then
-accounts with no 5-hour reading, then depleted ones; ties by account id. The
+accounts with no 5-hour reading, then depleted ones: weekly-depleted accounts by
+their weekly reset, soonest first (none stated last), then 5h-depleted ones by
+their 5-hour reset (AL45, operator request 2026-11-02); ties by account id. The
 score is evaluated at the command's clock, as the WebUI evaluates it at its
-render time. The other orders are the WebUI's.
+render time. The other orders are the WebUI's. `provider` groups by limit
+provider and, within one, lists the weekly-depleted accounts, then the
+5h-depleted ones, in the same reset order, then the rest by weekly remaining
+share, most first; it is evaluated at the command's clock too.
 
 Invented example:
 
@@ -215,6 +220,11 @@ On a terminal the table is fitted to its width, dropping DATA's source first,
 then DATA, then the plan; the windows, the reset times and the reset count stay. Off a
 terminal it is unstyled and never truncated. Color, where used, always comes
 with the words above.
+
+A list without accounts is the same table: the header line, then `No accounts.`
+in the rows' place (one adaptive layout, Account-Limits-Dashboard.md § WebUI
+dashboard, "One adaptive layout"; before the AL44 addendum of 2026-11-02 the
+line was printed alone). `--json` is unchanged.
 
 ### One account
 

@@ -4,6 +4,7 @@
 //! Agent start command implementation
 
 use crate::agent::launch_wait::LaunchWait;
+use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -3049,9 +3050,27 @@ pub struct AgentStartArgs {
     #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: WorkingCopyMode,
 
-    /// Filesystem snapshot provider to use
+    /// Filesystem snapshot provider.
+    ///
+    /// Selects the provider that prepares an isolated working copy (`auto`,
+    /// the default, picks the best one). Naming a provider (`zfs`, `btrfs`,
+    /// `git`, `agentharborfs`, …) also turns on continuous snapshots — one after
+    /// every file-changing tool call — which are otherwise off; `auto` does
+    /// not, and `disable` turns all snapshotting off. The `fs-snapshots`
+    /// configuration key opts in the same way when this flag is `auto`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
+
+    /// Orchestrator override of the continuous-snapshot decision (`on`/`off`),
+    /// for callers that pass `--fs-snapshots` only to choose how a workspace is
+    /// prepared (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+    /// snapshots are opt-in").
+    #[arg(
+        long = "continuous-snapshots",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide = true
+    )]
+    pub continuous_snapshots: Option<bool>,
 
     /// Controls whether third-party agents run with an Agent Harbor managed HOME.
     ///
@@ -3511,6 +3530,14 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub remote_llm_proxy: Option<crate::agent::remote_llm_proxy::RemoteLlmProxyLaunch>,
 
+    /// The launch's `--description` (`specs/CLI/session.md`, "Which
+    /// description"), from the launcher that built these arguments
+    /// (`ah code`, `ah acp client`, an unrecorded `ah <agent>`), for the
+    /// session row this launch registers itself
+    /// ([`Self::settle_local_session_priority`]). Not an `ah agent start` flag.
+    #[arg(skip)]
+    pub description: Option<String>,
+
     /// The arguments a direct launcher received after `--`
     /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
     /// and in order (`specs/CLI/direct-launchers.md`).
@@ -3604,7 +3631,7 @@ pub struct AgentStartArgs {
 /// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
 /// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
 /// See: DS-167 — nested daemon tests hijacked a dogfood campaign REST server.
-const INTERNAL_ENV_VARS: &[&str] = &[
+pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_DAEMON_CONTROL_SOCK",
     "AH_DAEMON_DB_PATH",
     "AH_DAEMON_PID_FILE",
@@ -4434,6 +4461,17 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// The provider this launch snapshots continuously with (one snapshot after
+    /// every file-changing tool call), or `None` — the default — when it does
+    /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
+    pub(crate) fn continuous_snapshot_provider(&self) -> Option<FsSnapshotsType> {
+        crate::continuous_snapshots::launch_continuous_provider(
+            self.fs_snapshots,
+            crate::continuous_snapshots::configured_fs_snapshots(),
+            self.continuous_snapshots,
+        )
+    }
+
     fn custom_llm_api_capture_backend(&self, agent_software: AgentSoftware) -> Option<&str> {
         matches!(agent_software, AgentSoftware::AntiGravity)
             .then_some(self.llm_api.as_deref())
@@ -7314,6 +7352,7 @@ impl AgentStartArgs {
             agent: Some(self.agent),
             branch: self.branch.clone(),
             priority: resolved.level,
+            description: self.description.clone(),
         };
         Ok(crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
@@ -8128,9 +8167,12 @@ impl AgentStartArgs {
         // ends (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"). Every
         // path below that runs the agent removes it itself; this guard
         // removes it when `run` returns before that, on an error between the
-        // preparation and the agent's exit. Nothing else would: unlike a ZFS
-        // clone, a Git worktree has no owner-liveness reaper.
+        // preparation and the agent's exit, and registers it for the stop
+        // path, which ends the process without returning here
+        // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
+        // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        hold_before_spawn_for_tests().await;
 
         // Invariant: an isolated working-copy request must never silently run in
         // place in the operator's source tree. If no isolated (or handed-over)
@@ -12894,12 +12936,28 @@ impl AgentStartArgs {
             config = config.model(model);
         }
 
-        // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentHarborFS daemon,
-        // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
-        // fires but no snapshot provider is configured.
+        // Continuous snapshots are opt-in (`specs/FS-Snapshots/
+        // FS-Snapshots-Overview.md` § "Continuous snapshots are opt-in"). The
+        // turn-boundary hooks (`--activity …`) only notify the recorder and
+        // are always installed; the per-tool-call snapshot hook only when this
+        // launch opted in, and it names its provider so it needs no other
+        // signal. The agent is told the decision either way, so a snapshot
+        // hook an older build left in a settings file takes nothing under a
+        // launch that did not opt in. stderr is suppressed so a provider that
+        // is unavailable does not pollute the agent's terminal.
+        let continuous = self.continuous_snapshot_provider();
+        config = config.env(
+            crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV,
+            crate::continuous_snapshots::env_value(continuous),
+        );
         if let Ok(ah_path) = ah_full_path() {
-            config = config.snapshot_cmd(format!("{} agent fs snapshot 2>/dev/null", ah_path));
+            config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            if let Some(provider) = continuous {
+                config = config.snapshot_cmd(format!(
+                    "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",
+                    provider.as_config_str()
+                ));
+            }
         }
 
         // Configure MCP servers
@@ -15491,7 +15549,7 @@ impl AgentStartArgs {
                 SessionEvent::WorkspacePrepared {
                     working_dir: ws.exec_path.clone(),
                     working_copy: working_copy.to_string(),
-                    provider,
+                    provider: provider.clone(),
                     ts: chrono::Utc::now(),
                 },
             ));
@@ -15499,6 +15557,30 @@ impl AgentStartArgs {
                 "Emitted WorkspacePrepared event for branch path: {}",
                 ws.exec_path.display()
             );
+
+            // Record the resolved provider (and, for a bound clone, its dataset)
+            // onto the session row. `register_launch` wrote the row before this
+            // clone existed and set a provider only for a `--branch` launch, so
+            // without this an auto/isolated launch read back as `in_place` and a
+            // safe isolated run could not be told from one editing the host
+            // checkout. See `crate::run_sessions::RunSessions::record_workspace`
+            // and issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
+            let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
+            let recorded_provider = if is_in_place {
+                "in_place".to_string()
+            } else {
+                provider.clone()
+            };
+            let clone_dataset = if is_in_place {
+                None
+            } else {
+                crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
+            };
+            if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
+                let bound =
+                    clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
+                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+            }
         }
 
         // Attach the forwarding sink
@@ -18049,60 +18131,52 @@ async fn cleanup_prepared_workspace_with(
         "successfully cleaned up workspace: {}",
         workspace.exec_path.display()
     );
+    super::launch_worktree::forget_removed_worktree(workspace);
     Ok(())
 }
 
-/// Whether `workspace` is a Git worktree the launch prepared for itself (as
-/// opposed to a reused branch worktree, which outlives the session).
-fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
-    workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Git
-        && (workspace.cleanup_token.starts_with("git:worktree:")
-            || workspace.cleanup_token.starts_with("git:branch:"))
-}
+/// `AH_TEST_HOLD_BEFORE_SPAWN_UNTIL`: a debug-build-only seam for the test of
+/// a stop signal that arrives after the launch prepared its workspace and
+/// before it spawned its agent
+/// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). Every launch
+/// has that window — its credentials, Extras, sandbox and desktop session are
+/// prepared in it — but in a test launch it lasts milliseconds, too short for
+/// a test to land a signal in reliably. Set to a path, the launch notes that
+/// it holds (it creates `<path>.held`) and then waits for `<path>` to exist,
+/// polling it asynchronously so that the stop-signal watcher's task runs
+/// meanwhile, as in production; a test that never releases it still ends,
+/// after [`HOLD_BEFORE_SPAWN_BOUND`]. A release build never reads it.
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_ENV: &str = "AH_TEST_HOLD_BEFORE_SPAWN_UNTIL";
 
-/// Removes a Git worktree the launch prepared if it is still there when the
-/// guard drops: `AgentStartArgs::run` returned (an error after preparation)
-/// without reaching the cleanup of the path that runs the agent. A path that
-/// already removed it leaves nothing to do; `process::exit` and `exec` skip
-/// the guard, and those paths remove the worktree themselves (or, for `exec`,
-/// are not taken with one).
-struct GitWorktreeRemovedOnReturn {
-    worktree: Option<(String, PathBuf)>,
-}
+/// See [`HOLD_BEFORE_SPAWN_ENV`].
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
-impl GitWorktreeRemovedOnReturn {
-    fn new(workspace: Option<&PreparedWorkspace>) -> Self {
-        Self {
-            worktree: workspace
-                .filter(|workspace| is_launch_owned_git_worktree(workspace))
-                .map(|workspace| (workspace.cleanup_token.clone(), workspace.exec_path.clone())),
-        }
-    }
-}
-
-impl Drop for GitWorktreeRemovedOnReturn {
-    fn drop(&mut self) {
-        let Some((token, path)) = self.worktree.take() else {
+/// Hold the launch between its workspace's preparation and its agent's spawn
+/// when a test asks for it ([`HOLD_BEFORE_SPAWN_ENV`]); nothing otherwise.
+async fn hold_before_spawn_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(release) = std::env::var_os(HOLD_BEFORE_SPAWN_ENV) else {
             return;
         };
-        if !path.exists() {
-            return;
+        let release = PathBuf::from(release);
+        let held = {
+            let mut held = release.clone().into_os_string();
+            held.push(".held");
+            PathBuf::from(held)
+        };
+        if let Err(error) = std::fs::write(&held, b"") {
+            tracing::warn!(%error, marker = %held.display(), "could not mark the test hold");
         }
-        // The same removal `ah agent fs workspace cleanup` runs for a `git:`
-        // token (`git worktree remove --force`, then `git worktree prune`).
-        match ah_fs_snapshots::FsSnapshotProvider::cleanup(
-            &ah_fs_snapshots::GitProvider::new(),
-            &token,
-        ) {
-            Ok(()) => tracing::info!(
-                worktree = %path.display(),
-                "removed the launch's Git worktree after an early return"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                worktree = %path.display(),
-                "could not remove the launch's Git worktree after an early return"
-            ),
+        tracing::warn!(
+            release = %release.display(),
+            "holding the launch before its agent is spawned, for a test ({HOLD_BEFORE_SPAWN_ENV})"
+        );
+        let deadline = tokio::time::Instant::now() + HOLD_BEFORE_SPAWN_BOUND;
+        while !release.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }

@@ -1372,6 +1372,8 @@ Each session object includes:
 - `agentharborfsBranchId`: (optional) AgentHarborFS branch backing this session's writable fork workspace.
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
 - `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
+- `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
+- `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1568,6 +1570,8 @@ Task-level lifecycle control fans out to every active session belonging to the t
 - `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
 
 A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
+
+The release of a provisioned workspace does not depend on the memory of the executor that provisioned it. The executor records the workspace's cleanup token on the session record, in the same write that records the workspace's mount path and before the agent starts (a hand-over to a continuation moves it; a successful release clears it), so a stop or cancel that reaches the server after it restarted still releases the workspace. On start the executor reconciles the records: it finishes the release of every session already `stopped` or `cancelled` whose record still holds a token — a release the restart interrupted — and keeps every other session's token, so a `completed` or `failed` session keeps its workspace across a restart, as it does without one, until a stop or cancel.
 
 Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
 
@@ -2087,7 +2091,7 @@ them identically:
 
 - `PUT /api/v1/sessions/{id}/direct`
 
-  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status changes. Served by a single-user server; a multi-tenant server answers `404`.
+  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, or what it learns of the agent (a model selected after launch, a version detected late), changes. Served by a single-user server; a multi-tenant server answers `404`.
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
 
@@ -2096,13 +2100,21 @@ them identically:
   ```json
   {
     "agent": "claude-code",
+    "agentVersion": "2.0.15",
+    "model": "opus",
+    "host": "build-07",
+    "description": "nightly flaky-test triage",
     "status": "running",
     "startedAt": "2026-10-27T10:00:00Z",
     "endedAt": null
   }
   ```
 
-  `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`); `status` is a session status; `endedAt` is set once the status is terminal. Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…" }`. Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. `400` for a missing device id or a malformed body.
+  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them: a launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+
+  The server's `Session` of a direct session names its origin's host in `workspace.host` and carries the operator's `description` as the label that identifies it in place of the withheld working directory. What is withheld is listed in the session's `withheld` array (`workspace`, `prompt`, `vcs`) and is never filled in with a placeholder: `workspace.mountPath` and `task.prompt` are empty strings, `vcs` is all `null`, and `workspace.snapshotProvider` is empty until the session's own `session_metadata` event names the kind of workspace. Clients show a withheld field as withheld (`ah session show` prints `Workspace: not disclosed by its host (runs on <host>)`).
+
+  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…" }`. Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. `400` for a missing device id or a malformed body.
 
   The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
 
@@ -2168,6 +2180,8 @@ them identically:
     "recording_generation": 1
   }
   ```
+
+  A sub-agent or fork names its parent by `parent_native_session_id` with `parent_relation` (`sub_agent` or `fork`); the server links it to the imported session of that native id under the same origin node and agent, whichever registers first. When the parent is a session Agent Harbor recorded, which is never imported, the registration also carries `parent_session_id`: the Agent Harbor id of the session that recorded it, from the importing host's recorder ledger. It is allowed only beside `parent_native_session_id` (`400` otherwise). The server sets the session's `parentSessionIds` to `[parent_session_id]` at every registration that names it, when that session exists in the caller's tenant, in place of any link to an imported parent; an id the tenant does not hold leaves the session unlinked by it, is logged, and does not fail the registration. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Sub-agents and forks".
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
@@ -5793,7 +5807,13 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   "The ETA to a limit"). Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
-  (the default) is the spec's four-group order. `changed_since` keeps the
+  (the default) is the spec's four-group order. `sort=provider` groups by
+  limit provider id and, within one, lists the weekly-depleted accounts by
+  their weekly reset, then the 5h-depleted ones by their 5-hour reset, then
+  the rest by weekly remaining share, most first (milestone AL45; before it,
+  by account id;
+  [Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  "The other orders"). `changed_since` keeps the
   accounts with a row written after it. An unknown `sort` is `400`; other
   query fields are ignored. An unreadable registry is `503`.
 - `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;

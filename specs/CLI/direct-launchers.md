@@ -132,6 +132,14 @@ COMMON OPTIONS
   --executor <ID>         Run on this executor (as `ah executor list` names it)
   --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
                            repeatable; needs a server
+  --description <TEXT>    One-line description of the session (at most 200
+                           characters, no control characters), shown by
+                           `ah session list` and `show` here and on the servers
+                           this machine's daemon registers the session with,
+                           where it identifies the session in place of the
+                           working directory they never learn
+                           ([session.md](session.md#ah-session-new)). None by
+                           default; nothing derives one.
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is
@@ -153,6 +161,11 @@ COMMON OPTIONS
                            sub-session". The flag exists so a caller can force
                            the foreground over an `AH_DETACH_AGENTS` or
                            `agents.detach` that says otherwise.
+                           A recorded foreground launch assembles its session
+                           report and publishes `session.finished` exactly as a
+                           detached one does, so `ah session report <id>`
+                           answers for it from the moment it starts
+                           ([session.md](session.md#ah-session-report)).
 
   Sandbox (enabled by default):
   --no-sandbox            Disable sandbox (agent runs directly on host)
@@ -172,11 +185,15 @@ COMMON OPTIONS
                           isolated `--branch` provision an isolated copy.
   --fs-snapshots <PROVIDER>
                           Snapshot provider: `auto` (default: ZFS, Btrfs,
-                          AgentHarborFS, then Git), `zfs`, `btrfs`,
-                          `agentharborfs` (or its `-fuse`, `-interpose`,
-                          `-fskit` backends), `git`, or `disable`, which
-                          takes no workspace snapshots and, with
-                          `--working-copy in-place`, prepares nothing.
+                          AgentHarborFS, then Git, for preparing an isolated
+                          working copy), `zfs`, `btrfs`, `agentharborfs` (or
+                          its `-fuse`, `-interpose`, `-fskit` backends),
+                          `git`, or `disable`. Naming a provider also turns
+                          on continuous snapshots (one after every
+                          file-changing tool call), which are otherwise off;
+                          `auto` does not. `disable` takes no snapshots at
+                          all and, with `--working-copy in-place`, prepares
+                          nothing.
   --home-isolation <MODE> Whose HOME the agent runs with: `isolated`
                           (default: a HOME Agent Harbor manages under
                           AH_HOME) or `host` (the caller's own HOME, with
@@ -378,8 +395,13 @@ Each flag, and what the launch keeps:
   permission prompts are still bypassed (§"Permission posture").
 - **`--working-copy in-place`** (the default for direct launchers) and
   **`--fs-snapshots disable`** — the agent works in the current checkout, and
-  Agent Harbor prepares no workspace and takes no workspace snapshots, so
+  Agent Harbor prepares no workspace and takes no snapshot of any kind, so
   nothing is created next to the checkout and nothing is left to clean up.
+  No snapshot hook is installed (the turn-boundary hooks that only notify the
+  recorder stay), and the agent's environment carries
+  `AH_CONTINUOUS_SNAPSHOTS=off`, so even a snapshot hook an older build left
+  in the agent's settings takes nothing
+  ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
 - **`--home-isolation host`** — the agent runs with the caller's own HOME:
   its own configuration, history and login, exactly as when it is run
   directly. Without `--account`, the launch chooses among the agent's active
@@ -409,31 +431,39 @@ Amp by `host_home_launch_composition_matrix`
 
 A recorded launch with a terminal, and without `--non-interactive` or
 `--no-viewer`, shows the agent's own TUI inside the session viewer, with
-Agent Harbor's status row at the bottom. The status row names the key that
-closes the session at its right edge (" F10 Close session "). With
+Agent Harbor's status row at the bottom. The status row names the leader
+key that reaches Agent Harbor's commands at its right edge
+(" Ctrl+^ to execute AH commands "). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 
 The viewer is the agent's terminal first
 ([ah-agent-record.md § Keys in the live recorder](../ah-agent-record.md)):
 
-- **Every key the viewer does not keep goes to the agent**, among them
-  `Enter` (it confirms the agent's dialogs and submits its prompt), the
-  arrows, `Tab`, `Ctrl+C` and pasted text.
+- **Every key goes to the agent unless it follows the leader**
+  (`keys:ah-leader`, default `Ctrl+^`;
+  [ah-agent-record.md §6.0.5](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
+  among them `Enter` (it confirms the agent's dialogs and submits its prompt),
+  the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
+  leader followed by `?` opens a command palette listing every Agent Harbor
+  command; the leader twice writes one `Ctrl+^` to the agent.
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.
   Agent Harbor shows no "press again" prompt. The viewer keeps `Esc` only to
   dismiss its own instruction overlay or end a search while one is open, and
   after the agent has exited, when `Esc` closes the viewer.
-- **`F10`** (`keys:close-session-to-dashboard`) closes the session: it stops
-  the agent, ends the viewer and, inside the Agent Harbor tmux layout,
+- **Leader `F10`** (`keys:close-session-to-dashboard`) closes the session: it
+  stops the agent, ends the viewer and, inside the Agent Harbor tmux layout,
   switches to the dashboard.
-- **`F1`** (`keys:focus-dashboard`) switches to the dashboard inside the
-  Agent Harbor tmux layout without stopping the agent. It is never sent to
-  the agent.
-- The viewer keeps scrolling (`PgUp`/`PgDn`), search and its other bindings
-  ([TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md)).
+- **Leader `F1`** (`keys:focus-dashboard`) switches to the dashboard inside the
+  Agent Harbor tmux layout without stopping the agent.
+- The viewer's scrolling (`PgUp`/`PgDn`), search, view switch (`F4`) and its
+  other bindings ([TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md))
+  follow the leader too.
+- **The mouse** reaches the agent when the agent tracks it (the wheel then
+  scrolls Claude Code's own UI); otherwise it is the outer terminal's (tmux
+  copy mode, the emulator's scrollback and selection).
 
 When an agent leaves the alternate screen, the viewer redraws the main
 screen the agent returns to, so a screen the agent showed only on the

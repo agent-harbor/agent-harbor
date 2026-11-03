@@ -19,7 +19,9 @@
 # `--override-input platform git+file:$AH_PLATFORM_DIR?rev=$gitlink&shallow=1`
 # to use the exact on-disk Git source, not an unsealed `path:` snapshot. This
 # keeps the local override's NAR identical to the committed private lock while
-# requiring no remote fetch or credentials.
+# requiring no remote fetch or credentials. Release invocations authenticate
+# and cache that same NAR, then retain the canonical lock instead of overriding
+# it, so Nix preserves the superproject's committed-source identity.
 
 ah_platform_source_error() {
   printf 'Nix platform source identity failed: %s\n' "$1" >&2
@@ -123,6 +125,15 @@ nix() {
     return
   fi
   ah_platform_source_ref || return 66
-  command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"
+  if [[ "${AH_BUILD_CHANNEL:-}" == release ]]; then
+    # fetchTree above has already placed the authenticated, exact locked NAR
+    # in the store. Nix can use that source under its original locked identity
+    # without fetching the private remote. An unwritten input override would
+    # instead remove self.rev even from a clean source and make the release
+    # derivations correctly refuse it. Keep their committed-source guard intact.
+    command nix "$@" --no-update-lock-file
+  else
+    command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"
+  fi
 }
 export -f ah_platform_source_error ah_platform_source_ref nix

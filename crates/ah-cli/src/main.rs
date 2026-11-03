@@ -369,6 +369,13 @@ async fn run() -> Result<()> {
         Some(&cli_overrides),
     )?;
 
+    // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
+    // flag) is one of the two opt-ins to continuous snapshots; launches and
+    // `ah agent fs snapshot` read it from here.
+    ah_cli::continuous_snapshots::set_configured_fs_snapshots(
+        config_result.config.fs_snapshots().provider.clone(),
+    );
+
     // Resolve the effective static-syscall-interception method (CLI > env >
     // repo-user > repo > user > system > default `supervisor`) and export it to
     // this process's environment as the canonical

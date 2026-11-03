@@ -689,6 +689,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,

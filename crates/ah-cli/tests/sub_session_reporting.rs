@@ -30,7 +30,7 @@
 //! bind its scoped socket — a sandbox whose `/` is owned by an unmapped user
 //! refuses it ("scoped socket path component is not owned by root or the
 //! current user: /"). The [`settlement`] tests below drive the same
-//! settlement, `ah_cli::detach::DetachedChildSettlement`, in-process against a
+//! settlement, `ah_cli::detach::LaunchSettlement`, in-process against a
 //! real database, report store, working copy and process table, with each
 //! launch mode's detached log; they run anywhere.
 //!
@@ -321,6 +321,7 @@ for line in sys.stdin:
                         agent: None,
                         workers: &[],
                         priority: Default::default(),
+                        description: None,
                     })
                     .await;
             });
@@ -813,19 +814,35 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
         "only the word: {finished}"
     );
     // The list prints the short form of the id, a prefix the verbs accept.
+    // The child is folded under its listed parent, indented one level
+    // (`specs/CLI/session.md` § "ah session list"), so the id column is the
+    // first tab-separated field with the indentation trimmed.
     let list = harness.run(&["session", "list"]);
-    let row = list
-        .lines()
-        .find(|line| {
-            line.split('\t')
-                .next()
-                .is_some_and(|short| !short.is_empty() && id.starts_with(short))
-        })
-        .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
+    let lines: Vec<&str> = list.lines().collect();
+    let row_of = |id: &str| {
+        lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .split('\t')
+                    .next()
+                    .is_some_and(|short| !short.is_empty() && id.starts_with(short))
+            })
+            .unwrap_or_else(|| panic!("{id} is not listed: {list}"))
+    };
+    let (parent_row, child_row) = (row_of("parent-session-1"), row_of(&id));
+    let row = lines[child_row];
     assert!(row.contains("outcome: blocked"), "{row}");
+    assert!(
+        child_row == parent_row + 1
+            && row.starts_with("  ")
+            && !row.starts_with("   ")
+            && !lines[parent_row].starts_with(' '),
+        "the child is folded one level under its parent: {list}"
+    );
 }
 
-/// The settlement layer: `DetachedChildSettlement` driven in-process, with the
+/// The settlement layer: `LaunchSettlement` driven in-process, with the
 /// detached log each launch mode leaves, a report file at the shared
 /// resolver's path, a real git working copy, a real database and notification
 /// queue, and `ah session report` / `ah agent monitor` read as processes.
@@ -835,7 +852,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
 /// path; each case sets it and puts it back.
 mod settlement {
     use super::*;
-    use ah_cli::detach::{DetachedChildSettlement, FinalMessageFormat};
+    use ah_cli::detach::{FinalMessageFormat, LaunchSettlement};
 
     /// The variables a settlement reads, restored on drop.
     struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -940,6 +957,7 @@ mod settlement {
                     agent: None,
                     workers: &[],
                     priority: Default::default(),
+                    description: None,
                 })
                 .await;
             ah_cli::session_report::start_report(
@@ -988,7 +1006,7 @@ mod settlement {
             format: Option<FinalMessageFormat>,
             result: anyhow::Result<()>,
         ) {
-            DetachedChildSettlement::for_this_process(unit, format)
+            LaunchSettlement::for_this_process(unit, format)
                 .await
                 .expect("this process is the detached child")
                 .settle(&result)
@@ -1068,7 +1086,7 @@ mod settlement {
         let _env = env_snapshot::EnvSnapshot::take();
         let session = Session::launched("r7-store-scrub", "claude", Some("parent")).await;
         session.write_report("outcome: done — retained launch store");
-        let settlement = DetachedChildSettlement::for_this_process("claude", None)
+        let settlement = LaunchSettlement::for_this_process("claude", None)
             .await
             .expect("detached settlement");
         let _scrub = Environment::set(&[("AH_HOME", None), ("AH_DAEMON_DB_PATH", None)]);

@@ -97,7 +97,9 @@ pub fn receive_segment(socket: RawFd, max: usize) -> io::Result<ReceivedSegment>
     header.msg_iov = &mut iov;
     header.msg_iovlen = 1;
     header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = std::mem::size_of_val(&control);
+    // glibc exposes size_t here, while musl exposes socklen_t. This fixed
+    // 256-byte buffer fits either ABI; let the field choose its integer type.
+    header.msg_controllen = std::mem::size_of_val(&control) as _;
     let received = loop {
         // SAFETY: `header` points at `iov` (into `bytes`) and `control`, both
         // alive and sized as declared.
@@ -153,8 +155,10 @@ fn close_rights(cmsg: *const libc::cmsghdr) {
     // filling cmsg_len minus the header.
     unsafe {
         let header_len = libc::CMSG_LEN(0) as usize;
-        let count =
-            (*cmsg).cmsg_len.saturating_sub(header_len) / std::mem::size_of::<libc::c_int>();
+        // musl's cmsg_len is socklen_t too. Normalize to the address-sized
+        // type before subtracting the header or indexing the bounded payload.
+        let control_len: usize = (*cmsg).cmsg_len as _;
+        let count = control_len.saturating_sub(header_len) / std::mem::size_of::<libc::c_int>();
         let data = libc::CMSG_DATA(cmsg).cast::<libc::c_int>();
         for index in 0..count {
             let fd = std::ptr::read_unaligned(data.add(index));

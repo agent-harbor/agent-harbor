@@ -128,6 +128,15 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Parse `--description <TEXT>`: the one rule a session description follows
+/// everywhere it is stored or sent
+/// (`ah_rest_api_contract::normalize_session_description`), so a launch is
+/// refused before it starts rather than having its label dropped later.
+fn parse_session_description(text: &str) -> Result<String, String> {
+    ah_rest_api_contract::normalize_session_description(text)
+        .map_err(|error| format!("invalid --description: {error}"))
+}
+
 /// Built-in `--llm-api` aliases → base URL. Local backends first, then the
 /// well-known cloud providers (mirrors the proxy's provider base URLs). User
 /// `[[llm-provider]]` presets take precedence over these.
@@ -460,11 +469,14 @@ pub struct CommonAgentFlags {
     /// Defaults to `auto`, which per
     /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
-    /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
-    /// requested but only Git qualifies, the orchestrator falls back to a
-    /// worktree and emits a diagnostic. `disable` takes no workspace
-    /// snapshots; with `--working-copy in-place` no workspace is prepared at
-    /// all.
+    /// AgentHarborFS → Git and picks the highest-scoring one to prepare an
+    /// isolated working copy. When a CoW overlay is requested but only Git
+    /// qualifies, the orchestrator falls back to a worktree and emits a
+    /// diagnostic. Continuous snapshots (one after every file-changing tool
+    /// call) are off unless this names a provider (or the `fs-snapshots`
+    /// configuration key does); `auto` does not turn them on. `disable` takes
+    /// no snapshots at all; with `--working-copy in-place` no workspace is
+    /// prepared either.
     /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
@@ -520,6 +532,16 @@ pub struct CommonAgentFlags {
     /// none is set. See `specs/Inbox-Prioritization.md`.
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+
+    /// One-line description of the session, shown by `ah session list` and
+    /// `ah session show` — here and on every server this machine's daemon
+    /// registers the session with, where it identifies the session in place
+    /// of its working directory, which they never learn. At most 200
+    /// characters, no line breaks or control characters. Without it the
+    /// session has no description: none is derived from the working
+    /// directory or the prompt.
+    #[arg(long = "description", value_name = "TEXT", value_parser = parse_session_description)]
+    pub description: Option<String>,
 
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
@@ -954,6 +976,7 @@ impl CommonAgentFlags {
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
             working_copy,
             fs_snapshots: self.fs_snapshots,
+            continuous_snapshots: None,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
@@ -1018,6 +1041,7 @@ impl CommonAgentFlags {
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
+            description: self.description,
             // The launcher sets these from its own arguments after `--`.
             passthrough_args: Vec::new(),
             no_record: self.no_record,
@@ -2439,6 +2463,7 @@ mod tests {
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
             priority: None,
+            description: None,
             native_bypass: NativeSandboxBypassFlags::default(),
             allowed_tools: None,
             sandbox_mode: None,

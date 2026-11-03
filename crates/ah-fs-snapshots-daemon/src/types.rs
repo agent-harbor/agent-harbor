@@ -591,6 +591,40 @@ impl Request {
         }
     }
 
+    /// The ZFS names this request **mutates** (creates, destroys, unmounts or
+    /// re-leases), or `None` for a request that changes no ZFS state.
+    ///
+    /// The client refuses a mutation from a process under the test harness
+    /// whose targets lie outside the ZFS test pool before sending it
+    /// (`ah_domain_types::test_harness`). A snapshot name without a dataset
+    /// part is relative to its source, so the source alone decides it.
+    pub fn zfs_mutation_targets(&self) -> Option<Vec<String>> {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let with_named = |base: &[u8], other: &[u8]| {
+            let mut targets = vec![text(base)];
+            let other = text(other);
+            if other.contains('/') || other.contains('@') {
+                targets.push(other);
+            }
+            targets
+        };
+        Some(match self {
+            Self::CloneZfs((snapshot, clone)) => vec![text(snapshot), text(clone)],
+            Self::SnapshotZfs((source, snapshot)) => with_named(source, snapshot),
+            Self::DeleteZfs(target) | Self::UnmountZfs(target) => vec![text(target)],
+            Self::SetMountpointZfs((dataset, _)) => vec![text(dataset)],
+            Self::SnapshotZfsOwned((source, snapshot, _)) => with_named(source, snapshot),
+            Self::CloneZfsOwned((snapshot, clone, _)) => vec![text(snapshot), text(clone)],
+            Self::DeleteZfsOwned((target, _))
+            | Self::UnmountZfsOwned((target, _))
+            | Self::DeleteZfsExact((target, _))
+            | Self::UnmountZfsExact((target, _)) => vec![text(target)],
+            Self::CreateZfsOwned((dataset, _)) => vec![text(dataset)],
+            Self::RenewZfsLease(request) => request.targets.iter().map(|t| text(t)).collect(),
+            _ => return None,
+        })
+    }
+
     pub fn ping() -> Self {
         Self::Ping(vec![])
     }

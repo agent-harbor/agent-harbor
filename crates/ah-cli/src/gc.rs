@@ -1994,6 +1994,16 @@ impl ZfsGcCommandRunner for SystemZfsGcCommandRunner {
     }
 
     fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String> {
+        // Every mutation this runner performs (`destroy`, `unmount`) names its
+        // target last. Under the test harness, refuse one outside the ZFS test
+        // pool before running `zfs` or `sudo`.
+        if let (Some(operation), Some(target)) = (args.first(), args.last()) {
+            ah_domain_types::test_harness::check_zfs_mutation_under_test(
+                operation,
+                &[target],
+                None,
+            )?;
+        }
         self.run_zfs_command(args, ZfsCommandStdout::Null).map(|_| ())
     }
 }
@@ -2060,25 +2070,163 @@ pub struct ZfsGcReport {
     /// Empty mount-point directories reclaimed because their clone dataset no
     /// longer exists (leftovers of destroys that bypassed directory cleanup).
     pub reclaimed_mountpoints: Vec<PathBuf>,
+    /// How resources were destroyed (`--apply` only): through the snapshots
+    /// daemon, or directly when none was reachable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destroy_path: Option<String>,
     pub errors: Vec<ZfsGcError>,
 }
 
 impl GcZfsSnapshotsArgs {
+    /// Run the GC. A run in which any selected resource could not be revalidated
+    /// or destroyed **fails** (non-zero exit) after printing its full report:
+    /// a cleanup that destroyed nothing must not look like one that succeeded
+    /// (`specs/CLI/gc.md` § "ah gc zfs-snapshots").
     pub async fn run(&self) -> Result<()> {
         let runner = SystemZfsGcCommandRunner::default();
-        let report = run_zfs_snapshot_gc(self, &runner)?;
+        // A dry run destroys nothing, so it needs no daemon.
+        let destroyer: Box<dyn ZfsGcDestroyer + '_> = if self.apply {
+            default_zfs_gc_destroyer(&runner)
+        } else {
+            Box::new(DirectZfsGcDestroyer { runner: &runner })
+        };
+        let report = run_zfs_snapshot_gc_with(self, &runner, destroyer.as_ref())?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             print!("{}", format_zfs_gc_text(&report));
         }
-        Ok(())
+        zfs_gc_outcome(&report)
     }
 }
 
+/// `Err` when the report holds any error, naming how many of the selected
+/// resources were destroyed and how many failed.
+fn zfs_gc_outcome(report: &ZfsGcReport) -> Result<()> {
+    if report.errors.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "ah gc zfs-snapshots failed: {} destroyed, {} failed (see the errors above)",
+        report.destroyed.len(),
+        report.errors.len()
+    )
+}
+
+/// Destroys one selected resource. Clones are destroyed before snapshots by
+/// the caller; the destroyer only performs the mutation.
+trait ZfsGcDestroyer {
+    /// How resources are destroyed, for the report.
+    fn describe(&self) -> String;
+    fn destroy_clone(&self, clone: &ZfsGcResource) -> std::result::Result<(), String>;
+    fn destroy_snapshot(&self, snapshot: &ZfsGcResource) -> std::result::Result<(), String>;
+}
+
+/// Destruction through the snapshots daemon's exact operations: the daemon
+/// that created a resource (as root) destroys it, after re-checking its
+/// locally-set `ah:` identity under its mutation fence. This is what lets an
+/// unprivileged user collect what Agent Harbor created, without `sudo`.
+#[cfg(unix)]
+struct DaemonZfsGcDestroyer {
+    client: ah_fs_snapshots_daemon::client::DaemonClient,
+}
+
+#[cfg(unix)]
+impl DaemonZfsGcDestroyer {
+    fn policy(
+        resource: &ZfsGcResource,
+    ) -> std::result::Result<ah_fs_snapshots_daemon::types::ZfsExactResourcePolicy, String> {
+        let field = |value: &Option<String>, what: &str| {
+            value
+                .clone()
+                .ok_or_else(|| format!("selected resource lost its {what}; refusing mutation"))
+        };
+        Ok(ah_fs_snapshots_daemon::types::ZfsExactResourcePolicy {
+            owner: field(&resource.owner, "ah:owner")?.into_bytes(),
+            branch: field(&resource.branch, "ah:branch")?.into_bytes(),
+            lease_id: field(&resource.lease_id, "ah:lease-id")?.into_bytes(),
+            lifecycle: field(&resource.lifecycle, "ah:lifecycle")?.into_bytes(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl ZfsGcDestroyer for DaemonZfsGcDestroyer {
+    fn describe(&self) -> String {
+        format!("snapshots daemon at {}", self.client.socket_path())
+    }
+
+    fn destroy_clone(&self, clone: &ZfsGcResource) -> std::result::Result<(), String> {
+        let policy = Self::policy(clone)?;
+        // Best effort, as the direct path: the exact delete refuses a busy
+        // clone either way, and says why.
+        let _ = self.client.unmount_zfs_exact(&clone.name, policy.clone());
+        self.client
+            .delete_zfs_exact(&clone.name, policy)
+            .map_err(|error| format!("snapshots daemon refused to destroy it: {error}"))
+    }
+
+    fn destroy_snapshot(&self, snapshot: &ZfsGcResource) -> std::result::Result<(), String> {
+        self.client
+            .delete_zfs_exact(&snapshot.name, Self::policy(snapshot)?)
+            .map_err(|error| format!("snapshots daemon refused to destroy it: {error}"))
+    }
+}
+
+/// The fallback when no snapshots daemon is reachable: `zfs` directly, then
+/// `sudo -n zfs` for an unprivileged user. Under the test harness it refuses a
+/// dataset outside the ZFS test pool before running anything.
+struct DirectZfsGcDestroyer<'a> {
+    runner: &'a dyn ZfsGcCommandRunner,
+}
+
+impl ZfsGcDestroyer for DirectZfsGcDestroyer<'_> {
+    fn describe(&self) -> String {
+        "direct `zfs destroy` (no snapshots daemon reachable)".to_string()
+    }
+
+    fn destroy_clone(&self, clone: &ZfsGcResource) -> std::result::Result<(), String> {
+        let _ = self.runner.zfs_run(&["unmount", &clone.name]);
+        self.runner.zfs_run(&["destroy", &clone.name])
+    }
+
+    fn destroy_snapshot(&self, snapshot: &ZfsGcResource) -> std::result::Result<(), String> {
+        self.runner.zfs_run(&["destroy", &snapshot.name])
+    }
+}
+
+/// The snapshots daemon when one answers at the resolved socket (the same
+/// resolution every other ZFS operation uses), the direct path otherwise.
+fn default_zfs_gc_destroyer<'a>(
+    runner: &'a dyn ZfsGcCommandRunner,
+) -> Box<dyn ZfsGcDestroyer + 'a> {
+    #[cfg(unix)]
+    {
+        let client = ah_fs_snapshots_daemon::client::DaemonClient::new();
+        if client.socket_exists() && client.ping().is_ok() {
+            return Box::new(DaemonZfsGcDestroyer { client });
+        }
+        warn!(
+            socket = client.socket_path(),
+            "no snapshots daemon answers; ah gc zfs-snapshots falls back to direct zfs destroy"
+        );
+    }
+    Box::new(DirectZfsGcDestroyer { runner })
+}
+
+/// [`run_zfs_snapshot_gc_with`] destroying through `runner` directly.
+#[cfg(test)]
 fn run_zfs_snapshot_gc(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
+) -> Result<ZfsGcReport> {
+    run_zfs_snapshot_gc_with(args, runner, &DirectZfsGcDestroyer { runner })
+}
+
+fn run_zfs_snapshot_gc_with(
+    args: &GcZfsSnapshotsArgs,
+    runner: &dyn ZfsGcCommandRunner,
+    destroyer: &dyn ZfsGcDestroyer,
 ) -> Result<ZfsGcReport> {
     let resources = collect_zfs_gc_candidates(args, runner)?;
     let deployment_id =
@@ -2102,12 +2250,14 @@ fn run_zfs_snapshot_gc(
         protected,
         destroyed: Vec::new(),
         reclaimed_mountpoints: Vec::new(),
+        destroy_path: None,
         errors: Vec::new(),
     };
 
     if report.dry_run {
         return Ok(report);
     }
+    report.destroy_path = Some(destroyer.describe());
 
     let clones: Vec<ZfsGcResource> = report
         .candidates
@@ -2135,8 +2285,7 @@ fn run_zfs_snapshot_gc(
             });
             continue;
         }
-        let _ = runner.zfs_run(&["unmount", &clone.name]);
-        match runner.zfs_run(&["destroy", &clone.name]) {
+        match destroyer.destroy_clone(&clone) {
             Ok(()) => {
                 remove_zfs_temp_mountpoint(&clone.name);
                 report.destroyed.push(clone);
@@ -2190,7 +2339,7 @@ fn run_zfs_snapshot_gc(
                 continue;
             }
         }
-        match runner.zfs_run(&["destroy", &snapshot.name]) {
+        match destroyer.destroy_snapshot(&snapshot) {
             Ok(()) => report.destroyed.push(snapshot),
             Err(message) => report.errors.push(ZfsGcError {
                 operation: "destroy-snapshot".to_string(),
@@ -3008,6 +3157,26 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
             out.push_str(&format!(
                 "  - {} {}: {}\n",
                 error.operation, error.resource, error.message
+            ));
+        }
+    }
+
+    // The last lines say plainly what happened: a run that destroyed nothing
+    // because every destroy failed must not read like a clean run.
+    if !report.dry_run {
+        out.push('\n');
+        if let Some(path) = &report.destroy_path {
+            out.push_str(&format!("Destroyed through: {path}\n"));
+        }
+        out.push_str(&format!(
+            "Result: {} destroyed, {} failed\n",
+            report.destroyed.len(),
+            report.errors.len()
+        ));
+        if !report.errors.is_empty() {
+            out.push_str(&format!(
+                "FAILED: {} resource(s) could not be destroyed; see Errors above.\n",
+                report.errors.len()
             ));
         }
     }
@@ -4731,22 +4900,53 @@ exit 1
         let _log_guard = EnvVarGuard::set_os("AH_FAKE_ZFS_ARGV_LOG", argv_log.as_os_str().into());
 
         SystemZfsGcCommandRunner::non_root_for_tests()
-            .zfs_run(&["destroy", "pool/work@ah_snapshot_sudo"])
+            // A test-pool name: under the test harness this runner refuses any
+            // other before running `zfs` (see the next test).
+            .zfs_run(&["destroy", "pool/AH_test_zfs/work@ah_snapshot_sudo"])
             .expect("sudo fallback should destroy snapshot");
         let argv = std::fs::read_to_string(&argv_log).expect("read argv log");
         let test_log_path = write_test_log("sudo-destroy-fallback", &format!("argv=\n{argv}"));
 
         assert!(
-            argv.lines().any(|line| line == "zfs\tdestroy\tpool/work@ah_snapshot_sudo"),
+            argv.lines()
+                .any(|line| line == "zfs\tdestroy\tpool/AH_test_zfs/work@ah_snapshot_sudo"),
             "direct zfs destroy should be attempted first; log={}",
             test_log_path.display()
         );
         assert!(
-            argv.lines()
-                .any(|line| line == "sudo\t-n\tzfs\tdestroy\tpool/work@ah_snapshot_sudo"),
+            argv.lines().any(
+                |line| line == "sudo\t-n\tzfs\tdestroy\tpool/AH_test_zfs/work@ah_snapshot_sudo"
+            ),
             "sudo -n fallback should retry zfs destroy; log={}",
             test_log_path.display()
         );
+    }
+
+    /// T: under the test harness the direct destroy path refuses a dataset
+    /// outside the ZFS test pool before running `zfs` or `sudo` at all.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn system_zfs_gc_runner_refuses_a_real_dataset_under_the_test_harness() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        let argv_log = temp.path().join("argv.log");
+        write_fake_zfs_and_sudo(&fake_bin, &argv_log);
+        let _path_guard = fake_zfs_sudo_path_guard(&fake_bin);
+        let _log_guard = EnvVarGuard::set_os("AH_FAKE_ZFS_ARGV_LOG", argv_log.as_os_str().into());
+        let _harness = EnvVarGuard::set_os("AH_TEST_HARNESS", "1".into());
+
+        let error = SystemZfsGcCommandRunner::non_root_for_tests()
+            .zfs_run(&["destroy", "zfs_root/root/home@ah_snapshot_x"])
+            .expect_err("a home snapshot must not be destroyed from a test");
+        assert!(
+            error.contains("not a dataset of the ZFS test pool"),
+            "{error}"
+        );
+        let argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(argv.is_empty(), "nothing may run: {argv}");
     }
 
     #[cfg(unix)]
@@ -6048,6 +6248,147 @@ exit 1
         assert!(report.candidates.is_empty(), "log={}", log.display());
         assert_eq!(report.protected.len(), 3, "log={}", log.display());
         assert!(runner.commands().is_empty(), "log={}", log.display());
+    }
+
+    /// Records the destroys asked of it, failing the names in `failing`.
+    #[derive(Default)]
+    struct RecordingDestroyer {
+        destroyed: RefCell<Vec<String>>,
+        failing: Vec<String>,
+    }
+
+    impl ZfsGcDestroyer for RecordingDestroyer {
+        fn describe(&self) -> String {
+            "recording destroyer".to_string()
+        }
+
+        fn destroy_clone(&self, clone: &ZfsGcResource) -> std::result::Result<(), String> {
+            self.destroy_snapshot(clone)
+        }
+
+        fn destroy_snapshot(&self, snapshot: &ZfsGcResource) -> std::result::Result<(), String> {
+            if self.failing.contains(&snapshot.name) {
+                return Err("cannot destroy snapshots: permission denied".to_string());
+            }
+            self.destroyed.borrow_mut().push(snapshot.name.clone());
+            Ok(())
+        }
+    }
+
+    fn expired_closure_runner() -> (FakeZfsRunner, &'static str, &'static str) {
+        let old = old_zfs_creation_epoch();
+        let clone = "rpool/ds-ah_clone_ah_1";
+        let snapshot = "rpool/ds@ah_snapshot_ah_1";
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", &format!("{clone}\t128K\t{old}\n"))
+            .with_list("snapshot", &format!("{snapshot}\t4K\t{old}\n"))
+            .with_origin(clone, snapshot);
+        (runner, clone, snapshot)
+    }
+
+    /// E1: `--apply` destroys through the selected destroyer (the snapshots
+    /// daemon in production), clone before snapshot, and never falls through
+    /// to a direct `zfs destroy`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_gc_apply_destroys_through_the_selected_destroyer() {
+        let log = write_test_log("apply-through-destroyer", "E1\n");
+        let (runner, clone, snapshot) = expired_closure_runner();
+        let destroyer = RecordingDestroyer::default();
+        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(true), &runner, &destroyer)
+            .expect("gc report");
+        assert_eq!(
+            *destroyer.destroyed.borrow(),
+            vec![clone.to_string(), snapshot.to_string()],
+            "log={}",
+            log.display()
+        );
+        assert!(
+            runner.commands().is_empty(),
+            "no direct zfs: log={}",
+            log.display()
+        );
+        assert_eq!(report.destroy_path.as_deref(), Some("recording destroyer"));
+        assert!(report.errors.is_empty(), "log={}", log.display());
+        zfs_gc_outcome(&report).expect("a clean run succeeds");
+    }
+
+    /// E2: a run in which any destroy failed is a failure — the error names
+    /// the counts — and its human report ends by saying so.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_gc_run_with_failed_destroys_fails_and_says_so() {
+        let log = write_test_log("failed-destroys-fail", "E2\n");
+        let (runner, clone, _snapshot) = expired_closure_runner();
+        let destroyer = RecordingDestroyer {
+            failing: vec![clone.to_string()],
+            ..Default::default()
+        };
+        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(true), &runner, &destroyer)
+            .expect("gc report");
+        assert_eq!(report.destroyed.len(), 0, "log={}", log.display());
+        assert_eq!(
+            report.errors.len(),
+            2,
+            "the clone failed and its origin was kept: log={}",
+            log.display()
+        );
+        let error = zfs_gc_outcome(&report).expect_err("a failed run must fail");
+        assert!(
+            error.to_string().contains("0 destroyed, 2 failed"),
+            "{error}; log={}",
+            log.display()
+        );
+        let text = format_zfs_gc_text(&report);
+        assert!(
+            text.contains("Result: 0 destroyed, 2 failed") && text.contains("FAILED: 2"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(2), "{json}");
+    }
+
+    /// A dry run reports and succeeds whatever it would select.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn zfs_gc_dry_run_succeeds_and_names_no_destroy_path() {
+        let (runner, _clone, _snapshot) = expired_closure_runner();
+        let destroyer = RecordingDestroyer::default();
+        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(false), &runner, &destroyer)
+            .expect("gc report");
+        assert!(destroyer.destroyed.borrow().is_empty());
+        assert_eq!(report.destroy_path, None);
+        zfs_gc_outcome(&report).expect("a dry run succeeds");
+    }
+
+    /// The daemon's exact delete needs the complete selected identity; a
+    /// resource that lost part of it is refused, not destroyed loosely.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn daemon_destroyer_requires_the_complete_identity() {
+        let mut resource = ZfsGcResource {
+            kind: ZfsGcResourceKind::Snapshot,
+            name: "rpool/ds@ah_snapshot_ah_1".to_string(),
+            used: None,
+            creation: None,
+            creation_epoch: Some(1),
+            reason: String::new(),
+            owner: Some("ah-local".to_string()),
+            branch: Some("branch-test".to_string()),
+            lease_id: Some("lease-test".to_string()),
+            lease_expires_epoch: Some(1),
+            lifecycle: Some("retained-snapshot".to_string()),
+            origin: None,
+            authority_error: None,
+            orphaned_origin: false,
+        };
+        let policy = DaemonZfsGcDestroyer::policy(&resource).expect("complete identity");
+        assert_eq!(policy.owner, b"ah-local");
+        assert_eq!(policy.lifecycle, b"retained-snapshot");
+        resource.lease_id = None;
+        let error = DaemonZfsGcDestroyer::policy(&resource).expect_err("incomplete identity");
+        assert!(error.contains("ah:lease-id"), "{error}");
     }
 }
 

@@ -221,6 +221,29 @@ refusing delays nothing that goes to another.
 - _Observed:_ with two servers configured and one of them stopped, a direct
   launch reaches the live one at once and the stopped one after it is back.
 
+### AD-AREQ6: The server's record of a session identifies it without its working directory
+
+✓ Met (issue `2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it`;
+`direct_launch_is_identified_on_the_hub_by_host_agent_and_description`).
+
+Decision of the operator, 2026-10-31. The server's record of a session that
+runs on this machine names the machine it runs on (its device name), the
+agent with its version and model when this machine knows them, and the label
+the operator chose to disclose for it — the launch's `--description` — which
+identifies the session in place of the working directory the server never
+learns. A field the server does not know is shown as not reported or
+withheld, never as a placeholder value. With no `--description`, the session
+has no label on the server: none is derived from the working directory.
+
+- _Rationale:_ with several sessions running, a manager on another machine
+  must tell them apart without opening each one's logs, and the working
+  directory, prompt and repository stay on this machine (§ Daemon as local
+  proxy, item 6).
+- _Observed:_ from another machine, `ah session show` and `ah session list`
+  against the server name the session's host, its agent's version and model
+  and its description, and print no working directory, prompt or placeholder
+  for them.
+
 ## Architecture
 
 ### Components
@@ -688,6 +711,51 @@ event aggregation. No agent state is lost. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
 
+### Event writer lifetime
+
+The daemon's recording aggregator and the REST server write a session's
+`events.ahr` through a per-process registry of open writers
+(`AhrEventWriterRegistry`, `crates/ah-rest-server/src/ahr_events.rs`). A
+cached writer holds one open descriptor on the session's `events.ahr`, so the
+registry bounds how many it keeps — a daemon or hub runs for weeks and serves
+thousands of sessions:
+
+- **Finalized at the end of a session.** A session's writer is flushed and
+  closed when its recording is finalized
+  (`POST /api/v1/sessions/{id}/recording/finalize`), when the session records
+  a terminal status (`SessionStatus::is_terminal`: `stopped`, `completed`,
+  `failed`, `cancelled`, `finished`, `reclaimed`), when a
+  direct session is re-registered with a terminal status, and when a
+  recorder's `task_manager_sock` connection closes (and again after the
+  disconnect marker of a recorder that left without a terminal status).
+- **Bounded.** A registry keeps at most **64** writers open
+  (`MAX_CACHED_WRITERS`). Opening one more first evicts the least recently
+  used writers until the cache is under the cap, so a session that never
+  reaches any of the ends above (abandoned, or its terminal status lost)
+  still releases its descriptor. A writer is evicted only while its session's
+  events lock can be taken without waiting, and it is flushed under that lock
+  before it is closed, so eviction loses no record and never interleaves with
+  another writer's append; a writer whose session is mid-write is skipped,
+  and the cache may exceed the cap briefly only when every older writer is
+  busy.
+- **Reopened on demand.** Closing a writer seals nothing. A later event for
+  the session — a post-completion status transition, a recorder reconnecting
+  (§ Foreground reconnection), an upload after an eviction — reopens
+  `events.ahr` in append mode, which recovers the block tail and appends
+  after the records already there.
+
+### Terminal backlog
+
+The daemon keeps each live session's recent terminal frames in memory
+(`TaskSocketHub`, `crates/ah-rest-server/src/task_socket.rs`) so a follower
+that attaches late is served them before the live stream: at most 1,024
+frames and 4 MiB per session, oldest evicted first. Once a session fills
+the backlog, every new frame evicts one: that is the backlog's steady state,
+not a fault. The hub counts every evicted frame (`evicted_frames`) and every
+session that has ever evicted (`sessions_with_eviction`, once per session),
+and logs a session's first eviction once at `DEBUG`; it never logs per
+evicted frame.
+
 ## Detached agent launches for agent callers
 
 [status:proposed]
@@ -959,7 +1027,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected.
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected.
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -1009,7 +1077,13 @@ AD-AREQ5):
    item 1) when the connection is live — at once, or when it comes back.
    The registration precedes the session's first upload to that server.
    A server that answers an upload for the session as unknown gets the
-   registration again rather than ending the session's upload.
+   registration again rather than ending the session's upload. The
+   registration names the session's agent with its version and model, this
+   machine's device name and the launch's `--description` (AD-AREQ6) — each
+   only when known, never a launch-time stand-in such as `latest` or
+   `default` — with its status and times; the daemon registers it again
+   whenever any of these changes (a model the agent selected after launch,
+   say), not only its status.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)

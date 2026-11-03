@@ -10,6 +10,13 @@ already loaded. The session is exposed as:
 
 - POST /v1/chat/completions  (OpenAI shape; "stream": true for SSE chunks)
 - POST /v1/messages          (Anthropic shape, non-streaming)
+- POST /v1/brain/events      (the conductor's thinking partner: events in,
+                              an optional short note out, streamed as NDJSON
+                              events with "stream": true; an "amends" request
+                              supersedes one in flight; see Brain.submit())
+- POST /v1/brain/cancel      (stop a /v1/brain/events request; Brain.cancel())
+- GET  /v1/brain/trace       (each request's events, ACP trace and latency
+                              breakdown; Brain.trace(), telemetry.py)
 
 Only the user messages after the last assistant reply are sent: the agent
 session already holds the conversation. A request that arrives while the agent is still
@@ -23,14 +30,17 @@ import itertools
 import json
 import os
 import queue
+import shlex
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import responder as live
+import telemetry
 
 AGENTS = {
     "claude": ["claude-code-acp"],
@@ -52,19 +62,73 @@ VOICE_INSTRUCTIONS = (
     "Reply to this message with just: Ready."
 )
 
+THINKER_INSTRUCTIONS = (
+    "From now on in this session you are not spoken to directly any more. You are the silent thinking "
+    "partner in a live voice conversation. A fast speech-to-speech model, the talker, named {name}, talks "
+    "with the user in real time; it cannot see the workspace or use tools. You receive updates as text: "
+    "what the user said (from speech recognition, which can contain mistakes) and what the talker actually "
+    "said. For each update, decide whether there is real work for you: anything about the user's workspace, "
+    "code, repositories, files, branches, builds or tasks, any fact the talker could not know or got wrong, "
+    "anything that needs looking up or thinking. If there is, do the work with your tools, then reply with "
+    "one line: NOTE: followed by the finding or answer in one or two short spoken sentences (at most about "
+    "40 words; summarise long lists), which the "
+    "talker will say to the user in its own voice (no Markdown, lists or paths read character by character; "
+    "speak to the user, not to the talker). If the talker already handled it (greetings, small talk, "
+    "something it answered correctly), or there is nothing useful to add, reply with exactly: NOTHING. "
+    "Do not repeat what the talker or your earlier notes already told the user. If the user changed the "
+    "subject or cancelled a request, drop the old work."
+)
+
 # Tool kinds the agent may use without asking (ACP ToolKind values).
 SAFE_KINDS = {"read", "search", "fetch", "think"}
+# Claude Code tools not offered to the agent unless --allow-all: the editing
+# tools, and the shell. _answer_agent_request refuses every command anyway,
+# and an agent that was offered the shell kept trying it: in the first five
+# turns of 2026-11-03 it ran into the refusal once or twice per turn and answered "I
+# couldn't check" instead of reading the files it was allowed to read.
+DENIED_TOOLS = ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit")
 
 
 def log(message):
     print(f"[brain {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
-class AcpAgent:
-    """A minimal ACP client over the agent's stdio."""
+class Turn:
+    """One `session/prompt`: its reply text and a timestamped trace.
 
-    def __init__(self, command, cwd, allow_all, env=None):
+    `chunks` yields the reply's text chunks, then None when the prompt's
+    result arrives. `trace` records, as they happen, the prompt being sent,
+    every session/update the adapter sends for it, every permission request
+    and its answer, a cancel, and the result (telemetry.breakdown() reads
+    it). `listeners` are called with each trace entry as it is recorded.
+    """
+
+    def __init__(self, text):
+        self.text = text
+        self.chunks = queue.Queue()
+        self.trace = []
+        self.listeners = []
+        self.stop_reason = None
+        self.ended = threading.Event()
+
+    def note(self, what, **data):
+        entry = {"t": time.time(), "what": what, **data}
+        self.trace.append(entry)
+        for listener in list(self.listeners):
+            listener(entry)
+        return entry
+
+    def text_chunks(self):
+        return iter(self.chunks.get, None)
+
+
+class AcpAgent:
+    """A minimal ACP client over the agent's stdio
+    (https://agentclientprotocol.com/protocol/overview)."""
+
+    def __init__(self, command, cwd, allow_all, env=None, agent="claude"):
         self.allow_all = allow_all
+        self.agent = agent
         self.proc = subprocess.Popen(
             command,
             cwd=cwd,
@@ -78,8 +142,10 @@ class AcpAgent:
         self.ids = itertools.count(1)
         self.pending = {}
         self.write_lock = threading.Lock()
+        # Held for a whole turn: one session/prompt at a time (the adapter
+        # would queue a second one behind the first).
         self.turn_lock = threading.Lock()
-        self.turn_queue = None
+        self.current = None  # the Turn in flight
         self.session_id = None
         threading.Thread(target=self._read_loop, daemon=True).start()
 
@@ -132,11 +198,12 @@ class AcpAgent:
             elif message.get("id") in self.pending:
                 self.pending[message["id"]].put(message)
         log("agent process exited")
-        current = self.turn_queue
+        current = self.current
         if current is not None:
-            current.put(None)
+            self._end_turn(current, {"error": {"message": "agent process exited"}})
 
     def _answer_agent_request(self, message):
+        received = time.time()
         method, params = message["method"], message.get("params", {})
         if method == "session/request_permission":
             tool = params.get("toolCall", {})
@@ -150,6 +217,10 @@ class AcpAgent:
                 outcome = {"outcome": "selected", "optionId": chosen["optionId"]}
             log(f"permission {tool.get('title', kind)!r} ({kind}) -> {chosen and chosen.get('kind')}")
             self._send({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}})
+            current = self.current
+            if current is not None:
+                current.note("permission", kind=kind, title=tool.get("title"),
+                             decision=chosen and chosen.get("kind"), answer_secs=time.time() - received)
         else:
             self._send({
                 "jsonrpc": "2.0",
@@ -161,13 +232,38 @@ class AcpAgent:
         if message["method"] != "session/update":
             return
         update = message.get("params", {}).get("update", {})
-        current = self.turn_queue
+        current = self.current
         if current is None:
             return
-        if update.get("sessionUpdate") == "agent_message_chunk":
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
             content = update.get("content", {})
             if content.get("type") == "text" and content.get("text"):
-                current.put(content["text"])
+                current.note("text", chars=len(content["text"]))
+                current.chunks.put(content["text"])
+        elif kind == "tool_call":
+            current.note("tool_call", id=update.get("toolCallId"), title=update.get("title"),
+                         kind=update.get("kind"), status=update.get("status"))
+        elif kind == "tool_call_update":
+            current.note("tool_update", id=update.get("toolCallId"), status=update.get("status"),
+                         title=update.get("title"))
+        elif kind == "agent_thought_chunk":
+            current.note("thought")
+        else:
+            current.note(kind or "update")
+
+    def _end_turn(self, turn, reply):
+        if turn.ended.is_set():
+            return
+        result = reply.get("result") or {}
+        turn.stop_reason = result.get("stopReason") or ("error" if "error" in reply else None)
+        turn.note("prompt_result", stop_reason=turn.stop_reason, usage=result.get("usage"),
+                  error=(reply.get("error") or {}).get("message"))
+        if self.current is turn:
+            self.current = None
+        turn.ended.set()
+        turn.chunks.put(None)
+        self.turn_lock.release()
 
     # -- session ------------------------------------------------------------
     def start(self, cwd):
@@ -176,7 +272,14 @@ class AcpAgent:
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
         })
-        self.session_id = self.request("session/new", {"cwd": cwd, "mcpServers": []})["sessionId"]
+        params = {"cwd": cwd, "mcpServers": []}
+        if self.agent == "claude" and not self.allow_all:
+            # The read-only default: the shell and the editing tools are not
+            # offered at all (claude-agent-acp passes _meta.claudeCode.options
+            # through to the Claude Agent SDK), and _answer_agent_request
+            # refuses anything but reading anyway.
+            params["_meta"] = {"claudeCode": {"options": {"disallowedTools": list(DENIED_TOOLS)}}}
+        self.session_id = self.request("session/new", params)["sessionId"]
         log(f"session {self.session_id} ready in {time.time() - started:.1f}s")
         warm = "".join(self.turn(VOICE_INSTRUCTIONS))
         log(f"warmed up in {time.time() - started:.1f}s: {warm.strip()[:80]!r}")
@@ -185,28 +288,35 @@ class AcpAgent:
         if self.session_id:
             self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session_id}})
 
-    def turn(self, text):
-        """Send one prompt; yield reply text chunks until the turn ends."""
-        if self.turn_queue is not None:
+    def cancel_turn(self, turn):
+        """Cancel `turn` if it is the one in flight (session/cancel cancels
+        whatever runs, so a late cancel must not hit the next turn)."""
+        if turn is None or turn.ended.is_set() or self.current is not turn:
+            return False
+        turn.note("cancel_sent")
+        self.cancel()
+        return True
+
+    def open_turn(self, text):
+        """Send one prompt and return its Turn at once (the caller reads
+        turn.text_chunks()). Waits while another turn holds the session."""
+        if self.current is not None:
             # Barge-in: the user spoke again before the last answer finished.
             self.cancel()
-        with self.turn_lock:
-            chunks = queue.Queue()
-            self.turn_queue = chunks
-            self.request_async(
-                "session/prompt",
-                {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
-                lambda reply: chunks.put(None),
-            )
-            try:
-                while True:
-                    chunk = chunks.get()
-                    if chunk is None:
-                        return
-                    yield chunk
-            finally:
-                if self.turn_queue is chunks:
-                    self.turn_queue = None
+        self.turn_lock.acquire()
+        turn = Turn(text)
+        self.current = turn
+        turn.note("prompt_sent", chars=len(text))
+        self.request_async(
+            "session/prompt",
+            {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
+            lambda reply: self._end_turn(turn, reply),
+        )
+        return turn
+
+    def turn(self, text):
+        """Send one prompt; yield reply text chunks until the turn ends."""
+        yield from self.open_turn(text).text_chunks()
 
 
 def message_text(message):
@@ -252,15 +362,337 @@ def conversation(messages):
     return out
 
 
+def parse_note(raw):
+    """The note in a thinker reply ("NOTE: ..."), or None for "NOTHING"."""
+    text = raw.strip()
+    upper = text.upper()
+    if "NOTE:" in upper:
+        note = text[upper.index("NOTE:") + 5:].strip()
+        return note or None
+    if not text or upper.rstrip(".! ").endswith("NOTHING") or upper.startswith("NOTHING"):
+        return None
+    # No marker: a short reply is still a finding; a long one is the agent thinking aloud.
+    return text if len(text) <= 400 else None
+
+
+SCREEN_WHEN = {"speech_start": "when the user began speaking", "focus_change": "after the user switched windows",
+               "start": "when the conversation started"}
+
+
+def describe_screen(e):
+    """A screen reading from the conductor (its README.md "Screen context"),
+    in full: the fields, every identifier and the visible text."""
+    when = SCREEN_WHEN.get(e.get("trigger"), "just now")
+    parts = [f"(The user's screen {when}, read from the front window"
+             f"{' (' + ', '.join(e['sources']) + ')' if e.get('sources') else ''}; use it to resolve \"this\", "
+             "file names and misheard identifiers:"]
+    for label, key in (("app", "app"), ("window", "window"), ("focus", "focus"), ("selection", "selection")):
+        if e.get(key):
+            parts.append(f"{label}: {e[key]}")
+    if e.get("identifiers"):
+        parts.append("identifiers: " + " ".join(e["identifiers"]))
+    if e.get("text"):
+        parts.append("visible text:\n" + e["text"])
+    if e.get("errors"):
+        parts.append("not read: " + "; ".join(f"{k}: {v}" for k, v in e["errors"].items()))
+    return "\n".join(parts) + ")"
+
+
+def describe(events, stopped=None):
+    """The lines of a thinker prompt for conductor events (Brain.think).
+
+    stopped: (partial, change) when this request amends one whose turn was
+    stopped in flight, so the agent knows its work on the partial was cut
+    short and whether to reuse it.
+    """
+    lines = []
+    for e in events:
+        kind = e.get("type")
+        if kind == "conversation_start":
+            lines.append("(A new voice conversation has started: the user has not heard anything said in "
+                         "earlier conversations, so answer again what they ask again.)")
+        elif kind == "user" and e.get("partial"):
+            # --brain-early: a stable partial transcript, sent before the user's turn ended
+            lines.append(f'User (partial transcript, they may still be speaking): "{e.get("text", "")}"')
+        elif kind == "user" and e.get("corrects") and e.get("change") == "extends":
+            lines.append(f'User (final transcript; they went on after the partial "{e["corrects"]}"): '
+                         f'"{e.get("text", "")}"')
+        elif kind == "user" and e.get("corrects"):
+            lines.append(f'User (final transcript; the partial "{e["corrects"]}" was wrong): '
+                         f'"{e.get("text", "")}"')
+        elif kind == "user":
+            lines.append(f'User: "{e.get("text", "")}"')
+        elif kind == "talker":
+            cut = " (the user interrupted it here)" if e.get("interrupted") else ""
+            lines.append(f'Talker: "{e.get("text", "")}"{cut}')
+        elif kind == "talker_interrupted":
+            lines.append(f'(The user interrupted the talker; they heard only: "{e.get("heard", "")}")')
+        elif kind == "screen":
+            lines.append(describe_screen(e))
+        elif kind == "note":
+            fate = {"spoken": "was spoken to the user",
+                    "withdrawn": "was withdrawn before the user heard it: it answered a misheard partial"}.get(
+                e.get("status"), "was interrupted by the user")
+            lines.append(f'(Your note "{e.get("text", "")}" {fate}.)')
+    if stopped is not None:
+        partial, change = stopped
+        if change == "extends":
+            lines.append(f'(Your work on the partial "{partial}" was stopped so that you hear the whole request; '
+                         "reuse what you already found if it still applies.)")
+        else:
+            lines.append(f'(Your work on the partial "{partial}" was stopped; drop it and answer the final '
+                         "words.)")
+    return lines
+
+
+class Request:
+    """One /v1/brain/events request, from arrival to its "done" event.
+
+    state: queued (waiting for the session) -> running -> completed, or
+    superseded (an amend replaced it), cancelled (/v1/brain/cancel) or failed.
+    `out` carries the protocol events of README.md "The brain protocol" to
+    the HTTP handler that streams them.
+    """
+
+    def __init__(self, rid, events, amends=None, change=None):
+        self.id = rid
+        self.events = events
+        self.amends = amends
+        self.change = change
+        self.state = "queued"
+        self.received = time.time()
+        self.turn = None
+        self.note = None
+        self.raw = ""
+        self.stopped = None  # (partial, change) of the in-flight request this one amended
+        self.superseded_by = None
+        self.error = None
+        self.out = queue.Queue()
+        self.log = []  # every protocol event sent, with its time
+
+    def emit(self, event, **data):
+        message = {"event": event, "id": self.id, "t": round(time.time(), 4), **data}
+        self.log.append(message)
+        self.out.put(message)
+        return message
+
+    def stream(self):
+        """Protocol events until (and including) "done"."""
+        while True:
+            message = self.out.get()
+            yield message
+            if message["event"] == "done":
+                return
+
+
+FINISHED = ("completed", "superseded", "cancelled", "failed")
+
+
+def workspace_facts(cwd, when=None):
+    """Facts the brain can answer from without a tool call (--prefetch-facts):
+    the workspace's repositories and the branch each is on, read from each
+    checkout's .git/HEAD (no git process, nothing written)."""
+    repos = []
+    for name in sorted(os.listdir(cwd)):
+        path = os.path.join(cwd, name)
+        if name.startswith(".") or not os.path.isdir(path):
+            continue
+        dirs = [(name, path)]
+        if not os.path.exists(os.path.join(path, ".git")):
+            # one level down: third-party/<agent> clones
+            dirs = [(f"{name}/{sub}", os.path.join(path, sub)) for sub in sorted(os.listdir(path))
+                    if os.path.exists(os.path.join(path, sub, ".git"))]
+        for label, repo in dirs:
+            branch = head_branch(repo)
+            if branch is not None:
+                repos.append(f"{label} (on {branch})")
+    stamp = time.strftime("%H:%M", time.localtime(when or time.time()))
+    return (f"Workspace facts, read at {stamp} (they may have changed since; check if it matters): the workspace "
+            f"{cwd} holds {len(repos)} repositories: " + ", ".join(repos) + ".")
+
+
+def head_branch(repo):
+    """The branch checked out in `repo` from its .git/HEAD; "a detached HEAD"
+    when it is a commit; None when `repo` is not a git checkout."""
+    git = os.path.join(repo, ".git")
+    try:
+        if os.path.isfile(git):
+            with open(git) as f:
+                pointer = f.read().strip()
+            if not pointer.startswith("gitdir:"):
+                return None
+            git = os.path.join(repo, pointer[len("gitdir:"):].strip())
+        with open(os.path.join(git, "HEAD")) as f:
+            head = f.read().strip()
+    except OSError:
+        return None
+    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else "a detached HEAD"
+
+
 class Brain:
     """The agent, optionally behind a live responder."""
 
-    def __init__(self, agent, responder, name, cwd):
+    def __init__(self, agent, responder, name, cwd, telemetry=None, facts=False):
         self.agent = agent
         self.responder = responder
-        self.lock = threading.Lock()
+        self.cwd = cwd
+        self.telemetry = telemetry
+        self.facts = facts
+        self.lock = threading.Lock()  # one think() turn at a time
+        self.req_lock = threading.Lock()  # guards every Request's state
+        self.requests = {}  # id -> Request (the most recent MAX_REQUESTS)
+        self.thinker_primed = False
         repos = sorted(d for d in os.listdir(cwd) if os.path.isdir(os.path.join(cwd, d)) and not d.startswith("."))
         self.system = live.system_prompt(name, cwd, repos)
+
+    MAX_REQUESTS = 500
+
+    def think(self, events, name):
+        """One conductor update in, (note or None, raw reply) out (the
+        non-streaming form of submit())."""
+        req = self.submit({"events": events, "name": name})
+        done = [m for m in req.stream()][-1]
+        return done.get("note"), done.get("raw", "")
+
+    def submit(self, body):
+        """Accept one /v1/brain/events body; the request runs on its own
+        thread and its events go to Request.out.
+
+        body: {"id"?, "name"?, "events": [...], "amends"?: <request id>,
+        "change"?: "extends" | "differs"}. Events: {"type":
+        "conversation_start"}, {"type": "user", "text", "partial"?,
+        "corrects"?, "change"?}, {"type": "talker", "text", "interrupted"?},
+        {"type": "talker_interrupted", "heard"}, {"type": "note", "text",
+        "status": "spoken" | "interrupted" | "withdrawn"}, {"type": "screen",
+        "trigger", "app", "window", "focus", "selection", "identifiers",
+        "text", "sources", "errors"} (describe_screen).
+
+        With "amends", the request it names is superseded: if it is still
+        queued it never runs, if it is running its turn is cancelled
+        (session/cancel) and it ends with status "superseded" and no note,
+        and this request's prompt says so. If it already finished, nothing
+        is cancelled; the "accepted" event reports its state ("completed")
+        so the client knows its answer is stale.
+        """
+        rid = str(body.get("id") or uuid.uuid4().hex)
+        req = Request(rid, list(body.get("events", [])), body.get("amends"), body.get("change"))
+        target_state = None
+        with self.req_lock:
+            if rid in self.requests:
+                raise ValueError(f"request id {rid!r} is already in use")
+            self.requests[rid] = req
+            while len(self.requests) > self.MAX_REQUESTS:
+                self.requests.pop(next(iter(self.requests)))
+            target = self.requests.get(req.amends) if req.amends else None
+            if req.amends and target is None:
+                target_state = "unknown"
+            elif target is not None:
+                target_state = target.state
+                if target.state in ("queued", "running"):
+                    partial = next((e.get("corrects") for e in req.events if e.get("corrects")), None)
+                    target.state = "superseded"
+                    target.superseded_by = rid
+                    if target_state == "running":
+                        req.stopped = (partial or "", req.change)
+                        self.agent.cancel_turn(target.turn)
+        accepted = {"amends": {"id": req.amends, "state": target_state}} if req.amends else {}
+        req.emit("accepted", **accepted)
+        threading.Thread(target=self._run, args=(req, body.get("name", "Harbor")), daemon=True).start()
+        return req
+
+    def cancel(self, rid):
+        """POST /v1/brain/cancel: stop request `rid` if it has not finished.
+        Returns {"id", "state": its state now, "cancelled": whether this call
+        stopped it}. A request that already finished keeps its state
+        ("completed", ...), and its answer is the client's to discard."""
+        with self.req_lock:
+            req = self.requests.get(rid)
+            if req is None:
+                return {"id": rid, "state": "unknown", "cancelled": False}
+            if req.state in FINISHED:
+                return {"id": rid, "state": req.state, "cancelled": False}
+            was = req.state
+            req.state = "cancelled"
+            if was == "running":
+                self.agent.cancel_turn(req.turn)
+            return {"id": rid, "state": "cancelled", "cancelled": True}
+
+    def _prompt(self, req, name):
+        lines = describe(req.events, req.stopped)
+        if self.facts and any(e.get("type") == "conversation_start" for e in req.events):
+            lines.insert(0, f"({workspace_facts(self.cwd)})")
+        prompt = "[voice conversation update]\n" + "\n".join(lines) + "\n\nReply with NOTE: ... or NOTHING."
+        if not self.thinker_primed:
+            prompt = THINKER_INSTRUCTIONS.format(name=name) + "\n\n" + prompt
+            self.thinker_primed = True
+        return prompt
+
+    def _progress(self, req, entry):
+        """Turn trace entries the client sees as "working" events (not
+        findings): tool calls starting and finishing."""
+        if entry["what"] == "tool_call":
+            req.emit("working", tool=entry.get("title"), kind=entry.get("kind"), status="started")
+        elif entry["what"] == "tool_update" and entry.get("status") in ("completed", "failed"):
+            req.emit("working", tool=entry.get("title"), status=entry["status"])
+
+    def _run(self, req, name):
+        try:
+            with self.lock:
+                with self.req_lock:
+                    if req.state != "queued":
+                        return  # superseded or cancelled while it waited; finally reports it
+                    req.state = "running"
+                    prompt = self._prompt(req, name)
+                turn = self.agent.open_turn(prompt)
+                turn.listeners.append(lambda entry: self._progress(req, entry))
+                with self.req_lock:
+                    req.turn = turn
+                    if req.state != "running":
+                        # Superseded or cancelled between the two locks: its
+                        # cancel found no turn to stop, so stop it now.
+                        self.agent.cancel_turn(turn)
+                req.raw = "".join(turn.text_chunks()).strip()
+        except Exception as e:  # report it as the request's outcome rather than hang the client
+            log(f"request {req.id} failed: {e}")
+            with self.req_lock:
+                req.state = "failed"
+            req.error = str(e)
+        finally:
+            with self.req_lock:
+                if req.state == "running":
+                    req.state = "completed"
+                    req.note = parse_note(req.raw)
+                state, note = req.state, req.note if req.state == "completed" else None
+            if note:
+                req.emit("note", note=note)
+            stop = req.turn.stop_reason if req.turn is not None else None
+            req.emit("done", status=state, note=note, raw=req.raw, elapsed=round(time.time() - req.received, 3),
+                     stop_reason=stop, superseded_by=req.superseded_by, error=req.error)
+
+    def trace(self, rid=None):
+        """GET /v1/brain/trace: each request's protocol events, its turn's ACP
+        trace and the latency breakdown (telemetry.breakdown)."""
+        with self.req_lock:
+            reqs = [self.requests[rid]] if rid in self.requests else ([] if rid else list(self.requests.values()))
+        out = []
+        for req in reqs:
+            turn = req.turn
+            records = []
+            if turn is not None and self.telemetry is not None and turn.trace:
+                end = next((e["t"] for e in turn.trace if e["what"] == "prompt_result"), time.time())
+                records = self.telemetry.between(turn.trace[0]["t"], end)
+            entry = {
+                "id": req.id, "state": req.state, "amends": req.amends, "change": req.change,
+                "received": req.received, "events": req.log, "note": req.note, "raw": req.raw,
+                "turn": None if turn is None else {"trace": turn.trace, "stop_reason": turn.stop_reason},
+                "telemetry": records, "breakdown": None, "prefetched_facts": self.facts,
+            }
+            try:
+                entry["breakdown"] = None if turn is None else telemetry.breakdown(turn.trace, records)
+            except Exception as e:  # one malformed record must not cost the whole trace
+                entry["breakdown_error"] = f"{type(e).__name__}: {e}"
+            out.append(entry)
+        return out
 
     def respond(self, messages, text):
         """Yield the spoken reply to the user's latest words, `text`."""
@@ -317,14 +749,26 @@ def make_handler(brain):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path.rstrip("/").endswith("/models"):
+            path, _, query = self.path.partition("?")
+            if path.rstrip("/").endswith("/models"):
                 self._json(200, {"object": "list", "data": [{"id": "harbor", "object": "model", "owned_by": "agent-harbor"}]})
+            elif path.rstrip("/").endswith("/brain/trace"):
+                params = urllib.parse.parse_qs(query)
+                self._json(200, {"requests": brain.trace((params.get("id") or [None])[0])})
             else:
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path.rstrip("/").endswith("/brain/events"):
+                self._brain_events(body)
+                return
+            if self.path.rstrip("/").endswith("/brain/cancel"):
+                result = brain.cancel(str(body.get("id", "")))
+                log(f"cancel {result}")
+                self._json(200, result)
+                return
             text = last_user_text(body.get("messages", []))
             started = time.time()
             if not text.strip():
@@ -350,6 +794,43 @@ def make_handler(brain):
                 })
             else:
                 self._json(404, {"error": "not found"})
+
+        def _brain_events(self, body):
+            """One request; with "stream": true its events as NDJSON lines
+            (application/x-ndjson, one JSON object per line, flushed as each
+            happens), else only the final one as before."""
+            log(f"conductor events{' (amends ' + str(body['amends']) + ')' if body.get('amends') else ''}: "
+                f"{json.dumps(body.get('events', []))[:300]}")
+            try:
+                req = brain.submit(body)
+            except ValueError as e:
+                self._json(409, {"error": str(e)})
+                return
+            if not body.get("stream"):
+                done = list(req.stream())[-1]
+                log(f"thinker {done['status']} in {done['elapsed']:.2f}s: {done['raw'][:200]!r} -> note {done['note']!r}")
+                self._json(200, {"id": req.id, "status": done["status"], "note": done["note"], "raw": done["raw"],
+                                 "elapsed": done["elapsed"]})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for message in req.stream():
+                    data = (json.dumps(message) + "\n").encode()
+                    self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                    self.wfile.flush()
+                    if message["event"] == "done":
+                        log(f"thinker {message['status']} in {message['elapsed']:.2f}s: {message['raw'][:200]!r} "
+                            f"-> note {message['note']!r}")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                # The conductor went away: the request runs on (its turn
+                # holds the session), its answer goes nowhere.
+                log(f"request {req.id}: the client hung up")
 
         def _openai(self, body, text, started):
             completion_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -416,11 +897,21 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--responder", default="local",
                         help="live responder in front of the agent: local[:mlx-model], anthropic[:model], "
-                             "openai:model[@base-url], or none (the agent answers every turn itself)")
+                             "openai:model[@base-url], a fleet preset (gpu-server-001, llm-proxy), "
+                             "or none (the agent answers every turn itself)")
     parser.add_argument("--name", default="Harbor", help="the Manager's name, as the responder calls itself")
     parser.add_argument("--model", help="model for the agent, e.g. haiku or sonnet (Claude: ANTHROPIC_MODEL)")
     parser.add_argument("--allow-all", action="store_true",
                         help="let the agent edit files and run commands without asking (default: read-only tools only)")
+    parser.add_argument("--trace", action="store_true",
+                        help="Claude Code: receive its OpenTelemetry log events (model requests, tools) on a local "
+                             "port, for the latency breakdown in GET /v1/brain/trace (telemetry.py)")
+    parser.add_argument("--prefetch-facts", action="store_true",
+                        help="tell the thinker, at each conversation start, the workspace's repositories and their "
+                             "branches (read from .git/HEAD), so it can answer those without a tool call")
+    parser.add_argument("--agent-command", help="run this ACP agent command instead of --agent's (tests: a scripted "
+                                                "agent)")
+    parser.add_argument("--port-file", help="write the port actually bound here once serving (with --port 0)")
     args = parser.parse_args()
 
     env = dict(os.environ)
@@ -428,17 +919,29 @@ def main():
         # Claude Code reads its model from ANTHROPIC_MODEL; other adapters
         # take their own settings.
         env["ANTHROPIC_MODEL"] = args.model
-    agent = AcpAgent(AGENTS[args.agent], args.cwd, args.allow_all, env)
+    receiver = None
+    if args.trace:
+        receiver = telemetry.OtlpLogReceiver()
+        env.update(telemetry.claude_code_env(receiver.endpoint))
+        log(f"telemetry receiver on {receiver.endpoint}")
+    command = shlex.split(args.agent_command) if args.agent_command else AGENTS[args.agent]
+    agent = AcpAgent(command, args.cwd, args.allow_all, env, agent=args.agent)
     responder = None if args.responder == "none" else live.make_responder(args.responder)
     if responder is not None:
         started = time.time()
         warm = "".join(responder.stream("Reply with one word.", [{"role": "user", "content": "Ready?"}], max_tokens=4))
         log(f"live responder {args.responder} ({responder.model_id}) warm in {time.time() - started:.1f}s: {warm.strip()!r}")
     agent.start(args.cwd)
-    brain = Brain(agent, responder, args.name, args.cwd)
+    brain = Brain(agent, responder, args.name, args.cwd, telemetry=receiver, facts=args.prefetch_facts)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(brain))
-    log(f"{args.agent} brain on http://127.0.0.1:{args.port}/v1 (cwd {args.cwd}, "
-        f"{'all tools' if args.allow_all else 'read-only tools'}, responder {args.responder})")
+    port = server.server_address[1]
+    log(f"{args.agent} brain on http://127.0.0.1:{port}/v1 (cwd {args.cwd}, "
+        f"{'all tools' if args.allow_all else 'read-only tools'}, responder {args.responder}"
+        f"{', prefetched facts' if args.prefetch_facts else ''}{', trace' if args.trace else ''})")
+    if args.port_file:
+        with open(args.port_file + ".tmp", "w") as f:
+            f.write(str(port))
+        os.replace(args.port_file + ".tmp", args.port_file)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

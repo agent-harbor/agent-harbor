@@ -90,7 +90,9 @@ const RUNNING_DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum StatusSort {
     /// Soonest availability first (spec § Availability).
     Availability,
-    /// By limit provider, then account id (the default).
+    /// By limit provider; within one, weekly-depleted accounts by the weekly
+    /// reset, then 5-hour-depleted by the 5-hour reset, then the most weekly
+    /// remaining first (the default).
     #[default]
     Provider,
 }
@@ -106,10 +108,10 @@ impl From<StatusSort> for LimitsSort {
 
 /// `ah account-limits --sort`: the WebUI dashboard's orders (milestone AL42;
 /// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
-/// score", "The other orders"). `availability` and `provider` are the
-/// server's (AL5, the `sort` query); the others are evaluated here, at the
-/// command's clock, as the WebUI evaluates them at its render time
-/// ([`super::dense_table::sort_accounts`]).
+/// score", "The other orders"). `availability` and `provider` are asked of
+/// the server (AL5, the `sort` query); every order but `availability` is
+/// evaluated here, at the command's clock, as the WebUI evaluates it at its
+/// render time ([`super::dense_table::sort_accounts`]; `provider` since AL45).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum LimitsSort {
     /// The 5-hour underutilization score: the most slowly used first, then
@@ -124,7 +126,9 @@ pub enum LimitsSort {
     Age,
     /// Soonest availability first (spec § Availability).
     Availability,
-    /// By limit provider, then account id.
+    /// By limit provider; within one, weekly-depleted accounts by the weekly
+    /// reset, then 5-hour-depleted by the 5-hour reset, then the most weekly
+    /// remaining first.
     Provider,
 }
 

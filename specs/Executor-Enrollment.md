@@ -568,7 +568,9 @@ in the clear. It is derived as
 random id persisted under `$STATE/agent-harbor/device-id`, which is stable for
 as long as that state directory survives.
 
-The human-facing **device name** defaults to the hostname and is what
+The human-facing **device name** defaults to the hostname (`AH_DEVICE_NAME`
+when set, the same name a direct session's registration gives its host,
+[Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6) and is what
 `ah enroll list`, the WebUI fleet view, and the tray tooltip display; it is
 settable with `ah login --device-name` and is never used as an identity.
 

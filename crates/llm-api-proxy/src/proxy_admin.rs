@@ -327,7 +327,8 @@ mod tests {
             service: "proxy",
             generated_at_ms: 0,
             metrics: MetricsSnapshot {
-                total_requests: 5,
+                // Two more started than completed (in flight).
+                total_requests: 7,
                 successful_requests: 4,
                 failed_requests: 1,
                 average_response_time_ms: 10.0,
@@ -354,9 +355,12 @@ mod tests {
             "ah_llm_proxy_requests_total{outcome=\"success\"} 4",
             "ah_llm_proxy_requests_total{outcome=\"failure\"} 1",
             "ah_llm_proxy_active_requests 2",
-            "ah_llm_proxy_request_duration_milliseconds_total 50",
-            "ah_llm_proxy_credential_wait_milliseconds_total 3",
-            "ah_llm_proxy_rate_limit_wait_milliseconds_total 4",
+            // The sum is in seconds; the count is the completed requests
+            // (successes and failures), not the started ones.
+            "ah_llm_proxy_request_duration_seconds_sum 0.05",
+            "ah_llm_proxy_request_duration_seconds_count 5",
+            "ah_llm_proxy_credential_wait_seconds_total 0.003",
+            "ah_llm_proxy_rate_limit_wait_seconds_total 0.004",
             "ah_llm_proxy_prepared_sessions 9",
             "ah_llm_proxy_backend_healthy{backend=\"gpu-1\"} 1",
             "ah_llm_proxy_backend_circuit_open{backend=\"gpu-1\"} 1",

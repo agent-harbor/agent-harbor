@@ -319,6 +319,8 @@ async fn insert_vm_session(
             mount_path: "/home/agent/agent-harbor".to_string(),
             host: Some("ah-agent-test".to_string()),
             devcontainer_details: None,
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,
@@ -341,6 +343,8 @@ async fn insert_vm_session(
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -354,6 +358,7 @@ async fn insert_vm_session(
         .insert_session(
             InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),

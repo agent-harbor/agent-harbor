@@ -407,6 +407,22 @@ repos:
         files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
         pass_filenames: false
 
+      - id: verify-macos-background-process-check
+        name: verify the macOS Background Process release check
+        # release.yml runs scripts/check-macos-background-process.py after the
+        # final re-sign and on the DMG; it is what turns a build without the
+        # Background Process (or without its audio-input entitlement) into a
+        # failed release. Its tests run on real ad-hoc-signed fixture bundles
+        # on macOS (layout tests only elsewhere) and also pin the release.yml
+        # steps that call it, so either side changing alone is caught here.
+        # The staging test runs stage-darwin-cli-binaries.sh (and the
+        # fix-macos-nix-refs.sh / macos-binary-utils.sh it uses) on compiled
+        # binaries, so an ah-background left pointing into /nix/store fails too.
+        entry: python3 -m unittest scripts/test_check_macos_background_process.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.

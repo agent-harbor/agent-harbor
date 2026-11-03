@@ -41,7 +41,6 @@ use crate::{
     settings::Settings,
     terminal::TerminalConfig,
     theme::Theme,
-    view_model::session_viewer_model::GutterConfig,
     viewer::ViewerConfig,
 };
 use ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS;
@@ -3246,7 +3245,6 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 terminal_cols: 120,
                 terminal_rows: 40,
                 scrollback: 1_000_000,
-                gutter: GutterConfig::default(),
                 is_replay_mode: true,
             },
             task_manager: NullTaskManager::new(),

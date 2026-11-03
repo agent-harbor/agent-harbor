@@ -1417,6 +1417,12 @@ logins ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-
 
 ### Remote-mode launch (device relay)
 
+> ☐ **To be replaced.** [Unified-Capture-Path.md](Unified-Capture-Path.md)
+> (UCP-AREQ1, UCP-AREQ2) replaces the device relay with the local capture
+> listener, which takes the remote proxy as its upstream: no `HTTPS_PROXY`,
+> and full request capture on the device. This section describes what runs
+> today.
+
 When a launch is in remote mode ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)
 § Client side: `[llm-proxy] url` is set, or `--llm-api-proxy-url` is given
 while `[llm-proxy]` configures `url`, `server` or `ca-sha256`), `ah` does not

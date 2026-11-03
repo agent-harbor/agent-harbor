@@ -1,0 +1,91 @@
+#+TITLE: The macOS =ah sandbox= stand-in and a sandboxed =ah agent start= still leave their Git worktree in narrow cases: a chroot configuration keeps =execv=, a stop during preparation is not held on macOS, =SIGQUIT= and the spawn-to-register window kill the stand-in, and the inner launch whose row the outer registered handles no stop at all
+
+* Issue
+  :PROPERTIES:
+  :status: open (one point needs a product decision)
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ d03927c50b5 (agents), by reading the code during the HL16 WTLEAK fix; the macOS paths were implemented and reviewed by inspection on a Linux host, not executed
+  :area: crates/ah-cli/src/sandbox.rs (launch_locally, stop_before_sandbox), crates/ah-macos-launcher/src/lib.rs (stand_in_command, launch_in_sandbox), crates/ah-cli/src/agent/launch_worktree.rs, crates/ah-cli/src/agent/start.rs
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
+  :END:
+
+  Split out of the closed issues
+  =2026-10-31-ah-sandbox-leaves-its-git-worktree-on-an-early-error-and-after-every-macos-run=
+  (fixed in =d03927c50b5=) and
+  =2026-10-31-a-stop-signal-before-the-agent-spawns-or-in-a-delegated-scope-leaves-the-launchs-git-worktree=
+  (fixed in =e97a2b478e0=). Those fixes arm a shared drop guard over a
+  launch-owned Git worktree in =ah agent start= and =ah sandbox=, drain it on
+  a stop signal, and on macOS wait for the sandboxed command as its stand-in
+  instead of =execv=-ing over the process that owns the worktree. The cases
+  below were left out of both, deliberately, and are recorded here so they
+  are not lost with the closed files.
+
+* Expected
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md § "Operational Notes" and
+  specs/FS-Snapshots/Git-Based-Snapshots.md § Cleanup, "Launch-owned
+  worktrees": the process that prepared a launch-owned Git worktree removes
+  it on every exit of the command, a stop signal included.
+
+* Observed
+
+  macOS (=crates/ah-cli/src/sandbox.rs= =launch_locally=,
+  =crates/ah-macos-launcher/src/lib.rs= =stand_in_command=):
+  - A launcher configuration with a =root= (the privileged chroot) keeps the
+    =execv= path, so its worktree is removed only when the launcher returns,
+    which on success it never does. =stand_in_command= refuses such a
+    configuration; =launch_locally= falls back to =launch_in_sandbox= for it.
+  - A stop signal that arrives during the worktree's preparation is not
+    held: the forwarding that holds it on Linux
+    (=ah_proc_contain::forward_signals=) is Linux-only, so the default
+    action ends the process before the guard is armed. =ah agent start='s
+    =PendingStopSignals= is the portable pattern to reuse.
+  - The stand-in forwards =SIGHUP= and =SIGTERM= and survives =SIGINT=
+    (the foreground process group delivers Ctrl-C to the command once).
+    =SIGQUIT= is not handled, so it kills the waiting parent and orphans the
+    sandboxed child; and the signal handler is registered after the child is
+    spawned, so a =SIGTERM= in that window takes the default action. Both
+    end the owner without the cleanup.
+  - A failed command is reported as the Linux launch reports it (a non-zero
+    exit with the status in the error), not with the command's own exit
+    code; under =execv= the process was the command and its exit code was
+    the command's. This is a product choice to confirm, not a leak.
+  - The command's =argv[0]= becomes the resolved program path
+    (=sandbox-exec= execs it), where =execv= passed the configured name.
+
+  Both platforms (=crates/ah-cli/src/agent/start.rs=): a sandboxed
+  =ah agent start= whose session row the outer launch already registered
+  installs no stop handling of its own (the outer owns the row), so a stop
+  signal that reaches the inner process between its worktree's preparation
+  and the agent's spawn ends it by the default action, before the guard's
+  =Drop= runs. The outer launch's delegated-scope supervisor now waits for
+  the inner process (=terminate_delegated_scope=,
+  =INNER_LAUNCHER_EXIT_BOUND=), which covers the common case where the
+  signal goes to the outer process first; a signal delivered straight to
+  the inner one is not covered.
+
+* Decision needed
+
+  - Whether the macOS stand-in should reproduce the command's exit code (as
+    =execv= did) or report failures as the Linux launch does (as it does
+    now). The spec text in =specs/Sandboxing/Local-Sandboxing-on-macOS.md=
+    § 13 describes the current behaviour and should follow the decision.
+
+  The remaining points are defects with a known direction: hold stop
+  signals on macOS before preparation (portable =PendingStopSignals=),
+  register the stand-in's forwarder before spawning and handle =SIGQUIT=,
+  and give the inner sandboxed launch a stop path that drains the guard's
+  slot (=crates/ah-cli/src/agent/launch_wait.rs=, =LaunchWorktreeSlot=).
+  The chroot configuration can keep =execv= only if something else owns the
+  worktree's removal (the db-isolation GC that HL16 names for =SIGKILL=).
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16
+    (WTLEAK), Outstanding Tasks (first item).
+  - specs/FS-Snapshots/Git-Based-Snapshots.md § Cleanup, "Launch-owned
+    worktrees"; specs/Sandboxing/Local-Sandboxing-on-macOS.md § 13;
+    specs/Task-Resource-Management.md, "Git worktrees".
+  - crates/ah-cli/tests/sandbox_git_worktree_cleanup.rs and
+    crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs pin the covered
+    cases on Linux; the macOS cases have no test that runs anywhere yet.

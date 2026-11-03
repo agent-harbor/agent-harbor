@@ -47,6 +47,11 @@
  * AL16 pull), so its copy has never merged the hub's rows and its fallback is
  * this device's own readings (`scope: own_device`); the merged copy's line
  * is covered by the view model and component tests.
+ *
+ * AL44 addendum (one adaptive layout, 2026-11-02) — the hub's view, its
+ * fallback and a profile with no account are the same dense table
+ * (`expectOneLayout`); the full state matrix is
+ * `webui/app/src/__tests__/account-limits-one-layout.test.tsx`.
  */
 
 import { tmpdir } from 'node:os';
@@ -176,6 +181,42 @@ async function cardOrder(page: Page): Promise<string[]> {
     .evaluateAll(cards => cards.map(card => card.getAttribute('data-account-id') ?? ''));
 }
 
+/** The dense table's column headers, in order, in every data state. */
+const TABLE_HEADERS = ['Account', '5h limit', 'Weekly limit', 'Resets in', 'Resets', 'Data'];
+
+/**
+ * One adaptive layout (AL44 addendum, 2026-11-02; spec § WebUI dashboard,
+ * "One adaptive layout"): whatever the data state, the page is the one
+ * dense table, every table with the same six headers in the same order,
+ * every account a row with its provider icon and no percentage printed.
+ * Read at a desktop width, where the Data column is shown.
+ */
+async function expectOneLayout(page: Page, rows: number): Promise<void> {
+  await expect(page.getByTestId('account-limits-dashboard')).toHaveCount(1);
+  await expect(page.getByTestId('account-limits-view')).toHaveAttribute('role', 'status');
+  const tables = page.getByTestId('account-limits-dashboard').locator('table');
+  expect(await tables.count()).toBeGreaterThan(0);
+  for (const table of await tables.all()) {
+    const heads = await table
+      .locator('thead th')
+      .evaluateAll(cells => cells.map(cell => (cell.textContent ?? '').replace('▾', '').trim()));
+    expect(heads).toEqual(TABLE_HEADERS);
+  }
+  const rowLocator = page.locator('tr[data-testid^="account-limits-row-"]');
+  await expect(rowLocator).toHaveCount(rows);
+  for (const row of await rowLocator.all()) {
+    await expect(row.locator('[data-testid^="account-limits-provider-icon-"]')).toHaveAttribute(
+      'role',
+      'img',
+    );
+    expect(await row.textContent()).not.toMatch(/\d\s*%/);
+  }
+  // Every account is a table body, never a card of another layout.
+  for (const card of await page.locator('[data-testid^="account-limits-card-"]').all()) {
+    expect(await card.evaluate(element => element.tagName)).toBe('TBODY');
+  }
+}
+
 /**
  * Open an account's row detail (AL28: the dense table keeps the per-window
  * meters, the credential and the Refresh button in a single-open accordion).
@@ -272,6 +313,14 @@ test.describe('Account limits dashboard', () => {
     await expect(anthropic.getByRole('heading', { name: 'Claude subscription' })).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-a')).toBeVisible();
     await expect(anthropic.getByTestId('account-limits-card-claude-work-b')).toBeVisible();
+    // AL45: within a provider the weekly-depleted account comes first.
+    await expect
+      .poll(() =>
+        anthropic
+          .locator('[data-testid^="account-limits-card-"]')
+          .evaluateAll(cards => cards.map(card => card.getAttribute('data-account-id') ?? '')),
+      )
+      .toEqual(['claude:work-b', 'claude:work-a']);
     const openai = page.getByTestId('account-limits-group-openai-chatgpt');
     await expect(openai.getByTestId('account-limits-card-codex-work-a')).toBeVisible();
     await openRow(page, 'opencode-work-a');
@@ -432,6 +481,32 @@ test.describe('Account limits dashboard', () => {
     await expect(page.locator('[data-testid^="account-limits-card-"]')).toHaveCount(0);
     await expect(page.getByTestId('account-limits-empty')).toHaveCount(0);
     expect(new URL(page.url()).pathname).toBe('/portal/account-limits');
+  });
+
+  test('e2e_webui_account_limits_empty_keeps_the_one_layout', async ({ page, baseURL }) => {
+    // AL44 addendum (one adaptive layout): a fresh profile with no account
+    // is the same dense table, its headers drawn, the "No accounts yet"
+    // placeholder in its body; not a separate empty page.
+    await signInWebUi(page.context(), baseURL!);
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    const empty = page.getByTestId('account-limits-empty');
+    await expect(empty).toBeVisible();
+    await expect(empty).toContainText('No accounts yet');
+    await expect(page.getByTestId('account-limits-placeholder')).toHaveAttribute(
+      'data-kind',
+      'empty',
+    );
+    await expect(
+      page.getByTestId('account-limits-table-all').getByTestId('account-limits-empty'),
+    ).toBeVisible();
+    await expect(page.getByTestId('account-limits-view')).not.toHaveAttribute(
+      'data-origin',
+      'pending',
+    );
+    await expectOneLayout(page, 0);
   });
 
   test('e2e_webui_credentials_page_shows_sign_in_notice_on_401', async ({ page }) => {
@@ -628,15 +703,18 @@ test.describe('Account limits dashboard', () => {
     expect(answer.status()).toBe(409);
     const body = (await answer.json()) as { reason: string; until_ms: number };
     expect(body).toEqual({ reason: 'backoff', until_ms: backoffUntil });
-    const clock = await page.evaluate(
-      at =>
-        new Intl.DateTimeFormat(undefined, {
-          hour: '2-digit',
-          minute: '2-digit',
-          hourCycle: 'h23',
-        }).format(at),
-      backoffUntil,
-    );
+    // The page's friendly time (AL44, `formatClockTime`): the clock alone on
+    // today's date, with the short weekday once it is another day, which a
+    // backoff two hours ahead is from 22:00 local time on.
+    const clock = await page.evaluate(at => {
+      const otherDay = new Date(at).toDateString() !== new Date().toDateString();
+      return new Intl.DateTimeFormat(undefined, {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        ...(otherDay ? { weekday: 'short' as const } : {}),
+      }).format(at);
+    }, backoffUntil);
     const workBStatus = page.getByTestId('account-limits-refresh-status-claude-work-b');
     await expect(workBStatus).toHaveText(`Backing off until ${clock}`);
     await expect(workBStatus).toHaveAttribute('data-tone', 'warning');
@@ -808,6 +886,8 @@ test.describe('Account limits page on the hub view (AL41)', () => {
     await expect(view).toHaveAttribute('data-banner', 'false');
     await expect(fleet).toBeVisible();
     await expect(own).toBeVisible();
+    // One adaptive layout (AL44 addendum): the hub's view is the dense table.
+    await expectOneLayout(page, 2);
 
     // The hub goes away: the open page turns into the marked local copy.
     const port = hub.port;
@@ -825,6 +905,8 @@ test.describe('Account limits page on the hub view (AL41)', () => {
     await expect(view).not.toContainText('Fleet view');
     await expect(fleet).toHaveCount(0);
     await expect(own).toBeVisible();
+    // The fallback is the same table under its banner, not another layout.
+    await expectOneLayout(page, 1);
     // A reload reads the same marked copy, at once.
     await page.reload();
     await expect(view).toHaveAttribute('data-banner', 'true', { timeout: 15_000 });

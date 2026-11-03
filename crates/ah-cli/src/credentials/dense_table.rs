@@ -55,13 +55,17 @@ impl From<LimitsSort> for DenseOrder {
     }
 }
 
-/// Put `list`'s accounts in `sort`'s order at `now_ms`. `availability` and
-/// `provider` are the server's orders and are kept as served; the others
-/// are evaluated here ([`dense::sort_accounts`]). Ties fall to the account
-/// id in every order.
+/// Put `list`'s accounts in `sort`'s order at `now_ms`. `availability` is
+/// the server's order and is kept as served; the others are evaluated here
+/// ([`dense::sort_accounts`]). `provider` is asked of the server too, and
+/// evaluated again here since milestone AL45: its order within a provider
+/// reads the windows (the depleted groups by their reset, then the weekly
+/// remaining share), so a watched table re-orders as windows change, and a
+/// hub that predates AL45 (by provider, then id) reads as a current one
+/// does. Ties fall to the account id in every order.
 pub fn sort_accounts(list: &mut AccountLimitsList, sort: LimitsSort, now_ms: i64) {
     match sort {
-        LimitsSort::Availability | LimitsSort::Provider => {}
+        LimitsSort::Availability => {}
         evaluated => dense::sort_accounts(&mut list.accounts, evaluated.into(), now_ms),
     }
 }
@@ -138,13 +142,29 @@ const LAYOUTS: [Layout; 4] = [
     },
 ];
 
+/// The placeholder line of a list without accounts, under the headers.
+pub const NO_ACCOUNTS_LINE: &str = "No accounts.";
+
 /// The dense table of `list` at `now_ms`, fitted to `width` columns when
 /// given (a terminal), else whole. A table that does not fit even in the
 /// narrowest layout is printed in it and wraps as the terminal wraps it.
+///
+/// One adaptive layout (`specs/Account-Limits-Dashboard.md` § WebUI
+/// dashboard, "One adaptive layout"; the operator's principle of
+/// 2026-11-02): a list without accounts is the same table, its header line
+/// printed and [`NO_ACCOUNTS_LINE`] in the rows' place, as the WebUI and the
+/// `ah tui` page draw it; never a different output.
 pub fn render(list: &AccountLimitsList, now_ms: i64, width: Option<usize>) -> String {
+    let mut text = fitted(list, now_ms, width);
     if list.accounts.is_empty() {
-        return "No accounts.\n".to_string();
+        text.push_str(NO_ACCOUNTS_LINE);
+        text.push('\n');
     }
+    text
+}
+
+/// The table in the widest layout that fits `width` (see [`render`]).
+fn fitted(list: &AccountLimitsList, now_ms: i64, width: Option<usize>) -> String {
     let Some(width) = width else {
         return render_layout(list, now_ms, LAYOUTS[0]);
     };
@@ -333,10 +353,16 @@ mod tests {
         let mut expected: Vec<(u8, f64, String)> = Vec::new();
         for (index, vector) in vectors.iter().enumerate() {
             let id = format!("claude:vector-{index:02}");
-            let rank = match vector["expected"]["state"].as_str().expect("state") {
-                "paced" => 0,
-                "unknown" => 1,
-                _ => 2,
+            // Since AL45 weekly-depleted before 5-hour-depleted: each vector
+            // has one depleted window, so `depleted_window` names the group.
+            let rank = match (
+                vector["expected"]["state"].as_str().expect("state"),
+                vector["expected"]["depleted_window"].as_str(),
+            ) {
+                ("paced", _) => 0,
+                ("unknown", _) => 1,
+                (_, Some("weekly")) => 2,
+                _ => 3,
             };
             let score = vector["expected"]["score"].as_f64().unwrap_or(0.0);
             expected.push((rank, score, id.clone()));
@@ -450,6 +476,23 @@ mod tests {
         }
     }
 
+    /// One adaptive layout (AL44 addendum): a list without accounts keeps
+    /// the header line, at every width, with the placeholder under it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al44_an_empty_list_keeps_the_header_line() {
+        let empty = list(Vec::new());
+        assert_eq!(
+            render(&empty, NOW, None),
+            "ACCOUNT  5H  WEEKLY  RESETS IN  RESETS  DATA\nNo accounts.\n"
+        );
+        let narrow = render(&empty, NOW, Some(40));
+        assert_eq!(
+            narrow,
+            "ACCOUNT  5H  WEEKLY  RESETS IN  RESETS\nNo accounts.\n"
+        );
+    }
+
     /// The other orders: nearest reset (none last), alphabetical, age
     /// (unknown last).
     #[test]
@@ -477,5 +520,53 @@ mod tests {
         assert_eq!(ids(&by_reset), ["amp:c", "claude:a", "codex:b"]);
         sort_accounts(&mut by_reset, LimitsSort::Age, NOW);
         assert_eq!(ids(&by_reset), ["amp:c", "claude:a", "codex:b"]);
+    }
+
+    /// AL45: `provider` is evaluated here too, so a list a hub served by
+    /// provider and then id (before AL45) prints with each provider's
+    /// weekly-depleted accounts first, by their weekly reset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al45_the_provider_order_is_evaluated_at_the_commands_clock() {
+        let weekly_out = |reset| vec![window("weekly", Some(100.0), "limited", Some(reset))];
+        // As an older hub serves them: by provider, then id.
+        let mut listed = list(vec![
+            account("claude:a-late", "anthropic", weekly_out(NOW + 50 * HOUR)),
+            account(
+                "claude:b-fresh",
+                "anthropic",
+                vec![window("weekly", Some(10.0), "ok", Some(NOW + 9 * HOUR))],
+            ),
+            account("claude:c-soon", "anthropic", weekly_out(NOW + 2 * HOUR)),
+            account(
+                "codex:a",
+                "openai-chatgpt",
+                vec![window("weekly", Some(60.0), "ok", None)],
+            ),
+            account(
+                "codex:b",
+                "openai-chatgpt",
+                vec![window("weekly", Some(20.0), "ok", None)],
+            ),
+        ]);
+        sort_accounts(&mut listed, LimitsSort::Provider, NOW);
+        let ids: Vec<&str> = listed.accounts.iter().map(|a| a.account_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude:c-soon",
+                "claude:a-late",
+                "claude:b-fresh",
+                "codex:b",
+                "codex:a"
+            ]
+        );
+        // `availability` stays the server's order.
+        let mut served = list(vec![
+            account("codex:z", "openai-chatgpt", Vec::new()),
+            account("claude:a", "anthropic", Vec::new()),
+        ]);
+        sort_accounts(&mut served, LimitsSort::Availability, NOW);
+        assert_eq!(served.accounts[0].account_id, "codex:z");
     }
 }

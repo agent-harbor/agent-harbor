@@ -1714,6 +1714,7 @@ async fn record_vm_session_state(
             );
             let session = InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session: Session {
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),
@@ -1750,6 +1751,8 @@ async fn record_vm_session_state(
                         .and_then(|selection| selection.fallback_reason.clone()),
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),
@@ -2417,6 +2420,7 @@ fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
         mount_path: req.cwd.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
         host: Some(req.vm_name.clone()),
         devcontainer_details: None,
+        bound_clone: None,
     }
 }
 

@@ -21,9 +21,26 @@
 //!   unified limit headers so the proxy's limit book has a window to report,
 //!   and counts accepted connections, which proves a refused request was
 //!   never forwarded.
+//! - **Rotating provider** (`tests/support/rotating_provider.rs`, through
+//!   `tests/support/shim_host.rs`): ChatGPT's backend for two held logins,
+//!   answering a model request of a limited login family with OpenAI's
+//!   `usage_limit_reached`. Justification: the switching counters count real
+//!   switches, and a switch needs an account to hit its usage limit on
+//!   demand, which a real provider cannot be made to do (and a test must
+//!   never present a token to one). Everything between the provider and the
+//!   agent is real: the `serve-remote` binary, the device relay's shim link
+//!   and the shim writing Goose's login store. Goose's requests are written
+//!   by the test in the shape Goose 1.50.1 sends them, as in
+//!   `credential_shim_link.rs` (Goose is not installed on the test hosts).
 //! - The device tokens, admin tokens, session API keys and provider keys are
 //!   throwaway test values; nothing here touches a real credential.
 
+#[cfg(unix)]
+#[path = "support/rotating_provider.rs"]
+mod rotating_provider;
+#[cfg(unix)]
+#[path = "support/shim_host.rs"]
+mod shim_host;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -93,6 +110,130 @@ fn assert_secret_free(log: &mut TestLog, label: &str, text: &str) {
     );
 }
 
+/// Whether `name` is a metric or label name of the text format
+/// (`[a-zA-Z_:][a-zA-Z0-9_:]*`; label names exclude `:`).
+fn is_metric_name(name: &str, colon: bool) -> bool {
+    let mut chars = name.chars();
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || (colon && c == ':');
+    chars.next().is_some_and(|first| allowed(first) && !first.is_ascii_digit())
+        && chars.all(allowed)
+}
+
+/// Parse `{name="value",...}` (after the metric name) of a sample line:
+/// `Some(rest after the closing brace)` when every label is well formed.
+fn parse_labels(text: &str) -> Option<&str> {
+    let mut rest = text.strip_prefix('{')?;
+    loop {
+        if let Some(after) = rest.strip_prefix('}') {
+            return Some(after);
+        }
+        let eq = rest.find('=')?;
+        if !is_metric_name(&rest[..eq], false) {
+            return None;
+        }
+        let mut chars = rest[eq + 1..].char_indices();
+        if chars.next()?.1 != '"' {
+            return None;
+        }
+        // The value: `\\`, `\"` and `\n` are its only escapes.
+        let mut end = None;
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '\\' => match chars.next()?.1 {
+                    '\\' | '"' | 'n' => {}
+                    _ => return None,
+                },
+                '"' => {
+                    end = Some(eq + 1 + index + 1);
+                    break;
+                }
+                '\n' => return None,
+                _ => {}
+            }
+        }
+        rest = &rest[end?..];
+        // Labels are separated by `,`; anything else must close the set.
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after;
+        } else if !rest.starts_with('}') {
+            return None;
+        }
+    }
+}
+
+/// The exposition parses as the text format 0.0.4
+/// (<https://prometheus.io/docs/instrumenting/exposition_formats/#text-format-details>):
+/// every family has one `# HELP` and one `# TYPE` line before its samples,
+/// every sample line is `name[{labels}] value` with a sample name of the
+/// family most recently typed (a summary's `_sum` and `_count`), a float
+/// value and no timestamp, and no family is described twice. Returns the
+/// family names.
+fn assert_exposition_parses(log: &mut TestLog, label: &str, text: &str) -> Vec<String> {
+    let mut families: Vec<String> = Vec::new();
+    let mut helped: Vec<String> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split(' ').next().unwrap_or_default();
+            log.check(
+                is_metric_name(name, true) && !helped.iter().any(|seen| seen == name),
+                format!("{label}: one well-formed HELP for {name}"),
+            );
+            helped.push(name.to_string());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').unwrap_or((rest, ""));
+            log.check(
+                ["counter", "gauge", "summary", "histogram", "untyped"].contains(&kind),
+                format!("{label}: {name} has a known type ({kind:?})"),
+            );
+            log.check(
+                helped.last().map(String::as_str) == Some(name)
+                    && !families.iter().any(|seen| seen == name),
+                format!("{label}: {name} is typed once, right after its HELP"),
+            );
+            families.push(name.to_string());
+            current = Some((name.to_string(), kind.to_string()));
+            continue;
+        }
+        log.check(
+            !line.is_empty() && !line.starts_with('#'),
+            format!("{label}: no blank or stray comment line ({line:?})"),
+        );
+        let name_end = line.find(['{', ' ']).unwrap_or(line.len());
+        let name = &line[..name_end];
+        let rest = if line[name_end..].starts_with('{') {
+            parse_labels(&line[name_end..])
+        } else {
+            Some(&line[name_end..])
+        };
+        let value = rest.and_then(|rest| rest.strip_prefix(' '));
+        let parsed = value.is_some_and(|value| {
+            !value.contains(' ')
+                && (value.parse::<f64>().is_ok() || ["NaN", "+Inf", "-Inf"].contains(&value))
+        });
+        log.check(
+            parsed,
+            format!("{label}: sample line is well formed: {line:?}"),
+        );
+        let of_family = current.as_ref().is_some_and(|(family, kind)| {
+            name == family
+                || (kind == "summary"
+                    && (name == format!("{family}_sum") || name == format!("{family}_count")))
+        });
+        log.check(
+            of_family,
+            format!("{label}: sample {name} follows its family's HELP and TYPE"),
+        );
+    }
+    log.check(
+        helped.len() == families.len(),
+        format!("{label}: every HELP has its TYPE"),
+    );
+    families
+}
+
 /// A simulated provider answering 200 with Anthropic's unified 5h window
 /// (utilization 0.42, reset in an hour).
 async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
@@ -125,6 +266,33 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 // ---------------------------------------------------------------------------
 // serve-remote
 // ---------------------------------------------------------------------------
+
+/// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
+/// § Metrics), without the prefix.
+const SERVE_REMOTE_FAMILIES: [&str; 22] = [
+    "requests_total",
+    "active_requests",
+    "request_duration_seconds",
+    "credential_wait_seconds_total",
+    "rate_limit_wait_seconds_total",
+    "account_healthy",
+    "account_health_state",
+    "account_limited",
+    "account_window_utilization_ratio",
+    "account_window_reset_timestamp_seconds",
+    "capture_sessions_active",
+    "account_live_sessions",
+    "live_tokens_active",
+    "live_connections",
+    "attached_shims",
+    "switch_not_adopted_versions",
+    "account_switches_total",
+    "switch_shim_outcomes_total",
+    "ingest_buffer_entries",
+    "ingest_dropped_total",
+    "ingest_rejected_total",
+    "ca_not_after_timestamp_seconds",
+];
 
 #[tokio::test]
 async fn serve_remote_admin_surface_fails_closed_by_default_and_health_is_public() {
@@ -452,8 +620,10 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
     );
     log.check(
         json["switching"]["attached_shims"] == 0
-            && json["switching"]["not_adopted"] == serde_json::json!([]),
-        "no shim and no demoted version",
+            && json["switching"]["not_adopted"] == serde_json::json!([])
+            && json["switching"]["switches"] == serde_json::json!([])
+            && json["switching"]["shim_outcomes"] == serde_json::json!([]),
+        "no shim, no demoted version, no switch",
     );
     log.check(
         json["ingest"].is_null(),
@@ -490,26 +660,24 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         ),
         "ah_llm_proxy_live_tokens_active 0".to_string(),
         "ah_llm_proxy_attached_shims 0".to_string(),
+        "ah_llm_proxy_request_duration_seconds_count 1".to_string(),
     ] {
         log.check(
             text.lines().any(|candidate| candidate == line),
             format!("metrics has {line:?}"),
         );
     }
-    for family in [
-        "ah_llm_proxy_active_requests",
-        "ah_llm_proxy_request_duration_milliseconds_total",
-        "ah_llm_proxy_credential_wait_milliseconds_total",
-        "ah_llm_proxy_rate_limit_wait_milliseconds_total",
-        "ah_llm_proxy_ingest_buffer_entries",
-        "ah_llm_proxy_ingest_dropped_total",
-        "ah_llm_proxy_ingest_rejected_total",
-    ] {
+    let families = assert_exposition_parses(&mut log, "serve-remote metrics", &text);
+    for family in SERVE_REMOTE_FAMILIES {
         log.check(
-            text.contains(&format!("# TYPE {family} ")),
+            families.iter().any(|name| name == &format!("ah_llm_proxy_{family}")),
             format!("metrics describes {family}"),
         );
     }
+    log.check(
+        families.len() == SERVE_REMOTE_FAMILIES.len(),
+        format!("metrics describes only the specified families: {families:?}"),
+    );
     let not_after = json["ca"]["not_after"].as_str().expect("not_after");
     let not_after = chrono::DateTime::parse_from_rfc3339(not_after).expect("rfc3339").timestamp();
     log.check(
@@ -660,8 +828,288 @@ async fn serve_remote_admin_token_file_must_be_owner_only() {
 }
 
 // ---------------------------------------------------------------------------
+// serve-remote: the switching counters
+// ---------------------------------------------------------------------------
+
+/// A throwaway credential-shim key (the shim's half of the link's secret).
+#[cfg(unix)]
+const SHIM_KEY: &str = "5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f0e5e1f";
+
+/// A shim host ([`shim_host::Host`]: two held ChatGPT logins on the rotating
+/// provider) whose admin surface opens to [`ADMIN_TOKEN`]. The returned
+/// directory holds the hashes file and must outlive the host.
+#[cfg(unix)]
+async fn admin_shim_host(log: &mut TestLog, run: &str) -> (shim_host::Host, tempfile::TempDir) {
+    let admin_dir = tempfile::tempdir().expect("tempdir");
+    let hashes = write_admin_hashes(admin_dir.path());
+    let host = shim_host::Host::start_with(log, run, |setup| {
+        setup.extra_args.extend([
+            "--admin-auth".to_string(),
+            format!("token-hashes:{}", hashes.display()),
+        ]);
+    })
+    .await;
+    (host, admin_dir)
+}
+
+/// The host's status (parsed and as text) and its exposition, read with the
+/// admin token; the exposition must parse.
+#[cfg(unix)]
+async fn switching_documents(
+    log: &mut TestLog,
+    host: &shim_host::Host,
+    label: &str,
+) -> (serde_json::Value, String, String) {
+    let admin = bearer(ADMIN_TOKEN);
+    let headers = [("Authorization", admin.as_str())];
+    let status = fetch(
+        host.proxy.addr(),
+        &host.ca_pem,
+        &get_with("/.well-known/agent-harbor/status", &headers),
+    )
+    .await;
+    let status_text = status.body_text();
+    log.line(format!("{label} status: {status_text}"));
+    log.check(status.status == 200, format!("{label}: status answers 200"));
+    let json: serde_json::Value = serde_json::from_slice(&status.body).expect("status JSON");
+    let metrics = fetch(
+        host.proxy.addr(),
+        &host.ca_pem,
+        &get_with("/.well-known/agent-harbor/metrics", &headers),
+    )
+    .await;
+    let metrics_text = metrics.body_text();
+    log.line(format!("{label} metrics:\n{metrics_text}"));
+    log.check(
+        metrics.status == 200,
+        format!("{label}: metrics answers 200"),
+    );
+    assert_exposition_parses(log, &format!("{label} metrics"), &metrics_text);
+    (json, status_text, metrics_text)
+}
+
+/// Neither document carries a token, a token digest, a device id, a capture
+/// session id, a provider-issued token, a placeholder login or the shim key
+/// of the test (`extra`: the run's own values).
+#[cfg(unix)]
+fn assert_switching_documents_secret_free(
+    log: &mut TestLog,
+    host: &shim_host::Host,
+    label: &str,
+    text: &str,
+    extra: &[&str],
+) {
+    let digests = [VALID_TOKEN, shim_host::OTHER_TOKEN, ADMIN_TOKEN].map(sha256_hex);
+    let issued = host.sim.issued_tokens();
+    log.check(!issued.is_empty(), "the provider issued tokens to look for");
+    let mut secrets: Vec<&str> = vec![
+        VALID_TOKEN,
+        shim_host::OTHER_TOKEN,
+        ADMIN_TOKEN,
+        SHIM_KEY,
+        DEVICE_ID,
+        "test-device-2",
+        shim_host::THIS_DEVICE,
+    ];
+    secrets.extend(digests.iter().map(String::as_str));
+    secrets.extend(issued.iter().map(String::as_str));
+    secrets.extend(extra.iter().copied().filter(|value| !value.is_empty()));
+    for secret in secrets {
+        log.check(
+            !text.contains(secret),
+            format!("{label} carries no {}", &secret[..secret.len().min(12)]),
+        );
+    }
+}
+
+/// The value of the unlabelled sample `name` in an exposition.
+#[cfg(unix)]
+fn sample_value(text: &str, name: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} "))?.parse().ok())
+}
+
+/// A session switched off a limited account through the real device relay's
+/// shim link (M1, Goose 1.50.1) is counted once as a switch for its reason
+/// and once each as an acknowledged order and an adoption, in the status
+/// document and the exposition, under the session's agent; the counts were
+/// zero before the switch. Neither document carries a secret of the run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_remote_counts_a_switch_its_shim_order_and_its_adoption() {
+    use ah_credentials::switch_shim::ShimKey;
+    let mut log = TestLog::new("serve_remote_counts_a_switch_its_shim_order_and_its_adoption");
+    let (host, _admin_dir) = admin_shim_host(&mut log, "admin-switch").await;
+    let (session, account, descriptor) =
+        host.open_goose(&mut log, VALID_TOKEN, "ah-admin-switch").await;
+    let root = shim_host::goose_root(&descriptor);
+    let placeholder = |root: &Path| {
+        shim_host::read_tokens(root)["access_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let placeholder_before = placeholder(root.path());
+    let relay = host.relay(&session, VALID_TOKEN).await;
+    let link = relay.credential_shim_link().expect("a device relay has a shim link");
+    let shim =
+        tokio::spawn(link.serve(shim_host::launch(root.path()), ShimKey::from_text(SHIM_KEY)));
+    host.wait_for_event(&mut log, &session, "shim_attached").await;
+
+    let (before, _, metrics) = switching_documents(&mut log, &host, "before").await;
+    log.check(
+        before["switching"]["switches"] == serde_json::json!([])
+            && before["switching"]["shim_outcomes"] == serde_json::json!([])
+            && before["switching"]["attached_shims"] == 1,
+        "before the switch: the shim is attached and nothing is counted",
+    );
+    log.check(
+        !metrics.lines().any(|line| {
+            line.starts_with("ah_llm_proxy_account_switches_total{")
+                || line.starts_with("ah_llm_proxy_switch_shim_outcomes_total{")
+        }),
+        "before the switch: the switching families have no sample",
+    );
+
+    // The session's account hits its usage limit (an hour away): M1 answers
+    // the pending request with the retryable 503, and the retry, carrying
+    // the login the shim wrote, is served on the other account.
+    host.sim.limit_family(host.families[&account], 3600);
+    let answered = host.goose_request(&session, root.path()).await;
+    log.check(
+        answered.status == 503,
+        format!(
+            "M1 answers the faulted request with 503: {}",
+            answered.status
+        ),
+    );
+    let retried = host.goose_request(&session, root.path()).await;
+    log.check(
+        retried.status == 200,
+        format!("the retry on the new account is served: {}", retried.status),
+    );
+    host.wait_for_event(&mut log, &session, "switch_adopted").await;
+    let placeholder_after = placeholder(root.path());
+
+    let (after, status_text, metrics) = switching_documents(&mut log, &host, "after").await;
+    log.check(
+        after["switching"]["switches"]
+            == serde_json::json!([{ "agent": "goose", "reason": "rate_limit", "count": 1 }]),
+        "the switch is counted once, for its reason, under the session's agent",
+    );
+    log.check(
+        after["switching"]["shim_outcomes"]
+            == serde_json::json!([
+                { "agent": "goose", "outcome": "ordered", "reason": null, "count": 1 },
+                { "agent": "goose", "outcome": "adopted", "reason": null, "count": 1 },
+            ]),
+        "the acknowledged order and the adoption are counted once each",
+    );
+    log.check(
+        after["sessions"]["live_tokens"] == 1,
+        "the shim link holds the one live device token",
+    );
+    for line in [
+        "ah_llm_proxy_account_switches_total{agent=\"goose\",reason=\"rate_limit\"} 1",
+        "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"ordered\",reason=\"\"} 1",
+        "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"adopted\",reason=\"\"} 1",
+        "ah_llm_proxy_attached_shims 1",
+        "ah_llm_proxy_live_tokens_active 1",
+    ] {
+        log.check(
+            metrics.lines().any(|candidate| candidate == line),
+            format!("metrics has {line:?}"),
+        );
+    }
+    log.check(
+        sample_value(&metrics, "ah_llm_proxy_live_connections").is_some_and(|open| open >= 1.0),
+        "live_connections counts the shim link",
+    );
+    let run_values = [
+        session.as_str(),
+        "ah-admin-switch",
+        placeholder_before.as_str(),
+        placeholder_after.as_str(),
+    ];
+    for (label, text) in [("status", &status_text), ("metrics", &metrics)] {
+        assert_switching_documents_secret_free(&mut log, &host, label, text, &run_values);
+    }
+    shim.abort();
+    let _ = shim.await;
+    drop(relay);
+}
+
+/// A switched session without a shim is counted as a switch and as a
+/// substitution for `no_shim`, in both documents.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_remote_counts_a_switch_without_a_shim_as_substituted() {
+    let mut log = TestLog::new("serve_remote_counts_a_switch_without_a_shim_as_substituted");
+    let (host, _admin_dir) = admin_shim_host(&mut log, "admin-noshim").await;
+    let (session, account, descriptor) =
+        host.open_goose(&mut log, VALID_TOKEN, "ah-admin-noshim").await;
+    let root = shim_host::goose_root(&descriptor);
+    host.sim.limit_family(host.families[&account], 3600);
+    let answered = host.goose_request(&session, root.path()).await;
+    log.check(
+        answered.status == 200,
+        format!(
+            "without a shim the request is replayed on the other account: {}",
+            answered.status
+        ),
+    );
+    host.wait_for_event(&mut log, &session, "account_switched").await;
+
+    let (json, status_text, metrics) = switching_documents(&mut log, &host, "after").await;
+    log.check(
+        json["switching"]["switches"]
+            == serde_json::json!([{ "agent": "goose", "reason": "rate_limit", "count": 1 }]),
+        "the switch is counted",
+    );
+    log.check(
+        json["switching"]["shim_outcomes"]
+            == serde_json::json!([
+                { "agent": "goose", "outcome": "substituted", "reason": "no_shim", "count": 1 },
+            ]),
+        "the substitution is counted with its reason",
+    );
+    for line in [
+        "ah_llm_proxy_account_switches_total{agent=\"goose\",reason=\"rate_limit\"} 1",
+        "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"substituted\",reason=\"no_shim\"} 1",
+        "ah_llm_proxy_attached_shims 0",
+    ] {
+        log.check(
+            metrics.lines().any(|candidate| candidate == line),
+            format!("metrics has {line:?}"),
+        );
+    }
+    let tokens = shim_host::read_tokens(root.path());
+    let placeholder = tokens["access_token"].as_str().unwrap_or_default();
+    let run_values = [session.as_str(), "ah-admin-noshim", placeholder];
+    for (label, text) in [("status", &status_text), ("metrics", &metrics)] {
+        assert_switching_documents_secret_free(&mut log, &host, label, text, &run_values);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // proxy
 // ---------------------------------------------------------------------------
+
+/// Every family `proxy` exports, in order (`specs/Remote-LLM-Proxy.md`
+/// § Metrics), without the prefix.
+const PROXY_FAMILIES: [&str; 11] = [
+    "requests_total",
+    "active_requests",
+    "request_duration_seconds",
+    "credential_wait_seconds_total",
+    "rate_limit_wait_seconds_total",
+    "prompt_tokens_total",
+    "completion_tokens_total",
+    "prepared_sessions",
+    "backend_healthy",
+    "backend_circuit_open",
+    "backend_active_requests",
+];
 
 /// The real `llm-api-proxy proxy` process.
 struct ForwardingProxy {
@@ -912,9 +1360,10 @@ async fn proxy_session_keys_never_open_the_admin_surface_and_admin_tokens_never_
     for line in [
         "ah_llm_proxy_requests_total{outcome=\"success\"} 0",
         "ah_llm_proxy_active_requests 0",
-        "ah_llm_proxy_request_duration_milliseconds_total 0",
-        "ah_llm_proxy_credential_wait_milliseconds_total 0",
-        "ah_llm_proxy_rate_limit_wait_milliseconds_total 0",
+        "ah_llm_proxy_request_duration_seconds_sum 0",
+        "ah_llm_proxy_request_duration_seconds_count 0",
+        "ah_llm_proxy_credential_wait_seconds_total 0",
+        "ah_llm_proxy_rate_limit_wait_seconds_total 0",
         "ah_llm_proxy_prepared_sessions 1",
         "ah_llm_proxy_backend_healthy{backend=\"backend-1\"} 0",
         "ah_llm_proxy_backend_circuit_open{backend=\"backend-1\"} 0",
@@ -925,6 +1374,17 @@ async fn proxy_session_keys_never_open_the_admin_surface_and_admin_tokens_never_
             format!("metrics has {line:?}"),
         );
     }
+    let families = assert_exposition_parses(&mut log, "proxy metrics", &text);
+    let expected: Vec<String> =
+        PROXY_FAMILIES.iter().map(|family| format!("ah_llm_proxy_{family}")).collect();
+    log.check(
+        families == expected,
+        format!("metrics describes exactly the specified families: {families:?}"),
+    );
+    log.check(
+        !text.contains(SESSION_KEY) && !text.contains(ADMIN_TOKEN),
+        "metrics carries neither the session key nor the admin token",
+    );
 
     // The admin token never prepares or carries a session.
     let refused = plain_fetch(

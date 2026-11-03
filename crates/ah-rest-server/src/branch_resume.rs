@@ -203,6 +203,8 @@ mod tests {
                 mount_path: workspace.to_string_lossy().into_owned(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -234,6 +236,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/child".to_string(),
                 events: "/api/v1/sessions/child/events".to_string(),

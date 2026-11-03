@@ -4573,6 +4573,23 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate Windows CLI staging, including a relocated Cargo target directory.
+test-stage-windows-cli:
+    @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
+
+# Package and import the real Playwright dependency closure with production rules.
+[positional-arguments]
+test-electron-playwright-package *cases:
+    @node "{{root-dir}}/tests/electron_playwright_package_test.cjs" "$@"
+
+# Build the actual custody crate for musl and run its real ancillary-message tests.
+test-key-custody-musl:
+    nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
+# Exercise a production Background Process binary on private X11 and D-Bus.
+test-background-linux-dbus binary:
+    python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -4653,6 +4670,10 @@ test-nix-flake-output-contract:
 # Builds the CLI twice with Nix, plus the release daemons.
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
+
+# Real portable release selector, committed-source checks and Cargo closures.
+test-electron-linux-release-channels:
+    @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -4979,6 +5000,35 @@ build-fskit-test-host-release-dev:
     @echo "🔐 Signed with: {{ CODESIGN_IDENTITY }} (Apple Development)"
     @echo "📋 Provisioning profile: {{ APPLE_PROVISIONING_PROFILE }}"
     @echo "📋 FSKit provisioning profile: {{ APPLE_FSKIT_PROVISIONING_PROFILE }}"
+
+# Sign a Nix-built `ah` package on this Mac with CODESIGN_IDENTITY (the FSKit
+# signing identity) and install the signed copy as
+# ~/.local/share/agent-harbor/signed-cli/current, so the device CA's Keychain
+# item is held in the team's partition and survives upgrades (decision Q108,
+# specs/Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade).
+#   just sign-macos-cli /nix/store/<hash>-agent-harbor-cli-<version>
+#   just sign-macos-cli "$(dirname "$(dirname "$(readlink -f "$(command -v ah)")")")" --dry-run
+[positional-arguments]
+sign-macos-cli source *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source="$1"
+    shift
+    export CODESIGN_IDENTITY="{{ CODESIGN_IDENTITY }}" CODESIGN_KEYCHAIN="{{ CODESIGN_KEYCHAIN }}"
+    export APPLE_DEVELOPMENT_TEAM="{{ APPLE_DEVELOPMENT_TEAM }}"
+    exec ./scripts/sign-macos-cli.sh --source "$source" "$@"
+
+# The decisions of scripts/sign-macos-cli.sh, with stub codesign, security and
+# nix-store (runs on any host).
+test-sign-macos-cli:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_sign_macos_cli
+
+# The release check that the macOS app and DMG carry the Background Process
+# bundle with its entitlements (scripts/check-macos-background-process.py), and
+# the staging of a loadable ah-background (scripts/stage-darwin-cli-binaries.sh).
+# Layout tests run on any host; the signature, DMG and staging tests need macOS.
+test-check-macos-background-process:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts/test_check_macos_background_process.py
 
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
@@ -7855,11 +7905,7 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # portability gate. Overwrite them with the portable musl-static binaries (the same
     # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
-    mkdir -p target/x86_64-unknown-linux-gnu/release
-    cp -f "$(nix build .#ah-portable --no-link --print-out-paths)/bin/ah" target/x86_64-unknown-linux-gnu/release/ah
-    cp -f "$(nix build .#ah-fs-snapshots-daemon-portable --no-link --print-out-paths)/bin/ah-fs-snapshots-daemon" target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-    cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
-    chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+    just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
     # build:libs first: the main process bundles @agent-harbor/webui-shared
     # (and its @agent-harbor/rest-client import), which resolve through their
@@ -7867,6 +7913,11 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
+
+# Inspect or stage the exact portable outputs consumed by the x64 installer.
+[positional-arguments]
+stage-electron-linux-portable-cli-x64 *args:
+    @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
 # Environment variables tell electron-builder to use system-provided tools
@@ -7923,7 +7974,19 @@ verify-electron-appimage path="":
 # For Windows: Builds x64 binaries with .exe suffix
 
 # Build CLI binaries for macOS (both architectures for universal Electron app)
-# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-background,ah-fs-snapshots-daemon,llm-api-proxy}
+#
+# ah-background is built by a cargo invocation of its own. Cargo unifies the
+# features of every package selected in one build, and ah-cli turns on
+# ah-semantic-index (fastembed, ONNX Runtime) in crates ah-background shares
+# with it (ah-server -> ah-rest-server). Built together, ah-background links
+# @rpath/libonnxruntime with an LC_RPATH into /nix/store: in a DMG it fails to
+# load on any Mac without that store path, and under the hardened runtime even
+# with it (library validation rejects the differently signed dylib). Built
+# alone it links only system libraries, as the Nix-built app's does
+# (specs/Packaging.md, "Nix-Built macOS App"), and
+# scripts/check-macos-background-process.py fails a release where it does not.
+#
 # Build CLI binaries for the current macOS architecture
 build-cli-darwin-current-arch:
     @if [ "$(uname -s)" != "Darwin" ]; then \
@@ -7942,6 +8005,7 @@ build-cli-darwin-current-arch:
     set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    cargo build --release --target "$TRIPLE" --package ah-background; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
@@ -7951,10 +8015,12 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
@@ -7963,7 +8029,8 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
@@ -7972,7 +8039,8 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
@@ -8067,6 +8135,7 @@ build-cli-linux-arm64:
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
@@ -8084,18 +8153,23 @@ build-cli-linux-arm64:
 # see crates/ah-semantic-index/Cargo.toml), so the build places Microsoft's
 # pinned onnxruntime.dll, with its license and notices, beside ah.exe
 # (scripts/provision-onnxruntime-windows.py); electron-builder.yml ships them.
+# Stage Cargo outputs before provisioning: CARGO_TARGET_DIR may relocate the
+# build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 
 # ============================================================================

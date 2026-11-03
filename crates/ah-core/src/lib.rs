@@ -56,6 +56,7 @@ pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
+pub mod session_workspace_cleanup;
 pub mod structured_prompt;
 // Compiled on every platform: `ah review` resolves its subject checkout
 // through it everywhere; only the Linux sandbox binds what it discovers.

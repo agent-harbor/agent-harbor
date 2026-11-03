@@ -11,6 +11,10 @@
 //!   vectors, the bars with the `│` marker and the `under` / `over` / `full`
 //!   words, the ETAs, and the collapse order; and a frame of the fallback
 //!   with a row's detail open.
+//! * `tui_al44_the_column_headers_stay_in_every_empty_state`: the AL44
+//!   addendum's one adaptive layout: loading, an unreadable list and a list
+//!   without accounts draw the same header line and column headers, with
+//!   the state's notice in the rows' place.
 //! * `tui_al43_limits_page_frames_carry_no_secret`: seeded secrets in the
 //!   scenario's credential fields never reach a rendered frame, at any width,
 //!   in any order, with any row's detail open, under either view.
@@ -319,17 +323,25 @@ fn table_lines(text: &str) -> Vec<String> {
 }
 
 /// The expected order of the vector accounts: the vectors' own states and
-/// scores (paced ascending, unknown, depleted), ties by id, with
+/// scores (paced ascending, unknown, depleted: since AL45 weekly-depleted
+/// before 5-hour-depleted, each vector with one depleted window and one
+/// such account per group, so `depleted_window` names the group), ties by
+/// id, with
 /// `claude:v03` moved by the scenario's reading (95 % an hour in: over pace).
 fn expected_vector_order(now: i64, vectors: &[serde_json::Value]) -> Vec<String> {
     let mut expected: Vec<(u8, f64, String)> = vectors
         .iter()
         .enumerate()
         .map(|(index, vector)| {
-            let rank = match vector["expected"]["state"].as_str().expect("state") {
-                "paced" => 0,
-                "unknown" => 1,
-                _ => 2,
+            let expected = &vector["expected"];
+            let rank = match (
+                expected["state"].as_str().expect("state"),
+                expected["depleted_window"].as_str(),
+            ) {
+                ("paced", _) => 0,
+                ("unknown", _) => 1,
+                (_, Some("weekly")) => 2,
+                _ => 3,
             };
             (
                 rank,
@@ -611,6 +623,59 @@ fn seeded_list(now: i64, vectors: &[serde_json::Value]) -> AccountLimitsList {
         account.vault_credentials = vec![vault.clone()];
     }
     list
+}
+
+/// One adaptive layout (AL44 addendum, 2026-11-02;
+/// `specs/Account-Limits-Dashboard.md` § "One adaptive layout"): with no row
+/// to show, the page keeps its column headers and puts the state's notice
+/// under them, at every width; it never draws a bare message instead.
+#[test]
+fn tui_al44_the_column_headers_stay_in_every_empty_state() {
+    let now = 1_800_000_000_000;
+    let loading = AccountLimitsPageModel::new(DenseOrder::default());
+    let mut failed = AccountLimitsPageModel::new(DenseOrder::default());
+    failed.apply(
+        PageMsg::ReadFailed("the invented hub could not be read".to_string()),
+        now,
+    );
+    let mut empty = AccountLimitsPageModel::new(DenseOrder::default());
+    assert!(empty.apply(
+        PageMsg::Snapshot(AccountLimitsList {
+            now_ms: now,
+            accounts: Vec::new(),
+            sync_status: None,
+            view: Some(hub_view(now)),
+        }),
+        now,
+    ));
+    let cases = [
+        (loading, "Reading the account limits…"),
+        (
+            failed,
+            "The account limits could not be read: the invented hub could not be read",
+        ),
+        (empty, "No accounts."),
+    ];
+    for (model, notice) in &cases {
+        let zone = ClockZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC"));
+        let view = project(model, now, zone);
+        assert_eq!(view.notice.as_deref(), Some(*notice));
+        for width in [160, 100, 70] {
+            let (text, _) = frame(&view, width);
+            let lines: Vec<&str> = text.lines().collect();
+            let header = lines
+                .iter()
+                .position(|line| line.contains("Account") && line.contains("Resets in"))
+                .unwrap_or_else(|| panic!("no column headers at {width} for {notice:?}:\n{text}"));
+            let below = lines[header + 1..].join(" ");
+            let first_words: String =
+                notice.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+            assert!(
+                below.contains(&first_words),
+                "the notice is not under the headers at {width}:\n{text}"
+            );
+        }
+    }
 }
 
 #[test]

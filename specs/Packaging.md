@@ -688,6 +688,12 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
       Agent Harbor                   # Electron main process
     Extensions/
       AgentHarborFSKitExtension.appex/     # FSKit filesystem extension (macOS 15.4+)
+    Library/
+      LoginItems/
+        Agent Harbor Background Process.app/   # Tier-1 Background Process (see below)
+          Contents/
+            MacOS/ah-background      # Tray, global shortcuts, launcher, hold-to-talk
+            Info.plist               # com.agentharbor.AgentHarbor.BackgroundProcess
     Resources/
       cli/
         ah                           # CLI binary (with embedded webui)
@@ -707,6 +713,16 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
+
+**Background Process bundle:** The GUI starts the Tier-1 Background Process from
+`Contents/Library/LoginItems/Agent Harbor Background Process.app`
+([Auto-Daemonization.md](Auto-Daemonization.md), "Tier 1"). electron-builder copies
+the staged `ah-background` to `Contents/Resources/cli/` (`extraResources`), and the
+`afterPack` hook moves it into that bundle with
+`crates/ah-background/macos/make-app-bundle.sh`. The bundle is signed with its own
+entitlements (see [Entitlements](#entitlements)). A release build that lacks the
+bundle, or whose bundle lacks its entitlements, fails the release workflow (see
+[CI (Production)](#ci-production)).
 
 **Per-architecture bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
 (x86_64). Each DMG contains a single-architecture app bundle with binaries named using
@@ -765,10 +781,10 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel    | Contents                                                                     | Target User                         |
-| ----------------------- | ---------------------------------------------------------------------------- | ----------------------------------- |
-| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension | Typical macOS users                 |
-| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions        | Developers who don't need GUI/FSKit |
+| Distribution Channel    | Contents                                                                                          | Target User                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + Background Process + FSKit extension | Typical macOS users                 |
+| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions                             | Developers who don't need GUI/FSKit |
 
 ### DMG Distribution
 
@@ -812,16 +828,17 @@ commit with a stable URL, and a flake output that fetches it by hash — was
 rejected because every input of the app can be built or pinned inside the Nix
 sandbox:
 
-| Bundle part                             | How the derivation produces it                                                                                                                                                                                                                                                                                                                                                                   |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                             |
-| Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists.                                                                                 |
-| `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                  |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference. |
-| `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                               |
-| Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                             |
-| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                               |
-| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                  |
+| Bundle part                             | How the derivation produces it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                          |
+| Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists.                                                                                                                                                                                                                              |
+| `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                               |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                              |
+| `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input). |
+| `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                          |
+| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                                                                                                                                                                            |
+| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 The alternatives were rejected for these reasons:
 
@@ -895,11 +912,6 @@ AgentHarborFSKitExtension.appex>; }`, places it at `Contents/Extensions/`,
   the host re-signed as described below. Without the extension, snapshot
   provider selection falls back to the next provider
   ([CLI-FS-Snapshot-Provider-Selection.md](CLI-FS-Snapshot-Provider-Selection.md)).
-- **The Tier-1 background process** (`Contents/Library/LoginItems/Agent
-Harbor Background Process.app`). `ah-background` uses Slint's Skia
-  renderer, whose build script downloads prebuilt Skia binaries, and no Nix
-  derivation builds it yet. The app already treats a missing binary as "not
-  installed" (`electron-app/src/main/background-process.ts`).
 - **The bundled AI agents** (`codex`, `codex-acp`, `claude-code-acp`). A
   Nix-managed host installs them from the same flake (`ah-agents`), and the
   Nix builds of these agents reference the store, so copying them into a
@@ -938,6 +950,13 @@ order as [Signing Order](#signing-order):
 These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
 byte-for-byte traceable to a flake revision.
+
+The standalone `ah` package (`packages.aarch64-darwin.ah`) has its own
+post-build step, `just sign-macos-cli <output>`: on the Mac, with the
+developer's `CODESIGN_IDENTITY`, it installs a signed copy outside the store,
+so that the macOS Keychain keeps the device CA key in the team's partition
+across upgrades
+([Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)).
 
 **Installation.** The app is installed by copying it to `/Applications`. A
 symlink is not enough, because system extension activation and Launch
@@ -2272,8 +2291,10 @@ sign nested bundles and executables first, then the containing bundle. Do **not*
 
 1. Sign CLI binaries in `Resources/cli/` (hardened runtime)
 2. Sign `AgentHarborFSKitExtension.appex` with FSKit entitlements
-3. Sign `AgentHarbor.app` with host app entitlements
-4. Sign the DMG itself
+3. Sign `Library/LoginItems/Agent Harbor Background Process.app` with its own
+   entitlements
+4. Sign `AgentHarbor.app` with host app entitlements
+5. Sign the DMG itself
 
 ### Local Development
 
@@ -2295,6 +2316,26 @@ sign nested bundles and executables first, then the containing bundle. Do **not*
   Gatekeeper verification
 - **`--for-notarization` flag**: Tells rcodesign to add hardened runtime + timestamp
   (equivalent to `codesign --options runtime --timestamp`)
+- **One re-sign of the whole app**: a single `rcodesign sign` re-signs the app and
+  every nested bundle inside out. rcodesign does not carry a nested bundle's
+  existing entitlements over, so each nested bundle with entitlements of its own is
+  given them by a scoped `--entitlements-xml-file <bundle-relative path>:<file>`:
+  the FSKit extension and the Background Process bundle.
+- **Background Process check**: after that re-sign, and again on the signed DMG,
+  `scripts/check-macos-background-process.py` fails the workflow unless
+  `Contents/Library/LoginItems/Agent Harbor Background Process.app` exists, its
+  `Info.plist` has bundle id `com.agentharbor.AgentHarbor.BackgroundProcess` and
+  executable `ah-background`, `Contents/MacOS/ah-background` is executable and
+  links only system libraries (`/usr/lib/`, `/System/`) with no `LC_RPATH` into
+  `/nix/store`, its signature grants `com.apple.security.device.audio-input`, and
+  `codesign --verify --deep --strict` passes on the bundle and on the app. Each step
+  before it degrades silently when the bundle is missing, so this check is what
+  makes such a build fail.
+- **`ah-background` is built on its own**: the `build-cli-darwin-*` recipes build it
+  in a separate `cargo build`, because Cargo unifies features across the packages
+  of one build and `ah-cli` would otherwise link ONNX Runtime into it; staging
+  (`fix-macos-nix-refs.sh`) deletes the `/nix/store` `LC_RPATH` the dev shell bakes
+  into every binary from binaries that load nothing through `@rpath`.
 
 **Note:** There is a plan to unify local and CI pipelines so both use `rcodesign` for
 signing and `rcodesign notary-submit --staple` for notarization. See
@@ -2324,6 +2365,12 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 | `com.apple.security.files.user-selected.read-write` | User file access                                          |
 | `com.apple.security.application-groups`             | IPC with host app via `group.com.agentharbor.AgentHarbor` |
 
+**Background Process** (`crates/ah-background/macos/entitlements.plist`):
+
+| Entitlement                             | Purpose                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------- |
+| `com.apple.security.device.audio-input` | Hold-to-talk records in process; the hardened runtime denies the mic without it |
+
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
 The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
@@ -2345,9 +2392,10 @@ This is handled by:
    FSKit-specific entitlements and embeds provisioning profiles for both the host app
    and the extension.
 
-2. **`signIgnore`** in `electron-builder.yml` — a regex that tells `@electron/osx-sign`
-   to skip `AgentHarborFSKitExtension.appex` entirely, preserving the correct signature
-   applied by `afterPack.cjs`.
+2. **`signIgnore`** in `electron-builder.yml` — regexes that tell `@electron/osx-sign`
+   to skip `AgentHarborFSKitExtension.appex` and `Agent Harbor Background Process.app`
+   entirely, preserving the signatures `afterPack.cjs` applied with their own
+   entitlements.
 
 3. electron-builder then signs the host app and all helpers with the host entitlements
    and `entitlementsInherit` respectively, sealing the already-signed extension inside.

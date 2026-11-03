@@ -98,6 +98,12 @@
   - [[file:2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org][2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org]]:
     the reaper side — why a session's clone/snapshot can be gone at resume time.
   - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]].
+  - Since =c2bf3d1c7b8= (the REST executor records a provisioned Git
+    workspace's cleanup handle on the session record and releases it at the
+    next executor start for sessions in =stopped= or =cancelled=, a session
+    the daemon's startup marking moved from =running= to =stopped= included):
+    a resume of a Git-provider session in that state must re-provision its
+    worktree; the one it had is gone by design.
 
 * Reproduction
 

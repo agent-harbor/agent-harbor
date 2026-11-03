@@ -46,8 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_proxy_ca_custody::{
-    CA_KEY_CREDENTIAL_NAME, CaKeyStore, CaKeyStoreError, CustodyPlatform, FIX_PROXY_TRUST_COMMAND,
-    KeyAccess, SystemdCredential,
+    BuildPartition, CA_KEY_CREDENTIAL_NAME, CaKeyStore, CaKeyStoreError, CustodyPlatform,
+    FIX_PROXY_TRUST_COMMAND, KeyAccess, SystemdCredential,
 };
 use llm_api_proxy::device_ca::{device_ca_dir, device_ca_state, platform_uses_device_ca};
 use llm_api_proxy::remote::ca;
@@ -158,6 +158,10 @@ pub struct CaState {
     /// Why this build cannot read the stored key without a dialog, as a
     /// launch reads it (decision Q108); the device CA only.
     pub key_unreadable: Option<String>,
+    /// The Keychain partition this build creates items in, when it cannot
+    /// read the key ([`Self::key_unreadable`]): whether re-creating the item
+    /// ends the per-upgrade approval (a team-signed build) or not.
+    pub build_partition: Option<BuildPartition>,
     /// Why the key is believed to be in the systemd credential (Q62).
     pub credential: Option<CredentialEvidence>,
     /// What is wrong with the systemd credential this process can see.
@@ -189,6 +193,7 @@ impl CaState {
             store_problem: None,
             access: None,
             key_unreadable: None,
+            build_partition: None,
             credential: None,
             credential_problem: None,
             trust: None,
@@ -298,13 +303,7 @@ impl CaState {
                 problems.push(problem);
             }
             if let Some(error) = &self.key_unreadable {
-                problems.push(format!(
-                    "this build of Agent Harbor cannot read the private key without an approval \
-                     ({error}): until it is approved, launches sign with a per-session CA and \
-                     agents that verify only against the system trust settings (agy) are \
-                     refused; run `{FIX_PROXY_TRUST_COMMAND}` in a terminal at the Mac's screen \
-                     and choose \"Always Allow\" (decision Q108)"
-                ));
+                problems.push(key_unreadable_problem(error, self.build_partition.as_ref()));
             }
             if let (Some(KeyLocation::OsStore), Some(error)) = (self.key, &self.store_problem) {
                 problems.push(format!("the OS secret store could not be asked: {error}"));
@@ -502,6 +501,9 @@ pub fn inspect_with(ctx: &ProxyTrustContext, report: Option<&ServerCaReport>) ->
     if platform_uses_device_ca(ctx.platform) {
         let mut state = custody_state(CaRole::Local, &ctx.device_ca(), Some(&[]));
         state.key_unreadable = launch_read_problem(ctx, &state);
+        if state.key_unreadable.is_some() {
+            state.build_partition = Some(ctx.launch_key_store.build_partition());
+        }
         state.trust = trust_of(ctx, state.cert_pem.as_deref());
         states.push(state);
     }
@@ -663,6 +665,49 @@ fn launch_read_problem(ctx: &ProxyTrustContext, state: &CaState) -> Option<Strin
     match ctx.launch_key_store.get(sha256) {
         Ok(_) => None,
         Err(error) => Some(error.to_string()),
+    }
+}
+
+/// The problem `ah health` reports for a device CA key this build cannot
+/// read as a launch reads it (`error`), worded by the partition this build
+/// creates Keychain items in (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade):
+///
+/// - **Team-signed** (`teamid:<team>`): the item is not in the team's
+///   partition, so a build that was not team-signed (or another team's)
+///   created it. One re-creation by this build moves it there, and later
+///   builds signed by the team read it with no approval, so the advice is to
+///   repair *once*.
+/// - **This build only** (ad hoc, every unsigned Nix build): the repair
+///   helps until the next upgrade, which needs it again; the way out is to
+///   install signed binaries.
+/// - Otherwise (not determined): the repair alone.
+fn key_unreadable_problem(error: &str, partition: Option<&BuildPartition>) -> String {
+    let base = format!(
+        "this build of Agent Harbor cannot read the private key without an approval ({error})"
+    );
+    let consequence = "launches sign with a per-session CA and agents that verify only against \
+                       the system trust settings (agy) are refused";
+    match partition {
+        Some(BuildPartition::Team(team)) => format!(
+            "{base}: this build is signed by the Apple team {team}, but the key's Keychain item \
+             is not in that team's partition (teamid:{team}); an earlier build that was not \
+             signed by the team created it, in a partition of that build alone. Until the item \
+             is re-created, {consequence}. Run `{FIX_PROXY_TRUST_COMMAND}` once, in a terminal \
+             at the Mac's screen, and choose \"Always Allow\": it re-creates the item under the \
+             team, and later builds signed by the team read it with no approval (decision Q108)"
+        ),
+        Some(BuildPartition::ThisBuildOnly) => format!(
+            "{base}: until it is approved, {consequence}; run `{FIX_PROXY_TRUST_COMMAND}` in a \
+             terminal at the Mac's screen and choose \"Always Allow\". This build is not signed \
+             by an Apple team (it is signed ad hoc), so the Keychain binds the key to this build \
+             alone and the next upgrade needs the approval again, until the installed `ah` is \
+             signed with the team's identity (`just sign-macos-cli`, decision Q108)"
+        ),
+        Some(BuildPartition::NotApplicable | BuildPartition::Unknown(_)) | None => format!(
+            "{base}: until it is approved, {consequence}; run `{FIX_PROXY_TRUST_COMMAND}` in a \
+             terminal at the Mac's screen and choose \"Always Allow\" (decision Q108)"
+        ),
     }
 }
 

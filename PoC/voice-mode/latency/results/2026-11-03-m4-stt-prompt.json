@@ -1,0 +1,5376 @@
+{
+ "schema": "voice-poc.latency.stt-prompt.v1",
+ "meta": {
+  "host": "m4",
+  "started": 1793673631.643,
+  "finished": 1793673734.869,
+  "stt_url": "http://gpu-server-002.home.arpa:8771",
+  "stt_model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "repeat": 3,
+  "argv": [
+   "--repeat",
+   "3",
+   "--export",
+   "results/2026-11-03-m4-stt-prompt"
+  ]
+ },
+ "criterion": {
+  "primary": "exact WER (identifiers are single tokens), corpus, condition screen against none",
+  "tokens_exact": "lower case, split on whitespace, leading/trailing punctuation stripped from each token",
+  "tokens_words": "speech/bench.py words(): lower case, '-' and every non [a-z0-9'] character a space",
+  "identifier": "a reference token containing _ . - / or a capital after its first character",
+  "transcript_used": "round 1 of each utterance and condition",
+  "interval": "95 % percentile bootstrap over utterances, 10000 draws, seed 20261103",
+  "paired_test": "exact two-sided Wilcoxon signed-rank on per-utterance edit differences (zeros dropped, midranks for ties)",
+  "latency": "request → transcript, rounds meeting guard.IdleThreshold only, at least 3; median per condition and the median of per-utterance paired differences, with the Wilcoxon test",
+  "load": "WER at any m4 load (server-side transcripts); latency at the 4.0 threshold"
+ },
+ "threshold": {
+  "load_fraction": 0.25,
+  "memory_pressure": "normal",
+  "feed_lag_max": 0.1,
+  "server_load_fraction": 1.0,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1
+ },
+ "screens": [
+  {
+   "name": "editor-screen",
+   "app": "Visual Studio Code",
+   "title": "screen.py — conductor",
+   "lines": [
+    "def capped_item(snap: Snapshot, max_tokens: int, count: TokenCounter) -> CappedItem:",
+    "    ids = snap.ids[:max_ids]",
+    "    text = render(ids, sel, title, app)",
+    "class ScreenContext:  # refreshes on speech start and on a focus change",
+    "    def speech_started(self) -> None: self.request('speech_start')",
+    "class HelperSources:  # ../screen-context/source.py",
+    "def stt_prompt(ids, max_chars=STT_PROMPT_CHARS):",
+    "Ln 214, Col 9  Python  conductor"
+   ],
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor"
+  },
+  {
+   "name": "terminal-git",
+   "app": "iTerm2",
+   "title": "zsh — agent-harbor",
+   "lines": [
+    "$ git branch -a",
+    "* voice-campaign",
+    "  agents-to-dev-2026-10-30",
+    "  remotes/origin/agents",
+    "$ git log --oneline -3",
+    "c580f4809 feat(voice-mode): start the brain on a stable partial",
+    "$ repro ws status",
+    "agent-harbor  voice-campaign  clean    reprobuild  dev  clean",
+    "metacraft-dev-guidelines  latest  clean"
+   ],
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest"
+  },
+  {
+   "name": "editor-rust",
+   "app": "Cursor",
+   "title": "lib.rs — ah-voice-core",
+   "lines": [
+    "use serde_json::Value;",
+    "use tokio::sync::mpsc;",
+    "pub struct VoiceCallResponder { session: AcpSession }",
+    "impl VoiceCallResponder {",
+    "    pub async fn spawn_session(&self, call_id: CallId) -> Result<AcpSession> {",
+    "        let client = ah_rest_client::Client::new();",
+    "[dependencies] ah-voice-core = { path = \"../ah-voice-core\" }"
+   ],
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies"
+  },
+  {
+   "name": "editor-brain",
+   "app": "Visual Studio Code",
+   "title": "brain.py — brain",
+   "lines": [
+    "DENIED_TOOLS = ('Bash', 'Edit', 'Write')",
+    "class AcpAgent:",
+    "    def open_turn(self, text) -> Turn:",
+    "    def cancel_turn(self, turn):",
+    "def describe_screen(e):",
+    "def workspace_facts(cwd): return head_branch(cwd)",
+    "Ln 388, Col 5  Python  brain"
+   ],
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain"
+  },
+  {
+   "name": "editor-talker",
+   "app": "Visual Studio Code",
+   "title": "server.py — talker",
+   "lines": [
+    "from onset import LeadingSilenceTrimmer, TrimSettings",
+    "    async def on_response_cancel(self, ev):",
+    "        self.session.x_prefill = 'incremental'",
+    "def chunked_generate(model, first_chunk=14, wav_chunk=12):",
+    "MODEL_REVISION = 'd59117d19ddb8a28a62f1b5f4e3b34ac48d510a4'",
+    "Ln 702, Col 13  Python  talker"
+   ],
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker"
+  },
+  {
+   "name": "editor-guard",
+   "app": "Visual Studio Code",
+   "title": "guard.py — latency",
+   "lines": [
+    "class IdleThreshold:",
+    "    load_fraction: float = 0.25",
+    "    feed_lag_max: float = 0.1",
+    "def talker_recovery(report: dict) -> dict:",
+    "class BenchLock:  # flock on bench.lock",
+    "def server_load(host: str, timeout: float = 20) -> dict:",
+    "Ln 245, Col 7  Python  latency"
+   ],
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency"
+  },
+  {
+   "name": "finder-workspace",
+   "app": "Finder",
+   "title": "voice-campaign",
+   "lines": [
+    "agent-harbor  ah-vm-image-templates  infra  metacraft-dev-guidelines",
+    "nixpkgs  platform  reprobuild  reprobuild-pm  reproos",
+    "reprobuild-llm-agent-packages  third-party  workspace-projects.md",
+    "llm-api-proxy  repro-workspace.toml"
+   ],
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos"
+  },
+  {
+   "name": "spec-voice",
+   "app": "Google Chrome",
+   "title": "Voice-Channel.md — specs",
+   "lines": [
+    "## Abstract TranscriptionProvider Trait",
+    "interface TranscriptionOptions { prompt?: string; word_timestamps?: boolean }",
+    "| DomainErrorCorrector | Vocabulary matching (Levenshtein, Soundex/Metaphone) |",
+    "See Milestones-Files.md and User-Onboarding.md",
+    "GET /api/v1/voice/calls/{callId}/context"
+   ],
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context"
+  },
+  {
+   "name": "editor-webui",
+   "app": "Visual Studio Code",
+   "title": "VoiceCallPanel.tsx — webui",
+   "lines": [
+    "export function VoiceCallPanel({ callId }: Props) {",
+    "  const session = useVoiceSession(callId);",
+    "  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });",
+    "  session.onPartialTranscript((t) => setPartial(t));",
+    "Ln 31, Col 22  TypeScript React"
+   ],
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React"
+  },
+  {
+   "name": "terminal-fleet",
+   "app": "iTerm2",
+   "title": "ssh — gpu-server-002",
+   "lines": [
+    "$ docker ps --format '{{.Names}}'",
+    "voice-talker  voice-stt  voice-tts",
+    "$ systemctl status llm-serve",
+    "llm-serve.service: inactive (dead)",
+    "$ ssh macbook-2012.home.arpa systemctl status llm-api-proxy",
+    "kokoro-fastapi-gpu  speaches"
+   ],
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches"
+  }
+ ],
+ "conditions": [
+  "none",
+  "screen",
+  "other"
+ ],
+ "rounds": [
+  {
+   "round": 1,
+   "load_before": {
+    "host": "m4",
+    "at": 1793673637.02,
+    "loadavg": [
+     20.07,
+     26.95,
+     27.49
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_before": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     5.22,
+     5.16,
+     3.97
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673637.04
+   },
+   "started": 1793673637.138,
+   "load_after": {
+    "host": "m4",
+    "at": 1793673665.449,
+    "loadavg": [
+     14.56,
+     24.96,
+     26.75
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_after": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     11.76,
+     6.61,
+     4.49
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 89,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673665.483
+   },
+   "finished": 1793673665.587
+  },
+  {
+   "round": 2,
+   "load_before": {
+    "host": "m4",
+    "at": 1793673670.59,
+    "loadavg": [
+     13.63,
+     24.6,
+     26.61
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_before": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     11.46,
+     6.63,
+     4.51
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673670.608
+   },
+   "started": 1793673670.704,
+   "load_after": {
+    "host": "m4",
+    "at": 1793673700.112,
+    "loadavg": [
+     10.46,
+     22.77,
+     25.88
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_after": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     11.67,
+     7.16,
+     4.75
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 26,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673700.126
+   },
+   "finished": 1793673700.22
+  },
+  {
+   "round": 3,
+   "load_before": {
+    "host": "m4",
+    "at": 1793673705.223,
+    "loadavg": [
+     9.86,
+     22.44,
+     25.74
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_before": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     10.98,
+     7.09,
+     4.74
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673705.236
+   },
+   "started": 1793673705.332,
+   "load_after": {
+    "host": "m4",
+    "at": 1793673734.761,
+    "loadavg": [
+     7.77,
+     20.74,
+     25.01
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 76
+   },
+   "server_after": {
+    "host": "gpu-server-002.home.arpa",
+    "loadavg": [
+     19.52,
+     9.55,
+     5.63
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22831,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 22,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793673734.775
+   },
+   "finished": 1793673734.866
+  }
+ ],
+ "records": [
+  {
+   "id": "s1u1",
+   "screen": 0,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Open capped_item and check max_tokens.",
+   "spoken": "Open capped item and check max tokens.",
+   "voice": "Samantha",
+   "audio_secs": 2.338,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2233,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2382,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2426,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Open capped item and check max tokens",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u1",
+   "screen": 0,
+   "condition": "screen",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "Open capped_item and check max_tokens.",
+   "spoken": "Open capped item and check max tokens.",
+   "voice": "Samantha",
+   "audio_secs": 2.338,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2313,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2379,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2352,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Open capped item and check max tokens",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u1",
+   "screen": 0,
+   "condition": "other",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "Open capped_item and check max_tokens.",
+   "spoken": "Open capped item and check max tokens.",
+   "voice": "Samantha",
+   "audio_secs": 2.338,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2253,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2465,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2335,
+     "text": "Open capped item and check max tokens",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Open capped item and check max tokens",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u2",
+   "screen": 0,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Does ScreenContext call speech_started?",
+   "spoken": "Does Screen Context call speech started?",
+   "voice": "Daniel",
+   "audio_secs": 2.441,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2438,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2381,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2514,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Does Scream Context call speech started?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u2",
+   "screen": 0,
+   "condition": "screen",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "Does ScreenContext call speech_started?",
+   "spoken": "Does Screen Context call speech started?",
+   "voice": "Daniel",
+   "audio_secs": 2.441,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2304,
+     "text": "Does ScreamContext call speech started?",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2513,
+     "text": "Does ScreamContext call speech started?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2444,
+     "text": "Does ScreamContext call speech started?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Does ScreamContext call speech started?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 5,
+    "edits_words": 1,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u2",
+   "screen": 0,
+   "condition": "other",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "Does ScreenContext call speech_started?",
+   "spoken": "Does Screen Context call speech started?",
+   "voice": "Daniel",
+   "audio_secs": 2.441,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2364,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2492,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2466,
+     "text": "Does Scream Context call speech started?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Does Scream Context call speech started?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u3",
+   "screen": 0,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Move stt_prompt next to HelperSources.",
+   "spoken": "Move stt prompt next to Helper Sources.",
+   "voice": "Samantha",
+   "audio_secs": 2.686,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.255,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2724,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.248,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Move STT prompt next to helper sources",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u3",
+   "screen": 0,
+   "condition": "screen",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "Move stt_prompt next to HelperSources.",
+   "spoken": "Move stt prompt next to Helper Sources.",
+   "voice": "Samantha",
+   "audio_secs": 2.686,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2396,
+     "text": "Move stt prompt next to helper sources",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2409,
+     "text": "Move stt prompt next to helper sources",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2458,
+     "text": "Move stt prompt next to helper sources",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Move stt prompt next to helper sources",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u3",
+   "screen": 0,
+   "condition": "other",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "Move stt_prompt next to HelperSources.",
+   "spoken": "Move stt prompt next to Helper Sources.",
+   "voice": "Samantha",
+   "audio_secs": 2.686,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2328,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.242,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.242,
+     "text": "Move STT prompt next to helper sources",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Move STT prompt next to helper sources",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u4",
+   "screen": 0,
+   "condition": "none",
+   "prompt": null,
+   "ref": "What is STT_PROMPT_CHARS set to?",
+   "spoken": "What is STT prompt chars set to?",
+   "voice": "Daniel",
+   "audio_secs": 2.498,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.242,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2469,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.247,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "What is STT prompt char said to vote?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u4",
+   "screen": 0,
+   "condition": "screen",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "What is STT_PROMPT_CHARS set to?",
+   "spoken": "What is STT prompt chars set to?",
+   "voice": "Daniel",
+   "audio_secs": 2.498,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2514,
+     "text": "What is stt-prompt-char set to vote?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2505,
+     "text": "What is stt-prompt-char set to vote?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2511,
+     "text": "What is stt-prompt-char set to vote?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "What is stt-prompt-char set to vote?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 7,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s1u4",
+   "screen": 0,
+   "condition": "other",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "What is STT_PROMPT_CHARS set to?",
+   "spoken": "What is STT prompt chars set to?",
+   "voice": "Daniel",
+   "audio_secs": 2.498,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2615,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.2347,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2499,
+     "text": "What is STT prompt char said to vote?",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "What is STT prompt char said to vote?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u1",
+   "screen": 1,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Merge origin/agents into voice-campaign.",
+   "spoken": "Merge origin agents into voice campaign.",
+   "voice": "Daniel",
+   "audio_secs": 2.51,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2371,
+     "text": "Merge origin agents into voice campaign.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2558,
+     "text": "Merge origin agents into voice campaign.",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2511,
+     "text": "Merge origin agents into voice campaign.",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Merge origin agents into voice campaign.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u1",
+   "screen": 1,
+   "condition": "screen",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Merge origin/agents into voice-campaign.",
+   "spoken": "Merge origin agents into voice campaign.",
+   "voice": "Daniel",
+   "audio_secs": 2.51,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2366,
+     "text": "merge origin agents into voice campaign",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2742,
+     "text": "merge origin agents into voice campaign",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2458,
+     "text": "merge origin agents into voice campaign",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "merge origin agents into voice campaign",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u1",
+   "screen": 1,
+   "condition": "other",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Merge origin/agents into voice-campaign.",
+   "spoken": "Merge origin agents into voice campaign.",
+   "voice": "Daniel",
+   "audio_secs": 2.51,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2466,
+     "text": "merge origin agents into voice campaign.",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2378,
+     "text": "merge origin agents into voice campaign.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2481,
+     "text": "merge origin agents into voice campaign.",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "merge origin agents into voice campaign.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u2",
+   "screen": 1,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Is reprobuild still on dev?",
+   "spoken": "Is reprobuild still on dev?",
+   "voice": "Samantha",
+   "audio_secs": 1.611,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.221,
+     "text": "Is Reprobuld still on dev?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2252,
+     "text": "Is Reprobuld still on dev?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2235,
+     "text": "Is Reprobuld still on dev?",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Is Reprobuld still on dev?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 1,
+    "ref_words": 5,
+    "edits_words": 1,
+    "ids": 0,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u2",
+   "screen": 1,
+   "condition": "screen",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Is reprobuild still on dev?",
+   "spoken": "Is reprobuild still on dev?",
+   "voice": "Samantha",
+   "audio_secs": 1.611,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2272,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2562,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2352,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "is reprobuild still on dev?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 0,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u2",
+   "screen": 1,
+   "condition": "other",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Is reprobuild still on dev?",
+   "spoken": "Is reprobuild still on dev?",
+   "voice": "Samantha",
+   "audio_secs": 1.611,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2256,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2248,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2249,
+     "text": "is reprobuild still on dev?",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "is reprobuild still on dev?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 0,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u3",
+   "screen": 1,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Push agents-to-dev-2026-10-30.",
+   "spoken": "Push agents to dev 2026 10 30.",
+   "voice": "Daniel",
+   "audio_secs": 3.309,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2763,
+     "text": "Push agents to dev 2026 1030.",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.2389,
+     "text": "Push agents to dev 2026 1030.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2546,
+     "text": "Push agents to dev 2026 1030.",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Push agents to dev 2026 1030.",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 5,
+    "ref_words": 7,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u3",
+   "screen": 1,
+   "condition": "screen",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Push agents-to-dev-2026-10-30.",
+   "spoken": "Push agents to dev 2026 10 30.",
+   "voice": "Daniel",
+   "audio_secs": 3.309,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2437,
+     "text": "push agents-to-dev-2026-10-30",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2635,
+     "text": "push agents-to-dev-2026-10-30",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.258,
+     "text": "push agents-to-dev-2026-10-30",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "push agents-to-dev-2026-10-30",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 0,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u3",
+   "screen": 1,
+   "condition": "other",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Push agents-to-dev-2026-10-30.",
+   "spoken": "Push agents to dev 2026 10 30.",
+   "voice": "Daniel",
+   "audio_secs": 3.309,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2694,
+     "text": "push agents to dev 2026-1030.",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.3752,
+     "text": "push agents to dev 2026-1030.",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2626,
+     "text": "push agents to dev 2026-1030.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "push agents to dev 2026-1030.",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u4",
+   "screen": 1,
+   "condition": "none",
+   "prompt": null,
+   "ref": "What changed in metacraft-dev-guidelines?",
+   "spoken": "What changed in metacraft dev guidelines?",
+   "voice": "Samantha",
+   "audio_secs": 2.336,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2308,
+     "text": "What changed in Metacraft Dev Guidelines?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.233,
+     "text": "What changed in Metacraft Dev Guidelines?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2284,
+     "text": "What changed in Metacraft Dev Guidelines?",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "What changed in Metacraft Dev Guidelines?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u4",
+   "screen": 1,
+   "condition": "screen",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "What changed in metacraft-dev-guidelines?",
+   "spoken": "What changed in metacraft dev guidelines?",
+   "voice": "Samantha",
+   "audio_secs": 2.336,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2358,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2525,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2359,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "What Changed in Metacraft Dev Guidelines?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s2u4",
+   "screen": 1,
+   "condition": "other",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "What changed in metacraft-dev-guidelines?",
+   "spoken": "What changed in metacraft dev guidelines?",
+   "voice": "Samantha",
+   "audio_secs": 2.336,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2283,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2461,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2279,
+     "text": "What Changed in Metacraft Dev Guidelines?",
+     "m4_load1": 7.77
+    }
+   ],
+   "transcript": "What Changed in Metacraft Dev Guidelines?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u1",
+   "screen": 2,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Where does spawn_session get the call_id?",
+   "spoken": "Where does spawn session get the call ID?",
+   "voice": "Samantha",
+   "audio_secs": 2.254,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2699,
+     "text": "Where does Spawn Session get the call ID?",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.2399,
+     "text": "Where does Spawn Session get the call ID?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2399,
+     "text": "Where does Spawn Session get the call ID?",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Where does Spawn Session get the call ID?",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 4,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u1",
+   "screen": 2,
+   "condition": "screen",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Where does spawn_session get the call_id?",
+   "spoken": "Where does spawn session get the call ID?",
+   "voice": "Samantha",
+   "audio_secs": 2.254,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2396,
+     "text": "Where does spawnsession get the call ID?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2379,
+     "text": "Where does spawnsession get the call ID?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2404,
+     "text": "Where does spawnsession get the call ID?",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Where does spawnsession get the call ID?",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u1",
+   "screen": 2,
+   "condition": "other",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Where does spawn_session get the call_id?",
+   "spoken": "Where does spawn session get the call ID?",
+   "voice": "Samantha",
+   "audio_secs": 2.254,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2366,
+     "text": "Where does SpawnSession get the call ID?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2484,
+     "text": "Where does SpawnSession get the call ID?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2398,
+     "text": "Where does SpawnSession get the call ID?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Where does SpawnSession get the call ID?",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u2",
+   "screen": 2,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Add serde_json to ah-voice-core.",
+   "spoken": "Add serde json to ah voice core.",
+   "voice": "Daniel",
+   "audio_secs": 1.965,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2295,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2309,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2263,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Add Sergison to our voice core",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u2",
+   "screen": 2,
+   "condition": "screen",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Add serde_json to ah-voice-core.",
+   "spoken": "Add serde json to ah voice core.",
+   "voice": "Daniel",
+   "audio_secs": 1.965,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2322,
+     "text": "Add Sergison to our voice-core",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2277,
+     "text": "Add Sergison to our voice-core",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2298,
+     "text": "Add Sergison to our voice-core",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Add Sergison to our voice-core",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u2",
+   "screen": 2,
+   "condition": "other",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Add serde_json to ah-voice-core.",
+   "spoken": "Add serde json to ah voice core.",
+   "voice": "Daniel",
+   "audio_secs": 1.965,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.227,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2314,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2233,
+     "text": "Add Sergison to our voice core",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Add Sergison to our voice core",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u3",
+   "screen": 2,
+   "condition": "none",
+   "prompt": null,
+   "ref": "VoiceCallResponder should hold the AcpSession.",
+   "spoken": "Voice Call Responder should hold the Acp Session.",
+   "voice": "Samantha",
+   "audio_secs": 2.616,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2816,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.249,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2618,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Voice call responder should hold the ACP session.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 5,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u3",
+   "screen": 2,
+   "condition": "screen",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "VoiceCallResponder should hold the AcpSession.",
+   "spoken": "Voice Call Responder should hold the Acp Session.",
+   "voice": "Samantha",
+   "audio_secs": 2.616,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2438,
+     "text": "VoiceCallResponder should hold the AcpSession.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2515,
+     "text": "VoiceCallResponder should hold the AcpSession.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2518,
+     "text": "VoiceCallResponder should hold the AcpSession.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "VoiceCallResponder should hold the AcpSession.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 2
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u3",
+   "screen": 2,
+   "condition": "other",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "VoiceCallResponder should hold the AcpSession.",
+   "spoken": "Voice Call Responder should hold the Acp Session.",
+   "voice": "Samantha",
+   "audio_secs": 2.616,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2652,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2509,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2566,
+     "text": "Voice call responder should hold the ACP session.",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Voice call responder should hold the ACP session.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 5,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u4",
+   "screen": 2,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Replace the ah_rest_client call with tokio.",
+   "spoken": "Replace the ah rest client call with tokio.",
+   "voice": "Daniel",
+   "audio_secs": 2.708,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2389,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2401,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2483,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Replace the arrest client call with TOKYO.",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u4",
+   "screen": 2,
+   "condition": "screen",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Replace the ah_rest_client call with tokio.",
+   "spoken": "Replace the ah rest client call with tokio.",
+   "voice": "Daniel",
+   "audio_secs": 2.708,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2398,
+     "text": "Replace the ah-rest client call with tokio",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2561,
+     "text": "Replace the ah-rest client call with tokio",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2469,
+     "text": "Replace the ah-rest client call with tokio",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Replace the ah-rest client call with tokio",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 2,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s3u4",
+   "screen": 2,
+   "condition": "other",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Replace the ah_rest_client call with tokio.",
+   "spoken": "Replace the ah rest client call with tokio.",
+   "voice": "Daniel",
+   "audio_secs": 2.708,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2349,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2463,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2601,
+     "text": "Replace the arrest client call with TOKYO.",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Replace the arrest client call with TOKYO.",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u1",
+   "screen": 3,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Why is Bash in DENIED_TOOLS?",
+   "spoken": "Why is Bash in denied tools?",
+   "voice": "Daniel",
+   "audio_secs": 1.79,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2336,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2261,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 10.46
+    },
+    {
+     "round": 3,
+     "secs": 0.2244,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Why is Bashan denied tools?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u1",
+   "screen": 3,
+   "condition": "screen",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Why is Bash in DENIED_TOOLS?",
+   "spoken": "Why is Bash in denied tools?",
+   "voice": "Daniel",
+   "audio_secs": 1.79,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2208,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2305,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2266,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Why is Bashan denied tools?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u1",
+   "screen": 3,
+   "condition": "other",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Why is Bash in DENIED_TOOLS?",
+   "spoken": "Why is Bash in denied tools?",
+   "voice": "Daniel",
+   "audio_secs": 1.79,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2192,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2439,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2321,
+     "text": "Why is Bashan denied tools?",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Why is Bashan denied tools?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u2",
+   "screen": 3,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Make open_turn return before cancel_turn runs.",
+   "spoken": "Make open turn return before cancel turn runs.",
+   "voice": "Samantha",
+   "audio_secs": 2.849,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2431,
+     "text": "Make open turn return before cancel turn runs.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2689,
+     "text": "Make open turn return before cancel turn runs.",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2526,
+     "text": "Make open turn return before cancel turn runs.",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Make open turn return before cancel turn runs.",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 4,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u2",
+   "screen": 3,
+   "condition": "screen",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Make open_turn return before cancel_turn runs.",
+   "spoken": "Make open turn return before cancel turn runs.",
+   "voice": "Samantha",
+   "audio_secs": 2.849,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2397,
+     "text": "make open turn return before cancel turn runs",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2417,
+     "text": "make open turn return before cancel turn runs",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2405,
+     "text": "make open turn return before cancel turn runs",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "make open turn return before cancel turn runs",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 4,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u2",
+   "screen": 3,
+   "condition": "other",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Make open_turn return before cancel_turn runs.",
+   "spoken": "Make open turn return before cancel turn runs.",
+   "voice": "Samantha",
+   "audio_secs": 2.849,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.252,
+     "text": "MakeOpenTurnReturn beforeCancelTurnRuns",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2575,
+     "text": "MakeOpenTurnReturn beforeCancelTurnRuns",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2488,
+     "text": "MakeOpenTurnReturn beforeCancelTurnRuns",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "MakeOpenTurnReturn beforeCancelTurnRuns",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 6,
+    "ref_words": 8,
+    "edits_words": 8,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u3",
+   "screen": 3,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Call describe_screen from describe.",
+   "spoken": "Call describe screen from describe.",
+   "voice": "Daniel",
+   "audio_secs": 2.161,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2151,
+     "text": "Call describe screen from describe",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2644,
+     "text": "Call describe screen from describe",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2627,
+     "text": "Call describe screen from describe",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Call describe screen from describe",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u3",
+   "screen": 3,
+   "condition": "screen",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Call describe_screen from describe.",
+   "spoken": "Call describe screen from describe.",
+   "voice": "Daniel",
+   "audio_secs": 2.161,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.229,
+     "text": "Call describe screen from describe",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2325,
+     "text": "Call describe screen from describe",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2187,
+     "text": "Call describe screen from describe",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Call describe screen from describe",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u3",
+   "screen": 3,
+   "condition": "other",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Call describe_screen from describe.",
+   "spoken": "Call describe screen from describe.",
+   "voice": "Daniel",
+   "audio_secs": 2.161,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2231,
+     "text": "CallDescribeScreenFromDescribe",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2417,
+     "text": "CallDescribeScreenFromDescribe",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2328,
+     "text": "CallDescribeScreenFromDescribe",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "CallDescribeScreenFromDescribe",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 5,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u4",
+   "screen": 3,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Does workspace_facts read head_branch?",
+   "spoken": "Does workspace facts read head branch?",
+   "voice": "Samantha",
+   "audio_secs": 2.131,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2217,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.224,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2265,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Does workspace facts read head branch?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u4",
+   "screen": 3,
+   "condition": "screen",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Does workspace_facts read head_branch?",
+   "spoken": "Does workspace facts read head branch?",
+   "voice": "Samantha",
+   "audio_secs": 2.131,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2272,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2428,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2508,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Does workspace facts read head branch?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s4u4",
+   "screen": 3,
+   "condition": "other",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Does workspace_facts read head_branch?",
+   "spoken": "Does workspace facts read head branch?",
+   "voice": "Samantha",
+   "audio_secs": 2.131,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2191,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2332,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2245,
+     "text": "Does workspace facts read head branch?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Does workspace facts read head branch?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u1",
+   "screen": 4,
+   "condition": "none",
+   "prompt": null,
+   "ref": "LeadingSilenceTrimmer drops too much.",
+   "spoken": "Leading Silence Trimmer drops too much.",
+   "voice": "Samantha",
+   "audio_secs": 2.315,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2305,
+     "text": "Leading silence trimmer drops too much.",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2417,
+     "text": "Leading silence trimmer drops too much.",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2317,
+     "text": "Leading silence trimmer drops too much.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Leading silence trimmer drops too much.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u1",
+   "screen": 4,
+   "condition": "screen",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "LeadingSilenceTrimmer drops too much.",
+   "spoken": "Leading Silence Trimmer drops too much.",
+   "voice": "Samantha",
+   "audio_secs": 2.315,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2316,
+     "text": "leadingSilenceTrimmer drops too much",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2434,
+     "text": "leadingSilenceTrimmer drops too much",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2303,
+     "text": "leadingSilenceTrimmer drops too much",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "leadingSilenceTrimmer drops too much",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 0,
+    "ref_words": 4,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u1",
+   "screen": 4,
+   "condition": "other",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "LeadingSilenceTrimmer drops too much.",
+   "spoken": "Leading Silence Trimmer drops too much.",
+   "voice": "Samantha",
+   "audio_secs": 2.315,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.235,
+     "text": "leading silence trimmer drops too much",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2445,
+     "text": "leading silence trimmer drops too much",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2665,
+     "text": "leading silence trimmer drops too much",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "leading silence trimmer drops too much",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u2",
+   "screen": 4,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Log the cancel in on_response_cancel.",
+   "spoken": "Log the cancel in on response cancel.",
+   "voice": "Daniel",
+   "audio_secs": 2.325,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2277,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2293,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2371,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "log the cancel in on response cancel",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u2",
+   "screen": 4,
+   "condition": "screen",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Log the cancel in on_response_cancel.",
+   "spoken": "Log the cancel in on response cancel.",
+   "voice": "Daniel",
+   "audio_secs": 2.325,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2204,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2367,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.24,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "log the cancel in on response cancel",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u2",
+   "screen": 4,
+   "condition": "other",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Log the cancel in on_response_cancel.",
+   "spoken": "Log the cancel in on response cancel.",
+   "voice": "Daniel",
+   "audio_secs": 2.325,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2237,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2283,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2233,
+     "text": "log the cancel in on response cancel",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "log the cancel in on response cancel",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u3",
+   "screen": 4,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Set x_prefill to commit for this run.",
+   "spoken": "Set x prefill to commit for this run.",
+   "voice": "Samantha",
+   "audio_secs": 2.186,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2234,
+     "text": "set x pre-fill to commit for this run",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2459,
+     "text": "set x pre-fill to commit for this run",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2481,
+     "text": "set x pre-fill to commit for this run",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "set x pre-fill to commit for this run",
+   "score": {
+    "ref_exact": 7,
+    "edits_exact": 2,
+    "ref_words": 8,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u3",
+   "screen": 4,
+   "condition": "screen",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Set x_prefill to commit for this run.",
+   "spoken": "Set x prefill to commit for this run.",
+   "voice": "Samantha",
+   "audio_secs": 2.186,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2349,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2383,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2421,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "set xprefill to commit for this run",
+   "score": {
+    "ref_exact": 7,
+    "edits_exact": 1,
+    "ref_words": 8,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u3",
+   "screen": 4,
+   "condition": "other",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Set x_prefill to commit for this run.",
+   "spoken": "Set x prefill to commit for this run.",
+   "voice": "Samantha",
+   "audio_secs": 2.186,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2239,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2421,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2445,
+     "text": "set xprefill to commit for this run",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "set xprefill to commit for this run",
+   "score": {
+    "ref_exact": 7,
+    "edits_exact": 1,
+    "ref_words": 8,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u4",
+   "screen": 4,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Does chunked_generate check the MODEL_REVISION?",
+   "spoken": "Does chunked generate check the model revision?",
+   "voice": "Daniel",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2546,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2642,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2396,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Does chunk generate check the model revision?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 1,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u4",
+   "screen": 4,
+   "condition": "screen",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Does chunked_generate check the MODEL_REVISION?",
+   "spoken": "Does chunked generate check the model revision?",
+   "voice": "Daniel",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2537,
+     "text": "does chunked generate check the model revision?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.252,
+     "text": "does chunked generate check the model revision?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.258,
+     "text": "does chunked generate check the model revision?",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "does chunked generate check the model revision?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s5u4",
+   "screen": 4,
+   "condition": "other",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Does chunked_generate check the MODEL_REVISION?",
+   "spoken": "Does chunked generate check the model revision?",
+   "voice": "Daniel",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2404,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.258,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2553,
+     "text": "Does chunk generate check the model revision?",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Does chunk generate check the model revision?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 7,
+    "edits_words": 1,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u1",
+   "screen": 5,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Raise load_fraction in IdleThreshold.",
+   "spoken": "Raise load fraction in Idle Threshold.",
+   "voice": "Daniel",
+   "audio_secs": 2.139,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2155,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2377,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.3503,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Raise load fraction in idle threshold.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u1",
+   "screen": 5,
+   "condition": "screen",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "Raise load_fraction in IdleThreshold.",
+   "spoken": "Raise load fraction in Idle Threshold.",
+   "voice": "Daniel",
+   "audio_secs": 2.139,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2289,
+     "text": "raise load fraction in idle threshold",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2388,
+     "text": "raise load fraction in idle threshold",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2443,
+     "text": "raise load fraction in idle threshold",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "raise load fraction in idle threshold",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u1",
+   "screen": 5,
+   "condition": "other",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "Raise load_fraction in IdleThreshold.",
+   "spoken": "Raise load fraction in Idle Threshold.",
+   "voice": "Daniel",
+   "audio_secs": 2.139,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2263,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2276,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2437,
+     "text": "Raise load fraction in idle threshold.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Raise load fraction in idle threshold.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u2",
+   "screen": 5,
+   "condition": "none",
+   "prompt": null,
+   "ref": "What does talker_recovery count?",
+   "spoken": "What does talker recovery count?",
+   "voice": "Samantha",
+   "audio_secs": 1.814,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2243,
+     "text": "What does talker recovery count?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2209,
+     "text": "What does talker recovery count?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2191,
+     "text": "What does talker recovery count?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "What does talker recovery count?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u2",
+   "screen": 5,
+   "condition": "screen",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "What does talker_recovery count?",
+   "spoken": "What does talker recovery count?",
+   "voice": "Samantha",
+   "audio_secs": 1.814,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2232,
+     "text": "What does talker recovery count?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2296,
+     "text": "What does talker recovery count?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2262,
+     "text": "What does talker recovery count?",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "What does talker recovery count?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u2",
+   "screen": 5,
+   "condition": "other",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "What does talker_recovery count?",
+   "spoken": "What does talker recovery count?",
+   "voice": "Samantha",
+   "audio_secs": 1.814,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2256,
+     "text": "What Does Talker Recovery Count?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2454,
+     "text": "What Does Talker Recovery Count?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2257,
+     "text": "What Does Talker Recovery Count?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "What Does Talker Recovery Count?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u3",
+   "screen": 5,
+   "condition": "none",
+   "prompt": null,
+   "ref": "BenchLock is held by another session.",
+   "spoken": "Bench Lock is held by another session.",
+   "voice": "Daniel",
+   "audio_secs": 2.127,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2308,
+     "text": "Bench lock is held by another session.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2258,
+     "text": "Bench lock is held by another session.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2252,
+     "text": "Bench lock is held by another session.",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Bench lock is held by another session.",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 2,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u3",
+   "screen": 5,
+   "condition": "screen",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "BenchLock is held by another session.",
+   "spoken": "Bench Lock is held by another session.",
+   "voice": "Daniel",
+   "audio_secs": 2.127,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2367,
+     "text": "BenchLock is held by another session",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2418,
+     "text": "BenchLock is held by another session",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2302,
+     "text": "BenchLock is held by another session",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "BenchLock is held by another session",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 0,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u3",
+   "screen": 5,
+   "condition": "other",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "BenchLock is held by another session.",
+   "spoken": "Bench Lock is held by another session.",
+   "voice": "Daniel",
+   "audio_secs": 2.127,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.222,
+     "text": "Bench lock is held by another session",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2372,
+     "text": "Bench lock is held by another session",
+     "m4_load1": 10.46
+    },
+    {
+     "round": 3,
+     "secs": 0.2306,
+     "text": "Bench lock is held by another session",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Bench lock is held by another session",
+   "score": {
+    "ref_exact": 6,
+    "edits_exact": 2,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u4",
+   "screen": 5,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Lower feed_lag_max and rerun server_load.",
+   "spoken": "Lower feed lag max and rerun server load.",
+   "voice": "Samantha",
+   "audio_secs": 2.361,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2251,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2369,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2444,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Lower feed lag max and rerun server load",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u4",
+   "screen": 5,
+   "condition": "screen",
+   "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency",
+   "ref": "Lower feed_lag_max and rerun server_load.",
+   "spoken": "Lower feed lag max and rerun server load.",
+   "voice": "Samantha",
+   "audio_secs": 2.361,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2403,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.248,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2454,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Lower feed lag max and rerun server load",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s6u4",
+   "screen": 5,
+   "condition": "other",
+   "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor",
+   "ref": "Lower feed_lag_max and rerun server_load.",
+   "spoken": "Lower feed lag max and rerun server load.",
+   "voice": "Samantha",
+   "audio_secs": 2.361,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.241,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2435,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.247,
+     "text": "Lower feed lag max and rerun server load",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Lower feed lag max and rerun server load",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u1",
+   "screen": 6,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Open ah-vm-image-templates.",
+   "spoken": "Open ah vm image templates.",
+   "voice": "Samantha",
+   "audio_secs": 1.804,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2213,
+     "text": "Open AVM image templates",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2244,
+     "text": "Open AVM image templates",
+     "m4_load1": 10.46
+    },
+    {
+     "round": 3,
+     "secs": 0.3104,
+     "text": "Open AVM image templates",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Open AVM image templates",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 3,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u1",
+   "screen": 6,
+   "condition": "screen",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Open ah-vm-image-templates.",
+   "spoken": "Open ah vm image templates.",
+   "voice": "Samantha",
+   "audio_secs": 1.804,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2226,
+     "text": "Open AVM image templates",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2164,
+     "text": "Open AVM image templates",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2248,
+     "text": "Open AVM image templates",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Open AVM image templates",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 3,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u1",
+   "screen": 6,
+   "condition": "other",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Open ah-vm-image-templates.",
+   "spoken": "Open ah vm image templates.",
+   "voice": "Samantha",
+   "audio_secs": 1.804,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2347,
+     "text": "Open AVM image templates",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2298,
+     "text": "Open AVM image templates",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2262,
+     "text": "Open AVM image templates",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Open AVM image templates",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 3,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u2",
+   "screen": 6,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Is reprobuild-pm on latest?",
+   "spoken": "Is reprobuild pm on latest?",
+   "voice": "Daniel",
+   "audio_secs": 1.907,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.226,
+     "text": "Is Reproboiled PM on Latest?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2279,
+     "text": "Is Reproboiled PM on Latest?",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2998,
+     "text": "Is Reproboiled PM on Latest?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Is Reproboiled PM on Latest?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 1,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u2",
+   "screen": 6,
+   "condition": "screen",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Is reprobuild-pm on latest?",
+   "spoken": "Is reprobuild pm on latest?",
+   "voice": "Daniel",
+   "audio_secs": 1.907,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2233,
+     "text": "is reprobuild-pm on latest.",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2508,
+     "text": "is reprobuild-pm on latest.",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2314,
+     "text": "is reprobuild-pm on latest.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "is reprobuild-pm on latest.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 0,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u2",
+   "screen": 6,
+   "condition": "other",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Is reprobuild-pm on latest?",
+   "spoken": "Is reprobuild pm on latest?",
+   "voice": "Daniel",
+   "audio_secs": 1.907,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2247,
+     "text": "Is reprobuild PM on latest?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2261,
+     "text": "Is reprobuild PM on latest?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.233,
+     "text": "Is reprobuild PM on latest?",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Is reprobuild PM on latest?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u3",
+   "screen": 6,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Sync reprobuild-llm-agent-packages.",
+   "spoken": "Sync reprobuild llm agent packages.",
+   "voice": "Samantha",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2542,
+     "text": "Sync Reprobooled LLM Agent Packages",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2413,
+     "text": "Sync Reprobooled LLM Agent Packages",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2586,
+     "text": "Sync Reprobooled LLM Agent Packages",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Sync Reprobooled LLM Agent Packages",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 1,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u3",
+   "screen": 6,
+   "condition": "screen",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Sync reprobuild-llm-agent-packages.",
+   "spoken": "Sync reprobuild llm agent packages.",
+   "voice": "Samantha",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2672,
+     "text": "sync-reprobuild-llm-agent-packages",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.2571,
+     "text": "sync-reprobuild-llm-agent-packages",
+     "m4_load1": 10.46
+    },
+    {
+     "round": 3,
+     "secs": 0.2526,
+     "text": "sync-reprobuild-llm-agent-packages",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "sync-reprobuild-llm-agent-packages",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u3",
+   "screen": 6,
+   "condition": "other",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Sync reprobuild-llm-agent-packages.",
+   "spoken": "Sync reprobuild llm agent packages.",
+   "voice": "Samantha",
+   "audio_secs": 2.557,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2308,
+     "text": "sync reprobuild LLM agent packages",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2389,
+     "text": "sync reprobuild LLM agent packages",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2493,
+     "text": "sync reprobuild LLM agent packages",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "sync reprobuild LLM agent packages",
+   "score": {
+    "ref_exact": 2,
+    "edits_exact": 4,
+    "ref_words": 5,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u4",
+   "screen": 6,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Check the profiles in repro-workspace.toml.",
+   "spoken": "Check the profiles in repro workspace dot toml.",
+   "voice": "Daniel",
+   "audio_secs": 3.137,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2377,
+     "text": "Check the profiles in ReproWorkspace.com",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2485,
+     "text": "Check the profiles in ReproWorkspace.com",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2765,
+     "text": "Check the profiles in ReproWorkspace.com",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Check the profiles in ReproWorkspace.com",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 1,
+    "ref_words": 7,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u4",
+   "screen": 6,
+   "condition": "screen",
+   "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos",
+   "ref": "Check the profiles in repro-workspace.toml.",
+   "spoken": "Check the profiles in repro workspace dot toml.",
+   "voice": "Daniel",
+   "audio_secs": 3.137,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2356,
+     "text": "check the profiles in repro-workspace.toml",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2546,
+     "text": "check the profiles in repro-workspace.toml",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2527,
+     "text": "check the profiles in repro-workspace.toml",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "check the profiles in repro-workspace.toml",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s7u4",
+   "screen": 6,
+   "condition": "other",
+   "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest",
+   "ref": "Check the profiles in repro-workspace.toml.",
+   "spoken": "Check the profiles in repro workspace dot toml.",
+   "voice": "Daniel",
+   "audio_secs": 3.137,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2376,
+     "text": "check the profiles in repro-workspace.com",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2586,
+     "text": "check the profiles in repro-workspace.com",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2613,
+     "text": "check the profiles in repro-workspace.com",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "check the profiles in repro-workspace.com",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 1,
+    "ref_words": 7,
+    "edits_words": 1,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u1",
+   "screen": 7,
+   "condition": "none",
+   "prompt": null,
+   "ref": "TranscriptionProvider takes a prompt.",
+   "spoken": "Transcription Provider takes a prompt.",
+   "voice": "Daniel",
+   "audio_secs": 2.328,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2292,
+     "text": "Transcription provider takes a prompt.",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2212,
+     "text": "Transcription provider takes a prompt.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2365,
+     "text": "Transcription provider takes a prompt.",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Transcription provider takes a prompt.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 4,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u1",
+   "screen": 7,
+   "condition": "screen",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "TranscriptionProvider takes a prompt.",
+   "spoken": "Transcription Provider takes a prompt.",
+   "voice": "Daniel",
+   "audio_secs": 2.328,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2278,
+     "text": "Transcription Provider takes a prompt",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2194,
+     "text": "Transcription Provider takes a prompt",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2372,
+     "text": "Transcription Provider takes a prompt",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Transcription Provider takes a prompt",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 4,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u1",
+   "screen": 7,
+   "condition": "other",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "TranscriptionProvider takes a prompt.",
+   "spoken": "Transcription Provider takes a prompt.",
+   "voice": "Daniel",
+   "audio_secs": 2.328,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2261,
+     "text": "Transcription provider takes a prompt",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2267,
+     "text": "Transcription provider takes a prompt",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2642,
+     "text": "Transcription provider takes a prompt",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Transcription provider takes a prompt",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 4,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u2",
+   "screen": 7,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Where is DomainErrorCorrector used?",
+   "spoken": "Where is Domain Error Corrector used?",
+   "voice": "Samantha",
+   "audio_secs": 2.138,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2293,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2528,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2583,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Where is domain error corrector used?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u2",
+   "screen": 7,
+   "condition": "screen",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Where is DomainErrorCorrector used?",
+   "spoken": "Where is Domain Error Corrector used?",
+   "voice": "Samantha",
+   "audio_secs": 2.138,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2372,
+     "text": "Where is DomainErrorCorrector used?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2382,
+     "text": "Where is DomainErrorCorrector used?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2596,
+     "text": "Where is DomainErrorCorrector used?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Where is DomainErrorCorrector used?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 0,
+    "ref_words": 4,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u2",
+   "screen": 7,
+   "condition": "other",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Where is DomainErrorCorrector used?",
+   "spoken": "Where is Domain Error Corrector used?",
+   "voice": "Samantha",
+   "audio_secs": 2.138,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2309,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2889,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2264,
+     "text": "Where is domain error corrector used?",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Where is domain error corrector used?",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u3",
+   "screen": 7,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Turn on word_timestamps in TranscriptionOptions.",
+   "spoken": "Turn on word timestamps in Transcription Options.",
+   "voice": "Daniel",
+   "audio_secs": 3.051,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2426,
+     "text": "Turn on word timestamps in transcription options.",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2373,
+     "text": "Turn on word timestamps in transcription options.",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2486,
+     "text": "Turn on word timestamps in transcription options.",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Turn on word timestamps in transcription options.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u3",
+   "screen": 7,
+   "condition": "screen",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Turn on word_timestamps in TranscriptionOptions.",
+   "spoken": "Turn on word timestamps in Transcription Options.",
+   "voice": "Daniel",
+   "audio_secs": 3.051,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2448,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2531,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2744,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Turn on word timestamps in transcription options",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u3",
+   "screen": 7,
+   "condition": "other",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Turn on word_timestamps in TranscriptionOptions.",
+   "spoken": "Turn on word timestamps in Transcription Options.",
+   "voice": "Daniel",
+   "audio_secs": 3.051,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2415,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.258,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2533,
+     "text": "Turn on word timestamps in transcription options",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Turn on word timestamps in transcription options",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 4,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u4",
+   "screen": 7,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Link Milestones-Files.md from User-Onboarding.md.",
+   "spoken": "Link Milestones Files dot md from User Onboarding dot md.",
+   "voice": "Samantha",
+   "audio_secs": 3.789,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2385,
+     "text": "Link milestonesfiles.md from useronboarding.md",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2585,
+     "text": "Link milestonesfiles.md from useronboarding.md",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2697,
+     "text": "Link milestonesfiles.md from useronboarding.md",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Link milestonesfiles.md from useronboarding.md",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 8,
+    "edits_words": 4,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u4",
+   "screen": 7,
+   "condition": "screen",
+   "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context",
+   "ref": "Link Milestones-Files.md from User-Onboarding.md.",
+   "spoken": "Link Milestones Files dot md from User Onboarding dot md.",
+   "voice": "Samantha",
+   "audio_secs": 3.789,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2636,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2651,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2663,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "LinkMilestonesFiles.md from UserOnboarding.md",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s8u4",
+   "screen": 7,
+   "condition": "other",
+   "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies",
+   "ref": "Link Milestones-Files.md from User-Onboarding.md.",
+   "spoken": "Link Milestones Files dot md from User Onboarding dot md.",
+   "voice": "Samantha",
+   "audio_secs": 3.789,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2466,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2819,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.241,
+     "text": "LinkMilestonesFiles.md from UserOnboarding.md",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "LinkMilestonesFiles.md from UserOnboarding.md",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 8,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u1",
+   "screen": 8,
+   "condition": "none",
+   "prompt": null,
+   "ref": "VoiceCallPanel should take the callId.",
+   "spoken": "Voice Call Panel should take the call ID.",
+   "voice": "Samantha",
+   "audio_secs": 2.349,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2377,
+     "text": "Voice call panel should take the call ID.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2409,
+     "text": "Voice call panel should take the call ID.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.221,
+     "text": "Voice call panel should take the call ID.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Voice call panel should take the call ID.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 5,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u1",
+   "screen": 8,
+   "condition": "screen",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "VoiceCallPanel should take the callId.",
+   "spoken": "Voice Call Panel should take the call ID.",
+   "voice": "Samantha",
+   "audio_secs": 2.349,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2441,
+     "text": "VoiceCallPanel should take the call ID",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.238,
+     "text": "VoiceCallPanel should take the call ID",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2408,
+     "text": "VoiceCallPanel should take the call ID",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "VoiceCallPanel should take the call ID",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 5,
+    "edits_words": 2,
+    "ids": 2,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u1",
+   "screen": 8,
+   "condition": "other",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "VoiceCallPanel should take the callId.",
+   "spoken": "Voice Call Panel should take the call ID.",
+   "voice": "Samantha",
+   "audio_secs": 2.349,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2522,
+     "text": "Voice call panel should take the call ID",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2808,
+     "text": "Voice call panel should take the call ID",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2617,
+     "text": "Voice call panel should take the call ID",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Voice call panel should take the call ID",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 5,
+    "edits_words": 5,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u2",
+   "screen": 8,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Does useVoiceSession reconnect?",
+   "spoken": "Does use Voice Session reconnect?",
+   "voice": "Daniel",
+   "audio_secs": 1.976,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2324,
+     "text": "Does use voice session reconnect?",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2308,
+     "text": "Does use voice session reconnect?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2146,
+     "text": "Does use voice session reconnect?",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "Does use voice session reconnect?",
+   "score": {
+    "ref_exact": 3,
+    "edits_exact": 3,
+    "ref_words": 3,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u2",
+   "screen": 8,
+   "condition": "screen",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Does useVoiceSession reconnect?",
+   "spoken": "Does use Voice Session reconnect?",
+   "voice": "Daniel",
+   "audio_secs": 1.976,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2156,
+     "text": "Does useVoiceSession reconnect?",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2324,
+     "text": "Does useVoiceSession reconnect?",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.351,
+     "text": "Does useVoiceSession reconnect?",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Does useVoiceSession reconnect?",
+   "score": {
+    "ref_exact": 3,
+    "edits_exact": 0,
+    "ref_words": 3,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u2",
+   "screen": 8,
+   "condition": "other",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Does useVoiceSession reconnect?",
+   "spoken": "Does use Voice Session reconnect?",
+   "voice": "Daniel",
+   "audio_secs": 1.976,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2279,
+     "text": "Does Use Voice Session reconnect?",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2265,
+     "text": "Does Use Voice Session reconnect?",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2758,
+     "text": "Does Use Voice Session reconnect?",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "Does Use Voice Session reconnect?",
+   "score": {
+    "ref_exact": 3,
+    "edits_exact": 3,
+    "ref_words": 3,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u3",
+   "screen": 8,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Handle a refused getUserMedia.",
+   "spoken": "Handle a refused get User Media.",
+   "voice": "Samantha",
+   "audio_secs": 1.982,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.226,
+     "text": "Handle a refused get user media.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.2476,
+     "text": "Handle a refused get user media.",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2182,
+     "text": "Handle a refused get user media.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Handle a refused get user media.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u3",
+   "screen": 8,
+   "condition": "screen",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "Handle a refused getUserMedia.",
+   "spoken": "Handle a refused get User Media.",
+   "voice": "Samantha",
+   "audio_secs": 1.982,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2213,
+     "text": "handle or refuse to get user media.",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2379,
+     "text": "handle or refuse to get user media.",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2328,
+     "text": "handle or refuse to get user media.",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "handle or refuse to get user media.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 6,
+    "ref_words": 4,
+    "edits_words": 6,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u3",
+   "screen": 8,
+   "condition": "other",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "Handle a refused getUserMedia.",
+   "spoken": "Handle a refused get User Media.",
+   "voice": "Samantha",
+   "audio_secs": 1.982,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2268,
+     "text": "handle or refuse get user media",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2394,
+     "text": "handle or refuse get user media",
+     "m4_load1": 10.46
+    },
+    {
+     "round": 3,
+     "secs": 0.2196,
+     "text": "handle or refuse get user media",
+     "m4_load1": 7.77
+    }
+   ],
+   "transcript": "handle or refuse get user media",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 5,
+    "ref_words": 4,
+    "edits_words": 5,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u4",
+   "screen": 8,
+   "condition": "none",
+   "prompt": null,
+   "ref": "onPartialTranscript fires too often.",
+   "spoken": "On Partial Transcript fires too often.",
+   "voice": "Daniel",
+   "audio_secs": 2.348,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.225,
+     "text": "Unpartial transcript fires too often",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2267,
+     "text": "Unpartial transcript fires too often",
+     "m4_load1": 11.09
+    },
+    {
+     "round": 3,
+     "secs": 0.2273,
+     "text": "Unpartial transcript fires too often",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Unpartial transcript fires too often",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 2,
+    "ref_words": 4,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u4",
+   "screen": 8,
+   "condition": "screen",
+   "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React",
+   "ref": "onPartialTranscript fires too often.",
+   "spoken": "On Partial Transcript fires too often.",
+   "voice": "Daniel",
+   "audio_secs": 2.348,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2378,
+     "text": "onPartialTranscript fires too often.",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2884,
+     "text": "onPartialTranscript fires too often.",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2321,
+     "text": "onPartialTranscript fires too often.",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "onPartialTranscript fires too often.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 0,
+    "ref_words": 4,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s9u4",
+   "screen": 8,
+   "condition": "other",
+   "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain",
+   "ref": "onPartialTranscript fires too often.",
+   "spoken": "On Partial Transcript fires too often.",
+   "voice": "Daniel",
+   "audio_secs": 2.348,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2396,
+     "text": "on partial transcript fires too often.",
+     "m4_load1": 16.2
+    },
+    {
+     "round": 2,
+     "secs": 0.24,
+     "text": "on partial transcript fires too often.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.251,
+     "text": "on partial transcript fires too often.",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "on partial transcript fires too often.",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 4,
+    "edits_words": 3,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u1",
+   "screen": 9,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Restart voice-stt on gpu-server-002.",
+   "spoken": "Restart voice stt on gpu server 002.",
+   "voice": "Daniel",
+   "audio_secs": 4.148,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2417,
+     "text": "Restart voice STT on GPU server 002",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2569,
+     "text": "Restart voice STT on GPU server 002",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2592,
+     "text": "Restart voice STT on GPU server 002",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Restart voice STT on GPU server 002",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 5,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u1",
+   "screen": 9,
+   "condition": "screen",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Restart voice-stt on gpu-server-002.",
+   "spoken": "Restart voice stt on gpu server 002.",
+   "voice": "Daniel",
+   "audio_secs": 4.148,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.256,
+     "text": "restart voice-stt on gpu server 002",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2576,
+     "text": "restart voice-stt on gpu server 002",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2557,
+     "text": "restart voice-stt on gpu server 002",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "restart voice-stt on gpu server 002",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 3,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u1",
+   "screen": 9,
+   "condition": "other",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Restart voice-stt on gpu-server-002.",
+   "spoken": "Restart voice stt on gpu server 002.",
+   "voice": "Daniel",
+   "audio_secs": 4.148,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2422,
+     "text": "Restart Voice STT on GPU Server 002",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2544,
+     "text": "Restart Voice STT on GPU Server 002",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2508,
+     "text": "Restart Voice STT on GPU Server 002",
+     "m4_load1": 8.64
+    }
+   ],
+   "transcript": "Restart Voice STT on GPU Server 002",
+   "score": {
+    "ref_exact": 4,
+    "edits_exact": 5,
+    "ref_words": 7,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u2",
+   "screen": 9,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Leave llm-serve stopped for now.",
+   "spoken": "Leave llm serve stopped for now.",
+   "voice": "Samantha",
+   "audio_secs": 1.978,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2207,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 20.07
+    },
+    {
+     "round": 2,
+     "secs": 0.2409,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 13.63
+    },
+    {
+     "round": 3,
+     "secs": 0.2514,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Leave LLM serve stopped for now.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u2",
+   "screen": 9,
+   "condition": "screen",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Leave llm-serve stopped for now.",
+   "spoken": "Leave llm serve stopped for now.",
+   "voice": "Samantha",
+   "audio_secs": 1.978,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2212,
+     "text": "Leave llm-serve stopped for now.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.2428,
+     "text": "Leave llm-serve stopped for now.",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2311,
+     "text": "Leave llm-serve stopped for now.",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Leave llm-serve stopped for now.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u2",
+   "screen": 9,
+   "condition": "other",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Leave llm-serve stopped for now.",
+   "spoken": "Leave llm serve stopped for now.",
+   "voice": "Samantha",
+   "audio_secs": 1.978,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2203,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.235,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2203,
+     "text": "Leave LLM serve stopped for now.",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Leave LLM serve stopped for now.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u3",
+   "screen": 9,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Is llm-api-proxy up on macbook-2012?",
+   "spoken": "Is llm api proxy up on macbook 2012?",
+   "voice": "Daniel",
+   "audio_secs": 3.393,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2607,
+     "text": "Is LLM Appy proxy up on MacBook 2012?",
+     "m4_load1": 17.09
+    },
+    {
+     "round": 2,
+     "secs": 0.2411,
+     "text": "Is LLM Appy proxy up on MacBook 2012?",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2504,
+     "text": "Is LLM Appy proxy up on MacBook 2012?",
+     "m4_load1": 8.27
+    }
+   ],
+   "transcript": "Is LLM Appy proxy up on MacBook 2012?",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 8,
+    "edits_words": 1,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u3",
+   "screen": 9,
+   "condition": "screen",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Is llm-api-proxy up on macbook-2012?",
+   "spoken": "Is llm api proxy up on macbook 2012?",
+   "voice": "Daniel",
+   "audio_secs": 3.393,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.252,
+     "text": "is llm-api-proxy up on macbook 2012.",
+     "m4_load1": 15.39
+    },
+    {
+     "round": 2,
+     "secs": 0.2522,
+     "text": "is llm-api-proxy up on macbook 2012.",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2456,
+     "text": "is llm-api-proxy up on macbook 2012.",
+     "m4_load1": 7.77
+    }
+   ],
+   "transcript": "is llm-api-proxy up on macbook 2012.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u3",
+   "screen": 9,
+   "condition": "other",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Is llm-api-proxy up on macbook-2012?",
+   "spoken": "Is llm api proxy up on macbook 2012?",
+   "voice": "Daniel",
+   "audio_secs": 3.393,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2499,
+     "text": "is LLM API proxy up on MacBook 2012.",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.267,
+     "text": "is LLM API proxy up on MacBook 2012.",
+     "m4_load1": 12.86
+    },
+    {
+     "round": 3,
+     "secs": 0.2521,
+     "text": "is LLM API proxy up on MacBook 2012.",
+     "m4_load1": 9.64
+    }
+   ],
+   "transcript": "is LLM API proxy up on MacBook 2012.",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 5,
+    "ref_words": 8,
+    "edits_words": 0,
+    "ids": 2,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u4",
+   "screen": 9,
+   "condition": "none",
+   "prompt": null,
+   "ref": "Pull the new kokoro-fastapi image.",
+   "spoken": "Pull the new kokoro fastapi image.",
+   "voice": "Samantha",
+   "audio_secs": 2.041,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2669,
+     "text": "Pull the new Kokoro Fasta P image",
+     "m4_load1": 14.56
+    },
+    {
+     "round": 2,
+     "secs": 0.2365,
+     "text": "Pull the new Kokoro Fasta P image",
+     "m4_load1": 12.39
+    },
+    {
+     "round": 3,
+     "secs": 0.2443,
+     "text": "Pull the new Kokoro Fasta P image",
+     "m4_load1": 9.86
+    }
+   ],
+   "transcript": "Pull the new Kokoro Fasta P image",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 3,
+    "ref_words": 6,
+    "edits_words": 2,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u4",
+   "screen": 9,
+   "condition": "screen",
+   "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches",
+   "ref": "Pull the new kokoro-fastapi image.",
+   "spoken": "Pull the new kokoro fastapi image.",
+   "voice": "Samantha",
+   "audio_secs": 2.041,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2227,
+     "text": "pull the new kokoro-fastapi image",
+     "m4_load1": 19.02
+    },
+    {
+     "round": 2,
+     "secs": 0.242,
+     "text": "pull the new kokoro-fastapi image",
+     "m4_load1": 11.8
+    },
+    {
+     "round": 3,
+     "secs": 0.2331,
+     "text": "pull the new kokoro-fastapi image",
+     "m4_load1": 8.61
+    }
+   ],
+   "transcript": "pull the new kokoro-fastapi image",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 0,
+    "ref_words": 6,
+    "edits_words": 0,
+    "ids": 1,
+    "ids_hit": 1
+   },
+   "repeats_differ": 0
+  },
+  {
+   "id": "s10u4",
+   "screen": 9,
+   "condition": "other",
+   "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker",
+   "ref": "Pull the new kokoro-fastapi image.",
+   "spoken": "Pull the new kokoro fastapi image.",
+   "voice": "Samantha",
+   "audio_secs": 2.041,
+   "requests": [
+    {
+     "round": 1,
+     "secs": 0.2207,
+     "text": "Pull the new Kokoro FastaP image",
+     "m4_load1": 18.06
+    },
+    {
+     "round": 2,
+     "secs": 0.2691,
+     "text": "Pull the new Kokoro FastaP image",
+     "m4_load1": 10.76
+    },
+    {
+     "round": 3,
+     "secs": 0.2282,
+     "text": "Pull the new Kokoro FastaP image",
+     "m4_load1": 9.18
+    }
+   ],
+   "transcript": "Pull the new Kokoro FastaP image",
+   "score": {
+    "ref_exact": 5,
+    "edits_exact": 2,
+    "ref_words": 6,
+    "edits_words": 1,
+    "ids": 1,
+    "ids_hit": 0
+   },
+   "repeats_differ": 0
+  }
+ ],
+ "summary": {
+  "utterances": 40,
+  "conditions": {
+   "none": {
+    "wer_exact": 0.743,
+    "wer_exact_ci95": [
+     0.6477,
+     0.8471
+    ],
+    "wer_words": 0.2803,
+    "wer_words_ci95": [
+     0.2039,
+     0.364
+    ],
+    "identifier_recall": 0.0,
+    "identifiers": 56,
+    "perfect_utterances": 0
+   },
+   "screen": {
+    "wer_exact": 0.486,
+    "wer_exact_ci95": [
+     0.3681,
+     0.6105
+    ],
+    "wer_words": 0.1464,
+    "wer_words_ci95": [
+     0.0776,
+     0.2276
+    ],
+    "identifier_recall": 0.2679,
+    "identifiers": 56,
+    "perfect_utterances": 12
+   },
+   "other": {
+    "wer_exact": 0.7598,
+    "wer_exact_ci95": [
+     0.6497,
+     0.8721
+    ],
+    "wer_words": 0.3305,
+    "wer_words_ci95": [
+     0.2314,
+     0.4388
+    ],
+    "identifier_recall": 0.0,
+    "identifiers": 56,
+    "perfect_utterances": 1
+   }
+  },
+  "paired": {
+   "screen-none exact": {
+    "wer_difference": -0.257,
+    "ci95": [
+     -0.3757,
+     -0.1477
+    ],
+    "better": 22,
+    "worse": 2,
+    "same": 16,
+    "wilcoxon_p": 6.3e-05
+   },
+   "screen-none words": {
+    "wer_difference": -0.1339,
+    "ci95": [
+     -0.2189,
+     -0.0539
+    ],
+    "better": 18,
+    "worse": 3,
+    "same": 19,
+    "wilcoxon_p": 0.002335
+   },
+   "other-none exact": {
+    "wer_difference": 0.0168,
+    "ci95": [
+     -0.0281,
+     0.0671
+    ],
+    "better": 5,
+    "worse": 5,
+    "same": 30,
+    "wilcoxon_p": 0.410156
+   },
+   "other-none words": {
+    "wer_difference": 0.0502,
+    "ci95": [
+     -0.0217,
+     0.1423
+    ],
+    "better": 6,
+    "worse": 6,
+    "same": 28,
+    "wilcoxon_p": 0.468262
+   }
+  }
+ },
+ "latency": {
+  "status": "blocked",
+  "accepted_rounds": [],
+  "rounds_used": [
+   1,
+   2,
+   3
+  ],
+  "min_rounds": 3,
+  "conditions": {
+   "none": {
+    "n": 120,
+    "median": 0.2389,
+    "iqr": [
+     0.2268,
+     0.2513
+    ],
+    "max": 0.3503
+   },
+   "screen": {
+    "n": 120,
+    "median": 0.2399,
+    "iqr": [
+     0.2314,
+     0.2514
+    ],
+    "max": 0.351
+   },
+   "other": {
+    "n": 120,
+    "median": 0.2399,
+    "iqr": [
+     0.2277,
+     0.2506
+    ],
+    "max": 0.3752
+   }
+  },
+  "paired": {
+   "screen-none": {
+    "n": 40,
+    "median_difference": 0.0014,
+    "wilcoxon_p": 0.380791
+   },
+   "other-none": {
+    "n": 40,
+    "median_difference": -0.0003,
+    "wilcoxon_p": 0.648675
+   }
+  }
+ },
+ "repeats_differ": 0
+}

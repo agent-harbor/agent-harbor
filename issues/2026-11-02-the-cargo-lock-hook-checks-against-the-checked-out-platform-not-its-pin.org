@@ -1,0 +1,41 @@
+#+TITLE: The Cargo.lock hook checks the lock against the checked-out platform, not its pin, so a stale submodule commits a lock for the wrong platform
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor agents @ 7521d7f30 (code read)
+  :area: scripts/hooks/check-cargo-lock.py (cargo-lock-is-locked in .pre-commit-config.yaml)
+  :END:
+
+* Observed
+
+  =2307a385f= committed a =Cargo.lock= that left out =ah-platform-api='s
+  =tracing-subscriber= edge, which the platform pin (=158415fc=, moved there
+  by =1f0ed7a81=) declares. It passed the =cargo-lock-is-locked= hook: the
+  hook runs =cargo metadata --locked= for =Cargo.toml= and
+  =platform/Cargo.toml= (=DEFAULT_WORKSPACES=), and cargo reads
+  =platform/= as checked out. In a tree whose =platform= checkout is still at
+  the previous pin, the lock without the edge is exactly consistent, so the
+  hook passes, and the commit is wrong for every tree with the pin checked
+  out. Recorded in
+  =2026-11-02-2307a385f-dropped-ah-platform-api-s-tracing-subscriber-edge-from-cargo-lock-so-locked-builds-refuse.org=
+  (fixed by =db7a9cada=).
+
+* Direction
+
+  When =Cargo.lock= is staged, the hook first compares the =platform=
+  checkout with the gitlink being committed (=git submodule status platform=
+  shows a leading =+= or =-=, or =git -C platform rev-parse HEAD= differs from
+  =git ls-files --stage platform=) and refuses with a message that names
+  both revisions and the command that fixes it
+  (=git submodule update --init platform=). It never updates the submodule
+  itself. A commit that changes the gitlink and the lock together compares
+  against the staged gitlink.
+
+* Verification
+
+  A regression test in =scripts/test_check_cargo_lock.py= with a =platform=
+  checkout one commit behind the staged gitlink: the hook refuses a staged
+  =Cargo.lock= and names both revisions; with the checkout matching, it passes
+  as today.

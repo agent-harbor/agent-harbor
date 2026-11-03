@@ -299,6 +299,8 @@ impl SessionStore for MockControlSessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: ah_rest_api_contract::VcsInfo {
                         repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
@@ -321,6 +323,8 @@ impl SessionStore for MockControlSessionStore {
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -382,6 +386,7 @@ impl SessionStore for MockControlSessionStore {
             }
             return Ok(Some(InternalSession {
                 extras_request: None,
+                provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::new(),
                 events: Vec::new(),
@@ -755,6 +760,7 @@ mod tests {
         let now = Utc::now();
         InternalSession {
             extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
                 org_id: Some(DEFAULT_TENANT_ID.to_string()),
@@ -787,6 +793,8 @@ mod tests {
                     mount_path: "/tmp/workspace".to_string(),
                     host: None,
                     devcontainer_details: None,
+
+                    bound_clone: None,
                 },
                 vcs: ah_rest_api_contract::VcsInfo {
                     repo_url: None,
@@ -809,6 +817,8 @@ mod tests {
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
                 activity: Default::default(),
+                description: None,
+                withheld: Vec::new(),
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),

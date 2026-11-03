@@ -42,8 +42,8 @@
 //!
 //! So, as modelled here:
 //!
-//! - **read** succeeds when the caller's code identity is both on the
-//!   access list and in the partition list. Otherwise, with
+//! - **read** succeeds when the caller's code identity is on the access
+//!   list and its partition is in the partition list. Otherwise, with
 //!   [`KeystoreInteraction::NotAllowed`] it is refused at once and no dialog
 //!   is recorded (`errSecAuthFailed`, as the real keychain answers a read
 //!   that may not prompt); with [`KeystoreInteraction::Allowed`] a dialog is
@@ -71,6 +71,17 @@
 //! stand-in, cheap enough for a 600 MB debug `ah`; the real cdhash covers
 //! every page of the binary.
 //!
+//! **Team signing** (decision Q108's signing follow-up). A binary that ends
+//! with [`simulated_team_signature`] stands for one signed with an Apple
+//! development or Developer ID identity: its access-list identity is its
+//! team and signing identifier (the designated requirement such a signature
+//! has), and its partition is `teamid:<team>`, as
+//! `ClientIdentification::partitionIdForProcess` gives it. So every build
+//! signed by the team matches an item that one of them created, at any
+//! path, and an item that an ad-hoc build created still refuses it until
+//! the item is approved or re-created. [`CaKeyStore::build_partition`]
+//! reports the caller's.
+//!
 //! The state file holds the secrets in clear: it is a test fixture, never
 //! written by a release build.
 
@@ -84,7 +95,8 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    CaKeyStore, CaKeyStoreError, FIX_PROXY_TRUST_COMMAND, KeyAccess, KeystoreInteraction, canonical,
+    BuildPartition, CaKeyStore, CaKeyStoreError, FIX_PROXY_TRUST_COMMAND, KeyAccess,
+    KeystoreInteraction, ListedApplication, canonical,
 };
 
 pub use crate::SIMULATED_KEYCHAIN_ENV;
@@ -224,9 +236,83 @@ impl State {
     }
 }
 
-/// The modelled code identity of the binary at `path` (see the module
-/// documentation): changes with the binary's contents, not with its path.
+/// The start of a modelled team signature
+/// ([`simulated_team_signature`]).
+const SIGNATURE_MARKER: &[u8] = b"\nAH-SIMULATED-TEAM-SIGNATURE team=";
+
+/// How many bytes at the end of a binary are searched for a modelled team
+/// signature.
+const SIGNATURE_SEARCH: u64 = 4096;
+
+/// The bytes to append to a binary to model its signing with an Apple
+/// development or Developer ID identity of `team`, under the signing
+/// identifier `identifier` (`codesign --identifier`).
+///
+/// A binary carrying it has the modelled designated requirement
+/// `team + identifier`, which does not depend on its contents, and the
+/// partition `teamid:<team>` (`ClientIdentification::partitionIdForProcess`,
+/// the `developmentOrDevIDReq` branch): every build so signed reads what an
+/// earlier one created, without a dialog, as on macOS. A binary without it
+/// is ad-hoc signed: its requirement and its partition are its cdhash.
+pub fn simulated_team_signature(team: &str, identifier: &str) -> Vec<u8> {
+    let mut bytes = SIGNATURE_MARKER.to_vec();
+    bytes.extend_from_slice(format!("{team} identifier={identifier}\n").as_bytes());
+    bytes
+}
+
+/// The modelled team signature of the binary at `path`: `(team,
+/// identifier)`, or `None` for an ad-hoc-signed binary.
+pub fn simulated_signature(path: &Path) -> Result<Option<(String, String)>, String> {
+    use std::io::Seek as _;
+    let describe = |error: std::io::Error| format!("read {}: {error}", path.display());
+    let mut file = File::open(path).map_err(describe)?;
+    let size = file.metadata().map_err(describe)?.len();
+    let tail = SIGNATURE_SEARCH.min(size);
+    file.seek(std::io::SeekFrom::Start(size - tail)).map_err(describe)?;
+    let mut bytes = vec![0_u8; usize::try_from(tail).unwrap_or(0)];
+    file.read_exact(&mut bytes).map_err(describe)?;
+    let Some(start) = bytes
+        .windows(SIGNATURE_MARKER.len())
+        .rposition(|window| window == SIGNATURE_MARKER)
+    else {
+        return Ok(None);
+    };
+    let rest = &bytes[start + SIGNATURE_MARKER.len()..];
+    let line = rest.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    let line = std::str::from_utf8(line)
+        .map_err(|_| format!("{}: a malformed simulated signature", path.display()))?;
+    match line.split_once(" identifier=") {
+        Some((team, identifier)) if !team.is_empty() && !identifier.is_empty() => {
+            Ok(Some((team.to_string(), identifier.to_string())))
+        }
+        _ => Err(format!(
+            "{}: a malformed simulated signature",
+            path.display()
+        )),
+    }
+}
+
+/// The modelled Keychain partition of the binary at `path`: `teamid:<team>`
+/// for a team-signed binary, else its code identity (standing for
+/// `cdhash:<cdhash>`).
+pub fn partition_identity(path: &Path) -> Result<String, String> {
+    match simulated_signature(path)? {
+        Some((team, _)) => Ok(format!("teamid:{team}")),
+        None => code_identity(path),
+    }
+}
+
+/// The modelled code identity of the binary at `path`, what an access-list
+/// entry records (its designated requirement; see the module
+/// documentation): for an ad-hoc-signed binary it changes with the
+/// binary's contents, not with its path; for a team-signed one it is the
+/// team and the signing identifier.
 pub fn code_identity(path: &Path) -> Result<String, String> {
+    if let Some((team, identifier)) = simulated_signature(path)? {
+        return Ok(format!(
+            "requirement-model:team={team};identifier={identifier}"
+        ));
+    }
     let describe = |error: std::io::Error| format!("read {}: {error}", path.display());
     let mut file = File::open(path).map_err(describe)?;
     let size = file.metadata().map_err(describe)?.len();
@@ -310,10 +396,18 @@ impl SimulatedKeychainCaKeyStore {
         }
     }
 
+    /// The modelled code signature of this store's caller.
+    fn caller_identity(&self) -> Result<Caller, CaKeyStoreError> {
+        Ok(Caller {
+            requirement: code_identity(&self.caller).map_err(Self::failed)?,
+            partition: partition_identity(&self.caller).map_err(Self::failed)?,
+        })
+    }
+
     /// Run `change` on the state under an exclusive lock, saving it after.
     fn with_state<T>(
         &self,
-        change: impl FnOnce(&mut State, &str) -> T,
+        change: impl FnOnce(&mut State, &Caller) -> T,
     ) -> Result<T, CaKeyStoreError> {
         let lock_path = self.state_file.with_extension("lock");
         let lock = File::create(&lock_path)
@@ -331,18 +425,24 @@ impl SimulatedKeychainCaKeyStore {
                 )));
             }
         }
-        let identity = code_identity(&self.caller).map_err(Self::failed)?;
+        let caller = self.caller_identity()?;
         let mut state = State::load(&self.state_file).map_err(Self::failed)?;
-        let result = change(&mut state, &identity);
+        let result = change(&mut state, &caller);
         state.save(&self.state_file).map_err(Self::failed)?;
         drop(lock);
         Ok(result)
     }
 
-    fn event(&self, identity: &str, operation: &str, fingerprint: &str, outcome: Outcome) -> Event {
+    fn event(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        fingerprint: &str,
+        outcome: Outcome,
+    ) -> Event {
         Event {
             caller: self.caller.clone(),
-            identity: identity.to_string(),
+            identity: caller.requirement.clone(),
             operation: operation.to_string(),
             fingerprint: fingerprint.to_string(),
             outcome,
@@ -352,13 +452,13 @@ impl SimulatedKeychainCaKeyStore {
     /// A read of `fingerprint`'s secret, with the access-list and partition
     /// checks (and the dialog, when allowed).
     fn read(&self, fingerprint: &str) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
-        self.with_state(|state, identity| {
+        self.with_state(|state, caller| {
             let approval = state.approval;
             let Some(item) = state.items.get_mut(fingerprint) else {
                 return Ok(None);
             };
-            let listed = item.trusted.iter().any(|app| app.identity == identity);
-            let in_partition = item.partitions.iter().any(|partition| partition == identity);
+            let listed = item.trusted.iter().any(|app| app.identity == caller.requirement);
+            let in_partition = item.partitions.contains(&caller.partition);
             let outcome = if listed && in_partition {
                 Outcome::Granted
             } else if self.interaction == KeystoreInteraction::NotAllowed {
@@ -367,18 +467,18 @@ impl SimulatedKeychainCaKeyStore {
                 if !listed {
                     item.trusted.push(TrustedApp {
                         path: self.caller.clone(),
-                        identity: identity.to_string(),
+                        identity: caller.requirement.clone(),
                     });
                 }
                 if !in_partition {
-                    item.partitions.push(identity.to_string());
+                    item.partitions.push(caller.partition.clone());
                 }
                 Outcome::GrantedAfterDialog
             } else {
                 Outcome::RefusedAtDialog
             };
             let secret = Zeroizing::new(item.secret.clone());
-            state.events.push(self.event(identity, "read", fingerprint, outcome));
+            state.events.push(self.event(caller, "read", fingerprint, outcome));
             match outcome {
                 Outcome::Granted | Outcome::GrantedAfterDialog => Ok(Some(secret)),
                 Outcome::RefusedAtDialog => Err(self.not_authorized("read the item", true)),
@@ -389,22 +489,24 @@ impl SimulatedKeychainCaKeyStore {
 
     /// Delete `fingerprint`'s item: only from inside its partition.
     fn delete(&self, fingerprint: &str) -> Result<bool, CaKeyStoreError> {
-        self.with_state(|state, identity| {
+        self.with_state(|state, caller| {
             let Some(item) = state.items.get(fingerprint) else {
                 return Ok(false);
             };
-            if !item.partitions.iter().any(|partition| partition == identity) {
-                state.events.push(self.event(identity, "delete", fingerprint, Outcome::Refused));
+            if !item.partitions.contains(&caller.partition) {
+                state.events.push(self.event(caller, "delete", fingerprint, Outcome::Refused));
                 return Err(self.not_authorized("delete the item", false));
             }
             state.items.remove(fingerprint);
-            state.events.push(self.event(identity, "delete", fingerprint, Outcome::Granted));
+            state.events.push(self.event(caller, "delete", fingerprint, Outcome::Granted));
             Ok(true)
         })?
     }
 
     /// Create `fingerprint`'s item, trusted for this store's applications,
-    /// in the creator's partition.
+    /// in the creator's partition (`LocalKey::setOwner` →
+    /// `createClientPartitionID`: `teamid:<team>` for a team-signed creator,
+    /// automatically).
     fn create(&self, fingerprint: &str, secret: &str) -> Result<(), CaKeyStoreError> {
         let mut trusted = Vec::new();
         for path in &self.trusted_apps {
@@ -419,7 +521,7 @@ impl SimulatedKeychainCaKeyStore {
                 "an access list needs at least one trusted application".to_string(),
             ));
         }
-        self.with_state(|state, identity| {
+        self.with_state(|state, caller| {
             if state.interrupt_create_of.as_deref() == Some(fingerprint) {
                 state.interrupt_create_of = None;
                 return Err(Self::failed(
@@ -436,13 +538,21 @@ impl SimulatedKeychainCaKeyStore {
                 Item {
                     secret: secret.to_string(),
                     trusted,
-                    partitions: vec![identity.to_string()],
+                    partitions: vec![caller.partition.clone()],
                 },
             );
-            state.events.push(self.event(identity, "create", fingerprint, Outcome::Granted));
+            state.events.push(self.event(caller, "create", fingerprint, Outcome::Granted));
             Ok(())
         })?
     }
+}
+
+/// The modelled code signature of a calling binary.
+struct Caller {
+    /// What an access-list entry records and matches ([`code_identity`]).
+    requirement: String,
+    /// Its partition ([`partition_identity`]).
+    partition: String,
 }
 
 impl CaKeyStore for SimulatedKeychainCaKeyStore {
@@ -501,11 +611,33 @@ impl CaKeyStore for SimulatedKeychainCaKeyStore {
         Ok(match item {
             None => KeyAccess::Restricted,
             Some(item) => {
-                let listed: Vec<PathBuf> =
-                    item.trusted.iter().map(|app| app.path.clone()).collect();
-                KeyAccess::compare(&self.trusted_apps, &listed)
+                // As the Keychain matches an entry: by its recorded code
+                // requirement, which a team-signed build's later builds
+                // satisfy at their own paths.
+                let mut listed = Vec::new();
+                for app in &item.trusted {
+                    let mut admits = Vec::new();
+                    for expected in &self.trusted_apps {
+                        if code_identity(expected).map_err(Self::failed)? == app.identity {
+                            admits.push(expected.clone());
+                        }
+                    }
+                    listed.push(ListedApplication {
+                        path: app.path.clone(),
+                        admits,
+                    });
+                }
+                KeyAccess::compare_listed(&self.trusted_apps, &listed)
             }
         })
+    }
+
+    fn build_partition(&self) -> BuildPartition {
+        match simulated_signature(&self.caller) {
+            Ok(Some((team, _))) => BuildPartition::Team(team),
+            Ok(None) => BuildPartition::ThisBuildOnly,
+            Err(error) => BuildPartition::Unknown(error),
+        }
     }
 }
 
@@ -706,6 +838,153 @@ mod tests {
                 .get(FP)
                 .expect("the creator reads")
                 .is_some()
+        );
+    }
+
+    /// A made-up team identifier: ten upper-case letters and digits, as
+    /// Apple's are, naming no real team.
+    const TEAM: &str = "TEAM000001";
+
+    /// A build signed by `team` (modelled): `contents` and the signature.
+    fn signed(contents: &[u8], team: &str) -> Vec<u8> {
+        let mut bytes = contents.to_vec();
+        bytes.extend_from_slice(&simulated_team_signature(team, "com.agentharbor.ah"));
+        bytes
+    }
+
+    #[test]
+    fn a_simulated_signature_is_read_back() {
+        let fixture = Fixture::new();
+        let ad_hoc = fixture.binary("ad-hoc/ah", b"A");
+        let team = fixture.binary("team/ah", &signed(&[7; 300 * 1024], TEAM));
+        assert_eq!(simulated_signature(&ad_hoc).expect("read"), None);
+        assert_eq!(
+            simulated_signature(&team).expect("read"),
+            Some((TEAM.to_string(), "com.agentharbor.ah".to_string()))
+        );
+        assert_eq!(
+            partition_identity(&team).expect("partition"),
+            format!("teamid:{TEAM}")
+        );
+        assert_eq!(
+            partition_identity(&ad_hoc).expect("partition"),
+            code_identity(&ad_hoc).expect("identity")
+        );
+        let mut malformed = b"x".to_vec();
+        malformed.extend_from_slice(SIGNATURE_MARKER);
+        malformed.extend_from_slice(b"\n");
+        let malformed = fixture.binary("malformed/ah", &malformed);
+        assert!(simulated_signature(&malformed).is_err());
+    }
+
+    /// Decision Q108's signing follow-up: builds signed by one Apple team
+    /// share the partition (`teamid:`) and the access-list identity (team
+    /// and signing identifier) of an item one of them created, so a later
+    /// build at a new store path reads it without a dialog. An ad-hoc build
+    /// and a build of another team are still refused.
+    #[test]
+    fn team_signed_builds_read_an_item_another_build_of_the_team_created() {
+        let fixture = Fixture::new();
+        let a = fixture.binary(
+            "nix/store/aaa-agent-harbor-cli-0.6.16/bin/.ah-wrapped",
+            &signed(b"build A", TEAM),
+        );
+        let b = fixture.binary(
+            "nix/store/bbb-agent-harbor-cli-0.6.17/bin/.ah-wrapped",
+            &signed(b"build B", TEAM),
+        );
+        let ad_hoc = fixture.binary("nix/store/ccc/bin/.ah-wrapped", b"build C");
+        let other_team = fixture.binary(
+            "nix/store/ddd/bin/.ah-wrapped",
+            &signed(b"build D", "TEAM000002"),
+        );
+        assert_ne!(code_identity(&a).ok(), code_identity(&ad_hoc).ok());
+        fixture
+            .store(&a, &[&a], KeystoreInteraction::NotAllowed)
+            .put(FP, "KEY")
+            .expect("A creates the item");
+        let item = fixture.state().items.get(FP).cloned().expect("item");
+        assert_eq!(
+            item.partitions,
+            vec![format!("teamid:{TEAM}")],
+            "created in the team's partition, with no explicit step"
+        );
+        let launch_b = fixture.store(&b, &[&b], KeystoreInteraction::NotAllowed);
+        assert_eq!(
+            launch_b.get(FP).expect("B reads").expect("present").as_str(),
+            "KEY"
+        );
+        assert_eq!(
+            launch_b.access(FP).expect("access"),
+            KeyAccess::Restricted,
+            "A's entry admits B by its requirement"
+        );
+        assert_eq!(
+            launch_b.build_partition(),
+            BuildPartition::Team(TEAM.into())
+        );
+        for refused in [&ad_hoc, &other_team] {
+            let error = fixture
+                .store(refused, &[refused], KeystoreInteraction::NotAllowed)
+                .get(FP)
+                .expect_err("outside the team");
+            assert!(
+                matches!(error, CaKeyStoreError::NotAuthorized { .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            fixture
+                .store(&ad_hoc, &[&ad_hoc], KeystoreInteraction::NotAllowed)
+                .build_partition(),
+            BuildPartition::ThisBuildOnly
+        );
+        assert_eq!(fixture.state().dialogs(), 0);
+    }
+
+    /// The migration: an item an ad-hoc build created is in that build's
+    /// partition, so the first team-signed build is refused without a
+    /// dialog; one approval and the re-creation put the item in the team's
+    /// partition, and the next team-signed build needs nothing.
+    #[test]
+    fn one_recreation_moves_an_ad_hoc_item_into_the_teams_partition() {
+        let fixture = Fixture::new();
+        let ad_hoc = fixture.binary("store-a/ah", b"A");
+        let b = fixture.binary("store-b/ah", &signed(b"B", TEAM));
+        let c = fixture.binary("store-c/ah", &signed(b"C", TEAM));
+        fixture
+            .store(&ad_hoc, &[&ad_hoc], KeystoreInteraction::Allowed)
+            .put(FP, "KEY")
+            .expect("the ad-hoc build creates the item");
+        let launch_b = fixture.store(&b, &[&b], KeystoreInteraction::NotAllowed);
+        assert!(matches!(
+            launch_b.get(FP),
+            Err(CaKeyStoreError::NotAuthorized { .. })
+        ));
+        assert_eq!(fixture.state().dialogs(), 0);
+
+        fixture.approve(Approval::Approve);
+        let repair_b = fixture.store(&b, &[&b], KeystoreInteraction::Allowed);
+        let key = repair_b.get(FP).expect("approved").expect("present");
+        repair_b.put(FP, &key).expect("re-created as the team's");
+        assert_eq!(fixture.state().dialogs(), 1);
+        let item = fixture.state().items.get(FP).cloned().expect("item");
+        assert_eq!(item.partitions, vec![format!("teamid:{TEAM}")]);
+
+        fixture.approve(Approval::Deny);
+        let launch_c = fixture.store(&c, &[&c], KeystoreInteraction::NotAllowed);
+        assert_eq!(
+            launch_c.get(FP).expect("C reads").expect("present").as_str(),
+            "KEY"
+        );
+        assert_eq!(launch_c.access(FP).expect("access"), KeyAccess::Restricted);
+        assert_eq!(fixture.state().dialogs(), 1, "no dialog for C");
+        assert!(
+            fixture
+                .store(&ad_hoc, &[&ad_hoc], KeystoreInteraction::NotAllowed)
+                .get(FP)
+                .is_err(),
+            "the ad-hoc build is outside the re-created item"
         );
     }
 

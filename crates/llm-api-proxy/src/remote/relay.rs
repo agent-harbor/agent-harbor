@@ -74,6 +74,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use super::ca::{self, PublicName};
+use super::relay_dial::{DialError, Dialer, Route};
 #[cfg(windows)]
 pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
 use super::relay_log::{TunnelEvent, TunnelLog, TunnelRoute};
@@ -462,7 +463,9 @@ pub struct RelayTarget {
 struct RelayInner {
     connector: TlsConnector,
     server_name: ServerName<'static>,
-    remote_authority: String,
+    /// How each tunnel reaches the proxy: the lookup, the remembered
+    /// address and the transient retries (decision Q112).
+    dialer: Dialer,
     /// The `Proxy-Authorization` value. Secret: never logged.
     authorization: String,
     /// The capture session the credential names (the shim's session).
@@ -678,10 +681,16 @@ impl DeviceRelay {
             inner: Arc::new(RelayInner {
                 connector: TlsConnector::from(Arc::new(config)),
                 server_name,
-                remote_authority: match target.dial {
-                    Some(dial) => dial.to_string(),
-                    None => format!("{}:{}", target.url.host(), target.url.port()),
-                },
+                dialer: Dialer::new(
+                    match target.dial {
+                        Some(dial) => Route::Fixed(dial),
+                        None => Route::Name {
+                            host: target.url.bare_host().to_string(),
+                            port: target.url.port(),
+                        },
+                    },
+                    STEP_TIMEOUT,
+                ),
                 authorization: target.credential.proxy_authorization(),
                 capture_session_id: target.credential.capture_session_id().to_string(),
                 proxy_authority: format!("{}:{}", target.url.host(), target.url.port()),
@@ -1026,35 +1035,42 @@ async fn tunnel_locally(
 
 /// Why a connection to the remote proxy could not be opened.
 enum RemoteDialError {
-    /// The TCP connection or the handshake did not complete in time, or the
-    /// connection was refused.
-    Unreachable,
+    /// No TCP connection after the dial's transient retries, or the
+    /// handshake did not complete in time (decision Q112): the refusal's code
+    /// and detail.
+    Unreachable(DialError),
     /// The handshake failed (the certificate is not the verified CA's).
     Tls(std::io::Error),
 }
 
 /// A TLS connection to the remote proxy, trusting only the verified CA.
+///
+/// The TCP connection comes from the relay's [`Dialer`], which repeats
+/// transient failures and falls back to the proxy's last working address
+/// when its name does not resolve (decision Q112). That address is
+/// remembered only once the handshake has completed here, against the
+/// verified CA and the URL's host, so an address that is not the proxy is
+/// never remembered. The handshake itself is never repeated.
 async fn dial_remote(
     inner: &RelayInner,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, RemoteDialError> {
-    let tcp = match tokio::time::timeout(
-        STEP_TIMEOUT,
-        TcpStream::connect(inner.remote_authority.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(tcp)) => tcp,
-        Ok(Err(_)) | Err(_) => return Err(RemoteDialError::Unreachable),
-    };
+    let dialed = inner.dialer.dial().await.map_err(RemoteDialError::Unreachable)?;
     match tokio::time::timeout(
         STEP_TIMEOUT,
-        inner.connector.connect(inner.server_name.clone(), tcp),
+        inner.connector.connect(inner.server_name.clone(), dialed.stream),
     )
     .await
     {
-        Ok(Ok(tls)) => Ok(tls),
+        Ok(Ok(tls)) => {
+            inner.dialer.remember(dialed.addr);
+            Ok(tls)
+        }
         Ok(Err(error)) => Err(RemoteDialError::Tls(error)),
-        Err(_) => Err(RemoteDialError::Unreachable),
+        Err(_) => Err(RemoteDialError::Unreachable(DialError::handshake_timed_out(
+            &inner.dialer.route_display(),
+            dialed.addr,
+            STEP_TIMEOUT,
+        ))),
     }
 }
 
@@ -1125,7 +1141,10 @@ impl ShimLink {
     ) -> Result<OpenShimLink, ShimLinkError> {
         use super::shim_link::{CREDENTIAL_SHIM_PATH, CREDENTIAL_SHIM_PROTOCOL};
         let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
-            RemoteDialError::Unreachable => ShimLinkError::Unreachable,
+            RemoteDialError::Unreachable(error) => {
+                tracing::info!(%error, "credential shim: the remote proxy could not be reached");
+                ShimLinkError::Unreachable
+            }
             RemoteDialError::Tls(error) => ShimLinkError::Tls(error.to_string()),
         })?;
         let mut body = serde_json::to_vec(request).map_err(std::io::Error::other)?;
@@ -1270,13 +1289,11 @@ async fn forward_to_remote(
             )
             .await;
         }
-        Err(RemoteDialError::Unreachable) => {
+        Err(RemoteDialError::Unreachable(error)) => {
             return refuse(
                 inner,
                 &mut agent,
-                event(502)
-                    .code("remote_relay_proxy_unreachable")
-                    .detail(format!("no connection to {}", inner.remote_authority)),
+                event(502).code(error.code()).detail(error.detail().to_string()),
                 bad_gateway,
                 "",
                 unreachable,
@@ -1585,13 +1602,127 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
 
 #[cfg(test)]
 mod tests {
-    //! No mocks: pure parsing and the payload/credential rules. The relay's
-    //! network behaviour is covered by `tests/device_relay.rs` against the
+    //! Pure parsing and the payload/credential rules, and the relay's dial of
+    //! the proxy against real loopback TLS listeners. The relay's network
+    //! behaviour end to end is covered by `tests/device_relay.rs` against the
     //! real `serve-remote`.
+    //!
+    //! # Mocks
+    //!
+    //! - **Scripted lookup** in the dial test: the relay's lookup is replaced by
+    //!   one that answers from a script, so a name can resolve to an impostor,
+    //!   then to the proxy, then fail. Justification: the system resolver
+    //!   cannot be made to do that on demand.
 
     use super::*;
 
     const ID: &str = "0190f1d2-3a4b-7c5d-8e6f-0123456789ab";
+
+    /// A loopback TLS listener presenting a `localhost` leaf of `ca`, which
+    /// completes each handshake and then holds the connection open.
+    async fn tls_listener(ca: &crate::mitm::GeneratedCa) -> SocketAddr {
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let leaf = crate::mitm::issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &["localhost".to_string()],
+        )
+        .expect("leaf");
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            )
+            .expect("TLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        let mut byte = [0_u8; 1];
+                        let _ = tls.read(&mut byte).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Decision Q112: the relay remembers an address only once a handshake
+    /// with it has completed against the verified CA. An impostor that
+    /// answers for the proxy's name with another CA's certificate is refused
+    /// and never remembered; the verified proxy is; and when the lookup fails
+    /// later, the dial reaches the verified proxy at its remembered address
+    /// and the handshake still verifies it.
+    #[tokio::test]
+    async fn dial_remembers_only_an_address_that_completed_a_verified_handshake() {
+        let verified = crate::mitm::generate_ca("relay-dial-test-verified-ca").expect("CA");
+        let impostor_ca = crate::mitm::generate_ca("relay-dial-test-impostor-ca").expect("CA");
+        let proxy = tls_listener(&verified).await;
+        let impostor = tls_listener(&impostor_ca).await;
+
+        let credential = RelayCredential::parse(
+            format!(r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token"}}"#).as_bytes(),
+        )
+        .expect("credential");
+        let mut relay = DeviceRelay::bind_with_hosts(
+            "127.0.0.1:0".parse().expect("listen"),
+            RelayTarget {
+                url: LlmProxyUrl::parse(&format!("https://localhost:{}", proxy.port()))
+                    .expect("url"),
+                ca_pem: verified.cert_pem.clone(),
+                credential,
+                dial: None,
+            },
+            BTreeSet::new(),
+        )
+        .await
+        .expect("bind");
+        // The name resolves to the impostor, then to the proxy, then fails.
+        let script = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            Some(impostor),
+            Some(proxy),
+            None,
+        ])));
+        let lookup: super::super::relay_dial::Lookup = Arc::new(move |_host, _port| {
+            let answer = script.lock().expect("script").pop_front().flatten();
+            Box::pin(async move {
+                answer.map(|addr| vec![addr]).ok_or_else(|| std::io::Error::from_raw_os_error(16))
+            })
+        });
+        Arc::get_mut(&mut relay.inner).expect("sole owner").dialer = Dialer::with(
+            Route::Name {
+                host: "localhost".to_string(),
+                port: proxy.port(),
+            },
+            lookup,
+            vec![],
+            Duration::from_secs(5),
+        );
+        let inner = relay.inner.clone();
+
+        assert!(
+            matches!(dial_remote(&inner).await, Err(RemoteDialError::Tls(_))),
+            "the impostor's certificate is refused"
+        );
+        assert_eq!(inner.dialer.remembered(), None, "the impostor is not remembered");
+
+        assert!(dial_remote(&inner).await.is_ok(), "the verified proxy is reached");
+        assert_eq!(inner.dialer.remembered(), Some(proxy), "and remembered");
+
+        assert!(
+            dial_remote(&inner).await.is_ok(),
+            "a failed lookup reaches the verified proxy at its remembered address"
+        );
+        assert_eq!(inner.dialer.remembered(), Some(proxy));
+    }
 
     #[test]
     fn credential_payload_round_trips_and_redacts() {

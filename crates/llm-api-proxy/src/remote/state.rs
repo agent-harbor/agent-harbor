@@ -145,6 +145,36 @@ pub enum CredentialEvidence {
 /// Common name of the CA the remote proxy generates.
 pub const CA_COMMON_NAME: &str = "Agent Harbor Remote LLM Proxy CA";
 
+/// The second, narrowly-scoped CA's directory under `--state-dir` (decision
+/// Q113, "per-host CA selection", `specs/Remote-LLM-Proxy-Trust.md` § Per-host
+/// CA selection): a sibling of the fleet CA's own files (`ca.pem`,
+/// `ca-key.pem`, `ca.json` directly under `--state-dir`), so the two CAs'
+/// files, and their OS store entries (keyed by their own distinct
+/// fingerprints), never collide.
+pub const SECOND_CA_DIR_NAME: &str = "second-ca";
+
+/// Common name of the second CA the remote proxy generates.
+pub const SECOND_CA_COMMON_NAME: &str = "Agent Harbor Remote LLM Proxy Second CA";
+
+/// The second CA's state directory: the same custody machinery as the fleet
+/// CA (key store, key-file fallback, atomic rotation; never the systemd
+/// credential, which decision Q62 names for the fleet CA alone), scoped to
+/// [`ah_domain_types::remote_proxy_second_ca_hosts`] instead of the fleet's
+/// intercepted hosts, so a leaked second-CA key impersonates nothing the
+/// fleet CA covers.
+pub fn second_ca_state(
+    state_dir: &Path,
+    key_store: Option<(Arc<dyn CaKeyStore>, bool)>,
+) -> CaStateDir {
+    let dir = state_dir.join(SECOND_CA_DIR_NAME);
+    match key_store {
+        Some((store, file_fallback)) => CaStateDir::new(dir).with_key_store(store, file_fallback),
+        None => CaStateDir::new(dir),
+    }
+    .with_common_name(SECOND_CA_COMMON_NAME)
+    .with_scoped_hosts(ah_domain_types::remote_proxy_second_ca_hosts().collect::<Vec<_>>())
+}
+
 /// What the proxy reports about its CA: the body of
 /// `GET /.well-known/agent-harbor/proxy-ca.json` and the contents of
 /// `ca.json` (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution).
@@ -431,6 +461,16 @@ pub struct CaStateDir {
     credential: Option<SystemdCredential>,
     /// The common name of a CA this directory generates.
     common_name: String,
+    /// `None`: this directory holds the fleet CA, scoped to
+    /// [`ah_domain_types::remote_proxy_intercept_hosts`] as always
+    /// ([`ca::generate`], [`ca::require_name_constrained`]). `Some(hosts)`:
+    /// it holds a **second, narrowly-scoped CA** (decision Q113, "per-host CA
+    /// selection"), generated and checked against exactly `hosts` instead
+    /// ([`ca::generate_scoped`], [`ca::require_name_constrained_scoped`]) —
+    /// the same custody machinery (OS store, systemd credential, key-file
+    /// fallback, atomic rotation) as the fleet CA, just a different
+    /// permitted set, so a second CA never needs a parallel custody scheme.
+    scoped_hosts: Option<Vec<&'static str>>,
 }
 
 impl CaStateDir {
@@ -444,7 +484,21 @@ impl CaStateDir {
             key_file_fallback: true,
             credential: None,
             common_name: CA_COMMON_NAME.to_string(),
+            scoped_hosts: None,
         }
+    }
+
+    /// Generate and check this directory's CA against exactly `hosts`
+    /// (decision Q113, "per-host CA selection") instead of the fleet's
+    /// [`ah_domain_types::remote_proxy_intercept_hosts`]. A directory with a
+    /// scope never falls back to the fleet's permitted set: a CA this
+    /// directory loads must permit only names at or under `hosts` (and the
+    /// `public_names` a caller still passes to [`Self::load`],
+    /// [`Self::load_or_generate`] and [`Self::rotate`]).
+    #[must_use]
+    pub fn with_scoped_hosts(mut self, hosts: impl Into<Vec<&'static str>>) -> Self {
+        self.scoped_hosts = Some(hosts.into());
+        self
     }
 
     /// Read the key first from `credential` (a systemd credential, decision
@@ -669,11 +723,13 @@ impl CaStateDir {
             path: cert_path.clone(),
             source,
         })?;
-        ca::require_name_constrained(&inspected, public_names).map_err(|source| {
-            CaStateError::Ca {
-                path: cert_path.clone(),
-                source,
-            }
+        let check_result = match &self.scoped_hosts {
+            Some(hosts) => ca::require_name_constrained_scoped(&inspected, hosts, public_names),
+            None => ca::require_name_constrained(&inspected, public_names),
+        };
+        check_result.map_err(|source| CaStateError::Ca {
+            path: cert_path.clone(),
+            source,
         })?;
         let constraints = inspected
             .name_constraints
@@ -872,8 +928,16 @@ impl CaStateDir {
     ) -> Result<ProxyCa, CaStateError> {
         create_state_dir(&self.dir)?;
         check_state_dir(&self.dir)?;
-        let generated =
-            ca::generate(&self.common_name, public_names).map_err(CaStateError::Generate)?;
+        let generated = match &self.scoped_hosts {
+            Some(hosts) => ca::generate_scoped(
+                &self.common_name,
+                hosts,
+                public_names,
+                ca::DEFAULT_CA_VALIDITY_DAYS,
+            ),
+            None => ca::generate(&self.common_name, public_names),
+        }
+        .map_err(CaStateError::Generate)?;
         let inspected = ca::inspect_der(&generated.cert_der).map_err(CaStateError::Generate)?;
 
         // `rotated_at` must move forward even when two rotations land within

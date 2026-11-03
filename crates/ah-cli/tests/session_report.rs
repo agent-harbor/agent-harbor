@@ -995,7 +995,7 @@ async fn test_a_registered_run_publishes_to_itself_without_ah_session_id() {
 /// into everything it launches, and that supervisor is the reader that cannot
 /// poll; a run is also its own session, and since M4 *every* detached launch
 /// registers one and settles it from inside the child
-/// (`detach::DetachedChildSettlement`). So a fix that preferred the
+/// (`detach::LaunchSettlement`). So a fix that preferred the
 /// run's own registration would not merely be a different choice — it would
 /// redirect every detached child's `session.finished` away from the agent
 /// waiting on it, into a queue that agent's monitor is not attached to, and
@@ -1569,6 +1569,7 @@ async fn test_cli_launch_terminal_task_status() {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::default(),
+                description: None,
             })
             .await;
         std::env::set_var("AH_DETACHED_SESSION_ID", &id);
@@ -1581,7 +1582,7 @@ async fn test_cli_launch_terminal_task_status() {
                 .error_for_status()
                 .unwrap();
         }
-        ah_cli::detach::DetachedChildSettlement::for_this_process("codex", None)
+        ah_cli::detach::LaunchSettlement::for_this_process("codex", None)
             .await
             .unwrap()
             .settle(&result)
@@ -1676,6 +1677,7 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         agent: None,
         workers: &[],
         priority: ah_domain_types::SessionPriority::default(),
+        description: None,
     };
     let first_id = uuid::Uuid::new_v4().to_string();
     let first = RunSessions::with_database_path(&fixture.database, &first_id).await.unwrap();
@@ -1714,5 +1716,69 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         std::fs::read(member.join(".git/index")).unwrap(),
         original_index,
         "inspection must preserve the user's staged/unstaged split"
+    );
+}
+
+/// A session this installation's daemon holds but for which no report was
+/// ever assembled — a foreground direct launch from before foreground
+/// launches assembled reports — is not blamed on its id: `ah session report`
+/// says the daemon holds the session and that no report was assembled for it.
+/// An id the daemon does not hold keeps the "the id is wrong" refusal.
+///
+/// Issue
+/// `2026-10-31-a-foreground-direct-launch-has-no-session-report-and-no-session-finished`.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_held_session_without_a_report_is_not_blamed_on_its_id() {
+    let mut fixture = ReportFixture::new("held-session-without-report").await;
+    let held = "f0e9d8c7-62c3-45fc-9459-c1ae60dcfe47";
+    let sessions = RunSessions::with_database_path(&fixture.database, held)
+        .await
+        .expect("open the fixture's session database");
+    sessions
+        .register_launch(&ah_cli::run_sessions::LaunchRunDescriptor {
+            unit: "claude",
+            role: ah_cli::detach::FOREGROUND_LAUNCH_ROLE,
+            worker_noun: "workers",
+            prompt: "ah claude: an old foreground launch".into(),
+            workspace_path: &fixture.path("caller-repo"),
+            workspace_provider: None,
+            agent: Some(ah_domain_types::AgentSoftware::Claude),
+            workers: &[],
+            priority: Default::default(),
+            description: None,
+        })
+        .await;
+    assert!(
+        !fixture.reports().join(format!("{held}.json")).exists(),
+        "vacuity: the held session has no report"
+    );
+
+    let refused = fixture.report(&[held]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!("no report for `{held}`"))
+            && stderr.contains("the local daemon holds this session")
+            && stderr.contains(&format!("ah session show {held}")),
+        "a held session's missing report says the daemon holds it: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the id is wrong"),
+        "a held session's id is not blamed: {stderr}"
+    );
+
+    let unknown = "0badc0de-62c3-45fc-9459-c1ae60dcfe47";
+    let refused = fixture.report(&[unknown]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!("no report for `{unknown}`"))
+            && stderr.contains("either the id is wrong"),
+        "an id nothing holds keeps its refusal: {stderr}"
     );
 }

@@ -649,6 +649,9 @@ pub struct DetachableWork {
     /// detached launcher registers. `None` for a command that takes no
     /// `--priority`; the row then starts at `normal`.
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The launch's `--description`, recorded on the session row the
+    /// detached launcher registers. `None` for a command that takes none.
+    pub description: Option<String>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -719,7 +722,7 @@ where
         return hand_off(work).await;
     }
     let settlement =
-        DetachedChildSettlement::for_this_process(work.command.name, work.final_message).await;
+        LaunchSettlement::for_this_process(work.command.name, work.final_message).await;
     let result = body.await;
     if let Some(settlement) = settlement {
         settlement.settle(&result).await;
@@ -758,6 +761,9 @@ pub struct LaunchSession {
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
+    /// The launch's `--description` (`specs/CLI/session.md`), for the row's
+    /// runtime configuration.
+    pub description: Option<String>,
 }
 
 impl DetachableWork {
@@ -771,6 +777,7 @@ impl DetachableWork {
             agent: self.agent,
             branch: self.branch.clone(),
             priority: self.priority.unwrap_or_default(),
+            description: self.description.clone(),
         }
     }
 }
@@ -858,6 +865,7 @@ pub async fn register_launch_session(
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
+                description: launch.description.as_deref(),
             })
             .await;
     }
@@ -912,13 +920,16 @@ impl LaunchRegistration {
     }
 }
 
-/// Settle the session row a **foreground** launch registered with
-/// [`register_launch_session`], once its work has returned.
+/// Settle the session row an **unrecorded** launch registered with
+/// [`register_launch_session`] (`crate::session_priority::AdoptedSessionRow`),
+/// once its work has returned.
 ///
-/// The row alone: a foreground launch started no stored report and its caller
-/// is holding the terminal, so there is no `session.finished` to publish for
-/// it. The daemon also settles the row when the launch's recorder drains
-/// cleanly; this is what settles it when the recorder did not get that far.
+/// The row alone: that launch runs under a recorder it did not start, so it
+/// started no stored report. A recorded foreground launch settles through
+/// [`LaunchSettlement::start_foreground`] instead, which also finishes its
+/// report and publishes `session.finished`. The daemon also settles the row
+/// when the launch's recorder drains cleanly; this is what settles it when the
+/// recorder did not get that far.
 pub async fn settle_launch_session(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
@@ -999,25 +1010,12 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     .await;
     let workspace = registration.workspace().to_path_buf();
     let sessions = registration.registered();
-    if let Err(error) =
-        report_store
-            .as_deref()
-            .context("launch report store unavailable")
-            .and_then(|dir| {
-                crate::session_report::start_report(
-                    dir,
-                    &session_id,
-                    work.command.name,
-                    "workers",
-                    &[],
-                    &std::collections::BTreeMap::new(),
-                    &[("detached log", run_dir.join(DETACHED_LOG_NAME))],
-                )
-                .map(|_| ())
-            })
-    {
-        tracing::warn!("could not start the detached run's session report: {error:#}");
-    }
+    start_launch_report(
+        report_store.as_deref(),
+        &session_id,
+        work.command.name,
+        &[(DETACHED_LOG_ARTIFACT, run_dir.join(DETACHED_LOG_NAME))],
+    );
     record_launch_facts(report_store.as_deref(), &session_id, &workspace);
 
     let settle = |outcome: TerminalOutcome| {
@@ -1127,6 +1125,44 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     }
 }
 
+/// The report artifact label of a detached launch's log.
+const DETACHED_LOG_ARTIFACT: &str = "detached log";
+
+/// The report artifact label of a foreground launch's AHR recording, which
+/// stands where a detached launch's log does: the whole of the run.
+const RECORDING_ARTIFACT: &str = "recording";
+
+/// The report artifact label of the agent's own report file.
+const REPORT_FILE_ARTIFACT: &str = "report file";
+
+/// Store the report a launch has when it starts — running, no workers, with
+/// `artifacts` — so `ah session report <id>` answers from that moment.
+///
+/// Shared by the detached launcher ([`hand_off`]) and a recorded foreground
+/// launch ([`LaunchSettlement::start_foreground`]). Best-effort: a report
+/// store that cannot be written is reported, never fatal to the launch.
+fn start_launch_report(
+    report_store: Option<&Path>,
+    session_id: &str,
+    unit: &str,
+    artifacts: &[(&str, PathBuf)],
+) {
+    if let Err(error) = report_store.context("launch report store unavailable").and_then(|dir| {
+        crate::session_report::start_report(
+            dir,
+            session_id,
+            unit,
+            "workers",
+            &[],
+            &std::collections::BTreeMap::new(),
+            artifacts,
+        )
+        .map(|_| ())
+    }) {
+        tracing::warn!("could not start the launch's session report: {error:#}");
+    }
+}
+
 /// Record on the run's stored report what its settlement will check against:
 /// the working copy and what was already uncommitted there, and the session the
 /// launching environment names as waiting on this one
@@ -1160,7 +1196,7 @@ pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, worksp
             parent.as_deref(),
         )
     }) {
-        tracing::warn!("could not record the detached run's launch facts: {error:#}");
+        tracing::warn!("could not record the launch facts on its report: {error:#}");
     }
 }
 
@@ -1175,8 +1211,17 @@ fn launch_prompt(unit: &str, summary: &str) -> String {
     }
 }
 
-/// The session a detached child must settle before it exits.
-pub struct DetachedChildSettlement {
+/// The session a launch must settle before it exits: the detached child of a
+/// [`run_detachable`] launch ([`Self::for_this_process`]), or a recorded
+/// **foreground** launch ([`Self::start_foreground`]).
+///
+/// One settlement for both, because the caller of either is owed the same
+/// things (`specs/CLI/session.md` § `ah session report`): a stored report that
+/// answers from the moment the run starts, one `session.finished`, and a
+/// terminal session row. A foreground launch's caller holds the terminal, but
+/// that caller may itself be an agent waiting on `ah agent monitor`, and the
+/// report is the one place the outcome is kept after the terminal is gone.
+pub struct LaunchSettlement {
     session_id: String,
     unit: &'static str,
     run_dir: Option<PathBuf>,
@@ -1189,10 +1234,11 @@ pub struct DetachedChildSettlement {
     report_path: Option<PathBuf>,
 }
 
-impl DetachedChildSettlement {
+impl LaunchSettlement {
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
-    /// itself and a foreground invocation.
+    /// itself and a foreground invocation, which settles through
+    /// [`Self::start_foreground`] instead.
     pub async fn for_this_process(
         unit: &'static str,
         final_message: Option<FinalMessageFormat>,
@@ -1212,6 +1258,46 @@ impl DetachedChildSettlement {
             report_store,
             report_path,
         })
+    }
+
+    /// Start the stored report of a recorded **foreground** launch of `unit`
+    /// as session `session_id` — the one its launcher registered with
+    /// [`register_launch_session`], whose row `sessions` settles — record its
+    /// launch facts against `workspace`, and return the settlement that
+    /// finishes both and publishes `session.finished` when the launch returns.
+    ///
+    /// The same lifecycle [`hand_off`] gives a detached launch, with the
+    /// recording standing where the detached log does (`recording`, listed as
+    /// the report's artifact). There is no log to read a final message or a
+    /// recorded error from — the agent's output went to the caller's terminal —
+    /// so the settlement reads the launch's own result alone.
+    ///
+    /// Called before the recorder starts, while this process's environment is
+    /// still the caller's: the report store and the enclosing session the
+    /// launch facts record are resolved here and nowhere later.
+    pub fn start_foreground(
+        unit: &'static str,
+        session_id: &str,
+        sessions: Option<crate::run_sessions::RunSessions>,
+        workspace: &Path,
+        recording: Option<&Path>,
+    ) -> Self {
+        let report_store = crate::session_report::launch_reports_dir();
+        let artifacts: Vec<(&str, PathBuf)> = recording
+            .map(|path| vec![(RECORDING_ARTIFACT, path.to_path_buf())])
+            .unwrap_or_default();
+        start_launch_report(report_store.as_deref(), session_id, unit, &artifacts);
+        record_launch_facts(report_store.as_deref(), session_id, workspace);
+        Self {
+            session_id: session_id.to_string(),
+            unit,
+            run_dir: None,
+            started: Instant::now(),
+            sessions,
+            final_message: None,
+            report_store,
+            report_path: ah_core::session_report_file::session_report_file(session_id),
+        }
     }
 
     /// Settle the session the launcher registered, whichever way the work
@@ -1504,7 +1590,7 @@ fn finish_detached_report(
     // the whole of a failure is, and the report is where a reader is sent.
     let mut artifacts: Vec<(&str, PathBuf)> = detail
         .run_dir
-        .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
+        .map(|dir| vec![(DETACHED_LOG_ARTIFACT, dir.join(DETACHED_LOG_NAME))])
         .unwrap_or_default();
     let earlier = match crate::session_report::load_report(dir, &finished.subject_id) {
         Ok(report) => Some(report),
@@ -1517,7 +1603,20 @@ fn finish_detached_report(
 
     let report_file = report_path.map(crate::session_settle::read_report_file);
     if let Some(path) = report_path.filter(|path| path.exists()) {
-        artifacts.push(("report file", path.to_path_buf()));
+        artifacts.push((REPORT_FILE_ARTIFACT, path.to_path_buf()));
+    }
+    // What the run's start recorded and this settlement does not recompute —
+    // a foreground launch's recording — stays an artifact. The two recomputed
+    // here are not carried: an earlier settlement's report file may since have
+    // been removed.
+    for artifact in earlier.iter().flat_map(|report| report.artifacts.iter()) {
+        let label = artifact.label.as_str();
+        if label != DETACHED_LOG_ARTIFACT
+            && label != REPORT_FILE_ARTIFACT
+            && !artifacts.iter().any(|(kept, _)| *kept == label)
+        {
+            artifacts.push((label, artifact.path.clone()));
+        }
     }
     let (conclusion, conclusion_source, conclusion_truncated) = match &report_file {
         Some(ReportFile::Written { text, truncated }) => (
@@ -2801,6 +2900,7 @@ mod tests {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                description: None,
             })
             .await;
         let database =

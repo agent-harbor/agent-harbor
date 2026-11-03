@@ -68,6 +68,10 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 ### Notes
 
+- Selecting a provider (including `auto`) for workspace preparation does not
+  turn on continuous snapshots; only a named provider, from `--fs-snapshots` or
+  the `fs-snapshots` configuration key, does
+  ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
 - Snapshots are provider‑authoritative. The CLI does not duplicate snapshot metadata in SQLite; minimal references may be emitted as session events (see [State Persistence](State-Persistence.md)).
 - Provider selection MUST NOT fall back to a copy‑based approach.
 

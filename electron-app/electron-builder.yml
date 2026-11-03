@@ -13,12 +13,15 @@ files:
   - resources/**/*
   - '!node_modules'
   - 'node_modules/playwright/**/*'
+  - 'node_modules/playwright-core/**/*'
   - '!src'
   - '!*.md'
 
-# Unpack playwright from asar because it has native binaries and dynamic imports
+# Playwright imports playwright-core at startup; keep both packages' runtime
+# assets and browser-executable lookup paths available outside the archive.
 asarUnpack:
   - 'node_modules/playwright'
+  - 'node_modules/playwright-core'
 
 # macOS FSKit extension signing — inside-out order (Apple TN2206):
 #   1. afterPack.cjs signs the extension with extension-specific entitlements

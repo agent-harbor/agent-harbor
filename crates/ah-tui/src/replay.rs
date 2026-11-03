@@ -9,26 +9,12 @@
 
 use crate::record::CliGutterPosition;
 use crate::theme::Theme;
-use crate::view_model::session_viewer_model::{GutterConfig, GutterPosition};
 use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
 use ah_recorder::replay_ahr_file;
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-
-/// Convert CLI gutter position to viewer gutter config
-fn cli_gutter_to_viewer_gutter(cli_pos: &CliGutterPosition) -> GutterConfig {
-    let position = match cli_pos {
-        CliGutterPosition::Left => GutterPosition::Left,
-        CliGutterPosition::Right => GutterPosition::Right,
-        CliGutterPosition::None => GutterPosition::None,
-    };
-    GutterConfig {
-        position,
-        show_line_numbers: false, // Disable line numbers by default
-    }
-}
 
 /// Replay a recorded agent session
 #[derive(Parser, Debug, Clone)]
@@ -66,9 +52,10 @@ pub struct ReplayArgs {
     #[arg(long, requires = "print_llm_traffic")]
     pub json: bool,
 
-    /// Position of the snapshot indicator gutter column
-    #[arg(long, default_value = "right", value_enum)]
-    pub gutter: CliGutterPosition,
+    /// Deprecated and ignored. The viewer draws no snapshot-indicator gutter
+    /// (`specs/ah-agent-record.md` §3).
+    #[arg(long, value_enum, hide = true)]
+    pub gutter: Option<CliGutterPosition>,
 }
 
 /// Execute the replay command
@@ -87,7 +74,7 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         print_metadata(&ahr_path).await?;
     } else if args.viewer {
         // Interactive viewer mode: load recording into live viewer
-        run_viewer_mode(&ahr_path, &args.gutter).await?;
+        run_viewer_mode(&ahr_path).await?;
     } else if args.fast {
         // Fast-forward replay: immediately show final state
         fast_replay(&ahr_path, args.no_colors).await?;
@@ -186,7 +173,7 @@ async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
 }
 
 /// Run the viewer in interactive mode for testing
-async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Result<()> {
+async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     // First replay the recording to get the final terminal state
     let replay_result =
         replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
@@ -221,21 +208,13 @@ async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Resu
         terminal_cols: replay_result.initial_cols as u16,
         terminal_rows: replay_result.initial_rows as u16,
         scrollback: 1000,
-        gutter: cli_gutter_to_viewer_gutter(gutter), // Line numbers enabled by default
         is_replay_mode: true,
     };
 
-    // Create TerminalState and replay all events to build accurate state
-    // Use the recorded terminal size, minus gutter width
-    let gutter_config = cli_gutter_to_viewer_gutter(gutter);
-    let gutter_width = gutter_config.width();
-    let recording_cols = if replay_result.initial_cols > gutter_width as u16 {
-        replay_result.initial_cols - gutter_width as u16
-    } else {
-        replay_result.initial_cols
-    };
+    // Create TerminalState and replay all events to build accurate state,
+    // at the recorded terminal size
     let mut recording_state =
-        ah_recorder::TerminalState::new(replay_result.initial_rows, recording_cols);
+        ah_recorder::TerminalState::new(replay_result.initial_rows, replay_result.initial_cols);
 
     // Replay all data events and snapshots in chronological order
     // This builds the correct terminal state with accurate snapshot positioning

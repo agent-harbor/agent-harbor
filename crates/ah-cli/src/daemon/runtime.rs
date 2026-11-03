@@ -2425,6 +2425,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            // The daemon lives as long as its sessions; it finishes their
+            // worktree removals itself and, at its next start, the ones a
+            // restart interrupted.
+            outlives_sessions: true,
         },
         ah_domain_types::MultiplexerType::Tmux,
     )
@@ -2787,7 +2791,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream);
         if reconcile_stale_sessions_on_startup {
-            aggregator.spawn_startup_stale_recording_reconciliation();
+            // Once the grace period has told live sessions from the ones a
+            // previous daemon left behind, remove the Git worktrees the previous
+            // daemon's task manager still owed to the latter
+            // (Git-Based-Snapshots.md § Cleanup, "Task session worktrees").
+            // Non-fatal: a removal that fails stays recorded for the next start.
+            let task_manager = task_manager.clone();
+            aggregator.spawn_startup_stale_recording_reconciliation_then(
+                move |live_sessions| async move {
+                    match task_manager.reconcile_session_workspaces(&live_sessions).await {
+                        Ok(0) => {}
+                        Ok(removed) => info!(
+                            removed,
+                            "removed the workspaces of task sessions that ended before this daemon started"
+                        ),
+                        Err(error) => warn!(
+                            %error,
+                            "could not reconcile the workspaces a previous daemon's task sessions left behind"
+                        ),
+                    }
+                },
+            );
         }
         info!(
             path = %tm_pre.socket_path.display(),

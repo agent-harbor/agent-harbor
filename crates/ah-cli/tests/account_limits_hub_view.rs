@@ -271,10 +271,17 @@ async fn e2e_al39_facts_roster_and_device_status_reach_the_hub() {
         &[&hub.node, &a, &b],
         || async {
             let list = hub.list(KEY_A).await;
+            // A's collector row, not just any row of that collector: B holds
+            // work-a too, and its scheduler's first (stale) turn at start-up
+            // pushes B's own `anthropic.oauth_usage` row, which may reach
+            // the hub before A's status does.
             account(&list, "claude:work-a").is_some_and(|work_a| {
                 fact_devices(work_a) == [DEVICE_A, DEVICE_B]
                     && !work_a.windows.is_empty()
-                    && work_a.collectors.iter().any(|collector| collector.collector == COLLECTOR)
+                    && work_a.collectors.iter().any(|collector| {
+                        collector.collector == COLLECTOR
+                            && collector.device_id.as_deref() == Some(DEVICE_A)
+                    })
             }) && account(&list, "claude:fresh-b").is_some()
         },
     )
@@ -355,6 +362,54 @@ async fn e2e_al39_facts_roster_and_device_status_reach_the_hub() {
         assert_eq!(status.state, "connected", "{status:?}");
         assert_eq!(status.reason, None, "{status:?}");
     }
+}
+
+/// No test daemon reaches a real provider (spec § Tests and fixtures): the
+/// AL39 situation of daemon B, whose registry holds an invented OAuth login
+/// no collection has seen, so its scheduler's first, stale turn at start-up
+/// calls `anthropic.oauth_usage`. That call lands on the node's loopback
+/// provider sink (`ProviderSink`, which every collector's base-URL override
+/// names) and goes nowhere else. The harness has already checked that the
+/// daemon logged that it confines its collectors to loopback
+/// (`AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY`), the guard that holds even when the
+/// `ah` at `CARGO_BIN_EXE_ah` is a build without `test-support`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_stale_accounts_refresh_lands_on_the_loopback_sink() {
+    let now = now_ms();
+    let hub = Hub::start(&keys(), Vec::new(), &[]).await;
+    let work_a = claude("work-a", now - DAY_MS);
+    let mut b = Node::new(
+        "alsink-b-",
+        &workstation_config(&hub.url(), KEY_B),
+        vec![work_a.clone()],
+    )
+    .await;
+    ah_credentials::storage::write_account_credentials(
+        &credentials_of(b.home()),
+        &work_a,
+        &serde_json::json!({"claudeAiOauth": {
+            "accessToken": "alsink-invented-oauth-access-not-a-secret",
+            "refreshToken": "alsink-invented-oauth-refresh-not-a-secret",
+            "expiresAt": now + 6 * HOUR_MS
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the OAuth fixture");
+    start_as_workstation(&mut b, DEVICE_B, 0, &[]).await;
+
+    wait_until(
+        "B's start-up refresh of work-a reaches its provider sink",
+        &[&hub.node, &b],
+        || async { b.sink.requests().iter().any(|request| request == "GET /api/oauth/usage") },
+    )
+    .await;
+    assert!(
+        hub.node.sink.requests().is_empty(),
+        "the hub runs no refresh scheduler and calls no provider: {:?}",
+        hub.node.sink.requests()
+    );
 }
 
 /// AL39, push on write: with the round raised to 60 s, a reading recorded on
@@ -1354,10 +1409,19 @@ async fn e2e_al40_relayed_and_fallback_answers_carry_no_secret() {
         now_ms(),
     )
     .await;
+    // The hub's view, not only the reading: B's own copy lists the reading
+    // too, so a first read that hit the hub's `hub-timeout` (an outage that
+    // the background probe ends a second later) would otherwise end the wait
+    // in the fallback, and the relayed reads and the stream below would all
+    // be served from it.
     wait_until(
         "B relays the hub's view of its reading",
         &[&hub.node, &b],
-        || async { lists_device_reading(&api.list().await, DEVICE_B, "claude:work-b", 27.0) },
+        || async {
+            let list = api.list().await;
+            origin_of(&list) == Some("hub")
+                && lists_device_reading(&list, DEVICE_B, "claude:work-b", 27.0)
+        },
     )
     .await;
     let markers = [AL40_ACCESS, AL40_REFRESH, KEY_A, KEY_B, api.token()];

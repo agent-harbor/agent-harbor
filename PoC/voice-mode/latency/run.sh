@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Latency bench for the conductor (bench.py; README.md).
+#   ./run.sh --list
+#   ./run.sh --preset baseline --repeat 5
+#   ./run.sh --preset all --repeat 3 --brain none
+#   ./run.sh --summarize            rewrite summary.md from the saved runs
+#   ./run.sh pytest [-k ...]        the bench's own tests (all of tests/: overlap guard, results check)
+#   ./run.sh pytest tests/test_x.py only the given test files or node ids (relative to this directory)
+#   ./run.sh first-audio --label L  first-audio sweep of the deployed talker (first_audio.py)
+#   ./run.sh brain --repeat 3 ...   brain first-useful-event bench (brain_bench.py; starts its own brains)
+#   ./run.sh stt-prompt --export S  STT word error rate with and without the on-screen identifiers as prompt
+#   ./run.sh context-limit --export S  the talker's context limit and its OOM cleanup (context_limit.py)
+# Uses the conductor's environment: ../flake.nix (../dev-shell.sh), and the
+# conductor's venv (~/.cache/agent-harbor/voice-poc/conductor/venv).
+# Results: ~/.cache/agent-harbor/voice-poc/latency/results/ (--out DIR).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE/.." "$0" "$@"
+CACHE="${CONDUCTOR_CACHE:-$HOME/.cache/agent-harbor/voice-poc/conductor}"
+export UV_PROJECT_ENVIRONMENT="$CACHE/venv" CONDUCTOR_CACHE="$CACHE" PYTHONUNBUFFERED=1
+(cd "$HERE/../conductor" && { uv sync --frozen --quiet 2>/dev/null || uv sync --quiet; })
+if [[ "${1:-}" == pytest ]]; then
+  shift
+  cd "$HERE"
+  # With no test path among the arguments (none, or only options such as
+  # -q or -k EXPR), run all of tests/; with one or more (tests/test_x.py,
+  # tests/test_x.py::test_y, relative to this directory), run only those.
+  # An argument is a test path when it names an existing file or directory
+  # once any ::node-id suffix is dropped.
+  TESTS=("$HERE/tests")
+  for a in "$@"; do
+    if [[ "$a" != -* && -e "${a%%::*}" ]]; then
+      TESTS=()
+      break
+    fi
+  done
+  exec "$CACHE/venv/bin/python" -m pytest -c "$HERE/tests/pytest.ini" ${TESTS[@]+"${TESTS[@]}"} "$@"
+fi
+if [[ "${1:-}" == brain ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/brain_bench.py" "$@"
+fi
+if [[ "${1:-}" == stt-prompt ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/stt_prompt_bench.py" "$@"
+fi
+if [[ "${1:-}" == context-limit ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/context_limit.py" "$@"
+fi
+if [[ "${1:-}" == first-audio ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/first_audio.py" "$@"
+fi
+exec "$CACHE/venv/bin/python" "$HERE/bench.py" "$@"

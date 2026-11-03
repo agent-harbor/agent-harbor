@@ -186,6 +186,7 @@ pub(crate) fn hosted_task_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -210,6 +211,8 @@ pub(crate) fn hosted_task_session(
                 mount_path: request.workspace_path.clone().unwrap_or_else(|| ".".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -234,6 +237,8 @@ pub(crate) fn hosted_task_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -525,6 +530,7 @@ async fn create_executor_startup_anchor_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -549,6 +555,8 @@ async fn create_executor_startup_anchor_session(
                 mount_path: workspace_path,
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -571,6 +579,8 @@ async fn create_executor_startup_anchor_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),

@@ -21,9 +21,17 @@
 //! directories are its own (`private_daemon.rs`), so nothing of the
 //! developer's own daemon, registry or configuration is read or touched.
 //! Every account, device id and key a caller passes is an invented fixture;
-//! the registries' accounts hold no credential unless a test writes one, and
-//! the `test-support` build sends any collector call to the loopback discard
-//! port, so no request can reach a provider.
+//! the registries' accounts hold no credential unless a test writes one.
+//!
+//! **No request reaches a provider**, whichever `ah` binary runs. Every
+//! process runs with `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+//! ([`crate::private_daemon::PrivateDaemon::configure`]), which confines its
+//! collectors to loopback in any build, and [`Node::spawn`] fails unless a
+//! device daemon (the only kind that collects) logs that it honours it. Every collector's base-URL override names
+//! the node's [`ProviderSink`], a loopback listener that records each request
+//! line and answers nothing, so a test can see where a stale account's
+//! refresh went (a `test-support` build honours the overrides; a build
+//! without it calls the discard port).
 //!
 //! Including test files declare `mod private_daemon` (`common/private_daemon.rs`)
 //! beside this module. Another package's test may include both by `#[path]`
@@ -34,8 +42,12 @@
 #![allow(dead_code)] // each including test uses the part it needs
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_account_limits::{
@@ -65,9 +77,87 @@ pub fn now_ms() -> i64 {
 // Processes
 // ---------------------------------------------------------------------------
 
+/// A loopback stand-in for every provider origin: it accepts connections,
+/// records each request's method and path (never its headers, which carry
+/// the credential), and closes the connection without an answer, so a
+/// collector call fails as a transport error, as it would against the
+/// discard port.
+pub struct ProviderSink {
+    address: SocketAddr,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl ProviderSink {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the provider sink");
+        let address = listener.local_addr().expect("the provider sink's address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (recorded, stopping) = (requests.clone(), stop.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                if let Some(line) = request_line(&mut stream) {
+                    recorded.lock().expect("the sink's record").push(line);
+                }
+            }
+        });
+        Self {
+            address,
+            requests,
+            stop,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    /// Each request received so far, as `METHOD /path`.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("the sink's record").clone()
+    }
+}
+
+impl Drop for ProviderSink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag.
+        let _ = TcpStream::connect(self.address);
+    }
+}
+
+/// The method and path of the request on `stream`, read within a bound.
+fn request_line(stream: &mut TcpStream) -> Option<String> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(2).any(|pair| pair == b"\r\n") && head.len() < 16 * 1024 {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let line = text.lines().next()?;
+    let mut parts = line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    // The path alone: a query string could carry an identifier.
+    let path = target.split('?').next().unwrap_or(target);
+    Some(format!("{method} {path}"))
+}
+
 /// One `ah` process in a namespace of its own.
 pub struct Node {
     pub daemon: PrivateDaemon,
+    /// Where every collector of this process calls.
+    pub sink: ProviderSink,
     child: Option<Child>,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -102,6 +192,7 @@ impl Node {
         );
         Self {
             daemon: PrivateDaemon::new(&home),
+            sink: ProviderSink::start(),
             child: None,
             args: Vec::new(),
             env: Vec::new(),
@@ -118,8 +209,9 @@ impl Node {
         let mut command = Command::new(crate::private_daemon::ah_binary());
         self.daemon.configure(&mut command);
         let home = self.home();
+        let sink = self.sink.url();
         for variable in ah_account_limits::api_collectors::BASE_URL_OVERRIDE_ENVS {
-            command.env_remove(variable);
+            command.env(variable, &sink);
         }
         command
             .env("HOME", home.join("h"))
@@ -174,13 +266,38 @@ impl Node {
                 if let Ok(parsed) = serde_json::from_str::<ah_server::pidfile::DaemonPidFile>(&raw)
                 {
                     if parsed.rest.is_some() {
-                        return;
+                        break;
                     }
                 }
             }
             assert!(
                 Instant::now() < deadline,
                 "{:?} did not start\n{}",
+                self.args,
+                self.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Only a device daemon runs the refresh scheduler (the hub, `ah
+        // server start`, never collects: `ah_cli::daemon::runtime`).
+        if self.args.iter().any(|arg| arg == "--no-access-point-loop") {
+            self.assert_confined(deadline).await;
+        }
+    }
+
+    /// Fail unless the device daemon logged that it confines its collectors
+    /// to loopback (`ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG`):
+    /// an `ah` that ignores `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY` (one built
+    /// before the variable existed) must not go on to run a test.
+    async fn assert_confined(&self, deadline: Instant) {
+        let marker = ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG;
+        while !std::fs::read_to_string(self.daemon.log_file())
+            .unwrap_or_default()
+            .contains(marker)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{:?} did not confine its collectors to loopback\n{}",
                 self.args,
                 self.logs()
             );
@@ -197,14 +314,23 @@ impl Node {
         self.daemon.stop();
     }
 
+    /// What the process logged: the stderr of each start, then the daemon's
+    /// log file. [`PrivateDaemon::configure`] points `AH_LOG_FILE` at
+    /// `$AH_HOME/daemon.log`, so the tracing output (every start's, appended)
+    /// is there and stderr holds only what is written before logging is set
+    /// up; a secret scan or a failure message that read stderr alone would
+    /// see almost nothing.
     pub fn logs(&self) -> String {
-        (1..=self.starts)
+        let mut logs = (1..=self.starts)
             .map(|start| {
                 std::fs::read_to_string(self.home().join(format!("ah-{start}.log")))
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>()
-            .join("\n--- restart ---\n")
+            .join("\n--- restart ---\n");
+        logs.push_str("\n--- daemon log ---\n");
+        logs.push_str(&std::fs::read_to_string(self.daemon.log_file()).unwrap_or_default());
+        logs
     }
 
     pub async fn database(&self) -> Database {

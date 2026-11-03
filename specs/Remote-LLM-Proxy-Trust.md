@@ -168,6 +168,10 @@ as the account:
   bounded as for the history key
   ([Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates),
   [§ Keychain access after an upgrade](#keychain-access-after-an-upgrade)).
+  A build signed with the team's Apple identity (`just sign-macos-cli`)
+  creates the item in the team's partition instead, which every later
+  build signed by the team shares, so its upgrades are not asked
+  ([§ Signing the fleet's `ah`](#signing-the-fleets-ah-follow-up-of-operator-decision-1)).
   No key file is written.
 - **Linux:** the Secret Service (`keyring_core`,
   `dbus-secret-service-keyring-store`). An owner-only file is used only when
@@ -1031,7 +1035,10 @@ credential.
 
 _Decision Q108 (2026-10-30)._ 🚧 Implemented and tested against a model of
 the Keychain on Linux; **nothing in it has run on a Mac yet** (see
-"Verification on a Mac" below).
+"Verification on a Mac" below). The signing follow-up of operator decision
+1 is implemented as a post-build step on the Mac
+([Signing the fleet's `ah`](#signing-the-fleets-ah-follow-up-of-operator-decision-1)),
+🚧 likewise unverified on a Mac.
 
 **The report.** On a fleet Mac, after a pin bump installed `ah` at a new
 `/nix/store` path (`…-agent-harbor-cli-0.6.16/bin/.ah-wrapped`), `ah health`
@@ -1184,8 +1191,12 @@ were decided by the operator:
    signed with that same Developer ID, so that the item's partition list
    names the team (`teamid:<TEAM>`) instead of a per-build cdhash, and an
    upgrade matches it without an approval. Option 3 (a hand-off anchor) is
-   not pursued. **A follow-up change implements the signing**; this
-   change does not.
+   not pursued. **A follow-up change implements the signing**, described
+   in [Signing the fleet's `ah`](#signing-the-fleets-ah-follow-up-of-operator-decision-1)
+   below. What "the identity that signs AgentHarborFS" is turned out to be
+   two identities of one team: a per-developer Apple Development
+   certificate on each Mac, and the Developer ID Application certificate
+   of the release job. Both give the `teamid:` partition.
 2. **Refusal scope: only `agy`.** When the key cannot be read, only an
    agent that verifies only against the system trust settings (`agy`) is
    refused; every other agent runs with a per-session CA and a notice, as
@@ -1197,12 +1208,13 @@ were decided by the operator:
    constraints, see "Known limits"). Queued as a follow-up; not part of
    this change.
 
-**Decision.** Until the follow-up of operator decision 1 ships, the device
-CA stays bound to the build that created or last approved it, and one
-approval per upgrade remains, as for the chat-history key: it is **to be
-removed by Developer ID signing (follow-up)**. **The operator's main
-request (an upgrade that needs no approval) is not met by this change.**
-What changes:
+**Decision.** For an ad-hoc-signed `ah` (every Nix build as built), the
+device CA stays bound to the build that created or last approved it, and
+one approval per upgrade remains, as for the chat-history key. It is
+removed by installing `ah` signed with the team's identity (the follow-up
+below): one approval for the first signed build, none after. **The
+operator's main request (an upgrade that needs no approval) is met only on
+a Mac that runs the signed copy.** What changes:
 
 - **One reader: `ah`.** `ah` reads the device CA's key, with the dialogs
   off, and hands it to `llm-api-proxy raw-tls-mitm-launch` on a pre-filled
@@ -1326,15 +1338,51 @@ the current build:
    keep its output, the daemon's log and whether a Keychain dialog appeared
    on the screen.
 
+Then the signing follow-up
+([Signing the fleet's `ah`](#signing-the-fleets-ah-follow-up-of-operator-decision-1)),
+at the Mac's screen, on a Mac where `just user-setup` has set
+`CODESIGN_IDENTITY`:
+
+9. `just sign-macos-cli "$(dirname "$(dirname "$(readlink -f "$(command -v
+ah)")")")" --dry-run`, then without `--dry-run`. Put
+   `~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH`
+   (and, under nix-darwin, `services.agent-harbor.launchAgentAh` on its
+   `ah`), so that `command -v ah` is the signed wrapper.
+10. `codesign -dvvv "$(readlink -f
+~/.local/share/agent-harbor/signed-cli/current/bin/.ah-wrapped)"`: an
+    `Authority=Apple Development: …` (or `Developer ID Application: …`)
+    chain, `Identifier=com.agentharbor.ah`, and a `TeamIdentifier=` equal to
+    `APPLE_DEVELOPMENT_TEAM`, not `not set`.
+11. `ah health`: the local CA entry says that this build is signed by the
+    team and asks to run `ah health fix-proxy-trust` **once**. Run it at the
+    screen and choose "Always Allow" (one approval).
+12. `security dump-keychain -a ~/Library/Keychains/login.keychain-db`: the
+    `agent-harbor.llm-proxy-ca` item's `partition_id` entry now lists
+    `teamid:<team>` and no `cdhash:` value. This also confirms the
+    Apple Development certificate's Mac Development extension; if it shows
+    `cdhash:` instead, the certificate does not satisfy
+    `developmentOrDevIDReq` and a Developer ID Application certificate is
+    needed on the Mac.
+13. Bump the pin again and run step 9 with the new output (a second signed
+    build at a new path). Then, with no approval at the screen: step 6's
+    launches show no notice and no dialog, `ah agy -- -p hi` is not refused,
+    and `ah health` shows no problem for the local CA (in particular no
+    "access list is not this installation's").
+
 The macOS-only tests of `ah-macos-keychain` include one that checks the
 partition analysis on a throwaway keychain: an item that `security`
 created with this test binary on its access list is still refused to the
-test binary without a dialog.
+test binary without a dialog. Two more check, on the (ad-hoc-signed) test
+binary, that `own_keychain_team` finds no team partition and that an
+access-list entry's requirement admits the binary it names.
 
 **Known limits.**
 
-- One approval per upgrade remains, at the Mac's screen: to be removed by
-  Developer ID signing (follow-up, operator decision 1).
+- One approval per upgrade remains, at the Mac's screen, for an
+  ad-hoc-signed `ah`. A Mac that runs `ah` signed with the team's identity
+  (`just sign-macos-cli`) needs one approval for its first signed build and
+  none after; wiring the signed copy into the fleet's `PATH`, daemon and pin
+  bump is the fleet configuration's, outside this repository.
 - `claude` and `agy` never use the device CA locally (their routes include
   a host it cannot permit, above). For `agy`, the agent that needs it, the
   fix is to sign the hosts the device CA permits with it and tunnel or
@@ -1350,6 +1398,218 @@ serve-remote`, so the partition refuses the proxy. Proxy hosts run Linux
   Developer ID signing (operator decision 1) would remove both, if it also
   covers the binary that reads that key (the daemon).
 
+#### Signing the fleet's `ah` (follow-up of operator decision 1)
+
+🚧 Implemented; tested on Linux against stubs and the Keychain model;
+**not run on a Mac** (the macOS code is not even compiled on Linux).
+
+**The signing that exists.** Agent Harbor signs with one Apple team, in
+two places:
+
+- _On each developer Mac_, the FSKit extension and its host app are signed
+  with `CODESIGN_IDENTITY`, the SHA-1 of the developer's own **Apple
+  Development** certificate, with the provisioning profiles of
+  `APPLE_PROVISIONING_PROFILE` and `APPLE_FSKIT_PROVISIONING_PROFILE`
+  (`just build-fskit-test-host-release-dev`). `just user-setup`
+  (`scripts/user-setup.sh`) finds that certificate in the login keychain
+  and writes `CODESIGN_IDENTITY` to `~/.config/agent-harbor-dev/env`; the
+  Justfile reads it, `APPLE_DEVELOPMENT_TEAM` names the team, and `.envrc`
+  warns on a Mac where it is unset
+  ([how-to-set-up-code-signing-for-fskit-development.md](../docs/contributors/how-to-set-up-code-signing-for-fskit-development.md)).
+- _In the release job_ (`.github/workflows/release.yml`, `build-macos`, a
+  self-hosted nix-darwin runner), the electron-builder app, with the FSKit
+  extension and the bundled `Contents/Resources/cli/ah`, is signed with
+  the team's **Developer ID Application** certificate
+  (`PROD_MACOS_CERTIFICATE`, through `rcodesign --pem-source
+--for-notarization`), notarized and stapled.
+
+Nothing signs the `ah` the fleet runs: the flake's `packages.ah` (the
+`/nix/store/…-agent-harbor-cli-<version>/bin/.ah-wrapped` of the report,
+`wrapProgram`'s real executable) is signed ad hoc by the linker, as is the
+Nix-built app ([Packaging.md § Same-build CLI](Packaging.md#same-build-cli)),
+and the CLI tarball of the release (Homebrew) is re-signed ad hoc after its
+`install_name_tool` edits (`scripts/lib/macos-binary-utils.sh`).
+
+**Both identities give the team's partition.** `securityd` gives
+`teamid:<team>` to code that satisfies `developmentOrDevIDReq`: a Developer
+ID Application leaf under the Developer ID CA, **or a Mac Development leaf
+under the WWDR CA**, which Apple Development certificates are (the leaf OU
+is the team) (`ClientIdentification::partitionIdForProcess`,
+[securityd source](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/securityd/src/clientid.cpp#L207-L211):
+the requirement's second clause is "WWDR CA and Mac Development Leaf", the
+intermediate extension `…6.2.1` and the leaf extension `…6.1.12` of Apple's
+OID arc `1.2.840.113635.100.6`, and
+[lines 272-281](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/securityd/src/clientid.cpp#L272-L281)
+return `"teamid:" + <the signing certificate's OU>` for code that satisfies
+it; anything else signed falls to `"cdhash:"` at line 286).
+So the per-developer identity that already exists on each Mac is enough
+for the Keychain; no Developer ID certificate has to reach a fleet Mac.
+What the source does not show is that a current **Apple Development**
+certificate carries the Mac Development extension (`…6.1.12`); Apple
+documents the unified certificate as signing macOS code, but no Mac here
+has confirmed it, and verification step 12 checks it: if the item shows a
+`cdhash:` partition after the repair, the Mac needs a Developer ID
+Application identity instead.
+
+**How the partition becomes `teamid:`.** Automatically, from the creator's
+signature: a new item key's partition list is the partition of the
+process that creates it (`LocalKey::setOwner` →
+`SecurityServerAcl::createClientPartitionID`, which writes
+`{Partitions=[<process.partitionId()>]}`,
+[LocalKey source](https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/localkey.cpp),
+[ACL source](https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/acls.cpp)).
+`ah` therefore sets no partition list itself
+(`security set-generic-password-partition-list` would need the keychain
+password); when a team-signed `ah` re-creates the item
+(`ah health fix-proxy-trust`), the item is in `teamid:<team>`. Its access
+list records the signed `ah` by its designated requirement, which names
+the signing identifier and the certificate (the team for Developer ID, the
+developer's certificate for Apple Development), not the cdhash, so a later
+build signed the same way matches it too. The signing identifier is fixed
+(`com.agentharbor.ah`) for that reason.
+
+**The step: `just sign-macos-cli <ah package>`** (`scripts/sign-macos-cli.sh`),
+run on the Mac after the Nix build, outside the sandbox. It:
+
+1. refuses without `CODESIGN_IDENTITY` (naming `just user-setup`), refuses
+   the ad-hoc identity `-`, and refuses an identity that `security
+find-identity -v -p codesigning` does not list as an Apple Development
+   or Developer ID Application certificate, because any other signature
+   gives a `cdhash:` partition;
+2. refuses a source that does not resolve to a top-level Nix store path
+   (a `result` link to one is accepted), then copies the package output
+   out of the store (dereferenced) into
+   `~/.local/share/agent-harbor/signed-cli/<store-name>/`, rewrites the
+   `bin/ah` wrapper to `exec` the copy's `bin/.ah-wrapped`, and leaves every
+   other reference to the store as it was;
+3. signs every Mach-O executable of `bin/` (`ah`, which reads the Keychain;
+   `llm-api-proxy` and `ah-command-relay` so that a team-signed daemon, which
+   requires peers of its team (SDS5), accepts them) with `codesign --force
+--sign "$CODESIGN_IDENTITY" --identifier com.agentharbor.<name>
+--timestamp=none`, and verifies each (`codesign --verify --strict`, a
+   `TeamIdentifier`, equal to `APPLE_DEVELOPMENT_TEAM`);
+4. registers an indirect GC root for the output (the copy still loads ONNX
+   Runtime and the sandbox tools from the store) and points
+   `signed-cli/current` at the copy by renaming a new link over the old
+   one (atomic); earlier copies are kept, since a running daemon may use
+   one.
+
+No secure timestamp is requested: neither the partition nor the access
+list's designated requirement depends on one, and code-signature checks
+ignore certificate expiry unless the caller asks for it
+(`kSecCSConsiderExpiration`), so a timestamp would only make every signing
+depend on Apple's timestamp server being reachable. Notarization needs one
+(and the hardened runtime), and this copy is never notarized.
+
+The identity lives where the FSKit build already keeps it: the developer's
+certificate and key in that Mac's login keychain, selected by
+`CODESIGN_IDENTITY` (optionally in `CODESIGN_KEYCHAIN`). The script reads no
+password and unlocks nothing; over SSH the login keychain is usually
+locked, and the step must run at the Mac's screen (or after the operator
+unlocks it). No new certificate, secret or keychain is introduced. The
+hardened runtime is **not** enabled: its library validation would refuse
+the ad-hoc-signed ONNX Runtime dylib that `ah` loads from the store, and
+neither the partition nor the daemon's team check needs it. `--dry-run`
+prints the plan without changing anything.
+
+**How a fleet Mac runs the signed `ah`.** By path, since the store output
+itself stays ad-hoc-signed: the fleet configuration puts
+`~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH` (what
+`ai --ah-lite` resolves `ah` from) and, under nix-darwin, sets
+`services.agent-harbor.launchAgentAh` to `…/current/bin/ah` so the daemon
+is the signed build too, and runs `just sign-macos-cli` with the new output
+after each pin bump. That configuration lives in the operator's dotfiles,
+outside this repository, and is **not part of this change**. Signing at
+home-manager activation was considered: activation runs as the user and
+could call the script, but it often runs over SSH with the login keychain
+locked, and a failed signing would then fail the activation, so it is left
+as an explicit step.
+
+Rejected alternatives:
+
+- _Signing in the Nix build._ The sandbox has no keychain and no key, and a
+  signing key baked into a derivation would be public
+  ([Packaging.md § Same-build CLI](Packaging.md#same-build-cli)).
+- _A CI job publishing a Developer ID-signed `ah`, fetched by a
+  fixed-output derivation._ It reuses the release job's certificate, but
+  the release job runs per release tag while a pin may name any
+  revision, so each pin would need a signing run and a committed hash of
+  its output; it is the right route for the Homebrew tarball (below), not
+  for the pin.
+- _The bundled `ah` of the notarized app._ It is Developer ID-signed, but
+  only for released versions, and the fleet pins the flake.
+
+**`ah health`.** When this build cannot read the device CA key as a launch
+does, the problem now says why, from this build's own partition
+(`CaKeyStore::build_partition`; on macOS `ah_macos_keychain::own_keychain_team`,
+which checks the process's code against `developmentOrDevIDReq` as
+`securityd` does):
+
+- _signed by the team_: the item is not in the team's partition (an earlier
+  build that was not signed by the team created it); run `ah health
+fix-proxy-trust` **once** at the Mac's screen and choose "Always Allow",
+  after which later builds signed by the team read it with no approval;
+- _ad hoc_: approve as before, and the next upgrade will ask again until
+  the installed `ah` is signed (`just sign-macos-cli`).
+
+The repair says that it re-creates the item for "this build of ah and later
+builds signed by the Apple team <team>". The access-list check compares an
+entry with the expected binaries as the Keychain does, by its code
+requirement (`SecTrustedApplicationCopyRequirement`, looked up at run time
+because it is declared in a private header, then `SecStaticCodeCheckValidity`
+on each expected binary) as well as by path, so the entry of the previous
+signed build, at its old path, is not reported as foreign after an
+upgrade.
+
+`SecTrustedApplicationCopyRequirement` is exported by Security.framework
+but declared only in `SecTrustedApplicationPriv.h`, as
+`OSStatus (SecTrustedApplicationRef, SecRequirementRef *)`, deprecated
+since macOS 10.10 like every `SecKeychain` call `ah` already makes; it
+retains the requirement it returns, or sets NULL when the entry records
+none
+([header](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/libsecurity_keychain/lib/SecTrustedApplicationPriv.h#L69-L87),
+[implementation](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/libsecurity_keychain/lib/SecTrustedApplication.cpp#L179-L187),
+which turns its C++ exceptions into an `OSStatus`). `ah` looks it up with
+`dlsym` and checks for NULL, so a macOS that drops it falls back to the
+comparison by path, whose only failure is the false "access list is not
+this installation's" of an unsigned build; a wrong answer can never grant
+access, which the Keychain decides by itself. It is kept rather than
+replaced by a partition check because the partition alone does not answer
+the question: a read needs the access list to admit the caller as well as
+the partition. **Unverified on a Mac:** the call itself, and that an access
+list read back from the login keychain yields the requirement recorded at
+creation (the macOS-only test of `ah-macos-keychain` checks it on an
+ad-hoc test binary).
+
+**Not covered.** The Homebrew tarball and the Nix-built app stay ad-hoc
+(signing the tarball's `ah` with the release job's certificate is a small
+change to `release.yml` that this change does not make); the chat-history
+master key, read by the daemon, gains the same stability only when the
+daemon runs the signed copy (`launchAgentAh`); a Mac whose builds are
+signed by two developers' Apple Development certificates matches the
+access list of one of them only (their designated requirements name the
+certificate), so it would ask once more when the signer changes.
+
+**Tests.** `scripts/test_sign_macos_cli.py` (`just test-sign-macos-cli`)
+runs the script against stub `codesign`, `security` and `nix-store`: the
+refusals (no identity, `-`, an identity the keychain lacks, a certificate
+that is not a team one, another team, no `TeamIdentifier`, a failed
+signing, a package without a Mach-O `ah`, not a Mac), the exact `codesign`
+lines (identifiers, `--timestamp=none`, `--keychain`, no hardened
+runtime), a source that is not a store path, the installed copy (rewritten
+wrapper, signed copies, untouched source, `current` replaced and not
+followed, GC root) and no secret in any output. The Keychain model
+(`simulated_keychain`) models a team signature (`simulated_team_signature`):
+its access-list identity is the team and identifier and its partition
+`teamid:<team>`. With it, `ah`'s tests show that an item an ad-hoc build
+created refuses the first team-signed build, whose `ah health` gives the
+"once" advice; that one approved repair puts the item in `teamid:<team>`;
+and that the next team-signed build, at another path, reads it without a
+dialog, launches `agy` through the device CA and `claude` without a notice,
+and `ah health` reports nothing
+(`crates/ah-cli/tests/device_ca_key_access_launch.rs`,
+`after_one_repair_the_next_team_signed_build_needs_no_approval`).
+
 ### Installation hooks
 
 "Installing Agent Harbor on macOS" runs, as the installing user,
@@ -1364,6 +1624,141 @@ installation; `ah health` keeps reporting it.
 | Homebrew cask (DMG app)              | ✓ `postflight` of `packaging/homebrew/agent-harbor.rb.cask`                                                                                   |
 | Homebrew formula (CLI)               | ⚠ A formula cannot make a privileged change (its `post_install` runs sandboxed), so the formula's `caveats` name `ah health fix-proxy-trust` |
 | DMG drag-install, Nix-built app, Nix | ☐ No installer step exists; until the app's first-launch setup runs the command, `ah health` names it                                         |
+
+### Per-host CA selection
+
+_Decision Q113 (2026-10-30)._ 🚧 `serve-remote` is wired: `RemoteProxyServer::bind`
+loads or generates the second CA under the same key store as the fleet CA
+(a sibling state directory, `second_ca_state`), non-fatally — a second CA
+that fails to load or generate is logged and simply routes none of
+[`remote_proxy_second_ca_hosts`] until fixed, the fleet CA and its hosts
+unaffected — and `Generation::build` signs agy's Unleash host under it
+whenever it is loaded. No new `serve-remote` flag: it reuses the existing
+`--state-dir` and CA key-store configuration. **Not done here:** the local
+`raw-tls-mitm-launch`/`ah` launch path. `device_ca::second_ca_state` (the
+same custody machinery, a local-proxy state directory) exists, but nothing
+yet calls it from `ah agent start` or `raw-tls-mitm-launch`'s CLI handling,
+and the macOS Keychain hand-off of its key — parallel to the device CA's,
+decision Q108 — is not implemented or verified on a Mac. Until that wiring
+lands, a local launch behaves exactly as before this decision: one CA (the
+device CA, or a per-session fallback), loaded as today.
+
+**The problem.** [§ Keychain access after an upgrade](#keychain-access-after-an-upgrade)'s
+operator decision 3 queued this: `agy` verifies TLS only against the system
+trust settings, which trust the device CA (or, on the remote proxy, the
+fleet CA every device pins); agy also reaches its Unleash feature catalog
+(`antigravity-unleash.goog`), a host neither CA's name constraints permit
+(`specs/3rd-Party-Agents/AntiGravity.md` § Observed behavior,
+`specs/Remote-LLM-Proxy-Google-Logins.md` § agy). Two ways to fix that were
+on the table:
+
+1. **Widen the one CA's name constraints to also permit
+   `antigravity-unleash.goog`.** Rejected. A device CA or fleet CA's key
+   leaking (a stolen laptop's Keychain, a compromised proxy host) already
+   lets the holder impersonate every host the CA permits to every device
+   that trusts it; widening the one CA to cover a host none of the other
+   agents need only grows that blast radius for no other agent's benefit.
+   The CA's name constraints exist precisely to bound this (module
+   `crates/llm-api-proxy/src/remote/ca.rs`'s own rationale), and growing them
+   for one agent's one host defeats that bound for everyone.
+2. **A second, narrowly-scoped CA, chosen per host.** Chosen. A CA scoped to
+   exactly `antigravity-unleash.goog` leaking exposes only that one host;
+   the existing CA, unchanged, still covers everything it did before. Least
+   privilege: each CA's blast radius is the smallest set of hosts it has to
+   cover, not the union of everything the proxy ever intercepts.
+
+**Which hosts get a second CA.** A fixed, explicit list,
+[`remote_proxy_second_ca_hosts`](../crates/ah-domain-types/src/agent.rs) —
+today just [`REMOTE_PROXY_AGY_UNLEASH_HOST`](../crates/ah-domain-types/src/agent.rs)
+(`antigravity-unleash.goog`), the only close relative of agy's other hosts
+that neither carries a credential the proxy injects (so it needs no
+allowlist entry, `remote/path_policy.rs`'s "Matching" documentation: an
+allowlist exists only for hosts with an injection rule) nor is already one
+of the fleet's optional CA hosts. `remote_proxy_second_ca_hosts` is
+disjoint from `remote_proxy_intercept_hosts` by construction and by test
+(`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`): a host's
+CA is never ambiguous, and `remote_proxy_all_routed_hosts` (their union) is
+what the route table is built from, so a host is never routed without
+either CA covering it.
+
+**Mapping a host to a CA, at issuance time.** The mapping is never a
+separate lookup table re-deriving what each CA may sign: it reads each
+CA's **own certificate's name-constraints extension**
+([`crate::remote::state::dns_name_permitted`]), the same check
+[`ca::require_name_constrained_scoped`] already uses to refuse a CA that
+claims more than its state directory's scope, so a listener can never be
+made to sign outside what the certificate it was actually handed permits,
+however it was configured — not even by a caller error in the host tables.
+[`mitm::multi_ca_server_config`] (via [`mitm::MitmInterceptor::from_config_with_cas`],
+[`mitm::TlsMitmProxy::bind_with_cas`]) takes the CAs in priority order
+(fleet first), and for each one issues a leaf naming exactly the routed
+hosts that CA's own name constraints permit **and** no earlier CA already
+claimed — so the first CA in order that permits a host signs for it, and
+two CAs never contend over the same SAN. [`mitm::MultiCaCertResolver`]
+then resolves the leaf certificate **per connection** by the TLS
+ClientHello's SNI, normalized the same way [`mitm::normalize_host`] already
+is (trimmed, trailing dot and port removed, lowercased), among the leaves
+built that way — because one TLS certificate can only be signed by one CA,
+unlike the single-CA path ([`from_config_with_ca`]), which puts every
+routed host into one certificate's SAN list under one CA. On the fleet
+side, [`Generation::build`] mirrors the same per-host permission check
+(`dns_name_permitted` against each CA's constraints) to decide which routes
+even reach the listener, so a host the loaded CAs do not cover is dropped
+from the route table before a `CONNECT` for it is ever accepted, not only
+refused later at the TLS handshake.
+
+**Fail closed.** A host that matches neither CA's constraints gets no
+certificate at all from this mechanism: [`mitm::multi_ca_server_config`]
+builds no leaf naming it, so [`mitm::MultiCaCertResolver::resolve`] finds no
+entry for its SNI and returns `None`, which aborts the TLS handshake
+(`rustls`'s `ResolvesServerCert::resolve` contract) rather than falling
+through to whichever CA was tried first or to an unconstrained catch-all.
+On the fleet side the same host is dropped from the route table before that
+(module documentation above), so the `CONNECT` for it is refused outright;
+either way nothing forwards. A caller that still wants a catch-all (the
+existing per-session, unconstrained CA a local launch falls back to today
+when the device CA does not cover every routed host) adds it explicitly as
+the last, lowest-priority entry — it is never implicit.
+
+**Custody.** The second CA fits the exact custody model
+[§ CA trust and key custody](#-ca-trust-and-key-custody) already describes,
+unchanged: [`remote::state::CaStateDir`] generates, loads, checks and
+rotates it exactly as the fleet or device CA, through the same `CaKeyStore`
+trait (the OS secret store, the systemd credential, or the key-file
+fallback), keyed by its own SHA-256 fingerprint like any other CA under
+service `agent-harbor.llm-proxy-ca` — there is no second, parallel secret
+scheme. The one addition is
+[`CaStateDir::with_scoped_hosts`](../crates/llm-api-proxy/src/remote/state.rs):
+a state directory built with it generates
+([`ca::generate_scoped`](../crates/llm-api-proxy/src/remote/ca.rs)) and
+checks ([`ca::require_name_constrained_scoped`]) its CA against the given
+host list instead of the fleet's intercepted hosts, so the fleet CA's own
+directory and checks are untouched.
+[`device_ca::second_ca_state`](../crates/llm-api-proxy/src/device_ca.rs) is
+this directory for the local proxy, a sibling of `device_ca_state`'s own
+(`<state dir>/second-ca`, never nested inside `device-ca`), so the two CAs'
+files and OS-store items (distinct fingerprints) never collide; a store
+holding both keeps them apart with no change to the store itself.
+
+**Tests.** `crates/ah-domain-types/src/agent.rs`
+(`remote_proxy_intercept_hosts_and_second_ca_hosts_are_disjoint`: the
+second-CA host set is exactly agy's Unleash host, and disjoint from the
+fleet's intercepted and optional-CA hosts, so a host's CA is never
+ambiguous); `crates/llm-api-proxy/src/remote/ca.rs`
+(`second_ca_is_scoped_to_agy_unleash_host_and_nothing_else`: a CA generated
+for `remote_proxy_second_ca_hosts` signs for agy's Unleash host and real
+rustls verification refuses it for a fleet-covered host and for an
+unrelated one, symmetrically with the fleet CA refusing agy's Unleash host —
+no regression); `crates/llm-api-proxy/src/device_ca.rs`
+(`second_ca_shares_the_device_cas_custody_mechanism_without_colliding`: the
+second CA's key round-trips and rotates through the same mock-keystore path
+as the device CA's, under a distinct fingerprint, without disturbing it);
+`crates/llm-api-proxy/tests/raw_tls_mitm_multi_ca.rs` (a real
+`TlsMitmProxy::bind_with_cas` listener: a fleet-covered host's handshake
+still succeeds under the fleet CA, agy's Unleash host's succeeds only under
+the second CA and is refused under the fleet CA alone, and a third,
+unrelated host — present in the route table but outside both CAs — is
+refused under either CA alone: fail closed, not a silent fallback).
 
 ## Decisions
 

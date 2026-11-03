@@ -812,6 +812,8 @@ mod tests {
                 mount_path: "/workspace".into(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: ah_rest_api_contract::VcsInfo {
                 repo_url: None,
@@ -834,6 +836,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),

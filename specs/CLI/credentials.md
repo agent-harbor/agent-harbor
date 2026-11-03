@@ -1,4 +1,4 @@
-<!-- cspell:ignore credstatus -->
+<!-- cspell:ignore credstatus underutilization -->
 
 # AH CLI: Credential Management
 
@@ -688,7 +688,16 @@ OPTIONS
   --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
   --agent <A>                   Filter by agent (claude, codex, ...)
   --sort <availability|provider>
-                                Order of the accounts (default: provider)
+                                Order of the accounts (default: provider).
+                                provider: grouped by limit provider; within
+                                one, weekly-depleted accounts by their weekly
+                                reset, soonest first (none stated last), then
+                                5h-depleted ones by their 5-hour reset, then
+                                the rest by weekly remaining share, most
+                                first (no weekly reading last); ties by
+                                account id (AL45, operator request 2026-11-02;
+                                Account-Limits-Dashboard.md § "Pacing and the
+                                underutilization score")
   --hub <NAME>                  The hub, a [servers.<name>] catalog name
                                 (default: credentials.account-limits.sync-server);
                                 a URL is refused (exit status 2). AL42

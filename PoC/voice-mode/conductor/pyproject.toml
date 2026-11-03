@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-conductor"
+version = "0.1.0"
+description = "Conductor for the talker + brain voice prototype: audio, turn detection, talker, STT, brain notes"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  # Silero VAD and Smart Turn v3 (ONNX, CPU) ship inside pipecat-ai itself;
+  # no extras needed.
+  "pipecat-ai==1.12.0",
+  "websockets>=15",
+  "aiohttp>=3.11",
+  "sounddevice>=0.5",
+  "soxr>=1.0",
+  "numpy>=1.26",
+  "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -62,6 +62,8 @@ import {
   limitEtaOf,
   nearestResetAtMs,
   pacingOf,
+  depletionKeyOf,
+  compareDepleted,
   parseSortPreference,
   formatResetCountdown,
   peakUsedPercentAt,
@@ -86,6 +88,7 @@ import {
   toCredentialDeviceModel,
   toCredentialSummaryModel,
   toDashboardModel,
+  toPendingDashboardModel,
   toLimitBarModel,
   toLimitEtaModel,
   toLimitsSummaryModel,
@@ -2193,7 +2196,7 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
     expect(pacingOf([passed], NOW).score).toBeCloseTo(0.7, 12);
   });
 
-  it('orders finite scores, then unknown, then depleted, ties by account id', () => {
+  it('orders finite scores, then unknown, then depleted (weekly first, AL45), ties by account id', () => {
     const accounts = [
       account('claude:depleted-5h', {}, [fiveHour(100, HOUR, { status: 'limited' })]),
       account('claude:no-data', {}, []),
@@ -2212,8 +2215,9 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
       'codex:fast',
       'claude:no-data',
       'codex:no-reset',
-      'claude:depleted-5h',
+      // AL45: the weekly-depleted account before the 5-hour-depleted one.
       'claude:weekly-out',
+      'claude:depleted-5h',
     ]);
     // The default, and the dashboard's single group in that order.
     expect(DEFAULT_SORT).toBe('underutilization');
@@ -2221,7 +2225,97 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
     expect(model.groups).toHaveLength(1);
     expect(model.groups[0]!.cards.map(card => card.accountId)).toEqual(order);
     expect(model.groups[0]!.cards[0]!.pacing.state).toBe('paced');
-    expect(model.groups[0]!.cards[7]!.pacingLabel).toBe('depleted (weekly)');
+    expect(model.groups[0]!.cards[6]!.pacingLabel).toBe('depleted (weekly)');
+  });
+
+  /**
+   * The order vectors `ah_account_limits_hub::dense::sort_accounts` is tested
+   * against too (AL45, operator request 2026-11-02): the depleted groups by
+   * their reset and the by-provider order, so the page and the terminal
+   * surfaces cannot drift apart.
+   */
+  interface OrderVector {
+    name: string;
+    accounts: Array<{
+      account_id: string;
+      limit_provider: string;
+      windows: Array<Partial<AccountLimitWindow>>;
+    }>;
+    expected: {
+      underutilization: string[];
+      provider: Array<{ provider: string; accounts: string[] }>;
+    };
+  }
+  const orderFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json',
+  );
+  const orderVectors = JSON.parse(readFileSync(orderFile, 'utf8')) as {
+    now_ms: number;
+    vectors: OrderVector[];
+  };
+
+  it('agrees with the terminal surfaces on every shared order vector (AL45)', () => {
+    expect(orderVectors.now_ms).toBe(NOW);
+    expect(orderVectors.vectors.length).toBeGreaterThanOrEqual(3);
+    for (const vector of orderVectors.vectors) {
+      const accounts = vector.accounts.map(row =>
+        account(
+          row.account_id,
+          { limit_provider: row.limit_provider },
+          row.windows.map(fields => window({ label: null, ...fields })),
+        ),
+      );
+      expect(
+        sortAccounts(accounts, 'underutilization', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.underutilization);
+      // The flat `provider` order is the terminal surfaces' (provider id).
+      expect(
+        sortAccounts(accounts, 'provider', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.provider.flatMap(group => group.accounts));
+      // The page's groups (laid out by label) hold the same members in order.
+      const model = toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC);
+      const groups = new Map(
+        model.groups.map(group => [group.provider, group.cards.map(card => card.accountId)]),
+      );
+      for (const group of vector.expected.provider) {
+        expect(groups.get(group.provider), `${vector.name}: ${group.provider}`).toEqual(
+          group.accounts,
+        );
+      }
+      expect(groups.size, vector.name).toBe(vector.expected.provider.length);
+    }
+  });
+
+  it('puts weekly-depleted accounts first by weekly reset, whatever the 5-hour window reads (AL45)', () => {
+    const weeklyOut = (resetAt: number | null) =>
+      weekly(100, { status: 'limited', reset_at_ms: resetAt });
+    const keys = {
+      // A depleted 5-hour window does not make a weekly-depleted account 5h.
+      both: depletionKeyOf([fiveHour(100, HOUR, { status: 'limited' }), weeklyOut(NOW + DAY)], NOW),
+      fiveOnly: depletionKeyOf([fiveHour(100, HOUR, { status: 'limited' }), weekly(40)], NOW),
+      none: depletionKeyOf([fiveHour(10, HOUR), weekly(40)], NOW),
+    };
+    expect(keys.both).toEqual({ group: 'weekly', resetAtMs: NOW + DAY, weeklyRemainingPercent: 0 });
+    expect(keys.fiveOnly).toEqual({
+      group: 'rolling_5h',
+      resetAtMs: NOW + 4 * HOUR,
+      weeklyRemainingPercent: 60,
+    });
+    expect(keys.none.group).toBeNull();
+    expect(compareDepleted(keys.both, keys.fiveOnly)).toBeLessThan(0);
+    expect(compareDepleted(keys.fiveOnly, keys.none)).toBeLessThan(0);
+    expect(compareDepleted(keys.none, depletionKeyOf([], NOW))).toBe(0);
+    // A weekly window that rolls over while the page is open leaves the
+    // group: the order follows the clock, not only the list.
+    const rolling = account('claude:rolling', {}, [weeklyOut(NOW + MINUTE)]);
+    const later = account('claude:later', {}, [weeklyOut(NOW + 2 * HOUR)]);
+    const ids = (at: number) =>
+      sortAccounts([later, rolling], 'provider', at).map(a => a.account_id);
+    expect(ids(NOW)).toEqual(['claude:rolling', 'claude:later']);
+    expect(ids(NOW + 2 * MINUTE)).toEqual(['claude:later', 'claude:rolling']);
   });
 
   it('re-sorts as time passes and as a window_updated arrives, from windows alone', () => {
@@ -3247,5 +3341,46 @@ describe('account-limits view model follows other devices and the hub acknowledg
       { awaitPush: true },
     );
     expect(button(nothing).status).toBe('No refresh source yet for this account');
+  });
+});
+
+// One adaptive layout (AL44 addendum, 2026-11-02; spec § WebUI dashboard,
+// "One adaptive layout"): the model says why the table has no rows; the
+// component draws the same table either way.
+describe('the table placeholder (one adaptive layout)', () => {
+  it('is null with rows, empty without accounts, filtered when the filters hide all', () => {
+    const accounts = [account('claude:work-a'), account('codex:work-b')];
+    expect(toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW).placeholder).toBe(
+      null,
+    );
+    expect(toDashboardModel([], 'underutilization', DEFAULT_FILTERS, NOW).placeholder).toEqual({
+      kind: 'empty',
+      title: 'No accounts yet',
+      hint: 'Add an agent account on the Credentials page to see its limits here.',
+    });
+    for (const sort of ['underutilization', 'provider'] as const) {
+      const filtered = toDashboardModel(
+        accounts,
+        sort,
+        { ...DEFAULT_FILTERS, state: 'signed_out' },
+        NOW,
+      );
+      expect(filtered.shownAccounts).toBe(0);
+      expect(filtered.placeholder?.kind).toBe('filtered');
+    }
+  });
+
+  it('builds the pending page with an empty, quiet view line, never a guessed origin', () => {
+    for (const phase of ['loading', 'unavailable'] as const) {
+      const model = toPendingDashboardModel(phase);
+      expect(model.placeholder?.kind).toBe(phase);
+      expect(model.groups).toEqual([]);
+      expect(model.totalAccounts).toBe(0);
+      expect(model.syncLine).toBeNull();
+      expect(model.viewLine).toEqual({ origin: 'pending', tone: 'info', banner: false, text: '' });
+    }
+    expect(toPendingDashboardModel('unavailable').placeholder?.hint).toBe(
+      'The list could not be read; the page keeps trying.',
+    );
   });
 });

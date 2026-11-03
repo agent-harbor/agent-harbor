@@ -710,6 +710,26 @@ fn non_blank_recording_task_prompt(value: String) -> Option<String> {
     non_blank_recording_metadata(value)
 }
 
+/// The longest a recorded launch waits for its agent's `--version` before
+/// recording the session without one. Shorter than `ah agent start`'s probe
+/// bound: this one sits in front of the agent's start, and a version is only
+/// metadata.
+const RECORDED_AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The version of `agent` this machine runs, as its `--version` reports it
+/// (the adapter's `detect_version`, honouring the `AH_<AGENT>_BINARY`
+/// overrides), for the recorded session's metadata. `None` when the agent
+/// has no adapter or the probe fails or times out: the metadata then records
+/// the `latest` stand-in, which no reader takes for a version.
+async fn recorded_agent_version(agent: AgentSoftware) -> Option<String> {
+    let executor = ah_agents::agent_by_name(agent.cli_arg())?;
+    crate::agent::start::probe_agent_version(
+        executor.as_ref(),
+        RECORDED_AGENT_VERSION_PROBE_TIMEOUT,
+    )
+    .await
+}
+
 fn recording_workspace_provider() -> Option<String> {
     std::env::var("AH_RECORD_WORKSPACE_PROVIDER")
         .ok()
@@ -2936,6 +2956,7 @@ impl AgentLaunch {
             branch: self.common.branch.clone(),
             final_message: self.final_message_format(),
             priority: Some(priority),
+            description: self.common.description.clone(),
         };
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
@@ -3139,6 +3160,11 @@ impl AgentLaunch {
         launch_session: crate::detach::LaunchSession,
     ) -> anyhow::Result<()> {
         let agent = self.agent;
+        // The agent's version, for the session's metadata (and through it the
+        // session views and the registration this machine's daemon sends its
+        // servers, `specs/Auto-Daemonization.md` AD-AREQ6). Probed in the
+        // background from here, so it overlaps the rest of the setup.
+        let version_probe = tokio::spawn(recorded_agent_version(agent));
         // In a detached child, the session IS the one the launcher registered
         // and printed: adopt it rather than mint a second. Minting here made the
         // recorder — and so the agent, which learns its id from the recorder's
@@ -3344,6 +3370,9 @@ impl AgentLaunch {
         }
         .map(|home| home.display().to_string());
 
+        // The probe started at the top of this function: it has had the
+        // launch's setup to answer in.
+        let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
@@ -3361,6 +3390,7 @@ impl AgentLaunch {
             session_id: Some(session_id.clone()),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            agent_version,
             follow_native_session: None,
             follow_native_session_in_place: false,
             process_timeouts_mode: None,
@@ -3375,7 +3405,7 @@ impl AgentLaunch {
             // in a tmux pane is still interactive.
             non_interactive: self.common.non_interactive,
             overlay_key: 2,
-            gutter: ah_tui::record::CliGutterPosition::Left,
+            gutter: None,
             line_numbers: false,
             agent_activity_ui: false,
             hooks_available,
@@ -3535,7 +3565,13 @@ impl AgentLaunch {
         // (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle). A
         // detached child's row is its launcher's, already written. The daemon
         // is started first only when the recorder will dial it.
-        let registered = if foreground {
+        //
+        // It also starts the session's stored report, exactly as the detached
+        // launcher does, so `ah session report <id>` answers from now on and
+        // the settlement below finishes it and publishes `session.finished`
+        // (`specs/CLI/session.md` § `ah session report`). A detached child's
+        // report is its launcher's, settled by `run_detachable`.
+        let settlement = if foreground {
             let registration = crate::detach::register_launch_session(
                 &launch_session,
                 &session_id,
@@ -3547,7 +3583,14 @@ impl AgentLaunch {
             // recorder would dial next; tell it so, rather than have the
             // launch wait for the same failing discovery twice.
             record_args.daemon_unreachable_after = registration.daemon_unreachable_after();
-            registration.registered()
+            let workspace = registration.workspace().to_path_buf();
+            Some(crate::detach::LaunchSettlement::start_foreground(
+                launch_session.unit,
+                &session_id,
+                registration.registered(),
+                &workspace,
+                record_args.out_file.as_deref(),
+            ))
         } else {
             None
         };
@@ -3597,16 +3640,13 @@ impl AgentLaunch {
             }
         };
 
-        // The row this launch registered reaches a terminal state whichever
-        // way the recorder ended. (The daemon also settles it when the
-        // recorder drains cleanly; an operator's `stopped` is kept.)
-        if foreground {
-            let outcome = if result.is_ok() {
-                ah_notification_routing::TerminalOutcome::Succeeded
-            } else {
-                ah_notification_routing::TerminalOutcome::Failed
-            };
-            crate::detach::settle_launch_session(registered.as_ref(), &session_id, outcome).await;
+        // The row this launch registered, and its report, reach a terminal
+        // state whichever way the recorder ended — an agent's exit, a signal
+        // the recorder forwarded, Ctrl-C — and one `session.finished` carries
+        // it. (The daemon also settles the row when the recorder drains
+        // cleanly; an operator's `stopped` is kept, and reported `cancelled`.)
+        if let Some(settlement) = settlement {
+            settlement.settle(&result).await;
         }
         result
     }
@@ -4270,6 +4310,8 @@ mod tests {
                             "branch-77",
                             "--role",
                             "reviewer",
+                            "--description",
+                            "launcher label",
                         ])
                         .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
                     let parsed = <$type as clap::FromArgMatches>::from_arg_matches(&matches)
@@ -4302,6 +4344,13 @@ mod tests {
                         start.role.as_deref(),
                         Some("reviewer"),
                         "`ah {}` carried --role onto AgentStartArgs",
+                        $name,
+                    );
+                    assert_eq!(
+                        start.description.as_deref(),
+                        Some("launcher label"),
+                        "`ah {}` carried --description onto AgentStartArgs, whose own session \
+                         row (`settle_local_session_priority`) stores it",
                         $name,
                     );
                     covered.push($name);
