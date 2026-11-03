@@ -1734,8 +1734,10 @@ jobs:
       # GitHub has not always honoured `timeout-minutes` on a step that calls
       # a composite action; the job cap above remains the backstop if it does
       # not take effect here.
+      # Same step and same measured 21.3 min of uncached preparation as
+      # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 30
+        timeout-minutes: 50
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
@@ -2007,8 +2009,30 @@ jobs:
       # GitHub has not always honoured `timeout-minutes` on a step that calls
       # a composite action; the job cap above remains the backstop if it does
       # not take effect here.
+      # It is honoured: all three shards of run 41362274436 stopped at
+      # 30.1 min, to the tenth of a minute. 30 was too small, and it is now
+      # this cap, not the slowness, that ends the step. The witness capture
+      # the diagnostic below prints shows `repro dev-env` finishing inside it:
+      #
+      #   repro dev-env: ready in 1275.3s (provider compiled, environment
+      #   re-derived)
+      #
+      # 21.3 min of the 30 goes on preparing an environment compiled and
+      # re-derived from scratch, because these runners substitute nothing: the
+      # Reprobuild caches are not configured for them, and this action takes
+      # no input that would configure them (its whole input list is quoted in
+      # the issue file). That leaves ~9 min, in which the witness `repro exec`
+      # writes 0 bytes to stdout and does not return.
+      #
+      # 60 min keeps the cap well inside the 240 min job budget while giving
+      # the witness a real window, so the step reports the witness's verdict
+      # rather than the clock. See
+      # issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org,
+      # which also records the second, independent blocker this run surfaced:
+      # Strawberry Perl is absent, so the build fails in openssl-sys once it
+      # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
-        timeout-minutes: 30
+        timeout-minutes: 60
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
