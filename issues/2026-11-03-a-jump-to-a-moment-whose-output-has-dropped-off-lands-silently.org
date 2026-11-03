@@ -1,0 +1,34 @@
+#+TITLE: A jump to a moment whose output has dropped off the scrollback lands silently on the oldest held line
+
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-03; decided by the fleet manager)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor, ux-hunt-g16 review (the viewer scrollback-cap fix)
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs (moment jump), specs/ah-agent-record.md section 7.7
+  :END:
+
+* Observed
+
+  Since the scrollback-cap fix, jumping to a moment whose line has dropped
+  off the top of the scrollback puts the window on the oldest line still
+  held and does not draw the moment's inline task entry. Nothing tells the
+  user that the moment they asked for is not what they are looking at.
+
+* Expected
+
+  Decision (fleet manager, 2026-11-03): such a jump says so, for example
+  "this moment's output is no longer held; showing the oldest line kept",
+  and never lands silently. Write the message into specs/ah-agent-record.md
+  section 7.7 next to the existing "lands on the oldest held line" rule.
+
+* Suggested direction
+
+  Test first at the view-model layer with a small scrollback
+  (=TerminalState::new_with_scrollback=): record a moment, push it off the
+  scrollback, jump to it, and assert the status/notice text is shown; then
+  make the viewer show it.
+
+* Related
+
+  - issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org
