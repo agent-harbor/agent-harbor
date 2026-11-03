@@ -198,13 +198,15 @@ amp:main            -          -          -             -             no limit s
 ```
 
 - **ACCOUNT** is `<agent>:<name>`, then the plan when one is known (with the
-  `Family · Tier` of the subscription model when it is served).
+  `Family · Tier` of the subscription model when it is served; for Claude,
+  from AL48, `Pro`, `Max`, `Ultra` or `Max or Ultra`).
 - **5H** and **WEEKLY** are the account-wide `rolling_5h` and `weekly` windows:
   the used share and how it compares with the ideal-burn marker
   (`expected_pct`): `under` at or below it, `over` above it, `full` for a
   depleted window (limited, or 100 % used). A window whose reset passed since it
   was observed reads `0% (reset, not observed since)`. `—` is no data yet, `-` a
-  window the account does not have.
+  window the account does not have. An account whose 5-hour limit is absent
+  (a verified Ultra account, AL48) reads `no 5h cap` in 5H.
 - **RESETS IN** is the time to the 5-hour reset, then to the weekly one (the
   WebUI's "Resets in"); `-` for a side with no reset ahead.
 - **RESETS** is the banked-reset reading's label (`3 banked`, `1 available`,

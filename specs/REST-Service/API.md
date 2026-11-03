@@ -5804,7 +5804,16 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   report is left out), computed beside `pacing` from the same inputs and
   optional on the wire in the same way
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  "The ETA to a limit"). Freshness (`held`,
+  "The ETA to a limit"). From milestone AL48 an `anthropic` account also
+  carries `five_hour_limit {state, reason?, verified, evidence?}` (`state` is
+  `present`, `absent` or `unknown`) and `plan {tier, label, raw_tier?}`
+  (`tier` is `pro`, `max`, `ultra` or `unknown`), both optional on the wire
+  and also on the SSE `window_updated` (`five_hour_limit`). When the state is
+  `absent`, the superseded `rolling_5h` window is left out of `windows`, and
+  `pacing` (`basis: "weekly"`) and `limit_eta` are computed on the weekly
+  window alone
+  ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](../Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+  Freshness (`held`,
   `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `sort=provider` groups by
