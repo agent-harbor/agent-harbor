@@ -3659,6 +3659,8 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            five_hour_limit: None,
+            plan: None,
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
@@ -4233,6 +4235,7 @@ mod tests {
             account_id: "codex:work-b".into(),
             window: banked(2.0, "fresh"),
             availability: both.availability.clone(),
+            five_hour_limit: None,
             now_ms: NOW + MINUTE,
         };
         assert!(apply_window_update(&mut watched, &update));
@@ -4881,6 +4884,7 @@ claude:work-a
             availability: list.accounts[0].availability.clone(),
             credentials: vec![key.clone()],
             credential_summary: None,
+            plan: None,
             now_ms: NOW,
         };
         assert!(apply_credentials_update(&mut list, &update));
@@ -4946,6 +4950,7 @@ claude:work-a
                 stale: false,
             },
             window: changed,
+            five_hour_limit: None,
             now_ms: NOW + 1,
         };
         assert!(apply_window_update(&mut list, &update));

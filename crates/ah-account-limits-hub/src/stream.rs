@@ -87,7 +87,11 @@ impl StreamFrame {
     }
 }
 
-/// What one event of the hub's stream is to the reader.
+/// What one event of the hub's stream is to the reader. One value lives
+/// for one decoded event, so the size of its largest variant (a frame; an
+/// AL48 `window_updated` carries the 5-hour limit) costs nothing worth a
+/// box per event.
+#[allow(clippy::large_enum_variant)]
 enum HubEvent {
     Snapshot(AccountLimitsList),
     Frame(StreamFrame),

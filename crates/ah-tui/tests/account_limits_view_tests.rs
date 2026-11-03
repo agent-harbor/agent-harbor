@@ -112,6 +112,8 @@ fn account(
         reset_credits: None,
         pacing: None,
         limit_eta: None,
+        five_hour_limit: None,
+        plan: None,
         created_at_ms: None,
         vault_credentials: Vec::new(),
         view: None,
@@ -349,6 +351,7 @@ fn the_stream_is_applied_in_place() {
             stale: false,
         },
         window: update,
+        five_hour_limit: None,
         now_ms: NOW_MS,
     };
     assert!(model.apply(PageMsg::WindowUpdated(event.clone()), NOW_MS));
@@ -520,6 +523,7 @@ async fn the_page_reads_the_list_then_follows_the_stream() {
         account_id: "claude:new".to_string(),
         availability: list().accounts[0].availability.clone(),
         window: window("rolling_5h", "", Some(1.0), "ok"),
+        five_hour_limit: None,
         now_ms: NOW_MS,
     });
     let FeedEvent::WindowUpdated(data) = &unknown else {

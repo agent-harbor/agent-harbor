@@ -4560,3 +4560,153 @@ async fn e2e_al39_a_session_token_pushes_no_members() {
         1
     );
 }
+
+/// Record a usage-API 5-hour-limit marker (milestone AL48) for `account_id`
+/// from the proxy connection, observed at `observed_at_ms`.
+async fn record_five_hour_marker(
+    db: &Database,
+    account_id: &str,
+    verdict: &str,
+    observed_at_ms: i64,
+) {
+    let account = ah_account_limits::headers::ObservedAccount {
+        account_id: account_id.into(),
+        agent: "claude".into(),
+        limit_provider: LimitProvider::Anthropic,
+    };
+    let verdict = ah_account_limits::FiveHourVerdict::parse(verdict).expect("a verdict");
+    let marker = ah_account_limits::five_hour_marker_observation(
+        &account,
+        ah_account_limits::FiveHourSignal::UsageApi,
+        verdict,
+        LimitSource::ProxyBody,
+        Some("/api/oauth/usage".into()),
+        PROXY_DEVICE,
+        observed_at_ms,
+    );
+    AccountLimitStore::new(db.pool())
+        .record_observation(DEFAULT_TENANT_ID, &marker, None, now_ms())
+        .await
+        .expect("record the marker from the proxy connection");
+}
+
+/// Milestone AL48 over REST and SSE: a usage-API marker that says `absent`,
+/// newer than claude:work-a's seeded 5-hour reading, makes the account's
+/// served `five_hour_limit` absent and verified, with its evidence. The
+/// superseded 5-hour window is left out of `windows`, `pacing` (on the weekly
+/// window) and `limit_eta`, and the marker is never a served window. The
+/// stream carries the change on a `window_updated`. A newer 5-hour reading
+/// flips the state back to present. Accounts without evidence are `unknown`
+/// (Claude) or carry no `five_hour_limit` at all (Codex).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al48_no_five_hour_limit");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    // Before: the seeded 5-hour window is present.
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "present", "{work_a}");
+    assert_eq!(
+        work_a["five_hour_limit"]["evidence"]["signal"], "window",
+        "{work_a}"
+    );
+    assert_eq!(window(work_a, "rolling_5h")["used_percent"], 42.5);
+    let idle = find(&list, "claude:idle");
+    assert_eq!(idle["five_hour_limit"]["state"], "unknown", "{idle}");
+    assert_eq!(idle["five_hour_limit"]["reason"], "no_evidence", "{idle}");
+    assert!(find(&list, "codex:work-b").get("five_hour_limit").is_none());
+    assert!(find(&list, "codex:work-b").get("plan").is_none());
+    assert_eq!(work_a["plan"]["tier"], "unknown", "{work_a}");
+
+    let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+    let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+
+    // The usage API says the 5-hour limit is gone.
+    let observed = now_ms();
+    record_five_hour_marker(&server.proxy_db, "claude:work-a", "absent", observed).await;
+    let update = loop {
+        let frame = events
+            .next_event(Duration::from_secs(5))
+            .await
+            .expect("an event for the marker");
+        log.record(format_args!("event: {}", frame.raw));
+        if frame.event.as_deref() == Some("window_updated") {
+            let update = frame_json(&frame);
+            if update["account_id"] == "claude:work-a" {
+                break update;
+            }
+        }
+    };
+    assert_eq!(update["five_hour_limit"]["state"], "absent", "{update}");
+    assert_ne!(
+        update["window"]["window_kind"], "other",
+        "a marker is never a window"
+    );
+    assert_ne!(update["window"]["window_kind"], "rolling_5h", "{update}");
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let work_a = find(&list, "claude:work-a");
+    let limit = &work_a["five_hour_limit"];
+    assert_eq!(limit["state"], "absent", "{work_a}");
+    assert_eq!(limit["verified"], true, "{work_a}");
+    assert_eq!(limit["evidence"]["signal"], "usage_api", "{work_a}");
+    assert_eq!(limit["evidence"]["verdict"], "absent", "{work_a}");
+    assert_eq!(limit["evidence"]["source"], "proxy_body", "{work_a}");
+    assert_eq!(limit["evidence"]["observed_at_ms"], observed, "{work_a}");
+    let kinds: Vec<&str> = work_a["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|window| window["window_kind"].as_str().expect("kind"))
+        .collect();
+    assert!(
+        !kinds.contains(&"rolling_5h"),
+        "the superseded window: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"other"),
+        "the marker is not a window: {kinds:?}"
+    );
+    assert_eq!(work_a["pacing"]["basis"], "weekly", "{work_a}");
+    assert_eq!(work_a["pacing"]["depleted_window"], "weekly", "{work_a}");
+    assert!(work_a["limit_eta"].get("rolling_5h").is_none(), "{work_a}");
+    assert_eq!(
+        work_a["limit_eta"]["weekly"]["state"], "limited",
+        "{work_a}"
+    );
+    // Every other account is served as before AL48.
+    assert!(find(&list, "codex:work-b")["pacing"].get("basis").is_none());
+    let one = get_json(&http, &server.url("/claude%3Awork-a"), &auth).await;
+    assert_eq!(one["five_hour_limit"]["state"], "absent", "{one}");
+
+    // A newer 5-hour reading (the cap is back): present again.
+    let seeded = server.seeded_at_ms;
+    record(
+        &server.proxy_db,
+        WindowSpec {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: Some(10.0),
+            reset_at_ms: Some(seeded + 3 * HOUR_MS),
+            observed_at_ms: observed + 1_000,
+        },
+    )
+    .await;
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "present", "{work_a}");
+    assert_eq!(
+        work_a["five_hour_limit"]["evidence"]["signal"], "window",
+        "{work_a}"
+    );
+    assert_eq!(window(work_a, "rolling_5h")["used_percent"], 10.0);
+    assert!(work_a["pacing"].get("basis").is_none(), "{work_a}");
+}
