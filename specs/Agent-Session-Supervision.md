@@ -703,10 +703,10 @@ durable transition rather than silently reverting to the old agent or
 completing the session.
 
 A move to a newer executable of the same agent software, model and provider
-(an eager upgrade at a safe checkpoint, `ah upgrade now`, or an `eager` crash
+(an eager upgrade at a safe checkpoint, `ah upgrade <agent>`, or an `eager` crash
 recovery) is a `version_transition`, a lighter form of this operation that
-resumes the same native session (whether its upgrade policy may authorize an
-automatic rollback is Live-Upgrades.md OD-11, undecided); see
+resumes the same native session (both upgrade policies authorize an automatic
+rollback from the same checkpoint, Live-Upgrades.md OD-11); see
 [Live-Upgrades.md § Version transitions are a light profile transition](Live-Upgrades.md#version-transitions-are-a-light-profile-transition).
 
 An in-place transition always uses the current durable head. Rewriting an
@@ -1081,9 +1081,10 @@ of an already-running current-epoch agent. Startup reconciliation remains the
 fallback if the handoff, successor, predecessor, or entire host is lost. See
 [Daemon Hot Upgrades](Daemon-Hot-Upgrades.md) and
 [Privileged Session Prerequisites](Privileged-Session-Prerequisites.md#4-daemon-crash-and-smooth-upgrade-behavior).
-A hot upgrade replaces neither runner nor agent: sessions on older runners or
-agent executables become upgrade-pending and move, by policy, at a safe
-checkpoint ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)).
+A hot upgrade replaces neither runner nor agent: sessions on older agent
+executables become upgrade-pending and move, by policy, at a safe
+checkpoint, and a runner on an older build is replaced only when its agent
+restarts anyway ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)).
 
 ## 10. Backoff, observability, and operator control
 
