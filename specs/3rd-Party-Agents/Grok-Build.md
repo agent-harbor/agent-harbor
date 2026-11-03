@@ -1529,5 +1529,7 @@ records for each version range.
 | `background_store` | assumption: none beyond the process tree.                                                                                                                     |
 | `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                       |
 | `rearm`            | the resume summary names background commands.                                                                                                                 |
+| `resume_behavior`  | unmeasured (measured by `resume_behavior_grok`).                                                                                                              |
+| `draft`            | assumption: read from the input line on screen.                                                                                                               |
 | `quirks`           | no `AH_GROK_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                             |
 | `tested_versions`  | none yet.                                                                                                                                                     |

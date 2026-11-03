@@ -60,9 +60,12 @@ async fn main() -> anyhow::Result<()> {
         let index = WorkspaceIndex::build(&args.workspace)?;
         let resolver = LinkResolver::new(index, None, HashSet::new());
         let ts = terminal_state.borrow();
+        // Absolute indices of the held lines: they start past any lines that
+        // dropped off the top of the scrollback.
+        let first = ts.first_line_index_in_memory().as_usize();
         let total = ts.total_output_lines_in_memory();
         let mut spans = Vec::new();
-        for i in 0..total {
+        for i in first..first + total {
             if let Some(content) = ts.line_content_by_line_index(LineIndex(i)) {
                 spans.append(&mut resolver.resolve_terminal_line(&content, i as u32, 0));
             }

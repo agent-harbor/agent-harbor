@@ -571,7 +571,11 @@ count), a live context-usage figure, plus a conditional scroll indicator:
 - **Scroll position** (e.g. `42/61 ↕`) — shown **only when the content is actually
   scrollable / has been scrolled**. It is docked to the **right** (just left of
   `Context: N%`), so appearing or disappearing **never shifts** the halts-prevented /
-  changes-recorded indicators.
+  changes-recorded indicators. Both numbers count **every line the session has
+  output** (the absolute numbering of §7.7), not the lines the viewer still holds:
+  the first is the 1-based number of the last visible line, the second the number
+  of the newest line. While the viewer follows the agent the two are equal, and
+  they keep advancing after the scrollback cap is reached.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
   the bottom of the screen, following the **Task Entry TUI** specification (see
@@ -1104,6 +1108,32 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 - **vt100 accuracy**: Terminal state reflects actual program output interpretation
 - **Snapshot timing**: Snapshots associated with the line active at capture time
 - **Unified pipeline**: Same events processed by recording, storage, and display components
+
+### 7.7 Line Numbering and the Scrollback Cap
+
+`TerminalState` keeps a bounded scrollback above the screen (1,000,000 lines in
+the live recorder). Once it is full, every new line drops the oldest one off
+the top, so the number of lines **held** stops growing while the session keeps
+producing output. Lines therefore have two numberings:
+
+- the **absolute** `LineIndex`, counting every line the session has output
+  since the terminal was created; it never shifts, and moments (§6.0.1) are
+  anchored to it;
+- the **in-memory** `InMemoryLineIndex`, counting from the oldest line still
+  held. An absolute index is the in-memory index plus the number of lines that
+  have dropped off the top; an absolute line older than the oldest held one has
+  no content.
+
+The SessionViewer works in the absolute numbering end to end: its scroll
+position, the window it renders, the moment it lands on, the click-to-open line
+map and the scroll indicator (§6) are all absolute, and only `TerminalState`
+converts to in-memory indices when it reads a line's content. The window may
+start no earlier than the oldest held line (`Home` lands there) and ends at the
+newest line. Selecting a moment whose line has dropped off the top lands the
+window on the oldest held line; the inline task entry is not drawn there,
+because the line it would sit on is gone. Reaching the cap therefore only discards the oldest lines: the
+viewer keeps following the agent's screen, scrolling and `End` keep working,
+and input that reaches the agent shows on screen for the life of the session.
 
 ---
 

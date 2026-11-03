@@ -149,6 +149,7 @@ use ah_domain_types::model_defaults::identifiers;
 use serde_json::{Map, Value};
 
 use crate::ObservedAccount;
+use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{
     CODEX_DEFAULT_LIMIT_ID, codex_credits_balance, codex_window_kind_and_scope,
     parse_reset_time_ms, status_from_used_percent,
@@ -618,6 +619,13 @@ fn read_body_reading(
     body: &UsageBody,
 ) -> Result<UsageReading, VariantError> {
     let (variant, mut windows) = read_variant(endpoint.variants(), body)?;
+    // Milestone AL48: whether the body shows a 5-hour limit, read from the
+    // variant's own windows and anchors, before the optional members add
+    // theirs.
+    let five_hour_verdict = match endpoint {
+        UsageEndpoint::AnthropicOauthUsage => anthropic_five_hour_verdict(body, &windows),
+        _ => None,
+    };
     let mut field_drifts = Vec::new();
     for (window, failure) in optional_members(endpoint, body) {
         match failure {
@@ -631,6 +639,9 @@ fn read_body_reading(
                 },
             }),
         }
+    }
+    if let Some(verdict) = five_hour_verdict {
+        windows.push(five_hour_marker_window(endpoint, verdict));
     }
     Ok(UsageReading {
         variant,
@@ -963,6 +974,73 @@ pub(crate) fn scope_from_display_name(name: &str) -> String {
         }
     }
     scope.trim_end_matches('_').to_string()
+}
+
+/// The `kind` of the `limits[]` entry that is the 5-hour (session) limit in
+/// the existing fixtures (`anthropic.oauth_usage/v1.json`: `{"kind":
+/// "session", "group": "session", …}`), the only spelling read (spec §
+/// "Accounts with no 5-hour limit", signal (a)).
+const ANTHROPIC_SESSION_LIMIT_KIND: &str = "session";
+
+/// What an Anthropic usage body says about the account's 5-hour limit
+/// (milestone AL48; spec § "Accounts with no 5-hour limit", signal (a)),
+/// from the variant's `windows` and the body's anchors:
+///
+/// * **present** when `five_hour` yielded the account-wide `rolling_5h`
+///   window (the idle reading included), or `limits[]` holds an entry of
+///   `kind` `session`;
+/// * **absent** when `five_hour` is missing or `null`, `limits[]` is an
+///   array with no `session` entry, and `seven_day` yielded the account-wide
+///   weekly window (the body reads the account's limits, so it is not an
+///   empty or partial answer);
+/// * `None` (no evidence) otherwise, such as a body with no `limits[]`.
+///
+/// How a verified account's body really represents the missing limit is
+/// unconfirmed (spec Open Question 25): nothing beyond the fixtures' members
+/// is read, and a shape this rule does not know is no evidence.
+fn anthropic_five_hour_verdict(
+    body: &UsageBody,
+    windows: &[BodyWindow],
+) -> Option<FiveHourVerdict> {
+    let members = body.members()?;
+    let account_wide = |kind| {
+        windows
+            .iter()
+            .any(|window| window.window_kind == kind && window.scope.is_empty())
+    };
+    let session_entry = members.get("limits").and_then(Value::as_array).map(|limits| {
+        limits.iter().any(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some(ANTHROPIC_SESSION_LIMIT_KIND)
+        })
+    });
+    if account_wide(WindowKind::Rolling5h) || session_entry == Some(true) {
+        return Some(FiveHourVerdict::Present);
+    }
+    let five_hour_missing = matches!(members.get("five_hour"), None | Some(Value::Null));
+    (five_hour_missing && session_entry == Some(false) && account_wide(WindowKind::Weekly))
+        .then_some(FiveHourVerdict::Absent)
+}
+
+/// The 5-hour-limit marker of a usage body (milestone AL48): an `other`
+/// window scoped [`crate::FIVE_HOUR_LIMIT_API_SCOPE`] whose `label` is the
+/// verdict, with no value. Every path that records the body's windows (the
+/// proxy, the provider-API collector, the browser collector's JSON route)
+/// records it with them.
+fn five_hour_marker_window(endpoint: UsageEndpoint, verdict: FiveHourVerdict) -> BodyWindow {
+    BodyWindow {
+        endpoint,
+        window_kind: WindowKind::Other,
+        scope: FiveHourSignal::UsageApi.scope().to_string(),
+        label: Some(verdict.as_str().to_string()),
+        used_percent: None,
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: WindowStatus::Ok,
+        reset_at_ms: None,
+        reset_basis: ResetBasis::Absolute,
+        window_seconds: None,
+    }
 }
 
 /// The Anthropic body's variants.
@@ -2918,9 +2996,20 @@ mod tests {
         assert_close(credits.used, 12.5);
         assert_eq!(credits.unit.as_deref(), Some("usd"));
         assert_eq!(credits.status, WindowStatus::Ok);
+        // Milestone AL48: the body shows a 5-hour limit (its `five_hour`
+        // window and its `limits[]` `session` entry), so it carries the
+        // usage-API 5-hour-limit marker, `present`.
+        let marker = window(
+            &anthropic,
+            WindowKind::Other,
+            crate::FIVE_HOUR_LIMIT_API_SCOPE,
+        );
+        assert_eq!(marker.label.as_deref(), Some("present"));
+        assert_eq!(marker.used_percent, None);
+        assert_eq!(marker.reset_at_ms, None);
         // No window for null members, the unknown session limit or anything
         // else.
-        assert_eq!(anthropic.len(), 7, "{anthropic:#?}");
+        assert_eq!(anthropic.len(), 8, "{anthropic:#?}");
         assert!(anthropic.iter().all(|w| w.endpoint == UsageEndpoint::AnthropicOauthUsage));
 
         // ChatGPT: primary, secondary, per-limit scopes and credits.

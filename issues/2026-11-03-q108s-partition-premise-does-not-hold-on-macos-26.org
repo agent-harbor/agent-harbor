@@ -1,0 +1,84 @@
+#+TITLE: Decision Q108's partition premise does not hold on macOS 26.5.1: a binary on a generic password's access list reads it without a dialog
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: CI =Rust tests | aarch64-darwin= (runs 41362274436 and the two before it) and on m3 (macOS 26.5.1, build 25F80), 3/3 locally
+  :area: crates/ah-macos-keychain/src/imp.rs (=a_binary_on_the_access_list_is_refused_outside_the_items_partition=), specs/Remote-LLM-Proxy-Trust.md (Q108)
+  :needs: the owner of Q108 -- this is a security decision, not a test to adjust
+  :END:
+
+* Observed
+
+  =a_binary_on_the_access_list_is_refused_outside_the_items_partition= asserts
+  the read is refused and gets the secret instead:
+
+  #+begin_example
+  thread 'imp::tests::a_binary_on_the_access_list_is_refused_outside_the_items_partition'
+    panicked at crates/ah-macos-keychain/src/imp.rs:956:9:
+  Ok(Some(Zeroizing([107])))        # 107 == b'k', the value the test stored
+  #+end_example
+
+  Not a runner artifact. It fails identically in CI (three consecutive
+  =aarch64-darwin= runs) and on a developer Mac, 3/3, in 0.25 s each. The test
+  binary is ad-hoc signed there (=codesign -dv= reports =TeamIdentifier=not
+  set=), which is the case the sibling test
+  =an_ad_hoc_signed_binary_has_no_team_partition= already pins.
+
+* What the test claims
+
+  Its comment cites Q108: being on an item's access list is not enough,
+  because the item also sits in the partition of the binary that created it --
+  here =/usr/bin/security= (=apple-tool:=) -- so a test binary that the access
+  list names is still refused. The decision rests on it: the device CA key is
+  read by =ah=, which creates it, and handed to =llm-api-proxy= rather than
+  read by both.
+
+  The construction is the right shape for that claim: creator =/usr/bin/security=,
+  reader this test binary, named with =-T=. On macOS 26.5.1 the reader is
+  allowed, so for an item built this way the premise does not hold.
+
+* Why the CLI cannot express the intended case
+
+  =security set-key-partition-list= is, in its own words, "Set the partition
+  list of a key": every match option is key-specific (=-t= takes symmetric,
+  public or private; =-s= means "keys that can sign"). Pointing it at this
+  item answers
+
+  #+begin_example
+  security: SecItemCopyMatching: The specified item could not be found in the keychain.
+  #+end_example
+
+  so the partition list of a *generic password* cannot be set from the CLI,
+  and =add-generic-password -T <binary>= appears to leave the named binary
+  able to read -- whether by granting partition membership or by leaving no
+  restriction, which this test cannot distinguish.
+
+* What this does and does not say
+
+  It says the test's construction does not demonstrate Q108 on macOS 26.5.1.
+
+  It does *not* say the device CA key is exposed. The product does not create
+  the item with =/usr/bin/security -T=; =ah= creates it through the Security
+  framework (=add_generic_password= with an access list), so the creator is
+  =ah= and the partition is =ah='s =cdhash:=, which is the case
+  specs/Remote-LLM-Proxy-Trust.md describes at "A build signed with the team's
+  Apple identity ... creates the item in the team's partition instead". That
+  case is untested here, and a unit test cannot reach it: it needs a second,
+  differently-signed binary doing the read.
+
+* Disposition
+
+  The test carries =#[ignore]= with this file named in its reason. Two things
+  were deliberately not done: the assertion was not weakened to match the
+  observed =Ok=, which would bake a security claim into the suite that nobody
+  has verified, and the test was not deleted, which would lose the question.
+  It blocked a required gate (=Rust tests | aarch64-darwin=, hence =Rust
+  tests=) as the shard's last remaining failure.
+
+  For whoever owns Q108: the open question is whether the dialog-free read
+  that =ah= -> =llm-api-proxy= relies on is in fact prevented for a *different*
+  binary, under both ad-hoc and team signing, on macOS 26. That wants a test
+  with two binaries, which belongs in the integration suites rather than this
+  crate's unit tests.

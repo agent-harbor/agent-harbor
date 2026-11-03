@@ -509,6 +509,70 @@ test.describe('Account limits dashboard', () => {
     await expectOneLayout(page, 0);
   });
 
+  test('e2e_webui_account_limits_verified_account_has_no_5h_cap', async ({ page, baseURL }) => {
+    // AL48 (spec § "Accounts with no 5-hour limit"): a usage-API marker
+    // `absent`, newer than the account's 5-hour reading, makes the server
+    // serve `five_hour_limit: absent` and leave the superseded 5-hour row out.
+    // The 5h cell adapts to "No 5h cap", named, with no bar; the columns stay.
+    const now = Date.now();
+    await seedAccountLimits({
+      registry: [
+        { agent: 'claude', name: 'verified-e2e' },
+        { agent: 'claude', name: 'capped-e2e' },
+      ],
+      windows: [
+        claudeWindow('verified-e2e', {
+          used_percent: 80,
+          reset_at_ms: now + 2 * HOUR,
+          window_seconds: 18_000,
+          observed_at_ms: now - 30 * MINUTE,
+        }),
+        claudeWindow('verified-e2e', {
+          window_kind: 'weekly',
+          used_percent: 20,
+          reset_at_ms: now + 4 * DAY,
+          window_seconds: 604_800,
+        }),
+        claudeWindow('verified-e2e', {
+          window_kind: 'other',
+          scope: 'five_hour_limit/api',
+          label: 'absent',
+          source: 'provider_api',
+          source_detail: null,
+          observed_at_ms: now - 5 * MINUTE,
+        }),
+        claudeWindow('capped-e2e', {
+          used_percent: 30,
+          reset_at_ms: now + 3 * HOUR,
+          window_seconds: 18_000,
+        }),
+        claudeWindow('capped-e2e', {
+          window_kind: 'weekly',
+          used_percent: 20,
+          reset_at_ms: now + 4 * DAY,
+          window_seconds: 604_800,
+        }),
+      ],
+    });
+    await signInWebUi(page.context(), baseURL!);
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    const noCapName = 'No 5-hour limit: verified account; the weekly limit is the only one';
+    const cap = page.getByTestId('account-limits-5h-claude-verified-e2e-no-cap');
+    await expect(cap).toHaveText('No 5h cap');
+    await expect(cap).toHaveAttribute('title', noCapName);
+    await expect(page.getByRole('img', { name: noCapName })).toHaveCount(1);
+    const cell = page.locator('td', { has: cap });
+    await expect(cell.locator('[role="meter"], [role="progressbar"]')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-5h-claude-verified-e2e-eta')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-weekly-claude-verified-e2e-meter')).toBeVisible();
+    // The capped account keeps its 5-hour bar in the same column.
+    await expect(page.getByTestId('account-limits-5h-claude-capped-e2e-meter')).toBeVisible();
+    await expectOneLayout(page, 2);
+  });
+
   test('e2e_webui_credentials_page_shows_sign_in_notice_on_401', async ({ page }) => {
     // The registry holds accounts, but this browser context never signed in:
     // the credentials reads are data endpoints of the `account-limits` source

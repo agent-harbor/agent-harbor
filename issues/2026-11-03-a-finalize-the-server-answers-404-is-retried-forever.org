@@ -1,0 +1,46 @@
+#+TITLE: A finalize the server answers 404 is retried on every pass, forever, and never resends the recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 2abe089055 (agents), by code reading during the Fleet-Observability logging fix
+  :area: crates/ah-server/src/direct_upstream.rs (=pay_session=, step 3)
+  :END:
+
+* Observed
+
+  When an ended session's records are all acknowledged, =pay_session= asks
+  the server to finalize it. If the finalize answers =404= (the server lost
+  the session, for example after its database was reset), the worker only
+  clears =sent.registration=. On the next pass it registers the session
+  again, finds =outbox.acked >= total= unchanged (the outbox still says the
+  server holds every record), sends no records, and finalizes again: =404=
+  again. Nothing increments =outbox.reregistrations= on this path and
+  nothing bounds it, so the cycle repeats every poll interval for as long as
+  the daemon runs, and the server never receives the recording back.
+
+  The append path handles the same answer differently: it counts the
+  re-registration, resets =outbox.acked= to 0 so everything is resent, and
+  gives up after =max_reregistrations=.
+
+  Before the Fleet-Observability change the loop was silent. That change
+  logs it once per streak (=upstream_session_reregistering=, INFO, then
+  DEBUG) and does not change the behaviour.
+
+* Expected
+
+  specs/Auto-Daemonization.md AD-AREQ3: the server's copy of a session
+  "equals the local one" after the server restarts. A server that lost the
+  session should be sent it again, as the append path does, and the retries
+  should be bounded like the append's.
+
+  Proposed: treat a finalize =404= as the append path treats an append
+  =404=: increment =reregistrations=, reset =acked= to 0, and give up past
+  =max_reregistrations=.
+
+* Evidence
+
+  =direct_upstream.rs=, step 3 of =pay_session=: the
+  =Err(err) if status_of(&err) == Some(NOT_FOUND)= arm, compared with the
+  append's arm of step 1.

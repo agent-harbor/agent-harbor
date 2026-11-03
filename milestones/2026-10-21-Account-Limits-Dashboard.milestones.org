@@ -10185,6 +10185,299 @@
 *** Modules to Study & Entry Points
     - =webui/app/src/lib/nav-registry.ts= (=PORTAL_SECTIONS=, =getHomePortalNavSections=, =HOME_PORTAL_EXCLUDED_HREFS=), =webui/app/src/components/layout/PortalMenu.tsx=, =webui/app/src/components/layout/Navbar.tsx=, =webui/app/src/routes/portal.tsx= (the sidebar).
 
+** AL48: Accounts with no 5-hour limit: verified Ultra, plan tiers, and the weekly window as the sole binding
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL28 AL44 AL45 AL13 AL31
+   :external_prereqs: the Anthropic @claudeai announcement of 2026-10-30 (relayed by the operator; unverified live)
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requirement of 2026-11-03, verbatim: "SPEC-FIRST (amend
+    Account-Limits-Dashboard.md + the usage data-model/source spec), land per
+    policy on agents; NEEDS-LIVE stays deferred. Anthropic (announced
+    2026-10-30) removed the 5-HOUR limit for VERIFIED Ultra accounts: Max 20x
+    renamed Ultra ($200) and drops the 5h cap once an account is verified
+    (verification is automatic, from account/payment history); Max 5x renamed
+    Max ($100) and KEEPS its 5h cap; weekly caps unchanged. New/unverified
+    Ultra keep a TEMPORARY 5h cap until verified. So the 5h limit can now be
+    ABSENT entirely, not merely high." The full requirement (the data model,
+    detection, the dashboard, the plan labels, and the capacity note for
+    account selection) is in the campaign's task record. The spec is
+    =specs/Account-Limits-Dashboard.md= § "Accounts with no 5-hour limit
+    (AL48, operator 2026-11-03)".
+
+    The decisions the spec records:
+    - *Representation.* A 5-hour-limit **marker row** in
+      =account_limit_windows=: kind =other=, scope =five_hour_limit/api= or
+      =five_hour_limit/page=, =label= =absent= or =present=. It needs no
+      migration. It inherits the merge rule (the newest wins), history and
+      synchronization, and the REST server never serves it as a window. The
+      wire adds optional =five_hour_limit {state, reason?, verified,
+      evidence?}=, =plan {tier, label, raw_tier?}= and =pacing.basis=. When
+      the state is absent, the superseded =rolling_5h= row is left out of
+      =windows=, so a client of any version shows no 5-hour share.
+    - *Detection.*
+      - (a) The usage API body, preferred. It reads absent only when
+        =five_hour= is missing or null, =limits[]= has no =session= entry,
+        and =seven_day= is read.
+      - (b) The claude.ai page's DOM meters. They read absent when there is
+        no "Current session" (5-hour) meter beside an account-wide weekly
+        meter.
+      - Anything else is no evidence. The exact API representation is Open
+        Question 25.
+    - *Precedence and flips.*
+      - The API marker decides unless the page marker is strictly newer. A
+        newer page that agrees, or that shows the bar again, decides. A newer
+        page without the bar against a present API is =unknown=
+        (=signals_disagree=), never absent.
+      - Absent holds only while no 5-hour window that can flip it was
+        observed after the deciding marker. A newer 5-hour reading from a
+        body, a page meter or an agent's screen flips the state back to
+        present; a header reading (=proxy_header=, or the verify probe's
+        header family) flips it only when it says the window is limited
+        (review decision, Open Question 25: headers that keep coming on a
+        verified account cannot make the state oscillate).
+      - A reading without a 5-hour window writes no marker and changes
+        nothing.
+    - *Pacing.*
+      - For an absent account the weekly window is the sole binding. Its
+        score is =u/e= over the weekly window, on the same scale as the 5h
+        scores and interleaved with them.
+      - It is depleted only by the weekly window, so it can never be in the
+        5h-depleted group.
+      - It has no 5-hour ETA, and every order ignores the superseded row.
+    - *Plan tiers.* =pro= is Pro. =max_5x= is Max. =max_20x=,
+      =default_claude_max_20x= and =ultra= are Ultra. A bare =max= is Max or
+      Ultra. The facts derivation now stores =max_20x= or =max_5x= when the
+      stored login's =rateLimitTier= names one.
+
+*** Status
+    Partially completed (2026-11-03). Everything is implemented and its automated
+    verification passes. Pending:
+    - the NEEDS-LIVE step, deferred by the operator;
+    - Open Question 25, the exact API representation;
+    - the =just= recipe legs (pending (not run: snapshot daemon restart pending operator sudo)).
+
+    Runs (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run= inside =scripts/nix-env.sh=; 2553 GB or more free on =/home= at every launch):
+
+    | Run | Result |
+    |-----+--------|
+    | ah-account-limits complete | 192 of 192 |
+    | Through =scripts/with-ephemeral-postgres.sh=: ah-local-db account-limits (the store tests on SQLite and PostgreSQL), ah-account-limits and ah-rest-server =account_limits_executor_report= | 225 of 225 |
+    | ah-rest-server lib (=account_limits=) with the =account_limits_api=, =_agent_output=, =_auto_refresh=, =_banked_resets=, =_breakage=, =_fallback_chain=, =_hub_relay= and =_scheduler= binaries | 120 of 120 |
+    | ah-rest-api-contract (=utoipa=) | 346 of 346 |
+    | ah-account-limits-hub | 15 of 15 |
+    | ah-tui account-limits binaries | 18 of 18, and its lib test 1 of 1 |
+    | ah-cli (=account-limits-test-support=) =credentials::= lib | 186 of 186 |
+    | ah-cli =account_limits_cli_hub=, =credentials_status= and =account_limits_hub_view= | 36 of 36 |
+    | ah-cli =account_limits_browser= (real Electron and Chromium against the fixture site) | 7 of 7 |
+    | ah-credentials account-limits and plan tests, and ah-cred-test-server | pass |
+    | llm-api-proxy =account_limits_breakage= and =account_limits_recording= | 15 of 17 |
+
+    The two llm-api-proxy failures are not AL48's. =raw_mitm_launch_drains_the_last_limit_write_before_it_exits= and =e2e_proxy_buffer_sink_flushes_to_session_listener= stop at "command-trace shim not found", because this checkout has no built shim. The MITM tests also need the shell's =https_proxy= unset.
+
+    WebUI:
+    | Run | Result |
+    |-----+--------|
+    | rest-client rebuilt; =webui/shared= =tsc --noEmit=; =webui/app= =tsc -b --noEmit= | clean |
+    | eslint and prettier on the changed files | clean |
+    | The four focused files | 198 of 198 |
+    | =webui/app= vitest | 6933 passed, 7 failed |
+    | =webui/shared= vitest | 153 of 153 |
+    | =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts= | 9 of 9 |
+
+    The 7 =webui/app= failures are the known SHF M14 set.
+
+    =cargo clippy --all-targets -- -D warnings= is clean on ah-account-limits, ah-account-limits-hub, ah-rest-api-contract, ah-rest-server, ah-local-db, ah-credentials, ah-cred-test-server, llm-api-proxy, ah-tui and ah-cli (=account-limits-test-support=). =rustfmt --check= is clean on every touched Rust file.
+
+    *Changed expectations, each the marker or the new fields legitimately added*:
+    - Window counts gain the 5-hour-limit marker of an Anthropic usage body or a claude.ai page:
+      - =bodies.rs= =test_body_parsers_map_usage_payloads_to_windows= (7 to 8, and the marker asserted =present=);
+      - =tests/variants.rs= (the intact Anthropic body, 6 to 7);
+      - =tests/browser_pages.rs= (=summary= leaves markers out, and each route's marker is asserted);
+      - =account_limits_auto_refresh= (5 to 6, reverted in review: the refresh counts windows, not the marker);
+      - =account_limits_scheduler='s =windows_and_history= (markers left out: they carry no share);
+      - =account_limits_browser= (the stored rows gain the marker; the refresh count stays the window count after review; the DOM =source_details= is checked without the API marker of the earlier run);
+      - =llm-api-proxy= =account_limits_breakage= (2 to 3) and =account_limits_recording= (5 to 6, and the marker asserted).
+    - =credentials_status.rs= AL4 JSON field list: =five_hour_limit= and =plan= are served for Anthropic accounts.
+    - No existing golden frame changed. =account_limits_page__al48_no_five_hour_cap_100.snap= is new.
+    - =HubEvent= (=ah-account-limits-hub/src/stream.rs=) allows =clippy::large_enum_variant=, with a reason: the AL48 event grew the frame variant.
+
+    *Shared-vector gap closed in review of the work*: no vector had a verified account whose superseded 5-hour row reads depleted while its weekly window does not. The WebUI mutation "depletionKeyOf reads the superseded row" survived the vectors. A tenth account, =claude:verified-5h-stale-out=, was added, and Rust and the view model agree on it.
+
+*** Review (2026-11-03)
+    A review agent re-checked the work, re-ran the legs and the mutations, and fixed six defects, each with a test that fails without its fix:
+    1. *Header flip-back (decision for Open Question 25).* An unlimited =anthropic-ratelimit-unified-5h-*= reading flipped an =absent= verdict back to present, so headers that keep coming on a verified account would make the state alternate with every proxied response. Header readings (=proxy_header=, or the verify probe's header-family =source_detail=: =is_header_reading=) now flip it only when =limited=; any other 5-hour reading still flips it (=FiveHourReading::can_flip_absent=). Specified in the derivation's step 3, with the accepted failure mode, and in Open Question 25.
+    2. *The refresh's window count counted the marker.* "refreshed from the provider API (6 windows)" and the refresh records counted the marker; =record_collected= no longer does (the AL48 count changes in =account_limits_auto_refresh= and =account_limits_browser= reverted to the window counts).
+    3. *The fallback exercise compared markers.* A fallback that shared only the marker with the primary read as agreeing; =exercise::compare= now leaves markers out.
+    4. *A pre-AL48 hub's marker reached the current clients.* =dense::shown_windows= (CLI, TUI) and =windowsInForce= (view model) now drop marker rows, so a current client of an older hub shows none; the CLI's OTHER cell reads through =shown_windows=. A sender-side guard was considered and not built (spec § "Representation").
+    5. *DOM partial evidence.* A page with a meter of a length no kind names beside the weekly meter read =absent=; it is now no evidence (the session bar may be drawn with another length).
+    6. *Surface wording drift between the delegated surfaces.* The WebUI's detail line ignored =verified= and echoed an unknown evidence signal verbatim; it now words it as the terminal surfaces do ("5-hour limit: none (…)", "other signal"). The CLI and TUI kept a stale =plan= on a =credentials_updated= without one while replacing =plan_tier=; they now replace it, as the WebUI does.
+    Also specified: =ultra= and =default_claude_max_5x= as assumptions; =plan= beside AL31's =subscription= (disjoint providers, one plan line).
+
+    Review runs (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run= in =scripts/nix-env.sh=; 2254 GB or more free on =/home=):
+    | Run | Result |
+    |-----+--------|
+    | ah-account-limits, ah-account-limits-hub, ah-cred-test-server | 251 of 251 |
+    | ah-rest-api-contract (=utoipa=, the OpenAPI golden included) | 346 of 346 |
+    | ah-rest-server lib =account_limits= | 34 of 34 |
+    | ah-rest-server =account_limits_*= binaries | 90 of 90 on SQLite; the 3 =_on_postgres= executor-report tests 32 of 32 with ah-local-db's store binary through =scripts/with-ephemeral-postgres.sh= |
+    | ah-local-db (all, through =scripts/with-ephemeral-postgres.sh=) | 735 of 735 |
+    | ah-credentials account-limits, plan and facts | pass |
+    | ah-tui =account_limits_page=, =account_limits_view_tests= | 17 of 17 |
+    | ah-cli =credentials::= lib | 186 of 186 |
+    | ah-cli =account_limits_cli_hub=, =credentials_status=, =account_limits_hub_view=, =account_limits_browser= (the AL48 browser test runs, not skipped) | 43 of 43 |
+    | llm-api-proxy =account_limits_breakage=, =account_limits_recording= (shim built with =cargo build -p ah-command-trace-shim=, the =build-command-trace-shim= recipe; =https_proxy= unset) | 17 of 17 |
+    | Every =al48= Rust test, five times | 30 of 30 each time |
+    | webui focused vitest files, five times; tsc, eslint, prettier | 182 of 182 each time; clean |
+    | =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts= | 9 of 9 |
+    | clippy =-D warnings= on the ten touched crates | clean |
+    The two llm-api-proxy failures of the implementation run were the missing shim: with it built they pass.
+
+    Mutations re-run, all red: M1-M9; MB1 (headers flip an absent verdict, in the unit tests and the REST e2e), MB2 (a limited header cannot flip it), MB3 (the DOM ignores an unclassified meter), MB4 (the verify probe's header family not recognised), MA1 (=shown_windows= keeps markers), MA2 (the refresh counts markers), MA3 (the exercise compares markers), MG (a stale plan kept), the dense =bar_of= ignoring the state (TUI), and in the view model =pacingOf= ignoring the state, the marker filter removed, the =verified= wording and the raw signal.
+
+*** Deliverables
+    - [X] Spec:
+      - =specs/Account-Limits-Dashboard.md=: § "Accounts with no 5-hour limit (AL48, operator 2026-11-03)" (new); the AL48 notes in § Window kinds and scopes, § =account_credential_facts= (=plan_tier=), § Rank 4 (the 5-hour-limit signal), § Merge rule ("A reading without a 5-hour window"), § REST API, § =ah account-limits=, § One adaptive layout (state row), § TUI limits page; Open Question 25; Implementation Status; Planned Changes 10.
+      - =specs/REST-Service/API.md= and =specs/CLI/account-limits.md=.
+    - [X] Selection note: =specs/Credentials-Management.md= § "Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)" (append-only), and the routing issue =issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org=. No selection code was changed.
+    - [X] Data layer: =crates/ah-account-limits/src/five_hour_limit.rs= (markers, =five_hour_limit_state=, =ClaudePlanTier=, =verified=); =pacing_with=, =limit_etas_with=, =depletion_key_with=, =binding_windows=, =PacingBasis= in =pacing.rs=; the dedup rule compares a marker's =label= (=ah-local-db=, no migration).
+    - [X] Collectors: signal (a) in =bodies.rs= (=anthropic_five_hour_verdict=, recorded by the proxy, the provider-API collector and the browser JSON route alike); signal (b) in =browser_pages.rs= (=claude_page_five_hour_verdict=); =claude_json_v1= reads a body without =five_hour=; the fixture site's =PageMode::Verified= / =VerifiedNoJson= (invented). Facts: =plan_tier_of= refines =max= by =rateLimitTier=.
+    - [X] Contract and server: =AccountFiveHourLimit=, =AccountFiveHourEvidence=, =AccountPlan=, =AccountPacing.basis=, =five_hour_limit= on =window_updated=, =plan= on =credentials_updated=; =public-repo/api/openapi.json= regenerated; the TS mirror =js-libs/rest-client/src/types.ts=. The server routes marker rows out of =windows=, supersedes the 5-hour row, and paces on the weekly window.
+    - [X] Shared vectors: =crates/ah-account-limits/tests/fixtures/pacing/five_hour_limit_vectors.json=. Nine accounts: a verified Ultra with weekly only, an unverified Ultra with a 5h window, Max, Pro, an unknown tier (bare =max=), a verified weekly-depleted account (weekly group), signals that disagree, a verified account without a weekly reading, and a 5h-depleted Max. They carry both orders and nine derivation cases.
+    - [X] Surfaces:
+      - =dense.rs=: =five_hour_state=, =shown_windows=, =BarCell::NoFiveHourCap=, =five_hour_limit_detail=, =pace_key=, and =plan_label= reading =plan.label=.
+      - CLI: =ah account-limits= and =ah credentials status= print =no 5h cap=, the renamed plan, the detail line and =Pace: … (weekly)=, and their SSE apply takes =five_hour_limit= and =plan=.
+      - TUI: a muted =no 5h cap= cell and the detail line.
+      - WebUI: =windowsInForce=, =shownWindows=, =fiveHourAbsent=, =limitEtasOf=, =planLabel=; a "No 5h cap" cell (=role="img"=, named "No 5-hour limit: verified account; the weekly limit is the only one"); "Verified: no 5-hour limit (usage API, 12m ago)"; "5-hour limit: signals disagree"; the SSE merges.
+      - Playwright: a verified account in =e2e_webui_account_limits_dashboard.spec.ts=.
+    - [ ] The NEEDS-LIVE step below (deferred, per the operator).
+    - [ ] Open Question 25 answered from the live capture.
+    - [ ] =just test-rust-package ah-account-limits=, =ah-account-limits-hub=, =ah-rest-server=, =ah-tui account_limits=, =ah-cli account_limits=: pending (not run: snapshot daemon restart pending operator sudo).
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=. Every fixture is invented, and no test calls a provider.
+
+    - test_name: test_al48_* (unit), five_hour_limit.rs
+      file: crates/ah-account-limits/src/five_hour_limit.rs
+      description: Markers and labels round-trip. Absent needs a marker and is never the default. A newer 5-hour reading flips absent back; an unlimited header reading does not, a limited one does. The API signal takes precedence, and disagreement is unknown. The shared derivation vectors (13 cases) hold. Plan tiers follow the rename. =verified= is known only from the evidence.
+      status: passing
+      falsifying_mutation: M1 (a disagreement read as the API's verdict): derivation vectors and precedence red. M2 (no flip back): flip and derivation red.
+    - test_name: test_al48_the_shared_vectors_hold_for_accounts_with_no_five_hour_limit, test_al48_an_absent_five_hour_limit_binds_on_the_weekly_window_alone
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Every account of =five_hour_limit_vectors.json=: pacing with basis, ETAs, the depleted group, weekly remaining, plan, verified, and both orders. A superseded depleted 5-hour row never depletes the account.
+      status: passing
+      falsifying_mutation: M3 (=pacing_with= scores the 5-hour window regardless): both red.
+    - test_name: test_al48_a_body_without_the_five_hour_limit_reads_absent and three more
+      file: crates/ah-account-limits/tests/five_hour_limit.rs
+      description: The fixture body without =five_hour= (or with it null) and without the =session= entry is absent. The fixture itself, a =session= entry alone, or an idle =five_hour= is present. No =limits[]=, no weekly reading, or an empty =five_hour= gives no verdict. The marker is recorded with the body's source.
+      status: passing
+      falsifying_mutation: M4 (a body without =limits[]= read as absent): red, with the JSON-route test.
+    - test_name: test_al48_a_claude_page_without_its_current_session_bar_reads_as_no_five_hour_limit, test_al48_the_claude_json_route_reads_a_body_without_five_hour
+      file: crates/ah-account-limits/tests/browser_pages.rs
+      description: The DOM without the Current session meter is absent; only per-model meters give no verdict; with the bar it is present; another provider carries no marker. =claude_json_v1= reads =claude_usage_json_verified()= as absent, and the same body without =limits[]= as no verdict.
+      status: passing
+      falsifying_mutation: M5 (the page never reads absent): red. M4: red.
+    - test_name: e2e_al48_browser_collector_reads_a_verified_claude_page_as_no_five_hour_limit
+      file: crates/ah-cli/tests/account_limits_browser.rs
+      description: Real Electron and Chromium against the fixture site's =PageMode::Verified= and =VerifiedNoJson=. The API marker and then the page marker are recorded =absent= with the weekly windows and no 5-hour window. A normal page flips the API marker back to =present=.
+      status: passing
+      falsifying_mutation: not rerun separately (it needs the browser). M4 and M5 cover the readers it drives, and on the code before AL48 no marker is written, so its marker assertions fail.
+    - test_name: duplicate_values_tolerate_a_minute_of_reset_drift_and_nothing_else (AL48 addition), test_al48_a_five_hour_limit_marker_flip_reaches_history_on_both_backends
+      file: crates/ah-local-db/src/account_limits.rs, crates/ah-local-db/tests/account_limits_store.rs
+      description: A marker flip is a new value. On SQLite and PostgreSQL the newest verdict is the latest row, a flip is a history row within the dedup period, and a partial reading leaves the marker and the stored 5-hour row unchanged.
+      status: passing
+      falsifying_mutation: M6 (dedup ignores the label): red.
+    - test_name: test_al48_a_claude_max_plan_is_refined_by_its_rate_limit_tier
+      file: crates/ah-credentials/src/account_limits/facts.rs
+      description: =max= with =default_claude_max_20x= or =_5x= becomes =max_20x= or =max_5x=. =max= alone, or with an unknown tier, stays =max=. =pro= is untouched.
+      status: passing
+      falsifying_mutation: M8 (=rateLimitTier= ignored): red.
+    - test_name: test_al48_the_five_hour_limit_and_plan_round_trip_and_older_clients_ignore_them
+      file: crates/ah-rest-api-contract/src/account_limits.rs
+      description: An older server's account decodes without the fields and encodes without them. A current account round-trips. A client that predates AL48 reads a current answer. The window event carries =five_hour_limit= or omits it.
+      status: passing
+      falsifying_mutation: M9 (=five_hour_limit= serialized as null): red.
+    - test_name: e2e_al48_an_absent_five_hour_limit_is_served_and_streamed
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: The real server and an absent marker newer than =claude:work-a='s 5-hour reading:
+        - =five_hour_limit= is absent and verified, with its evidence;
+        - no =rolling_5h= and no =other= window is served;
+        - =pacing.basis= is weekly, and =limit_eta= has no =rolling_5h=;
+        - a =window_updated= carries the change;
+        - a newer 5-hour reading flips it back;
+        - =claude:idle= is unknown/=no_evidence=, and the Codex accounts carry no field.
+      status: passing
+      falsifying_mutation: M7 (the server does not supersede the 5-hour row): red.
+    - test_name: test_al48_the_shared_five_hour_limit_vectors_hold_for_the_dense_rules, test_al48_an_absent_accounts_cells_skip_the_superseded_five_hour_row
+      file: crates/ah-account-limits-hub/src/dense.rs
+      description: The vectors through =sort_accounts=, =bar_of=, =pacing_at= and =plan_label=. An absent account's cells skip the superseded row.
+      status: passing
+      falsifying_mutation: =bar_of= ignoring the state, =pacing_at= calling =pacing=, =shown_windows= not filtering, =plan_label= ignoring =plan.label=, and the detail line missing: each red.
+    - test_name: test_al48_the_status_row_reads_no_5h_cap_and_the_renamed_plan, test_al48_the_detail_names_the_absent_five_hour_limit_and_its_evidence, test_al48_events_carry_the_five_hour_limit_and_the_plan
+      file: crates/ah-cli/src/credentials/status.rs
+      description: The status row reads =no 5h cap= and the renamed plan; a server that predates AL48, or signals that disagree, read as before. The detail names the absent limit and its evidence. The window and credentials events carry the 5-hour limit and the plan.
+      status: passing
+      falsifying_mutation: the 5H cell ignoring the state, the window event ignoring =five_hour_limit=, and the credentials event ignoring =plan=: each red.
+    - test_name: e2e_al48_a_verified_ultra_account_reads_no_5h_cap
+      file: crates/ah-cli/tests/account_limits_cli_hub.rs
+      description: A real hub with a =max_20x= account, a stale 93 % 5-hour reading, a weekly reading and a newer absent marker, beside a Max account. Both table commands print =no 5h cap=, never 93 %. Both =--json= forms carry =five_hour_limit.state= absent and no 5-hour or marker window. Both details name the evidence, and the Max account is unchanged.
+      status: passing
+      falsifying_mutation: the 5H cell ignoring the state: red.
+    - test_name: test_al48_an_account_with_no_five_hour_limit_reads_no_5h_cap, tui_al48_an_account_with_no_five_hour_limit_draws_no_5h_cap
+      file: crates/ah-tui/tests/account_limits_view_tests.rs, crates/ah-tui/tests/account_limits_page.rs
+      description: The view model and the new golden frame =al48_no_five_hour_cap_100= (Ultra, Max and signals-disagree; the Ultra detail open; the cell drawn muted).
+      status: passing
+      falsifying_mutation: =bar_of= ignoring the state, the TUI model ignoring =five_hour_limit=, and the detail line missing: each red.
+    - test_name: account-limits view model, AL48 describe
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Every vector account and both orders, the dashboard groups included. The superseded row is never read. Never 5h-depleted. The wording. =signals_disagree= reads as before. The =window_updated= and =credentials_updated= merges.
+      status: passing
+      falsifying_mutation: =pacingOf= ignoring the state; =depletionKeyOf= reading the superseded row (red after the tenth vector account and a VM test were added); the bar for an absent account; =applyWindowUpdated= dropping =five_hour_limit=; =signals_disagree= read as absent: each red.
+    - test_name: AccountLimitsDashboard "No 5h cap" cell, one-layout "verified, no 5-hour limit" state
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx, webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: The cell's text and accessible name; no meter, share or ETA; the plan label Ultra; the detail lines; the same six columns.
+      status: passing
+      falsifying_mutation: the bar rendered for an absent account: red.
+    - test_name: e2e_webui_account_limits_verified_account_has_no_5h_cap
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: A real browser against the real Rust handler, seeded with an absent marker newer than the 5-hour row. The text, the accessible name, no meter, no ETA, and the same six columns.
+      status: passing (2026-11-03, 9 of 9 through =just webui-test=)
+    - test_name: just test-rust-package (ah-account-limits, ah-account-limits-hub, ah-rest-server, ah-tui account_limits, ah-cli account_limits)
+      description: The package legs through the =just= recipes, which need this worktree's snapshot daemon.
+      status: pending (not run: snapshot daemon restart pending operator sudo)
+
+*** Manual steps required
+    NEEDS-LIVE (deferred by the operator; on the operator workstation, after a re-pin that carries AL48). Report account kind and plan only, never an account name, id, email, org id or token. Capture shapes only, with values replaced.
+
+    1. On a **verified Ultra** account (formerly Max 20x):
+       - Open claude.ai Settings > Usage. Success: no "Current session" bar; the weekly bars are shown.
+       - Run =ah credentials status --refresh --provider anthropic=, then =ah account-limits <account> --json=. Success: =five_hour_limit.state= is =absent=, =verified= is =true= and =plan.tier= is =ultra=.
+       - Record the shape of =/api/oauth/usage= (=five_hour= present or missing or null, the =limits[]= kinds) for Open Question 25.
+    2. On a **still temporarily limited Ultra** account (new or unverified), if one exists:
+       - The "Current session" bar is shown.
+       - =five_hour_limit.state= is =present= and =verified= is =false=.
+       - Record the same body shape.
+    3. On a **Max** account (formerly Max 5x):
+       - The "Current session" bar is shown.
+       - =five_hour_limit.state= is =present=, =verified= is =null= and =plan.tier= is =max=.
+    4. On the WebUI dashboard and in =ah tui= (=F7=), for step 1's account. Success:
+       - the 5h cell reads "No 5h cap" (WebUI; its hover says "No 5-hour limit: verified account; the weekly limit is the only one") or =no 5h cap= (TUI, =ah account-limits=, =ah credentials status=);
+       - no 5h percentage, bar or ETA;
+       - the plan reads Ultra;
+       - the default order places it by its weekly pace.
+    5. Check whether =anthropic-ratelimit-unified-5h-*= headers still arrive on step 1's account, and with which values (Open Question 25). Success: =five_hour_limit.state= stays =absent= while traffic flows through the proxy (a header reading flips it only when limited). If the headers stop for a verified account, record it: the header rule could then be relaxed.
+    6. Check whether the stored login's =subscriptionType= or =rateLimitTier= changed with the rename. Report the value's shape only.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/five_hour_limit.rs=; =pacing.rs= (=pacing_with=, =binding_windows=); =bodies.rs= (=anthropic_five_hour_verdict=); =browser_pages.rs= (=claude_page_five_hour_verdict=).
+    - =crates/ah-rest-server/src/handlers/account_limits.rs= (=AccountRows::five_hour_limit=, =supersede_absent_five_hour=, =five_hour_limit_view=, =plan_view=, the SSE carrier).
+    - =crates/ah-account-limits-hub/src/dense.rs= (=shown_windows=, =BarCell::NoFiveHourCap=, =plan_label=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts=.
+    - =tests/fixtures/pacing/five_hour_limit_vectors.json=.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.

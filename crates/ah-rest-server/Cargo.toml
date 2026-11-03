@@ -181,6 +181,12 @@ ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+# TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
+# event-stream payload through `ah_third_party_sinks::ahr_event_stream`, so a
+# session under a third-party grant records the event's tag, index, correlation
+# digest, length and SHA-256 instead of the serialized event. A trusted-local
+# session's payload is unchanged, byte for byte.
+ah-third-party-sinks = { workspace = true }
 ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true, features = ["remote"] }

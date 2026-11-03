@@ -646,8 +646,8 @@ async fn test_al27_a_reshaped_reset_member_reports_its_own_drift_and_keeps_the_w
         .expect("the limits still read");
     assert_eq!(
         observations.len(),
-        2,
-        "the two windows, no banked-reset row"
+        3,
+        "the two windows and the 5-hour-limit marker (AL48), no banked-reset row"
     );
     recorder.record_usage_body("work-a", UsageEndpoint::AnthropicOauthUsage, None, &body);
     posted(&reporter, 1).await;

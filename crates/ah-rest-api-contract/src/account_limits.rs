@@ -411,6 +411,18 @@ pub struct AccountLimits {
     /// rule over `windows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_eta: Option<AccountLimitEtas>,
+    /// The account's 5-hour limit (milestone AL48;
+    /// `specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour
+    /// limit"): `absent` for a verified Ultra account, whose superseded
+    /// `rolling_5h` window is then left out of `windows`, `pacing` and
+    /// `limit_eta`. Served for `anthropic` accounts; omitted for the others
+    /// and by a server that predates it, which a client reads as `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_limit: Option<AccountFiveHourLimit>,
+    /// The plan tier after the 2026-10-30 rename (milestone AL48): Pro, Max
+    /// or Ultra. Served for `anthropic` accounts; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<AccountPlan>,
     /// When the account was added to the credential registry (Unix
     /// milliseconds; milestone AL28, the dashboard's "account age" order).
     /// Omitted for an account the server knows only from stored observations,
@@ -564,6 +576,96 @@ pub struct AccountPacing {
     /// reset" order. `null` when none is ahead.
     #[serde(default)]
     pub nearest_reset_at_ms: Option<i64>,
+    /// The window `score`, `used_fraction` and `expected_fraction` are
+    /// computed on (milestone AL48): `weekly` for an account with no 5-hour
+    /// limit ([`AccountFiveHourLimit`], state `absent`), whose weekly window
+    /// is the sole binding; omitted, or `rolling_5h`, otherwise. A server
+    /// that predates AL48 omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+}
+
+/// The `state` of [`AccountFiveHourLimit`] (milestone AL48).
+pub mod five_hour_limit_state {
+    /// A 5-hour limit is enforced: the `rolling_5h` window reads as before.
+    pub const PRESENT: &str = "present";
+    /// No 5-hour limit (a verified Ultra account): the weekly window is the
+    /// sole binding, and no 5-hour share, bar or ETA is shown.
+    pub const ABSENT: &str = "absent";
+    /// No evidence either way, or signals that disagree: read as before
+    /// AL48. A client reads a state it does not know as `unknown`.
+    pub const UNKNOWN: &str = "unknown";
+}
+
+/// An account's 5-hour limit (milestone AL48; `specs/Account-Limits-Dashboard.md`
+/// § "Accounts with no 5-hour limit"): whether the provider enforces one,
+/// derived by `ah_account_limits::five_hour_limit_state` from the account's
+/// 5-hour-limit markers and its 5-hour window when the server reads them.
+/// Absent is not 0 %, not 100 % and not a stale reading.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountFiveHourLimit {
+    /// `present`, `absent` or `unknown` ([`five_hour_limit_state`]).
+    pub state: String,
+    /// For `unknown`: `no_evidence`, or `signals_disagree` (the usage API
+    /// and the usage page disagree; never read as absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Whether the account is verified: `true` when its 5-hour limit is
+    /// absent, `false` for an Ultra account with a 5-hour limit (its
+    /// temporary cap), `null` when the evidence cannot say (Pro, Max, or no
+    /// evidence).
+    #[serde(default)]
+    pub verified: Option<bool>,
+    /// The evidence that decided the state, its provenance and as-of time;
+    /// omitted when nothing did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AccountFiveHourEvidence>,
+}
+
+impl AccountFiveHourLimit {
+    /// Whether the account has no 5-hour limit (state `absent`).
+    pub fn is_absent(&self) -> bool {
+        self.state == five_hour_limit_state::ABSENT
+    }
+}
+
+/// The evidence behind an [`AccountFiveHourLimit`] (milestone AL48).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountFiveHourEvidence {
+    /// `usage_api` (the usage API body), `usage_page` (the Settings > Usage
+    /// page's "Current session" bar) or `window` (a 5-hour reading).
+    pub signal: String,
+    /// What it said: `present` or `absent`.
+    pub verdict: String,
+    /// The observation's source (`provider_api`, `proxy_body`,
+    /// `browser_page`, …).
+    pub source: String,
+    /// The endpoint path or page, with no identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_detail: Option<String>,
+    /// When it was observed (Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// The device that observed it.
+    pub device_id: String,
+}
+
+/// An account's plan tier after Anthropic's 2026-10-30 rename (milestone
+/// AL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountPlan {
+    /// `pro`, `max`, `ultra` or `unknown` (`ah_account_limits::ClaudePlanTier`).
+    pub tier: String,
+    /// The label surfaces show: `Pro`, `Max`, `Ultra`; for an unknown tier
+    /// `Max or Ultra` (the bare `max` that spans both Max plans) or the plan
+    /// as stated; `null` with no plan.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The plan string it was read from (`plan_tier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tier: Option<String>,
 }
 
 /// The `state` of [`AccountLimitEta`] (milestone AL44).
@@ -1291,6 +1393,12 @@ pub struct AccountLimitWindowUpdated {
     pub availability: AccountAvailability,
     /// The window as now stored.
     pub window: AccountLimitWindow,
+    /// The account's 5-hour limit after the change (milestone AL48), for an
+    /// `anthropic` account; omitted otherwise and by a server that predates
+    /// it. A change of the 5-hour-limit state is sent as an event for one of
+    /// the account's windows carrying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_limit: Option<AccountFiveHourLimit>,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
 }
@@ -1309,6 +1417,10 @@ pub struct AccountCredentialsUpdated {
     /// server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<AccountSubscriptionView>,
+    /// The account's plan tier after the change (AL48), for an `anthropic`
+    /// account; omitted otherwise and by a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<AccountPlan>,
     /// The account's availability after the change.
     pub availability: AccountAvailability,
     /// Every device's facts, as now stored.
@@ -1687,6 +1799,103 @@ mod tests {
         })
     }
 
+    /// AL48: the 5-hour limit, the plan and the pacing basis are optional on
+    /// the wire both ways. A pre-AL48 server's account decodes with none of
+    /// them (read as `unknown`) and encodes without them; a current
+    /// account's round-trips; and a client that predates AL48 (its pacing
+    /// and window event types, as they were) reads a current answer, the new
+    /// members ignored.
+    #[test]
+    fn test_al48_the_five_hour_limit_and_plan_round_trip_and_older_clients_ignore_them() {
+        let older: AccountLimits =
+            serde_json::from_value(pre_al28_account()).expect("an older server's account");
+        assert_eq!(older.five_hour_limit, None);
+        assert_eq!(older.plan, None);
+        let encoded = serde_json::to_value(&older).expect("encode");
+        assert!(encoded.get("five_hour_limit").is_none() && encoded.get("plan").is_none());
+
+        let mut account = older.clone();
+        account.five_hour_limit = Some(AccountFiveHourLimit {
+            state: five_hour_limit_state::ABSENT.into(),
+            reason: None,
+            verified: Some(true),
+            evidence: Some(AccountFiveHourEvidence {
+                signal: "usage_api".into(),
+                verdict: "absent".into(),
+                source: "provider_api".into(),
+                source_detail: Some("/api/oauth/usage".into()),
+                observed_at_ms: 1_792_583_880_000,
+                device_id: "dev-invented".into(),
+            }),
+        });
+        account.plan = Some(AccountPlan {
+            tier: "ultra".into(),
+            label: Some("Ultra".into()),
+            raw_tier: Some("max_20x".into()),
+        });
+        account.pacing = Some(AccountPacing {
+            state: pacing_state::PACED.into(),
+            score: Some(0.35),
+            used_fraction: Some(0.1),
+            expected_fraction: Some(2.0 / 7.0),
+            depleted_window: None,
+            nearest_reset_at_ms: Some(1_793_016_000_000),
+            basis: Some("weekly".into()),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["five_hour_limit"]["state"], "absent");
+        assert_eq!(encoded["five_hour_limit"]["verified"], true);
+        assert!(encoded["five_hour_limit"].get("reason").is_none());
+        assert_eq!(
+            encoded["five_hour_limit"]["evidence"]["signal"],
+            "usage_api"
+        );
+        assert_eq!(encoded["plan"]["tier"], "ultra");
+        assert_eq!(encoded["plan"]["label"], "Ultra");
+        assert_eq!(encoded["pacing"]["basis"], "weekly");
+        assert!(account.five_hour_limit.as_ref().is_some_and(AccountFiveHourLimit::is_absent));
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded.clone()).expect("decode"),
+            account
+        );
+
+        // A client that predates AL48: its own types, as they were.
+        #[derive(Deserialize)]
+        struct OlderPacing {
+            state: String,
+            score: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct OlderAccount {
+            account_id: String,
+            pacing: Option<OlderPacing>,
+        }
+        let older_client: OlderAccount = serde_json::from_value(encoded).expect("older client");
+        assert_eq!(older_client.account_id, account.account_id);
+        let pacing = older_client.pacing.expect("pacing");
+        assert_eq!((pacing.state.as_str(), pacing.score), ("paced", Some(0.35)));
+
+        // The window event and the credentials event carry them the same way.
+        let event = serde_json::json!({
+            "account_id": "claude:a", "now_ms": 1,
+            "availability": {"state": "now", "available_at_ms": null, "reason": null, "stale": false},
+            "window": {"window_kind": "weekly", "scope": "", "label": null, "used_percent": 10.0,
+                "used": null, "limit_value": null, "unit": null, "status": "ok",
+                "reset_at_ms": null, "window_seconds": null, "observed_at_ms": 1,
+                "freshness": "fresh", "source": "provider_api", "source_detail": null,
+                "device_id": "d"},
+            "five_hour_limit": {"state": "absent", "verified": true}
+        });
+        let update: AccountLimitWindowUpdated =
+            serde_json::from_value(event.clone()).expect("event");
+        assert!(update.five_hour_limit.as_ref().is_some_and(AccountFiveHourLimit::is_absent));
+        let mut pre_al48 = event;
+        pre_al48.as_object_mut().expect("object").remove("five_hour_limit");
+        let update: AccountLimitWindowUpdated =
+            serde_json::from_value(pre_al48).expect("a pre-AL48 event");
+        assert_eq!(update.five_hour_limit, None);
+    }
+
     #[test]
     fn test_al28_the_account_carries_its_pacing_and_age_and_reads_without_them() {
         // From an older server: both absent, and the account still decodes.
@@ -1708,6 +1917,7 @@ mod tests {
             expected_fraction: Some(0.5),
             depleted_window: None,
             nearest_reset_at_ms: Some(1_792_593_000_000),
+            basis: None,
         });
         let encoded = serde_json::to_value(&account).expect("encode");
         assert_eq!(encoded["pacing"]["state"], "paced");
@@ -1733,6 +1943,7 @@ mod tests {
             expected_fraction: Some(0.8),
             depleted_window: Some("weekly".into()),
             nearest_reset_at_ms: None,
+            basis: None,
         });
         let encoded = serde_json::to_value(&account).expect("encode");
         assert_eq!(encoded["pacing"]["state"], "depleted");

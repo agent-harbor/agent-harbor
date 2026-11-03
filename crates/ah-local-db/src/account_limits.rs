@@ -692,7 +692,10 @@ fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q
 /// Whether `incoming` carries the same values as `current` under the
 /// deduplication rule: equal `used_percent`, `used` and `status`, and
 /// `reset_at_ms` within [`DEDUP_RESET_TOLERANCE_MS`] (or both unknown); and,
-/// for the banked-reset row only, an equal `limit_value` (milestone AL27).
+/// for the banked-reset row only, an equal `limit_value` (milestone AL27);
+/// and, for a 5-hour-limit marker row only, an equal `label`, its verdict
+/// (milestone AL48), so that a flip reaches the history and the other
+/// devices at once.
 ///
 /// The banked-reset count changes only in `limit_value`, and rarely (a reset
 /// earned or spent), so a changed count is a new value: it reaches the
@@ -713,6 +716,8 @@ pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bo
         && current.used == incoming.used
         && (!ah_account_limits::is_reset_credits_window(current.window_kind, &current.scope)
             || current.limit_value == incoming.limit_value)
+        && (!ah_account_limits::is_five_hour_limit_marker(current.window_kind, &current.scope)
+            || current.label == incoming.label)
         && current.status == incoming.status
         && resets_match
 }
@@ -2987,5 +2992,24 @@ mod tests {
             ..base.clone()
         };
         assert!(same_window_values(&sized(100.0), &sized(200.0)));
+        // A 5-hour-limit marker whose verdict flips is a new value (AL48): it
+        // lives in `label` alone. Another window's label is not compared.
+        let marker = |verdict: &str| WindowValues {
+            window_kind: WindowKind::Other,
+            scope: ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE.into(),
+            label: Some(verdict.into()),
+            window_seconds: None,
+            ..values(None, ok, None)
+        };
+        assert!(same_window_values(&marker("absent"), &marker("absent")));
+        assert!(!same_window_values(&marker("present"), &marker("absent")));
+        let labelled = |label: &str| WindowValues {
+            label: Some(label.into()),
+            ..base.clone()
+        };
+        assert!(same_window_values(
+            &labelled("five_hour"),
+            &labelled("session")
+        ));
     }
 }

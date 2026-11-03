@@ -997,7 +997,7 @@ Hermetic checklist (no Mac, no grant, no display). Run on Linux 2026-11-03:
 - test_name: the_cli_never_performs_desktop_input_on_macos
   file: crates/ah-cli/tests/desktop_daemon_boundary.rs
   description: Partial. Five process-boundary tests run the real =ah= binary against a daemon hosted in the test process with =FakeBackend=; the fake records the pid that acted (the daemon's, not the child's) and an unreachable daemon performs nothing. Not done: a spy backend in the CLI process, and the macOS link check (NEEDS-LIVE).
-  status: partial
+  status: pending
 - test_name: desktop_rpc_authorization_matrix
   file: crates/ah-server/tests/desktop_rpc_authorization.rs
   description: 19 tests over the real control socket and real sandboxed peers (Linux namespaces): unattested, other-uid (pure matrix; the kernel cannot be asked for another uid), sandboxed without capability, capability for another session, read-only, expired, consent per session, declined consent, stop-all and resume, rate limit and refill, audit without typed text, indicator, backend unavailable, grant status, caller cannot mint or stop. Plus one unit test in ah-server (desktop_input::tests::a_stop_all_during_the_consent_question_stops_the_input) for the consent race. Mutation check (review): removing the same-uid check, the capability session binding, the rate-limit refill, or the post-consent re-check each fails its test.
@@ -1053,19 +1053,19 @@ Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA
 - test_name: health_daemon_grants
   file: crates/ah-cli/tests/health_daemon_grants.rs
   description: Planned. Check and both fix actions against a real daemon with the FakeBackend: grants granted/denied/not-determined, daemon-not-eligible, identity-unstable, unreachable daemon (unknown, never denied), wrong-build daemon; issue text names Agent Harbor and no terminal; the OS request is recorded under the daemon's pid.
-  status: planned
+  status: pending
 - test_name: fix_actions_options_and_exit_codes
   file: crates/ah-cli/tests/health_desktop_grants.rs
   description: Planned. Dry-run and no-terminal runs request nothing; a second run on granted makes no call; not-applicable exits 0; --yes conflicts with --dry-run; refused under root; no sudo, osascript or tccutil is ever spawned (spy runner).
-  status: planned
+  status: pending
 - test_name: registry_json_contract
   file: crates/ah-cli/tests/health_registry_json.rs
   description: Planned. Desktop section equals "ah desktop doctor --json" on the Linux fixtures; --checks prints no credential, agent or file-system key; --skip-desktop; daemon check against PID-file fixtures connects to nothing.
-  status: planned
+  status: pending
 - test_name: desktop_doctor_alias_regression
   file: crates/ah-cli/tests/desktop_doctor_alias.rs
   description: Planned. Same stdout and exit status as before in both formats (the assertions of desktop_substrate_selection.rs:234-282 pass unchanged), notice on stderr only, --request-permissions reaches the same service as fix-accessibility. Kept until GA9.
-  status: planned
+  status: pending
 
 *** NEEDS-LIVE (GA8)
 
@@ -1088,4 +1088,4 @@ Proposed, unclaimed. Only after the period of decision D2 in [[file:../specs/CLI
 
 - test_name: no_doctor_surface_remains
   description: Planned. "ah desktop doctor" is an unknown subcommand; grep finds no in-repo caller; the health desktop check still passes its tests.
-  status: planned
+  status: pending

@@ -1,0 +1,35 @@
+#+TITLE: The daemon launcher respawns after a died-during-init with no time left, reports "timed out after 0ns", and leaves the new daemon running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 7611e7b66 (agents), by code review of crates/ah-server/src/client.rs during the readiness-timeout wording fix (branch fix/daemon-readiness-timeout-claims-exit)
+  :area: crates/ah-server/src/client.rs (=ensure_daemon_running_after_lock=, the =ReadinessOutcome::Died= retry branch)
+  :END:
+
+* Observed (by reading the code)
+
+  In the =Died= branch the launcher retries while =attempt < MAX_SPAWN_ATTEMPTS
+  && Instant::now() < deadline=, sleeps a backoff clamped to the time remaining,
+  and =continue=s without checking the deadline again. After that sleep the
+  loop spawns a NEW daemon and calls =wait_for_readiness= with the deadline
+  already reached, which returns =TimedOut= at once.
+
+  Consequences:
+  - The error says "timed out after 0ns waiting for the daemon to signal
+    readiness", hiding that every earlier attempt DIED during initialisation —
+    the opposite diagnosis.
+  - The freshly spawned daemon is left running, unobserved.
+
+* Expected
+
+  After the backoff, re-check the deadline; when it has passed, report the
+  =Died= error (with its log excerpt and attempt count) instead of respawning.
+
+* Test idea
+
+  =tests/readiness_handshake.rs=: a fixture that always exits without
+  signalling, with =overall_timeout= just above the first backoff (e.g.
+  150 ms), asserting the error says "exited during initialisation" and that
+  the spawn counter equals the number of reported attempts.

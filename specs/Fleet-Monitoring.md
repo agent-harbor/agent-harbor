@@ -132,14 +132,14 @@ Events are data, never instructions. Relaying discloses to the hub only what
 
 ### Vocabulary
 
-| Term          | Meaning                                                                                                                                                          |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **owner**     | A name on a session: the manager or campaign accountable for it. Stored as typed, plus the session id it resolved to at launch when the name was an alias or id. |
-| **label**     | A `key[=value]` pair on a session, for selection.                                                                                                                |
-| **selector**  | The shared flag set that picks sessions (§ The selector flags).                                                                                                  |
-| **attention** | The per-session state the substrate derives (§ Attention).                                                                                                       |
-| **feed**      | A server's append-only, totally ordered log of admitted events, with a `feed_id` and a `seq`; the local daemon serves one for its own sessions.                  |
-| **reader**    | A named consumer with a stored position (default name: the session id, else `default`).                                                                          |
+| Term          | Meaning                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **owner**     | A name on a session: the manager or campaign accountable for it. Stored as typed, plus the session id it resolved to at launch when the name was an alias or id.    |
+| **label**     | A `key[=value]` pair on a session, for selection.                                                                                                                   |
+| **selector**  | The shared flag set that picks sessions (§ The selector flags).                                                                                                     |
+| **attention** | The per-session state the substrate derives (§ Attention).                                                                                                          |
+| **feed**      | A server's append-only, totally ordered log of admitted events, with a `feed_id` and a `seq`; the local daemon serves one for its own sessions.                     |
+| **reader**    | A named consumer with a stored position (default name: the session id, else `default`).                                                                             |
 | **epoch**     | A session's registration generation at its origin; a session re-registered on another host or restarted from scratch starts a new epoch, so its ids restart safely. |
 
 ### Ownership and labels
@@ -182,12 +182,12 @@ Serves: FMON-AREQ1, FMON-AREQ2.
 One table, identical on `ah session list`, `ah inbox list|watch` and
 `ah agent monitor`:
 
-| Flag                        | Selects                                                                                               | Purpose                                      |
-| --------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| `--owner <NAME>`            | owner is NAME, or NAME's session launched it, transitively                                            | everything I launched or own                 |
-| `--launched-by <ALIAS\|ID>` | structural descendants only (existing flag)                                                           | one sub-tree                                 |
-| `--host <NAME>`             | host name matches (globs; repeatable, OR)                                                             | a host problem, a host going down            |
-| `--label <KEY[=VALUE]>`     | has the label (repeatable, AND)                                                                       | a campaign across owners                     |
+| Flag                        | Selects                                                                                                                          | Purpose                                              |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `--owner <NAME>`            | owner is NAME, or NAME's session launched it, transitively                                                                       | everything I launched or own                         |
+| `--launched-by <ALIAS\|ID>` | structural descendants only (existing flag)                                                                                      | one sub-tree                                         |
+| `--host <NAME>`             | host name matches (globs; repeatable, OR)                                                                                        | a host problem, a host going down                    |
+| `--label <KEY[=VALUE]>`     | has the label (repeatable, AND)                                                                                                  | a campaign across owners                             |
 | `--status <STATUS>`         | lifecycle status as `ah session list --status`, **at the time of the event** so `ended` events of formerly running sessions pass | drop ended sessions from a list; follow running ones |
 
 Different flags combine with AND. Membership is live. `ah session list` alone also
@@ -208,17 +208,17 @@ Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
 { "state": "input", "reason": "menu", "since": "2026-11-03T11:03:22Z", "actionable": true }
 ```
 
-| `state`    | Means                                                | `reason`                                                                          | Detected by (§ Detectors)             |
-| ---------- | ---------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------- |
-| `ended`    | Terminal                                             | `completed`, `failed`, `crashed`, `killed`, `lost`                                | lifecycle, reconciliation             |
-| `host`     | Its host has a problem that will stop it             | `disk_low`, `daemon_restarted`, `terminal_host_gone`, `other`                     | daemon self-checks                    |
-| `unknown`  | Its source is unreachable                            | `source_unreachable`                                                              | hub                                   |
-| `input`    | Waiting for a reply it cannot get itself             | `question`, `approval`, `menu`, `trust`, `login_prompt`                           | inbox item, hook, recognizer          |
-| `provider` | Halted on a provider, proxy or account error         | `proxy_tunnel`, `usage_limit`, `logged_out`, `auth`, `overloaded`, `network`, `other`; `resumes_at` when known | proxy, recognizer |
-| `stalled`  | Not progressing                                      | `command`, `thinking`, `loop`                                                     | Anti-Halting detectors                |
-| `degraded` | Working, but sub-agents or background runs died      | `children_lost`, `background_lost`; `count`                                       | session tree                          |
-| `idle`     | Turn ended, nothing pending, for `idle_after`        | `done_reported`, `no_report`                                                      | turn-end signal                       |
-| `ok`       | Working                                              | —                                                                                 | —                                     |
+| `state`    | Means                                           | `reason`                                                                                                       | Detected by (§ Detectors)    |
+| ---------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `ended`    | Terminal                                        | `completed`, `failed`, `crashed`, `killed`, `lost`                                                             | lifecycle, reconciliation    |
+| `host`     | Its host has a problem that will stop it        | `disk_low`, `daemon_restarted`, `terminal_host_gone`, `other`                                                  | daemon self-checks           |
+| `unknown`  | Its source is unreachable                       | `source_unreachable`                                                                                           | hub                          |
+| `input`    | Waiting for a reply it cannot get itself        | `question`, `approval`, `menu`, `trust`, `login_prompt`                                                        | inbox item, hook, recognizer |
+| `provider` | Halted on a provider, proxy or account error    | `proxy_tunnel`, `usage_limit`, `logged_out`, `auth`, `overloaded`, `network`, `other`; `resumes_at` when known | proxy, recognizer            |
+| `stalled`  | Not progressing                                 | `command`, `thinking`, `loop`                                                                                  | Anti-Halting detectors       |
+| `degraded` | Working, but sub-agents or background runs died | `children_lost`, `background_lost`; `count`                                                                    | session tree                 |
+| `idle`     | Turn ended, nothing pending, for `idle_after`   | `done_reported`, `no_report`                                                                                   | turn-end signal              |
+| `ok`       | Working                                         | —                                                                                                              | —                            |
 
 Rows are in **precedence order**: the first that holds is the primary state, and
 the other conditions that hold are listed in `also`. `reason` `other` carries no
@@ -247,21 +247,21 @@ Serves: FMON-AREQ3, FMON-AREQ5.
 Admission is by detector (§ "Keeping the bar high" of the channel spec). Honest
 status of each:
 
-| Kind                                   | Attention            | Detected by                                                                                                                                                                                         | Status |
-| -------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| `session.awaiting_input`               | `input`              | an inbox item entering; hook-sourced when the agent has a hook, else a screen recognizer, labelled heuristic in `awaiting_input_source`                                                             | ☐      |
-| `session.provider_blocked`             | `provider`           | the Active Proxy classifying upstream responses (401/403, 429 with a limit body and its reset time, 5xx/overload) and the recognizer registry for what the proxy cannot see (proxy tunnel failure banner, usage-limit menu, login screen) | ☐ |
-| `session.idle`                         | `idle`               | the agent's turn-complete signal (hook or recorded turn end), no open inbox item, no running sub-session or `auto_background` command, held `idle_after`; `done_reported` when the report states `outcome: done`. An agent with no such signal gets a PTY-quiescence heuristic, labelled as such | ☐ |
-| `session.finished`                     | `ended`              | terminal state; gains `outcome`, `abnormal`                                                                                                                                                         | ✓ (extend) |
-| `session.lost`                         | `ended/lost`         | reconciliation ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4) finding the agent process gone with no recorded exit                                                              | ☐      |
-| `session.children_lost`                | `degraded`           | a child session or background run reaching failed/vanished while its parent runs (`ah session tree --observed`, `ah agent list-background`)                                                          | ☐      |
-| `stall.concluded`, `thinking.stall`, `loop.detected` | `stalled` | existing detectors                                                                                                                                                                              | ✓      |
-| `safety.prompt.parked`                 | `input/approval`     | existing recognizer                                                                                                                                                                                 | ✓      |
-| `process.timeout`                      | `stalled/command`    | existing                                                                                                                                                                                            | ✓      |
-| `session.slow`, `issue.confirmed`, `manager.corrected`, `workflow.milestone_landed`, other registered kinds | none | existing; delivered unchanged on the own queue, and on the fleet stream only with `--include-info` | ✓ |
-| `host.problem`                         | `host`               | daemon self-checks: free space of volumes sessions use below `disk_low`; a daemon restart that orphaned sessions; the process that hosts a session's terminal gone (not a multiplexer probe: the daemon supervises that process) | ☐ |
-| `host.unreachable`, `host.recovered`   | `unknown`            | the **hub**, when a host's daemon channel is silent for `source_timeout` without a clean deregistration (a dead daemon cannot report its own death)                                                | ☐      |
-| `session.reowned`                      | none                 | `ah session label --owner`                                                                                                                                                                          | ☐      |
+| Kind                                                                                                        | Attention         | Detected by                                                                                                                                                                                                                                                                                      | Status     |
+| ----------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
+| `session.awaiting_input`                                                                                    | `input`           | an inbox item entering; hook-sourced when the agent has a hook, else a screen recognizer, labelled heuristic in `awaiting_input_source`                                                                                                                                                          | ☐          |
+| `session.provider_blocked`                                                                                  | `provider`        | the Active Proxy classifying upstream responses (401/403, 429 with a limit body and its reset time, 5xx/overload) and the recognizer registry for what the proxy cannot see (proxy tunnel failure banner, usage-limit menu, login screen)                                                        | ☐          |
+| `session.idle`                                                                                              | `idle`            | the agent's turn-complete signal (hook or recorded turn end), no open inbox item, no running sub-session or `auto_background` command, held `idle_after`; `done_reported` when the report states `outcome: done`. An agent with no such signal gets a PTY-quiescence heuristic, labelled as such | ☐          |
+| `session.finished`                                                                                          | `ended`           | terminal state; gains `outcome`, `abnormal`                                                                                                                                                                                                                                                      | ✓ (extend) |
+| `session.lost`                                                                                              | `ended/lost`      | reconciliation ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4) finding the agent process gone with no recorded exit                                                                                                                                                            | ☐          |
+| `session.children_lost`                                                                                     | `degraded`        | a child session or background run reaching failed/vanished while its parent runs (`ah session tree --observed`, `ah agent list-background`)                                                                                                                                                      | ☐          |
+| `stall.concluded`, `thinking.stall`, `loop.detected`                                                        | `stalled`         | existing detectors                                                                                                                                                                                                                                                                               | ✓          |
+| `safety.prompt.parked`                                                                                      | `input/approval`  | existing recognizer                                                                                                                                                                                                                                                                              | ✓          |
+| `process.timeout`                                                                                           | `stalled/command` | existing                                                                                                                                                                                                                                                                                         | ✓          |
+| `session.slow`, `issue.confirmed`, `manager.corrected`, `workflow.milestone_landed`, other registered kinds | none              | existing; delivered unchanged on the own queue, and on the fleet stream only with `--include-info`                                                                                                                                                                                               | ✓          |
+| `host.problem`                                                                                              | `host`            | daemon self-checks: free space of volumes sessions use below `disk_low`; a daemon restart that orphaned sessions; the process that hosts a session's terminal gone (not a multiplexer probe: the daemon supervises that process)                                                                 | ☐          |
+| `host.unreachable`, `host.recovered`                                                                        | `unknown`         | the **hub**, when a host's daemon channel is silent for `source_timeout` without a clean deregistration (a dead daemon cannot report its own death)                                                                                                                                              | ☐          |
+| `session.reowned`                                                                                           | none              | `ah session label --owner`                                                                                                                                                                                                                                                                       | ☐          |
 
 Recognizers are fixture-tested per agent and version; they key on structure, not
 on text that may be a suggested prompt, and a recognizer that cannot decide yields
@@ -280,14 +280,26 @@ ignores them; hook and drain-endpoint shapes are unchanged.
 
 ```json
 {
-  "cursor": "c1:…", "id": 41, "epoch": 1, "late": false,
+  "cursor": "c1:…",
+  "id": 41,
+  "epoch": 1,
+  "late": false,
   "ts": "2026-11-03T11:03:22Z",
-  "kind": "session.awaiting_input", "severity": "warning", "source": "executor:host-a",
-  "session": { "id": "ses_01JD8Z…", "alias": "@worker-1", "host": "host-a",
-               "server": "hub", "owner": "main", "labels": { "campaign": "alpha" } },
+  "kind": "session.awaiting_input",
+  "severity": "warning",
+  "source": "executor:host-a",
+  "session": {
+    "id": "ses_01JD8Z…",
+    "alias": "@worker-1",
+    "host": "host-a",
+    "server": "hub",
+    "owner": "main",
+    "labels": { "campaign": "alpha" }
+  },
   "attention": { "state": "input", "reason": "menu", "since": "…", "actionable": true },
   "summary": "worker-1 is waiting on a menu with 3 options",
-  "follow_up": "ah session show ses_01JD8Z…", "trust": "substrate"
+  "follow_up": "ah session show ses_01JD8Z…",
+  "trust": "substrate"
 }
 ```
 
@@ -318,7 +330,7 @@ ignores them; hook and drain-endpoint shapes are unchanged.
   epoch) that advances it; the set is bounded to 10 000 keys, past which the reader
   gets `feed.gap` and a snapshot rather than unbounded state.
 - **Host events.** `host.*` events are about no session. Their schema is `{kind,
-  host, affects: {count, ids}, hseq}`; the key is `host` + hub epoch + `hseq`, a
+host, affects: {count, ids}, hseq}`; the key is `host` + hub epoch + `hseq`, a
   sequence the hub (or, for `host.problem`, the host's daemon) assigns.
 - **Ordering.** Within a queue, `id`. Across queues and sources there is **no**
   order: lines appear in the order the reader's daemon received them. `ts` is the
@@ -380,9 +392,9 @@ Serves: FMON-AREQ5, FMON-AREQ8.
 3. **Hub feed.** The hub appends each event (assigning `seq`) and keeps the latest
    attention per session. It **accepts events and attention for a session only from
    the daemon that registered it** and rejects a mismatch, so one daemon cannot
-   pre-empt by dedup or forge another's session. It serves `GET /api/v1/feed/events`
+   preempt by dedup or forge another's session. It serves `GET /api/v1/feed/events`
    (SSE, `Last-Event-ID`/`since`, selector as query parameters) and `GET
-   /api/v1/feed/attention`, authorized from session records and the caller's own
+/api/v1/feed/attention`, authorized from session records and the caller's own
    user (and organization where the server grants org-wide read), never from the
    event. `ah session list` reads the same attention. The hub owns
    `host.unreachable`.
@@ -411,16 +423,16 @@ the output sees the event again.
 
 **Failure behaviour.**
 
-| Failure                                         | Reader sees                                                                                                                                  |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hub unreachable from the reader's daemon         | `source.degraded` once; local sessions keep flowing; hub-sourced sessions become `unknown` after `source_timeout`; on return, replay from position, retraction |
-| Hub unreachable from host A                      | after `source_timeout` the hub raises `host.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `host.recovered` follows |
-| Host A down, daemon killed                       | `host.unreachable`; sessions `unknown`                                                                                                        |
-| Host A shut down cleanly                         | deregistration: its sessions are `ended` or `unknown/deregistered` without an alarm                                                            |
-| Hub database replaced                            | new `feed_id`: `feed.gap`, snapshot                                                                                                           |
-| Local daemon down and cannot start               | exit 75 with a stderr message; a harness that supervises the process sees the exit                                                            |
-| Reader killed and restarted                      | resumes from its position; repeats only inside the write-to-store window, and they are recognizable                                           |
-| Session not registered with any hub              | visible only on its own host's local feed (§ Dependencies)                                                                                    |
+| Failure                                  | Reader sees                                                                                                                                                    |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hub unreachable from the reader's daemon | `source.degraded` once; local sessions keep flowing; hub-sourced sessions become `unknown` after `source_timeout`; on return, replay from position, retraction |
+| Hub unreachable from host A              | after `source_timeout` the hub raises `host.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `host.recovered` follows                |
+| Host A down, daemon killed               | `host.unreachable`; sessions `unknown`                                                                                                                         |
+| Host A shut down cleanly                 | deregistration: its sessions are `ended` or `unknown/deregistered` without an alarm                                                                            |
+| Hub database replaced                    | new `feed_id`: `feed.gap`, snapshot                                                                                                                            |
+| Local daemon down and cannot start       | exit 75 with a stderr message; a harness that supervises the process sees the exit                                                                             |
+| Reader killed and restarted              | resumes from its position; repeats only inside the write-to-store window, and they are recognizable                                                            |
+| Session not registered with any hub      | visible only on its own host's local feed (§ Dependencies)                                                                                                     |
 
 No step reads a multiplexer. Recognizers read the recorded PTY stream and proxy
 traffic the daemon already holds.
@@ -449,19 +461,19 @@ ah agent monitor [SELECTOR] [--session <ID>...] [--local | --server <NAME|URL>]
                  [--format json|line] [--database <PATH>]
 ```
 
-| Flag                           | Purpose                                                                                                                                  |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| selector flags                 | § The selector flags                                                                                                                     |
-| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end    |
-| `--local`                      | This host's sessions only, never contacting a server                                                                                     |
-| `--server <NAME\|URL>`         | One server's feed, resolved as for `ah session --server`; default: the federated view                                                    |
-| `--name <READER>`              | Name the stored position; two readers of one scope (a stream and a scheduled wake) need two names                                        |
+| Flag                           | Purpose                                                                                                                                                                        |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| selector flags                 | § The selector flags                                                                                                                                                           |
+| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                            |
+| `--local`                      | This host's sessions only, never contacting a server                                                                                                                           |
+| `--server <NAME\|URL>`         | One server's feed, resolved as for `ah session --server`; default: the federated view                                                                                          |
+| `--name <READER>`              | Name the stored position; two readers of one scope (a stream and a scheduled wake) need two names                                                                              |
 | `--since <CURSOR\|start\|now>` | Override the stored position. A bare integer is an **own-queue event id** (so existing re-arm instructions keep working) and is refused with a selector or several `--session` |
-| `--snapshot`                   | Print the actionable set, exit 0: for agents that wake on a timer                                                                        |
-| `--until-event`                | Print the next event or batch, exit 0: the blocking form for a background command whose exit wakes its caller                            |
-| `--include-info`               | Also deliver non-actionable events                                                                                                       |
-| `--format json\|line`          | `json` (default, as today) or § Line format                                                                                              |
-| `--database <PATH>`            | As today; single `--session` on this host only, refused with a fleet scope                                                               |
+| `--snapshot`                   | Print the actionable set, exit 0: for agents that wake on a timer                                                                                                              |
+| `--until-event`                | Print the next event or batch, exit 0: the blocking form for a background command whose exit wakes its caller                                                                  |
+| `--include-info`               | Also deliver non-actionable events                                                                                                                                             |
+| `--format json\|line`          | `json` (default, as today) or § Line format                                                                                                                                    |
+| `--database <PATH>`            | As today; single `--session` on this host only, refused with a fleet scope                                                                                                     |
 
 (`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-AREQ23 filters Manager Journal
 entries, a different thing; the selector uses other names so the two never collide.)
@@ -527,13 +539,13 @@ AH-CTL 2026-11-03T11:09:00Z source.degraded hub unreachable since 11:08:30Z; loc
 
 ### One-liners
 
-| Harness                                       | Command                                                                                                                                  |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code in Agent Harbor                   | Nothing: the bootstrapped monitor covers owned sessions. By hand: Monitor tool, `ah agent monitor --format line`, persistent           |
-| Claude Code outside Agent Harbor              | Launch the sessions it manages with `AH_OWNER=<name>` in their environment; Monitor tool, `ah agent monitor --owner <name> --format line` |
+| Harness                                           | Command                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code in Agent Harbor                       | Nothing: the bootstrapped monitor covers owned sessions. By hand: Monitor tool, `ah agent monitor --format line`, persistent                                                                                                                                                                                                                 |
+| Claude Code outside Agent Harbor                  | Launch the sessions it manages with `AH_OWNER=<name>` in their environment; Monitor tool, `ah agent monitor --owner <name> --format line`                                                                                                                                                                                                    |
 | Hook-delivered agents (Codex, Gemini CLI, Cline…) | Nothing: `ah agent notification-hook` drains the same scope as reader `hook:<session>`, and defers to an attached monitor stream of that session by its presence record (fleet notices are a distinct projection added to the hook with a protocol bump, since the drain notice refuses unknown keys; the hook needs the same sandbox route) |
-| Any agent with a background-command facility  | Background command `ah agent monitor --owner <name> --until-event --format line`; its exit wakes the agent, which re-runs it           |
-| Any agent with a scheduler                    | Each wake: `ah agent monitor --owner <name> --snapshot --format line`                                                                    |
+| Any agent with a background-command facility      | Background command `ah agent monitor --owner <name> --until-event --format line`; its exit wakes the agent, which re-runs it                                                                                                                                                                                                                 |
+| Any agent with a scheduler                        | Each wake: `ah agent monitor --owner <name> --snapshot --format line`                                                                                                                                                                                                                                                                        |
 
 Serves: FMON-AREQ1.
 
@@ -543,14 +555,14 @@ Every line carries the session's full server id and host; session commands on th
 id route through the local daemon to the right host
 ([CLI/session.md](CLI/session.md#ah-session-list)).
 
-| Attention             | `follow_up`                          | Then                                                                                                    |
-| --------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `input`, `provider` with a menu | `ah session show <id>`     | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --keys … --expect <prompt_id>` |
-| `provider`            | `ah session show <id>`               | prompt to resume after the cause clears                                                                 |
-| `stalled`             | `ah agent evidence show <bundle>`    | `ah session logs <id> --tail`, `ah agent kill`                                                          |
-| `idle`, `ended`       | `ah session report <id>`             | new work via `ah session prompt`, or `ah session ack <id>`                                              |
-| `degraded`            | `ah session tree <id> --observed`    |                                                                                                         |
-| `host`, `unknown`     | `ah executor show <host>`            |                                                                                                         |
+| Attention                       | `follow_up`                       | Then                                                                                                              |
+| ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `input`, `provider` with a menu | `ah session show <id>`            | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --keys … --expect <prompt_id>` |
+| `provider`                      | `ah session show <id>`            | prompt to resume after the cause clears                                                                           |
+| `stalled`                       | `ah agent evidence show <bundle>` | `ah session logs <id> --tail`, `ah agent kill`                                                                    |
+| `idle`, `ended`                 | `ah session report <id>`          | new work via `ah session prompt`, or `ah session ack <id>`                                                        |
+| `degraded`                      | `ah session tree <id> --observed` |                                                                                                                   |
+| `host`, `unknown`               | `ah executor show <host>`         |                                                                                                                   |
 
 `ah session attach <id>` works for a person at any time. A text prompt cannot
 dismiss a modal menu, so:
@@ -710,7 +722,7 @@ says so.
 7. **Gaps:** wiped hub database, cursor older than retention, cursor from another
    feed: each yields `feed.gap` then a snapshot.
 8. **Snapshot equals level** after random event sequences, against `ah session list
-   --json`.
+--json`.
 9. **Host faults:** SIGKILL a daemon → `host.unreachable` within `source_timeout`,
    sessions `unknown`; restart → `host.recovered`, drained outbox; clean shutdown →
    no alarm; full test volume → `host.problem/disk_low`; burst folding emits one
