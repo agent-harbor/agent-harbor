@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (not seen since a restart; cause unknown)
   :recorded: 2026-11-03
   :observed_in: fleet pin b693fde (agent-harbor 7521d7f304), two macOS hosts
   :area: crates/ah-server/src/server_pool.rs (upstream connection and reconnect), the macOS daemon's launch context
@@ -56,3 +56,33 @@
     a connect from a process started the same way as the daemon.
   - Whether the first connection succeeded only because it was made before
     a permission or route change.
+
+* 2026-11-04: what the daemons logged after the outage
+
+  Read-only, on both hosts, with the logging of b3f0262e33 now deployed on
+  them:
+  - *A new process connected at once, on the same address.* Both hosts'
+    daemons were restarted later on 2026-11-03, the first at 10:26Z. Each
+    new process joined =http://<hub>.local:39030= and was online within
+    0.4 s. The session stuck =running= since 06:06Z then had its end
+    delivered: no unsettled outbox is left for it on either host. So the
+    =EHOSTUNREACH= belonged to the long-lived process, not to the host or
+    the address.
+  - *The address changed afterwards.* At 15:23:56Z a configuration switch
+    moved the catalog entry from =<hub>.local= (mDNS) to =<hub>.home.arpa=.
+    The pool logged =left= and =joined= and was online again within 20 ms.
+  - *The daemons on the logging build connected first time.* Two macOS
+    daemons started on the build carrying b3f0262e33, at 21:26:57Z and
+    22:22:58Z. Each logged =upstream_server_online … recovered=false
+    outage_ms=0 failures=0=, and neither has logged
+    =upstream_server_reconnect_failed= since. Neither log has a "No route
+    to host" line from 2026-11-03.
+
+  The cause is still not known: local network privacy for a long-lived
+  process, or stale route or socket state. Neither candidate was checked
+  before the process was replaced, and the restarts destroyed the state
+  that could have been examined. If it recurs, the daemon now logs
+  =upstream_server_reconnect_failed= once at WARN with the error, then
+  =upstream_server_online recovered=true outage_ms= when it ends. That is
+  the moment to compare =lsof -i= and a connect from a process launched
+  the same way, before anything restarts it.
