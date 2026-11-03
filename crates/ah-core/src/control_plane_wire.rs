@@ -632,6 +632,117 @@ impl std::fmt::Debug for MintSessionCapabilityResponse {
     }
 }
 
+/// GA7 / DMI-AREQ1: one desktop input or kill-switch request
+/// (`specs/Computer-Use/Computer-Use.md` § "Daemon-mediated desktop input").
+/// The daemon performs it under its own grant, for a caller it can place: the
+/// user's own attested client, or a sandboxed caller that presents
+/// `capability` (a token from [`MintDesktopCapabilityRequest`]) for
+/// `session_id`. `op_json` is a `desktop_input::DesktopOp`.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequest {
+    pub request_id: u64,
+    /// The session the request acts for (`AH_SESSION_ID`, or the user's own
+    /// session name). UTF-8.
+    pub session_id: Vec<u8>,
+    /// A desktop capability token, or empty for the user's own client. Never
+    /// rendered by `Debug`.
+    pub capability: Vec<u8>,
+    /// JSON of a `desktop_input::DesktopOp`.
+    pub op_json: Vec<u8>,
+}
+
+// Manual `Debug`: the capability is a bearer token.
+impl std::fmt::Debug for DesktopRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopRequest")
+            .field("request_id", &self.request_id)
+            .field("session_id", &String::from_utf8_lossy(&self.session_id))
+            .field(
+                "capability",
+                &format_args!("[REDACTED; {} bytes]", self.capability.len()),
+            )
+            // A `type` operation carries the typed text, so the operation is
+            // rendered by its size only (DMI-AREQ1: no typed text in logs).
+            .field(
+                "op_json",
+                &format_args!("[REDACTED; {} bytes]", self.op_json.len()),
+            )
+            .finish()
+    }
+}
+
+/// Reply to [`DesktopRequest`]. `ok` carries `message` (and `result_json`
+/// when the verb returns data). A refusal carries a stable `code`
+/// (`desktop_input::CODE_*`), the grant it is about in `grant` (empty unless
+/// the code is `grant-missing`) and a human `message`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub code: Vec<u8>,
+    pub grant: Vec<u8>,
+    pub message: Vec<u8>,
+    pub result_json: Vec<u8>,
+}
+
+/// GA7 / DMI-AREQ1: the grant status query the health check reads (GA8).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopGrantsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`DesktopGrantsRequest`]: a JSON `desktop_input::GrantSnapshot`
+/// when `ok`, the refusal in `error` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopGrantsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub grants_json: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, the
+/// `MintSessionCapability` pattern. Only the user's own attested client may
+/// send it. The capability is bound to `session_id`, allows `verbs`
+/// (`desktop_input::CAPABILITY_READ` or `CAPABILITY_INPUT`) on `apps` (an
+/// empty list means any application), and expires after `ttl_secs`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintDesktopCapabilityRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// The agent the consent prompt names. UTF-8.
+    pub agent: Vec<u8>,
+    pub verbs: Vec<Vec<u8>>,
+    pub apps: Vec<Vec<u8>>,
+    pub ttl_secs: u64,
+}
+
+/// Reply to [`MintDesktopCapabilityRequest`]: the token when `ok`, the
+/// refusal in `error` otherwise. The token is a bearer secret and is never
+/// rendered by `Debug`.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintDesktopCapabilityResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub token: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+// Manual `Debug`, for the reason given at `MintSessionCapabilityResponse`.
+impl std::fmt::Debug for MintDesktopCapabilityResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintDesktopCapabilityResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field(
+                "token",
+                &format_args!("[REDACTED; {} bytes]", self.token.len()),
+            )
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -694,6 +805,10 @@ pub enum ControlRequest {
     AttachSessionTerminal(AttachSessionTerminalRequest),
     // Self-Hosted-Fleet M14: the TUI's Fleet picker. Appended.
     GetFleetTargets(GetFleetTargetsRequest),
+    // GA7 / DMI-AREQ1: daemon-mediated desktop input. Appended.
+    Desktop(DesktopRequest),
+    DesktopGrants(DesktopGrantsRequest),
+    MintDesktopCapability(MintDesktopCapabilityRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -742,6 +857,10 @@ pub enum ControlResponse {
     AttachSessionTerminal(SessionRouteResponse),
     // Self-Hosted-Fleet M14: the reply to `GetFleetTargets`.
     GetFleetTargets(GetFleetTargetsResponse),
+    // GA7 / DMI-AREQ1: the replies to the three requests above. Appended.
+    Desktop(DesktopResponse),
+    DesktopGrants(DesktopGrantsResponse),
+    MintDesktopCapability(MintDesktopCapabilityResponse),
 }
 
 impl ControlRequest {
@@ -777,6 +896,9 @@ impl ControlRequest {
             ControlRequest::GetSessionTimeline(r) => r.request_id,
             ControlRequest::AttachSessionTerminal(r) => r.request_id,
             ControlRequest::GetFleetTargets(r) => r.request_id,
+            ControlRequest::Desktop(r) => r.request_id,
+            ControlRequest::DesktopGrants(r) => r.request_id,
+            ControlRequest::MintDesktopCapability(r) => r.request_id,
         }
     }
 
@@ -959,6 +1081,89 @@ mod tests {
         })
         .as_ssz_bytes();
         assert_eq!(ingest[0], ui[0] + 1);
+    }
+
+    /// GA7 / DMI-AREQ1: the desktop requests round-trip, and the capability
+    /// token is never rendered. The three request variants and their replies
+    /// are appended, so every earlier union tag is unchanged.
+    #[tokio::test]
+    async fn desktop_requests_round_trip_and_keep_the_capability_out_of_debug() {
+        round_trip_request(ControlRequest::Desktop(DesktopRequest {
+            request_id: 21,
+            session_id: b"ses-fixture".to_vec(),
+            capability: b"invented-capability-token".to_vec(),
+            op_json: br#"{"verb":"click","x":1.0,"y":2.0,"button":"left"}"#.to_vec(),
+        }))
+        .await;
+        round_trip_request(ControlRequest::DesktopGrants(DesktopGrantsRequest {
+            request_id: 22,
+        }))
+        .await;
+        round_trip_request(ControlRequest::MintDesktopCapability(
+            MintDesktopCapabilityRequest {
+                request_id: 23,
+                session_id: b"ses-fixture".to_vec(),
+                agent: b"invented-agent".to_vec(),
+                verbs: vec![b"input".to_vec()],
+                apps: Vec::new(),
+                ttl_secs: 60,
+            },
+        ))
+        .await;
+
+        let reply = DesktopResponse {
+            request_id: 21,
+            ok: false,
+            code: b"grant-missing".to_vec(),
+            grant: b"accessibility".to_vec(),
+            message: b"Grant Agent Harbor in System Settings".to_vec(),
+            result_json: Vec::new(),
+        };
+        round_trip_response(ControlResponse::Desktop(reply)).await;
+        round_trip_response(ControlResponse::DesktopGrants(DesktopGrantsResponse {
+            request_id: 22,
+            ok: true,
+            grants_json: br#"{"accessibility":"granted"}"#.to_vec(),
+            error: Vec::new(),
+        }))
+        .await;
+        let minted = MintDesktopCapabilityResponse {
+            request_id: 23,
+            ok: true,
+            token: b"invented-capability-token".to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintDesktopCapability(minted.clone())).await;
+
+        let request = ControlRequest::Desktop(DesktopRequest {
+            request_id: 21,
+            session_id: b"ses-fixture".to_vec(),
+            capability: b"invented-capability-token".to_vec(),
+            op_json: Vec::new(),
+        });
+        let rendered = format!("{request:?}");
+        assert!(
+            !rendered.contains("invented-capability-token"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+        let rendered = format!("{:?}", ControlResponse::MintDesktopCapability(minted));
+        assert!(
+            !rendered.contains("invented-capability-token"),
+            "{rendered}"
+        );
+
+        // Appended after the last existing variant, `GetFleetTargets`.
+        let fleet = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id: 1 })
+            .as_ssz_bytes();
+        let desktop = ControlRequest::Desktop(DesktopRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            capability: Vec::new(),
+            op_json: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(desktop[0], fleet[0] + 1);
     }
 
     /// Federated-Remote-Daemon M1: the upstream-connection status exchange

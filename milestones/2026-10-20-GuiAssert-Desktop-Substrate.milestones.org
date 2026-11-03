@@ -896,15 +896,15 @@ Harbor's policy layers, remote view, speech capture and
 
 ** GA7: Daemon-mediated desktop input, and the Agent Harbor grant identity (DMI-AREQ1)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: GA3
 :external_prereqs: GuiAssert/GS12 for the GuiAssert backend; the NEEDS-LIVE items need a Mac
 :requires: os.macos desktop.automation
 :complexity: large
 :END:
 
-Proposed, unclaimed (recommended owner: the daemon and desktop-substrate
-campaign of this file, with the Auto-Daemonization owner for the launchd start).
+Claimed 2026-11-03 by the GA7 implementation session (uncommitted; the review
+agent commits). Partially implemented: see the status block below.
 Design, current behavior (M1-M8), authorization model, lifecycle and the open
 decision D6 (recommended default, pending the operator) are in
 [[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] § "Daemon-mediated desktop input (DMI-AREQ1)"; the
@@ -924,26 +924,96 @@ if none comes, implement the recommended default and record it.
 - [ ] Revocation while running is detected on the next request and emitted as an event.
 - [ ] Update =Computer-Use.md=, =CLI/desktop.md=, =Auto-Daemonization.md= and =Daemon-Hot-Upgrades.md= to flip the proposed markers once implemented.
 
+*** Status (2026-11-03)
+
+Implemented and verified hermetically on Linux (see Verification):
+
+- =ah_core::desktop_input= (ops, grants, stable codes) and the wire variants
+  =ControlRequest::Desktop=, =DesktopGrants=, =MintDesktopCapability= with
+  replies, appended so earlier union tags are unchanged.
+- =ah_server::desktop_input=: =classify= (attested, same uid, unsandboxed
+  user or sandboxed agent, signature), the =DesktopBackend= trait, =FakeBackend=,
+  per-session consent, per-session capabilities (digest-stored, session/verb/app
+  bound, expiring), the rate limit (20/s, burst 50), the kill switch, the audit
+  trail (typed text as length only), the indicator on input after 30 s idle, and
+  the grant snapshot. The connection loop answers the three requests.
+- CLI: =ah desktop click/type/key/scroll/drag= send to the daemon on macOS and
+  under =AH_DESKTOP_INPUT_VIA_DAEMON=1=; =ah desktop stop-all= and =ah desktop
+  resume=. A missing grant prints the Agent Harbor instruction and exits non-zero.
+
+Not done (open; the report lists them as deviations):
+
+- =NativeMacBackend= delegates to the existing =provider= functions rather than
+  moving =macos_substrate.rs= / =macos_capture.rs= behind the trait; it is
+  compiled only on macOS and has not been built there. =GuiAssertBackend= (GA5b)
+  does not exist.
+- Only the input verbs route through the daemon. =tree=, =find=, =element=,
+  =text=, =wait=, =action=, =focus=, =windows=, =screenshot=, =record=, =ocr=
+  still run in the =ah= process on macOS, which D7 does not allow.
+- =daemon-not-eligible= is never produced. No launchd start, bundle-path or
+  signing-identity check (=identity-unstable=), no hot-upgrade hand-over or drain.
+- No tray item, no global shortcut, no tray "automating" badge; the indicator is
+  a log line. No native consent dialog exists, so an agent's first input is
+  refused by the production daemon until one does. User-initiated calls need no
+  consent.
+- No launch-time capability minting from the session launcher.
+- Revocation while running is re-read per request, but no event is emitted for
+  GA8 to show.
+- The macOS link check (no =macos_substrate= symbol in the thin client) is not
+  done.
+- Password and secure-field exclusion (Computer-Use.md § DMI-AREQ1, item 5:
+  "password and secure fields stay excluded") is not implemented for the input
+  verbs. The daemon does not inspect the focused element before =type= or =key=.
+- =ah desktop resume= is not in the approved wording of CLI/desktop.md or
+  Computer-Use.md, which name only =stop-all=. It was added as the re-enable
+  verb. Record it in the spec when the spec is approved; the spec text is not
+  edited here.
+- The =grant-missing= message tells the user to run =ah health
+  fix-accessibility= / =fix-screen-recording=, which do not exist before GA8.
+  Until GA8 lands, the instruction points at a missing command.
+- The debug-only fake daemon backend selected by an environment variable
+  (=AH_DESKTOP_DAEMON_BACKEND=) was removed in review. A daemon started from a
+  shell with that variable would report input performed while doing none. The
+  boundary test hosts the service in its own process and needs no switch.
+  =AH_DESKTOP_INPUT_VIA_DAEMON=1= remains as the Linux client routing seam only.
+- Revocation is re-read on every request, but no event is emitted for GA8 to
+  show. The tray and launch-time capability minting are still open (see above).
+- =DesktopOp= still renders its typed text through its derived =Debug=. The wire
+  request's =Debug= is redacted, and no code path logs an op, but a future
+  ={:?}= of an op would leak text. Redact it when the next desktop change lands.
+- Consent race (review, fixed): the consent question waits on the user. A
+  =stop-all= during that wait used to let the input proceed. The answer is now
+  accepted only if the kill switch is off and the capability still stands, and
+  every agent request is re-checked under one lock before the backend call
+  (=DesktopService::commit=). The remaining window is between that check and
+  the backend call, which the backend does not hold a lock across.
+
+Deliverable boxes stay unchecked: none is fully satisfied by the above.
+
 *** Verification
 
-Hermetic checklist (no Mac, no grant, no display):
+Hermetic checklist (no Mac, no grant, no display). Run on Linux 2026-11-03:
 
 - test_name: the_cli_never_performs_desktop_input_on_macos
   file: crates/ah-cli/tests/desktop_daemon_boundary.rs
-  description: Planned. A real daemon with the FakeBackend in a temp state dir; "ah desktop click/type/tree" is run as a process; the fake records the call under the daemon's pid; a spy backend installed in the CLI process panics if called; a build check that the CLI's macOS desktop path links no AX or CGEvent symbol. Mocks are justified in the header: real AX/CGEvent need a logged-in Mac and a grant.
-  status: planned
+  description: Partial. Five process-boundary tests run the real =ah= binary against a daemon hosted in the test process with =FakeBackend=; the fake records the pid that acted (the daemon's, not the child's) and an unreachable daemon performs nothing. Not done: a spy backend in the CLI process, and the macOS link check (NEEDS-LIVE).
+  status: partial
 - test_name: desktop_rpc_authorization_matrix
   file: crates/ah-server/tests/desktop_rpc_authorization.rs
-  description: Planned. Other-uid peer, sandboxed peer without a capability, capability of another session, expired and wrong-verb capability, unattested peer: all refused; consent per session and not across sessions; rate limit and burst; kill switch and stop-all; audit holds lengths, never typed text.
-  status: planned
+  description: 19 tests over the real control socket and real sandboxed peers (Linux namespaces): unattested, other-uid (pure matrix; the kernel cannot be asked for another uid), sandboxed without capability, capability for another session, read-only, expired, consent per session, declined consent, stop-all and resume, rate limit and refill, audit without typed text, indicator, backend unavailable, grant status, caller cannot mint or stop. Plus one unit test in ah-server (desktop_input::tests::a_stop_all_during_the_consent_question_stops_the_input) for the consent race. Mutation check (review): removing the same-uid check, the capability session binding, the rate-limit refill, or the post-consent re-check each fails its test.
+  status: passing
 - test_name: grant_missing_is_a_structured_error_not_a_fallback
-  file: crates/ah-cli/tests/desktop_grant_missing.rs
-  description: Planned. FakeBackend reports each grant denied; the CLI prints the Agent Harbor instruction, exits non-zero, and an unreachable daemon never makes the CLI act itself.
-  status: planned
+  file: crates/ah-cli/tests/desktop_daemon_boundary.rs (planned path desktop_grant_missing.rs was not used)
+  description: a_missing_grant_is_reported_with_the_fix_and_nothing_is_done_in_the_cli and an_unreachable_daemon_is_reported_and_the_cli_does_not_act.
+  status: passing
 - test_name: desktop_daemon_identity_and_upgrade
   file: crates/ah-cli/tests/desktop_daemon_identity.rs
-  description: Planned. With a fake signature reader: store-path and ad-hoc identities classified identity-unstable; the hand-over starts the successor from the recorded bundle path; in-flight events finish and new ones get a retry hint during drain.
-  status: planned
+  description: Not started. Identity classification, launchd start, bundle path and hand-over are open (see Status).
+  status: pending
+- test_name: wire_round_trip_desktop
+  file: crates/ah-core/src/control_plane_wire.rs, crates/ah-core/src/desktop_input.rs
+  description: Round trips of the three requests and their replies; the capability token is redacted in Debug; op JSON and the text-length rule.
+  status: passing
 
 *** NEEDS-LIVE (GA7)
 
@@ -973,6 +1043,13 @@ Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA
 
 *** Verification
 
+- Already failing at HEAD (2026-11-03, not caused by GA7): =cli_doc_flag_parity=
+  (crates/ah-cli/tests/cli_doc_flag_parity.rs) reports that the specs document
+  =ah health fix-accessibility=, =fix-screen-recording= and =fix-daemon= and
+  =ah= does not accept them. The specs were committed in 250663a77c8 and the
+  binary has no such commands. GA8 must clear the failure by implementing the
+  three commands. Adding them to =DOCUMENTED_BUT_UNIMPLEMENTED= is not an
+  acceptable way to clear it.
 - test_name: health_daemon_grants
   file: crates/ah-cli/tests/health_daemon_grants.rs
   description: Planned. Check and both fix actions against a real daemon with the FakeBackend: grants granted/denied/not-determined, daemon-not-eligible, identity-unstable, unreachable daemon (unknown, never denied), wrong-build daemon; issue text names Agent Harbor and no terminal; the OS request is recorded under the daemon's pid.

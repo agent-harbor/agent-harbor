@@ -1356,6 +1356,10 @@ What a user sees:
   warns on every use, and every page shows a persistent banner while it is on.
   There is no setting that turns sign-in off.
 
+> **OSS single-user hub:** the local WebUI sign-in offers an API key, a
+> password and a passkey (WebAuthn). A passkey needs HTTPS or `localhost`.
+> Methods and rules: [Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
+
 ### Health Page (Electron only) `(proposed)`
 
 ☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors

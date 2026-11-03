@@ -830,7 +830,7 @@ as live.
 
 > 🚧 **Open for the operator (UCP-Q1).** Whether a remote-mode session starts
 > with a credential the agent presents itself, as
-> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows)
+> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it)
 > requires for switching, or with the proxy's substitution described below:
 > [Unified-Capture-Path.md § UCP-Q1](Unified-Capture-Path.md#ucp-q1-what-credential-does-a-remote-mode-session-start-with).
 

@@ -310,6 +310,30 @@ impl TerminalModeSwitch for CrosstermModeSwitch {
     }
 }
 
+/// A [`TerminalModeSwitch`] that writes the mode changes to `out` instead of
+/// stdout, with the same bookkeeping as [`CrosstermModeSwitch`]. The live
+/// recorder passes its queued terminal output (`crate::live_relay`), so a
+/// switch lands in order with the frames queued around it and never blocks
+/// the relay on a terminal that stops draining.
+pub struct WriterModeSwitch<'a, W: io::Write>(pub &'a mut W);
+
+impl<W: io::Write> TerminalModeSwitch for WriterModeSwitch<'_, W> {
+    fn set_alternate_screen(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_alternate_screen_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_mouse_capture(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_mouse_capture_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_bracketed_paste(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_bracketed_paste_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
 /// Outcome of dispatching a key through [`SwitchableSession::handle_key`].
 #[derive(Debug)]
 pub enum SwitchKeyOutcome {

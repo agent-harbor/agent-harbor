@@ -4,7 +4,8 @@
 > agy, OpenCode, Amp, Cursor Agent, Gemini CLI and Goose, with the protocol of
 > [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)
 > (2026-10-26). ✓ The requirement ACS-AREQ1 (stated by the operator on
-> 2026-10-26) is approved, 2026-10-27. ✓ M1′ approved by the operator,
+> 2026-10-26) is approved, 2026-10-27, and amended by the operator on
+> 2026-11-03 (§ ACS-AREQ1). ✓ M1′ approved by the operator,
 > 2026-10-28 ([§ Decisions](#decisions), Q1). ◐ Partially implemented — the
 > shim of [Credential-Switching-Shim.md](Credential-Switching-Shim.md):
 > phase 1 (the strategy table below as data in
@@ -63,30 +64,64 @@ Stated by the operator on 2026-10-26. They change only by the operator's
 decision
 ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
 
-### ACS-AREQ1: Rotation does not depend on impersonating a closed-source agent where its measured behaviour allows
+### ACS-AREQ1: The proxy touches an agent's auth headers only where that agent's version allows it
 
-_Stated 2026-10-26; wording approved by the operator 2026-10-27._
+_Stated 2026-10-26; wording approved by the operator 2026-10-27. Amended by
+the operator on 2026-11-03 (open-source agents, blessed versions, the
+stop-and-resume fallback and the start-up credential), in the session that
+answered UCP-Q1 and UCP-Q4 of
+[Unified-Capture-Path.md](../Unified-Capture-Path.md#decisions); the wording
+of rules 1 to 4 approved the same day. The paragraph on cloaking records
+the operator's remarks of that day, and its wording awaits approval._
 
-For every agent and version whose measured behaviour offers a way for the
-agent itself to present the new account's credential, Agent Harbor switches
-that session's account through that way, so that the requests reaching the
-provider carry the identity the agent produced for the new account and the
-proxy rewrites no field of the agent's own. Proxy-side substitution, which
-must reproduce the agent's identity for the new account, is used only for an
-agent and version where the measurements show no such way, and the agent's
-spec names it as that version's allowed alternative.
+For every agent and version, Agent Harbor switches a session's account, and
+gives a session its start-up credential, in the first of these ways that
+applies:
+
+1. **Through the agent.** Where measurements show that the agent itself can
+   present the new account's credential mid-session with its auth headers
+   intact (M1 to M4), the switch goes that way, and the proxy rewrites no
+   field of the agent's own.
+2. **Open-source agents, by source study.** For an open-source agent, the
+   source of each version decides which is easier to build for that
+   version: the agent-side way, or the proxy's intervention on its auth
+   headers (M6). The agent's spec records the choice and the study behind it
+   per version range.
+3. **Closed-source agents, blessed versions only.** Where no agent-side way
+   is demonstrated, the proxy intervenes on the agent's auth headers only
+   for a version that is explicitly blessed for it after its wire signature
+   has been captured and reviewed. Blessing is a decision recorded in the
+   agent's spec per version, not a default.
+4. **Every other version: stop and resume.** The session is stopped, and
+   resumed by restarting the agent with the new account's start-up
+   credentials.
+
+An intervention under rules 2 and 3 replaces the credential, and the
+account identity fields that must match it, in the requests of the version
+it was chosen or blessed for. It never makes a request look like a
+different client or a different version of the agent ("cloaking", as
+CLIProxyAPI does it:
+[CLIProxyAPI-Comparison.md § Which versions it trusts](CLIProxyAPI-Comparison.md#which-versions-it-trusts)).
+Cloaking is never on by default; whether it is refused outright or allowed
+as an opt-in that the configuration states with a disclaimer is Q3.
 
 - _Rationale:_ an agent's wire signature (beta headers, body signatures,
   account identifiers, system prompt) changes with its releases and is not
-  documented for closed-source agents, so a rotation that reproduces it breaks
-  silently on an upgrade; the agent's own client presenting its own login
-  does not.
-- _Observed:_ every row of [§ Selected strategy](#selected-strategy) names
-  either a method other than substitution, backed by measurement records of
-  that agent at that version range in `agent-credential-switching/`, or
-  substitution together with the records that rule the other methods out;
-  `just check-agent-credential-switch-coverage` passes, so no pinned version
-  lacks its records.
+  documented for closed-source agents, so a proxy that rewrites it for an
+  unreviewed release breaks silently; the agent's own client presenting its
+  own login does not. Open-source agents can be read instead of measured, so
+  the cheaper path can be chosen with the same confidence. A restart costs
+  the session's pending turn and possibly its prompt cache, but cannot
+  misrepresent the agent. The operator, on cloaking: "different versions
+  may have other detectable behavior signatures and Anthropic in particular
+  has had hostile attitudes towards proxies in the past."
+- _Observed:_ every row of [§ Selected strategy](#selected-strategy) names,
+  for each version range, one of the four ways and its evidence:
+  measurement records in `agent-credential-switching/` for rule 1, the
+  source study for rule 2, the blessing with its captured requests for
+  rule 3, or rule 4. `just check-agent-credential-switch-coverage` passes,
+  so no pinned version lacks its row. A version with no row is switched by
+  rule 4.
 
 ## Methods
 
@@ -124,7 +159,13 @@ is their result and is updated with the records.
    `native-file` rewrite (or an `M4` login in the interface the launch already
    uses) carries the new account.
 4. **M6** otherwise, with the records that rule out rules 1-3 named in the
-   agent's spec.
+   agent's spec, and only where ACS-AREQ1 allows it: the version's source
+   study chose it (open-source agents), or the version is blessed for it
+   (closed-source agents). For any other version the switch stops the agent
+   and resumes the session with the new account's start-up credentials.
+
+Every substitution the coordinator performs today predates the amendment of
+2026-11-03: none has its source study or blessing recorded yet (Q4).
 
 M3 and M5 are never selected for automatic rotation: a real second-session
 login needs the provider's browser or device approval, and both disturb the
@@ -273,3 +314,19 @@ whether it re-reads its login on one is not known until it is measured.
   restart"; no measured grok version did, in a headless or a TUI session, with
   the file renamed over or rewritten in place. A run with a real `grok login`
   may differ.
+
+- **Q3: cloaking.** _Raised by the operator on 2026-11-03._ Making an
+  agent's requests look like another client or another version is never on
+  by default (ACS-AREQ1). Either it is refused outright, or it is allowed as
+  an opt-in that the configuration states with a disclaimer.
+- **Q4: the substitution that predates the amendment.** The proxy
+  substitutes today, with no source study or blessing recorded, in these
+  places: the M6 rows of Codex and Gemini CLI (open source) and of agy,
+  Cursor Agent and Amp (closed source); OpenCode in remote mode
+  ([Credential-Switching-Shim.md](Credential-Switching-Shim.md) Q4; open
+  source); a Claude Code or grok version outside the measured ranges, and an
+  M1′ switch whose acknowledgement does not arrive (closed source). Until
+  each has its study or blessing, ACS-AREQ1 selects stop and resume there,
+  which the coordinator does not implement yet. Who blesses a closed-source
+  version, and whether the measured rows are blessed as they stand, is the
+  operator's to decide.

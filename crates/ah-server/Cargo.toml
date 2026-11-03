@@ -41,10 +41,15 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
+# GA7 / DMI-AREQ1: desktop capability tokens are drawn from the OS and
+# stored only by digest.
+hex = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
 futures-util = "0.3"
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sysinfo = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "rt",

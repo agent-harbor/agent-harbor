@@ -41,6 +41,7 @@ pub mod activate;
 #[cfg(unix)]
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
+pub mod desktop_input;
 pub mod footprint;
 pub(crate) mod handover;
 pub mod modes;

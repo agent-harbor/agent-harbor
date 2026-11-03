@@ -23,6 +23,7 @@ pub mod child_working_dir;
 pub mod communication;
 pub mod control_plane_wire;
 pub mod db;
+pub mod desktop_input;
 pub mod devshell;
 pub mod editor;
 pub mod email_channel;

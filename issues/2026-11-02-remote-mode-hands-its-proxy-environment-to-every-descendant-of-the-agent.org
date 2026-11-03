@@ -61,7 +61,16 @@
   descendants also load, but there each request goes to its own provider
   with its own credential, and nothing is substituted.
 
-* Direction (not decided here)
+* Direction (decided by the operator, 2026-11-03)
+
+  - No interim fix: remote mode keeps handing the variables to descendants
+    until the unified capture path replaces the relay (UCP-M1, UCP-M2).
+  - Only agent processes are wired through the proxy; every other descendant
+    is left alone (=specs/Unified-Capture-Path.md= § Decisions, UCP-Q2).
+    A nested agent of the parent's type joins its session; another type is
+    launched on its own (UCP-Q5).
+
+* Direction considered before the decision
 
   - The planned unified capture path
     (=specs/Unified-Capture-Path.md=, UCP-AREQ1, and its open question
