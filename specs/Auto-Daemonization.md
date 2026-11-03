@@ -735,9 +735,47 @@ file per its existing contract — see
 attempts to reconnect to `task_manager_sock`. The act of reconnecting
 spawns a fresh daemon (per _Discovery sequence_), which adopts the
 session by reading SQLite + the partial `events.ahr` and resumes
-event aggregation. No agent state is lost. (Implementation: extend
+event aggregation. No agent state is lost: the new daemon accepts the
+recorder's events after the `last_event_seq` its registration claims,
+not after the number of records in `events.ahr`, which also holds
+records the daemon wrote itself. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
+
+**Adoption.** A starting daemon cannot tell a session whose recorder
+died with its predecessor from one whose recorder is alive and about to
+reconnect, so it decides in this order:
+
+1. Before it publishes its REST endpoint it stops the persisted
+   `running` rows a previous daemon left, except those whose local
+   `events.ahr` still awaits its recorder: its latest status is not
+   terminal and no agent exit (`ExitStatus`, `PtyExit`) is recorded
+   after it. Those are left to step 2. A direct session (another
+   machine registered it and uploads its recording) is never left: it
+   has no recorder here, so it is stopped as before, and its origin
+   registers it again when it reconnects.
+2. The recording aggregator waits a startup grace of 12 s, which covers
+   the recorder control link's reconnect backoff (at most 5 s) twice.
+   A session with a connected recorder at the end of the grace is
+   spared. Its recorder's event producer counts as connected, and so
+   does its control link (`RegisterRecorderControl`). An idle session's
+   event producer reconnects only with its next event, but its control
+   link reconnects within seconds. Every other session awaiting its
+   recorder is stopped, in its row (`ended_at` set) and in its
+   recording. Before the `stopped` status event the daemon writes an
+   orchestration event of kind `daemon_restart_stopped`, which marks
+   the stop as the start's own. A session whose agent's exit is
+   recorded is stopped without the mark.
+3. A recorder that registers later (either connection) for a session
+   whose latest status is such a marked stop adopts it. The daemon
+   records a `running` status event and sets the row `running` with no
+   `ended_at`. A session that ended any other way stays as it ended:
+   by its own terminal status, by its agent's exit, or by the
+   disconnect marker after its live recorder left. A recording written
+   before the mark existed reads as ended by its `stopped`.
+
+The disconnect marker is owed when the session's _last_ recorder
+connection closes, whichever of the two registered last.
 
 ### Event writer lifetime
 
@@ -1132,7 +1170,13 @@ AD-AREQ5):
    server); the local file is kept until session finalization for
    diff-recovery. After finalization + ack by every connected server,
    the daemon deletes the local file unless
-   `daemon.recordings.keepLocalCopy` is true.
+   `daemon.recordings.keepLocalCopy` is true. A finalized recording is
+   complete, and the server takes no more of it. So a session that only
+   a daemon's start stopped (§ Foreground reconnection, "Adoption") is
+   not finalized during an adoption window of 10 minutes after that
+   stop. Its stop is registered, and if its recorder returns within the
+   window the session is registered `running` again and its records keep
+   uploading. Past the window it is finalized like any ended session.
 4. On daemon restart, and on every reconnect, any unfinalized
    session's local `events.ahr` is replayed to the upstream from the
    last acknowledged offset, after any registration still owed
@@ -1157,6 +1201,9 @@ through `redact_secrets`.
   (one of the same kind connected earlier, or a previous daemon left its
   recording) is `recorder_reconnected` instead, with `reconnect=true` and
   `previous_daemon`.
+- `daemon_restart_session_adopted` (INFO) when a returning recorder makes
+  a session the start stopped run again (§ Foreground reconnection,
+  Adoption): `session_id`, `stopped_ms_ago`.
 - `upstream_server_reconnect_failed` (WARN) once per failure streak, when
   a server's connection goes down or its first attempt fails: `server`,
   `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while

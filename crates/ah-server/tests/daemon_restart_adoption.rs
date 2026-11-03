@@ -1,0 +1,494 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A daemon restart while interactive sessions run: the new daemon adopts a
+//! session when its recorder reconnects (`specs/Auto-Daemonization.md`
+//! § Foreground reconnection (daemon restart)), and stops for good only the
+//! sessions that ended.
+//!
+//! Each scenario runs the production startup reconciliation — the pass over
+//! the persisted rows the daemon runs before publishing its REST endpoint
+//! (`crates/ah-cli/src/daemon/runtime.rs`), then the recording aggregator's
+//! grace-aware pass — over a database and a recordings directory a previous
+//! daemon left, and reconnects the session's recorder the way the recorder
+//! does: its control link within the link's reconnect backoff, its event
+//! producer only with its next event.
+//!
+//! Issue 2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ah_core::task_manager_wire::{
+    RegisterRecorderControlPayload, RegisterSessionPayload, SessionEventSeqPayload,
+    TaskManagerMessage,
+};
+use ah_ipc::IpcListener;
+use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+use ah_server::recorder::RecordingAggregator;
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-server-daemon-restart-adoption-{name}-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn write(&mut self, line: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", line.as_ref());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// A database and a recordings directory, as a daemon leaves them.
+struct Host {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    recordings: PathBuf,
+    db: Database,
+}
+
+impl Host {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let recordings = root.join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let db_url = format!("sqlite:{}", root.join("daemon.sqlite").display());
+        let db = Database::open(&db_url, &Default::default()).await.unwrap();
+        Self {
+            _tmp: tmp,
+            root,
+            recordings,
+            db,
+        }
+    }
+
+    fn sessions(&self) -> SessionStore {
+        SessionStore::new(self.db.pool(), &TenantContext::default())
+    }
+
+    /// What the previous daemon left of a session: its row `running`, and its
+    /// recording `running` followed by `tail`.
+    async fn previous_daemon_left(&self, session_id: &str, tail: &[SessionEvent]) {
+        let record = SessionRecord::new(session_id, "running", "2026-11-03T06:00:00Z");
+        self.sessions().insert(&record).await.unwrap();
+        let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+            self.recordings.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let started = now_ms() - 60_000;
+        let mut events = vec![
+            SessionEvent::status(SessionStatus::Running, started),
+            SessionEvent::log(SessionLogLevel::Info, "working".into(), None, started + 1),
+        ];
+        events.extend_from_slice(tail);
+        for (idx, event) in events.iter().enumerate() {
+            registry.write_event(session_id, event, idx as u32).unwrap();
+        }
+        registry.finalize_session(session_id);
+    }
+
+    /// The new daemon's start, as production runs it: the pass over the
+    /// persisted rows before the REST endpoint is published, then an
+    /// aggregator over the same recordings and database whose grace-aware
+    /// reconciliation starts with it. Returns the aggregator's socket.
+    async fn restart_daemon(&self, startup_grace: Duration) -> Daemon {
+        let tenant = TenantContext::default();
+        let ended_at = chrono::Utc::now().to_rfc3339();
+        ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+            self.db.pool(),
+            &tenant,
+        )
+        .await
+        .unwrap();
+        ah_server::session_adoption::stop_persisted_running_sessions(
+            self.db.pool(),
+            &tenant,
+            Some(&self.recordings),
+            &ended_at,
+        )
+        .await
+        .unwrap();
+        let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            self.recordings.clone(),
+            Some(self.db.pool().clone()),
+            Duration::from_millis(200),
+            startup_grace,
+        );
+        aggregator.spawn_startup_stale_recording_reconciliation();
+        let socket = self.root.join(format!("tm-{}.sock", now_ms()));
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept_with_peer().await {
+                let aggregator = aggregator.clone();
+                tokio::spawn(async move {
+                    let _ = aggregator.handle_connection_from(stream, peer).await;
+                });
+            }
+        });
+        Daemon { socket, accept }
+    }
+
+    fn statuses(&self, session_id: &str) -> Vec<SessionStatus> {
+        reconstruct_session_events(&events_ahr_path(&self.recordings, session_id))
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn row(&self, session_id: &str) -> (String, Option<String>) {
+        let row = self.sessions().get(session_id).await.unwrap().unwrap();
+        (row.status, row.ended_at)
+    }
+}
+
+struct Daemon {
+    socket: PathBuf,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis() as u64
+}
+
+/// The recorder's control link reconnecting, as `recorder_control_link` does:
+/// its registration, then its `BacklogFloor`.
+async fn control_link_reconnects(socket: &Path, session_id: &str) -> ah_ipc::BoxedIpcStream {
+    let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+    let mut stream = ah_ipc::connect(socket).await.unwrap();
+    TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
+        session_id,
+        None,
+        &capability,
+    ))
+    .write_to(&mut stream)
+    .await
+    .unwrap();
+    let verdict = tokio::time::timeout(
+        Duration::from_secs(5),
+        TaskManagerMessage::read_from(&mut stream),
+    )
+    .await
+    .expect("a verdict in time")
+    .expect("a verdict");
+    assert_eq!(
+        verdict,
+        TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+        )
+    );
+    TaskManagerMessage::BacklogFloor(0).write_to(&mut stream).await.unwrap();
+    stream
+}
+
+/// The recorder's event producer reconnecting with its next event.
+async fn event_producer_reconnects(socket: &Path, session_id: &str) -> ah_ipc::BoxedIpcStream {
+    let mut stream = ah_ipc::connect(socket).await.unwrap();
+    TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 2,
+    })
+    .write_to(&mut stream)
+    .await
+    .unwrap();
+    let event = SessionEvent::log(
+        SessionLogLevel::Info,
+        "the operator typed".into(),
+        None,
+        now_ms(),
+    );
+    TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(3, &event))
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+    stream
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The fleet's case: an idle session whose recorder is not back before the
+/// start's grace has passed is stopped, and when its recorder does reconnect
+/// — the event producer with the operator's next keystroke, or a control link
+/// that was slow to return — the session reads `running` again, in its row
+/// (no `ended_at`) and as the latest status of its recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects() {
+    let mut log = TestLog::new("revived");
+    let host = Host::new().await;
+    let (by_producer, by_control) = ("sess-idle-producer", "sess-slow-control-link");
+    for session_id in [by_producer, by_control] {
+        host.previous_daemon_left(session_id, &[]).await;
+    }
+    let daemon = host.restart_daemon(Duration::from_millis(300)).await;
+    for session_id in [by_producer, by_control] {
+        assert_eq!(
+            host.row(session_id).await.0,
+            "running",
+            "the start's pass over the rows leaves a session whose recorder may return to the aggregator"
+        );
+    }
+
+    // No recorder within the grace: both are stopped, row and recording.
+    for session_id in [by_producer, by_control] {
+        assert!(
+            wait_until(Duration::from_secs(10), || async {
+                host.row(session_id).await.0 == "stopped"
+            })
+            .await,
+            "{session_id} is stopped once the grace passed"
+        );
+        assert_eq!(
+            host.statuses(session_id).last(),
+            Some(&SessionStatus::Stopped)
+        );
+    }
+
+    let _producer = event_producer_reconnects(&daemon.socket, by_producer).await;
+    let _control = control_link_reconnects(&daemon.socket, by_control).await;
+    for session_id in [by_producer, by_control] {
+        let revived = wait_until(Duration::from_secs(10), || async {
+            host.row(session_id).await == ("running".to_string(), None)
+        })
+        .await;
+        let statuses = host.statuses(session_id);
+        let row = host.row(session_id).await;
+        log.write(format!("{session_id}: statuses={statuses:?} row={row:?}"));
+        assert!(
+            revived,
+            "{session_id}'s row is running with no end again: {row:?}"
+        );
+        assert_eq!(
+            statuses,
+            vec![
+                SessionStatus::Running,
+                SessionStatus::Stopped,
+                SessionStatus::Running
+            ],
+            "{session_id}'s recording keeps the stop and reads running again"
+        );
+    }
+}
+
+/// A live recorder's control link is back within its reconnect backoff,
+/// inside the start's grace: the session is never stopped at all, not even
+/// in its row before the REST endpoint is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_link_back_within_the_grace_keeps_the_session_running() {
+    let mut log = TestLog::new("spared");
+    let host = Host::new().await;
+    let session_id = "sess-live-control-link";
+    host.previous_daemon_left(session_id, &[]).await;
+    let daemon = host.restart_daemon(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _control = control_link_reconnects(&daemon.socket, session_id).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!("statuses={statuses:?} row={row:?}"));
+    assert_eq!(statuses, vec![SessionStatus::Running]);
+    assert_eq!(row, ("running".to_string(), None));
+}
+
+/// What ended stays ended: a session whose recording ended by its own
+/// terminal status, by the disconnect marker after its live recorder left,
+/// or by its agent's exit is not made running by a recorder connecting for
+/// it after the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_ended_is_not_revived_by_a_reconnecting_recorder() {
+    let mut log = TestLog::new("not-revived");
+    let host = Host::new().await;
+    let t = now_ms() - 30_000;
+    let ended = [
+        (
+            "sess-completed",
+            vec![SessionEvent::status(SessionStatus::Completed, t)],
+            vec![SessionStatus::Running, SessionStatus::Completed],
+        ),
+        (
+            "sess-disconnect-marker",
+            vec![SessionEvent::status(SessionStatus::Stopped, t)],
+            vec![SessionStatus::Running, SessionStatus::Stopped],
+        ),
+        (
+            "sess-agent-exited",
+            vec![SessionEvent::log(
+                SessionLogLevel::Info,
+                "[exit] status=0".into(),
+                None,
+                t,
+            )],
+            vec![SessionStatus::Running, SessionStatus::Stopped],
+        ),
+    ];
+    for (session_id, tail, _) in &ended {
+        host.previous_daemon_left(session_id, tail).await;
+    }
+    let daemon = host.restart_daemon(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut links = Vec::new();
+    for (session_id, _, _) in &ended {
+        links.push(event_producer_reconnects(&daemon.socket, session_id).await);
+        links.push(control_link_reconnects(&daemon.socket, session_id).await);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    for (session_id, _, expected) in &ended {
+        let statuses = host.statuses(session_id);
+        let row = host.row(session_id).await;
+        log.write(format!("{session_id}: statuses={statuses:?} row={row:?}"));
+        assert_eq!(&statuses, expected, "{session_id} stays as it ended");
+        assert_ne!(row.0, "running", "{session_id}'s row is not revived");
+        assert!(row.1.is_some(), "{session_id}'s row keeps its end");
+    }
+}
+
+fn logs(host: &Host, session_id: &str) -> Vec<String> {
+    reconstruct_session_events(&events_ahr_path(&host.recordings, session_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::Log(log) => Some(String::from_utf8_lossy(&log.message).into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// No agent state is lost across a restart (`specs/Auto-Daemonization.md`
+/// § Foreground reconnection): the event a recorder's producer reconnects
+/// with is recorded, although the recording also holds records the daemon
+/// wrote itself (here a command's output, and for the stopped session the
+/// start's stop and the revival), which the producer never numbered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_event_a_producer_reconnects_with_is_recorded() {
+    let mut log = TestLog::new("no-event-lost");
+    let host = Host::new().await;
+    let (spared, stopped) = ("sess-spared-producer", "sess-stopped-producer");
+    let daemon_output = SessionEvent::log(
+        SessionLogLevel::Info,
+        "command output".into(),
+        None,
+        now_ms(),
+    );
+    host.previous_daemon_left(spared, std::slice::from_ref(&daemon_output)).await;
+    host.previous_daemon_left(stopped, std::slice::from_ref(&daemon_output)).await;
+    let daemon = host.restart_daemon(Duration::from_millis(300)).await;
+    // `spared` keeps its recorder across the grace (its control link), and
+    // `stopped` has none until its producer's next event.
+    let _control = control_link_reconnects(&daemon.socket, spared).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            host.statuses(stopped).last() == Some(&SessionStatus::Stopped)
+        })
+        .await,
+        "the session with no recorder is stopped once the grace passed"
+    );
+    let mut producers = Vec::new();
+    for session_id in [spared, stopped] {
+        producers.push(event_producer_reconnects(&daemon.socket, session_id).await);
+    }
+    for session_id in [spared, stopped] {
+        let recorded = wait_until(Duration::from_secs(5), || async {
+            logs(&host, session_id).iter().any(|message| message == "the operator typed")
+        })
+        .await;
+        let logs = logs(&host, session_id);
+        log.write(format!("{session_id}: logs={logs:?}"));
+        assert!(
+            recorded,
+            "{session_id}: the producer's resent event is recorded: {logs:?}"
+        );
+    }
+}
+
+/// A direct session — one another machine registered here and uploads — has
+/// no recorder on this machine to return: its origin decides how it stands,
+/// and the aggregator never writes into its recording. So the start's pass
+/// over the rows stops it as it did before adoption existed (its origin
+/// registers it `running` again when it reconnects), rather than leaving it
+/// to an aggregator that will not decide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_session_row_is_stopped_by_the_start_as_before() {
+    let mut log = TestLog::new("direct-session");
+    let host = Host::new().await;
+    let session_id = "sess-direct-from-another-machine";
+    host.previous_daemon_left(session_id, &[]).await;
+    let mut conn = host.db.pool().acquire().await.unwrap();
+    assert!(
+        ah_local_db::DirectSessions::insert(
+            &mut conn,
+            TenantContext::default().org_id().as_str(),
+            session_id,
+            "device-origin",
+            Some("claude"),
+        )
+        .await
+        .unwrap()
+    );
+    drop(conn);
+    let _daemon = host.restart_daemon(Duration::from_millis(200)).await;
+    let row = host.row(session_id).await;
+    log.write(format!("row right after the start's pass: {row:?}"));
+    assert_eq!(
+        row.0, "stopped",
+        "the row pass stops a direct session's row"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let statuses = host.statuses(session_id);
+    log.write(format!("statuses={statuses:?}"));
+    assert_eq!(
+        statuses,
+        vec![SessionStatus::Running],
+        "nothing is written into a direct session's recording"
+    );
+}

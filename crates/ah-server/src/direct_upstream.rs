@@ -55,6 +55,8 @@ use std::time::{Duration, Instant};
 use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
+
+use crate::session_adoption::RecordedLifecycle;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
     DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
@@ -181,6 +183,14 @@ fn not_served() -> DaemonDiffAnswer {
     }
 }
 
+/// [`DirectUpstreamConfig::adoption_window`] in production. A live recorder's
+/// control link is back within seconds of a daemon restart, before the start
+/// stops anything; this is for an idle session whose event producer is the
+/// only link back (it reconnects with its next event), and it bounds how long
+/// a session whose recorder died with the previous daemon waits for its
+/// recording to be finalized.
+pub const DEFAULT_ADOPTION_WINDOW: Duration = Duration::from_secs(10 * 60);
+
 /// Tuning; [`Default`] is the production setting.
 #[derive(Debug, Clone)]
 pub struct DirectUpstreamConfig {
@@ -202,6 +212,12 @@ pub struct DirectUpstreamConfig {
     /// older, so only the machine's primary daemon may hold it (see the
     /// runtime's `holds_reverse_stream`).
     pub reverse_stream: bool,
+    /// How long after a daemon's start stopped a session its recorder had not
+    /// reconnected to (`crate::session_adoption`) the recording stays
+    /// unfinalized, so the recorder can still return and the session run
+    /// again on the server. A finalized recording is complete
+    /// (`recording/finalize`): the server takes no more of it.
+    pub adoption_window: Duration,
 }
 
 impl Default for DirectUpstreamConfig {
@@ -214,6 +230,7 @@ impl Default for DirectUpstreamConfig {
             channel_idle_timeout: Duration::from_secs(45),
             max_backoff: Duration::from_secs(30),
             reverse_stream: true,
+            adoption_window: DEFAULT_ADOPTION_WINDOW,
         }
     }
 }
@@ -674,6 +691,8 @@ struct Sent {
     /// registration that succeeds does not end it, the next accepted append
     /// does.
     upload_failing: bool,
+    /// What the recording said of the session when it was last read.
+    recorded: Option<RecordedLifecycle>,
 }
 
 /// Forget what was sent on a connection that ended or was replaced, so
@@ -964,17 +983,25 @@ fn read_records(path: &Path) -> Result<Vec<Record>, String> {
         .map_err(|err| format!("read {}: {err}", path.display()))
 }
 
-/// The last status a session's own events report.
-fn recorded_status(records: &[Record]) -> Option<SessionStatus> {
-    records.iter().rev().find_map(|record| {
-        let Record::AgentEvent(event) = record else {
-            return None;
-        };
-        match serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&event.payload).ok()? {
-            ah_rest_api_contract::SessionEvent::Status(status) => Some(status.status),
+/// What a session's own events say of how it stands.
+fn recorded_lifecycle(records: &[Record]) -> RecordedLifecycle {
+    let events: Vec<ah_rest_api_contract::SessionEvent> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::AgentEvent(event) => serde_json::from_slice(&event.payload).ok(),
             _ => None,
-        }
-    })
+        })
+        .collect();
+    RecordedLifecycle::from_events(&events)
+}
+
+/// The daemon's start stopped the session less than `window` ago and its
+/// recorder may still return: its recording is not finalized yet.
+fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    recorded
+        .stopped_by_startup_reconciliation_at
+        .is_some_and(|stopped_at| now_ms < stopped_at.saturating_add(window.as_millis() as u64))
 }
 
 async fn with_timeout<T>(
@@ -1013,9 +1040,10 @@ async fn pay_session(
     let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
     let live = lock(&inner.live).contains(session_id);
     let len = std::fs::metadata(&events).map(|meta| meta.len()).unwrap_or(0);
-    // Nothing new to upload: a live session whose recording has not grown
-    // since everything in it was acknowledged needs no read this pass.
-    let unchanged = live
+    // Nothing new to upload: a session whose recording has not grown since
+    // everything in it was acknowledged needs no read this pass (an ended one
+    // uses what the last read said of it).
+    let unchanged = (live || sent.recorded.is_some())
         && sent.seen.is_some_and(|(seen_len, seen_records)| {
             seen_len == len && outbox.acked >= seen_records
         });
@@ -1025,6 +1053,7 @@ async fn pay_session(
         match read_records(&events) {
             Ok(records) => {
                 sent.seen = Some((len, records.len() as u64));
+                sent.recorded = Some(recorded_lifecycle(&records));
                 records
             }
             Err(err) => {
@@ -1043,7 +1072,12 @@ async fn pay_session(
     // Its recorder is gone and the daemon has not caught up yet: the
     // session's own events say how it ended.
     if !live && !registration.status.is_terminal() {
-        if let Some(status) = recorded_status(&records).filter(SessionStatus::is_terminal) {
+        if let Some(status) = sent
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.latest_status.clone())
+            .filter(SessionStatus::is_terminal)
+        {
             registration.status = status;
         }
     }
@@ -1211,8 +1245,15 @@ async fn pay_session(
         }
     }
 
-    // Step 3: finalize once the session ended and everything is acknowledged.
-    if !live && registration.status.is_terminal() && outbox.acked >= total {
+    // Step 3: finalize once the session ended and everything is acknowledged —
+    // unless only the daemon's start stopped it, and its recorder may still
+    // reconnect and make it run again (`crate::session_adoption`): until the
+    // adoption window has passed, the server keeps taking its records.
+    let held_for_adoption = sent
+        .recorded
+        .as_ref()
+        .is_some_and(|recorded| awaits_adoption(recorded, inner.config.adoption_window));
+    if !live && registration.status.is_terminal() && outbox.acked >= total && !held_for_adoption {
         let body = RecordingFinalizeRequest {
             final_event_seq: total,
         };

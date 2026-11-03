@@ -1293,3 +1293,328 @@ async fn the_upstream_log_never_carries_a_credential() {
     upstream.shutdown();
     pool.shutdown();
 }
+
+/// A session as the daemon's REST read path reports it: the latest status its
+/// recording holds (`handlers::sessions`: a status event newer than the row's
+/// end decides).
+struct RecordedSessions {
+    recordings: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for RecordedSessions {
+    async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
+        let events = ah_rest_server::ahr_events::events_ahr_path(&self.recordings, session_id);
+        let status = ah_server::session_adoption::RecordedLifecycle::read(&events)
+            .ok()?
+            .latest_status?;
+        Some(DirectSessionRegistration {
+            agent: Some("claude".to_string()),
+            ..DirectSessionRegistration::bare(status)
+        })
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+}
+
+/// What a stand-in hub was sent for its sessions.
+#[derive(Default)]
+struct HubLedger {
+    statuses: Mutex<Vec<String>>,
+    appends: AtomicUsize,
+    finalizes: AtomicUsize,
+}
+
+impl HubLedger {
+    fn last_status(&self) -> Option<String> {
+        self.statuses.lock().unwrap().last().cloned()
+    }
+}
+
+/// A stand-in hub that keeps every registration's status, acknowledges every
+/// append and seals a recording on finalize, as a hub does.
+async fn start_ledger_hub(ledger: Arc<HubLedger>) -> String {
+    let (registrations, appends, finalizes) = (ledger.clone(), ledger.clone(), ledger);
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let ledger = registrations.clone();
+                async move {
+                    let status = body["status"].as_str().unwrap_or_default().to_string();
+                    ledger.statuses.lock().unwrap().push(status);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(move || {
+                let ledger = appends.clone();
+                async move {
+                    if ledger.finalizes.load(Ordering::SeqCst) > 0 {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    ledger.appends.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                        acknowledged_seq: 0,
+                    })
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/finalize",
+            post(move || {
+                let ledger = finalizes.clone();
+                async move {
+                    ledger.finalizes.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(ah_rest_api_contract::RecordingFinalizeResponse {
+                        finalized_at: "2026-11-03T06:08:39Z".to_string(),
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A previous daemon left `session_id` running and owed to the hub; this
+/// daemon starts over the same recordings with its upstream, and its startup
+/// reconciliation stops the session (no recorder within the grace).
+async fn restarted_daemon_stopped(
+    recordings: &Path,
+    session_id: &str,
+    ledger: Arc<HubLedger>,
+    config: DirectUpstreamConfig,
+) -> (
+    DirectUpstream,
+    ServerConnectionPool,
+    ah_server::recorder::RecordingAggregator,
+) {
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let started = chrono::Utc::now().timestamp_millis() as u64 - 60_000;
+    registry
+        .write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Running, started),
+            0,
+        )
+        .unwrap();
+    registry.finalize_session(session_id);
+    let outbox = outbox_path(recordings, session_id, "hub");
+    std::fs::create_dir_all(outbox.parent().unwrap()).unwrap();
+    std::fs::write(
+        &outbox,
+        serde_json::to_vec(&ah_server::direct_upstream::OutboxState::default()).unwrap(),
+    )
+    .unwrap();
+
+    let url = start_ledger_hub(ledger).await;
+    let pool = pool_for(Some(&url));
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        recordings.to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RecordedSessions {
+            recordings: recordings.to_path_buf(),
+        }),
+        config,
+    );
+    let aggregator = ah_server::recorder::RecordingAggregator::with_disconnect_grace_for_tests(
+        recordings.to_path_buf(),
+        Duration::ZERO,
+    )
+    .with_direct_upstream(Some(upstream.clone()));
+    assert_eq!(
+        aggregator.mark_stale_recordings_stopped_for_tests().await,
+        1
+    );
+    (upstream, pool, aggregator)
+}
+
+/// The fleet's case (issue 2026-10-31, "Observed on the fleet"): a daemon's
+/// start stopped a live session before its recorder came back. The upstream
+/// registers the stop but does not finalize the recording while the recorder
+/// may still return; when it does, the hub is told the session runs again and
+/// keeps taking its records.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_stopped_at_startup_is_not_finalized_before_its_recorder_can_return() {
+    let _log = TestLog::new("adoption-window");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-live-across-restart";
+    let ledger = Arc::new(HubLedger::default());
+    let (upstream, pool, aggregator) =
+        restarted_daemon_stopped(tmp.path(), session_id, ledger.clone(), fast_config()).await;
+
+    assert!(
+        wait_until(Duration::from_secs(20), || ledger.last_status().as_deref()
+            == Some("stopped"))
+        .await,
+        "the hub is told of the stop: {:?}",
+        ledger.statuses.lock().unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        ledger.finalizes.load(Ordering::SeqCst),
+        0,
+        "the recording is not finalized while the session's recorder may return"
+    );
+
+    // The recorder's event producer reconnects with its next event.
+    let socket = tmp.path().join("tm.sock");
+    let mut listener = ah_ipc::IpcListener::bind(&socket).unwrap();
+    let served = aggregator.clone();
+    let server = tokio::spawn(async move {
+        let (stream, peer) = listener.accept_with_peer().await.unwrap();
+        let _ = served.handle_connection_from(stream, peer).await;
+    });
+    let mut recorder = ah_ipc::connect(&socket).await.unwrap();
+    TaskManagerMessage::RegisterSession(ah_core::task_manager_wire::RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 1,
+    })
+    .write_to(&mut recorder)
+    .await
+    .unwrap();
+    let appends_before = ledger.appends.load(Ordering::SeqCst);
+    let acked_before = read_outbox(tmp.path(), session_id, "hub").map_or(0, |outbox| outbox.acked);
+    TaskManagerMessage::SessionEvent(SessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Info,
+        "the operator typed".to_string(),
+        None,
+        chrono::Utc::now().timestamp_millis() as u64,
+    ))
+    .write_to(&mut recorder)
+    .await
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(20), || ledger.last_status().as_deref()
+            == Some("running"))
+        .await,
+        "the hub is told the session runs again: {:?}",
+        ledger.statuses.lock().unwrap()
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || ledger
+            .appends
+            .load(Ordering::SeqCst)
+            > appends_before)
+        .await,
+        "the hub keeps taking the session's records"
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), session_id, "hub")
+                .is_some_and(|outbox| outbox.acked > acked_before && !outbox.finalized)
+        })
+        .await,
+        "the revived session's new records are acknowledged and its recording stays open"
+    );
+    assert_eq!(ledger.finalizes.load(Ordering::SeqCst), 0);
+    drop(recorder);
+    server.abort();
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// The window is bounded: a session whose recorder never returns has its
+/// recording finalized once the adoption window has passed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_window() {
+    let _log = TestLog::new("adoption-window-passes");
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(HubLedger::default());
+    let config = DirectUpstreamConfig {
+        adoption_window: Duration::from_millis(1_500),
+        ..fast_config()
+    };
+    let (upstream, pool, _aggregator) =
+        restarted_daemon_stopped(tmp.path(), "s-gone", ledger.clone(), config).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || ledger
+            .finalizes
+            .load(Ordering::SeqCst)
+            > 0)
+        .await,
+        "the recording is finalized after the window"
+    );
+    assert!(
+        read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
+        "nothing more is owed"
+    );
+    assert_eq!(ledger.last_status().as_deref(), Some("stopped"));
+    upstream.shutdown();
+    pool.shutdown();
+}

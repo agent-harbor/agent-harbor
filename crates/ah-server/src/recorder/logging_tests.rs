@@ -138,7 +138,7 @@ async fn the_startup_pass_logs_each_session_it_stops() {
         tmp.path().to_path_buf(),
         Duration::ZERO,
     );
-    assert_eq!(restarted.mark_stale_recordings_stopped_for_tests(), 2);
+    assert_eq!(restarted.mark_stale_recordings_stopped_for_tests().await, 2);
 
     let stopped = log.lines("INFO", "event=\"daemon_startup_session_marked_stale\"");
     assert_eq!(stopped.len(), 2, "one line per session: {stopped:?}");
@@ -338,5 +338,108 @@ async fn a_control_link_registration_is_logged_with_whether_it_reconnects() {
             "kind=\"control_link\"",
             "reconnect=true",
         ],
+    );
+}
+
+/// A recorder's control link registers in the session's connection
+/// bookkeeping too, and it usually registers first: it reconnects within
+/// seconds, an idle event producer only with its next event. The event
+/// producer's first connection is still logged as a new one.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_control_link_registered_first_does_not_make_the_producer_a_reconnection() {
+    let log = TestLog::new("control-then-producer");
+    let tmp = tempfile::tempdir().unwrap();
+    let agg = RecordingAggregator::with_disconnect_grace_for_tests(
+        tmp.path().to_path_buf(),
+        Duration::from_secs(60),
+    );
+    let socket = tmp.path().join("agg.sock");
+    let mut listener = IpcListener::bind(&socket).unwrap();
+    let served = agg.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            served.handle_connection_from(stream, peer).await.unwrap();
+        }
+    });
+    let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+    let mut control = ah_ipc::connect(&socket).await.unwrap();
+    TaskManagerMessage::RegisterRecorderControl(
+        ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+            "sess-linked",
+            None,
+            &capability,
+        ),
+    )
+    .write_to(&mut control)
+    .await
+    .unwrap();
+    assert_eq!(
+        TaskManagerMessage::read_from(&mut control).await.unwrap(),
+        TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+        )
+    );
+    control.shutdown().await.ok();
+    register_session(&socket, "sess-linked", 0).await;
+    tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
+
+    let registered = log.lines("INFO", "event=\"local_session_registered\"");
+    assert_eq!(
+        registered.len(),
+        2,
+        "the control link and the producer are each new: {registered:?}"
+    );
+    assert_fields(
+        &registered[0],
+        &[
+            "session_id=sess-linked",
+            "kind=\"control_link\"",
+            "reconnect=false",
+        ],
+    );
+    assert_fields(
+        &registered[1],
+        &[
+            "session_id=sess-linked",
+            "kind=\"event_producer\"",
+            "reconnect=false",
+            "previous_daemon=false",
+        ],
+    );
+    assert!(log.lines("INFO", "event=\"recorder_reconnected\"").is_empty());
+}
+
+/// A recorder returning to a session the daemon's start stopped revives it,
+/// and the revival is logged with the session.
+#[tokio::test(flavor = "current_thread")]
+async fn a_revival_after_a_restart_is_logged() {
+    let log = TestLog::new("revival");
+    let tmp = tempfile::tempdir().unwrap();
+    leave_running(tmp.path(), "sess-revived");
+    let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+        tmp.path().to_path_buf(),
+        Duration::from_secs(60),
+    );
+    assert_eq!(restarted.mark_stale_recordings_stopped_for_tests().await, 1);
+    assert!(log.lines("INFO", "event=\"daemon_restart_session_adopted\"").is_empty());
+
+    let socket = tmp.path().join("agg.sock");
+    let mut listener = IpcListener::bind(&socket).unwrap();
+    let served = restarted.clone();
+    let server = tokio::spawn(async move {
+        let (stream, peer) = listener.accept_with_peer().await.unwrap();
+        served.handle_connection_from(stream, peer).await.unwrap();
+    });
+    register_session(&socket, "sess-revived", 2).await;
+    tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
+
+    let adopted = log.lines("INFO", "event=\"daemon_restart_session_adopted\"");
+    assert_eq!(adopted.len(), 1, "one revival: {adopted:?}");
+    assert_fields(&adopted[0], &["session_id=sess-revived", "stopped_ms_ago="]);
+    assert!(
+        !log.text().contains(WORKDIR),
+        "the log names the working directory"
     );
 }

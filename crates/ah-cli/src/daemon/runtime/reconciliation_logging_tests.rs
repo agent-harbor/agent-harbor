@@ -94,9 +94,14 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         .await
         .expect("end one session");
 
-    let stopped = mark_stale_persisted_running_sessions_stopped(&store, "2026-11-03T06:08:34Z")
-        .await
-        .expect("mark the stale sessions stopped");
+    let stopped = mark_stale_persisted_running_sessions_stopped(
+        db.pool(),
+        &tenant,
+        None,
+        "2026-11-03T06:08:34Z",
+    )
+    .await
+    .expect("mark the stale sessions stopped");
     assert_eq!(stopped, 2);
 
     let text = log.text();

@@ -31,12 +31,11 @@ use ah_local_db::{AnyPool, RecordingsIndexStore};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
-use ah_rest_server::ahr_events::{
-    AhrEventWriterRegistry, count_agent_events, events_ahr_path, visit_session_info_events,
-};
+use ah_rest_server::ahr_events::{AhrEventWriterRegistry, count_agent_events, events_ahr_path};
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 
+use crate::session_adoption::{RecordedLifecycle, startup_reconciliation_mark};
 use crate::uploader::{AhrUploader, EncodedFrame};
 use ah_ipc::BoxedIpcStream;
 use std::sync::Mutex;
@@ -44,6 +43,14 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 const DEFAULT_DISCONNECTED_RECORDER_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a daemon's start waits for the recorders of the sessions a
+/// previous daemon left running before it stops the ones that did not return
+/// (`specs/Auto-Daemonization.md` § Foreground reconnection). It covers the
+/// recorder's control link, which retries with a backoff of at most 5 s
+/// (`ah_tui::recorder_control_link`), twice over: a live recorder is back
+/// within it, so its session is never stopped at all.
+const DEFAULT_STARTUP_RECONCILIATION_GRACE: Duration = Duration::from_secs(12);
 
 /// Wall-clock bound on [`DaemonSessionClient::close`]'s final best-effort
 /// flush.
@@ -114,6 +121,13 @@ struct RecordingAggregatorInner {
     next_connection_generation: AtomicU64,
     session_connections: Mutex<HashMap<String, SessionConnectionState>>,
     disconnected_recorder_grace: Duration,
+    /// How long the startup reconciliation waits for recorders to return
+    /// ([`DEFAULT_STARTUP_RECONCILIATION_GRACE`]).
+    startup_reconciliation_grace: Duration,
+    /// Serializes the decisions that stop a session at startup and revive it
+    /// when its recorder returns, with their row writes, so a stop and the
+    /// revival that follows it are applied in that order.
+    adoption: tokio::sync::Mutex<()>,
     /// Session recordings present when this aggregator instance was created.
     /// Startup reconciliation is delayed for reconnect grace, so scanning the
     /// directory at execution time would also capture sessions launched by the
@@ -122,6 +136,10 @@ struct RecordingAggregatorInner {
     /// Sessions whose recorder control link has registered with this daemon,
     /// so a later registration is logged as a reconnection.
     control_links_seen: Mutex<HashSet<String>>,
+    /// The same for its event producers (`event_producer`, `runner`). Kept
+    /// apart from the connection bookkeeping, which a control link also
+    /// registers in.
+    event_producers_seen: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -216,6 +234,7 @@ impl RecordingAggregator {
             uploader,
             recordings_index_pool,
             DEFAULT_DISCONNECTED_RECORDER_GRACE,
+            DEFAULT_STARTUP_RECONCILIATION_GRACE,
         )
     }
 
@@ -225,6 +244,7 @@ impl RecordingAggregator {
         uploader: Option<AhrUploader>,
         recordings_index_pool: Option<AnyPool>,
         disconnected_recorder_grace: Duration,
+        startup_reconciliation_grace: Duration,
     ) -> Self {
         let startup_reconciliation_candidates =
             capture_startup_reconciliation_candidates(&recordings_dir);
@@ -247,8 +267,11 @@ impl RecordingAggregator {
                 next_connection_generation: AtomicU64::new(0),
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
+                startup_reconciliation_grace,
+                adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
                 control_links_seen: Mutex::new(HashSet::new()),
+                event_producers_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
             direct_upstream: None,
@@ -297,6 +320,26 @@ impl RecordingAggregator {
             None,
             None,
             disconnected_recorder_grace,
+            disconnected_recorder_grace,
+        )
+    }
+
+    /// An aggregator over the daemon database `recordings_index_pool`, with
+    /// both grace periods chosen by the test.
+    #[doc(hidden)]
+    pub fn with_recordings_index_and_graces_for_tests(
+        recordings_dir: PathBuf,
+        recordings_index_pool: Option<AnyPool>,
+        disconnected_recorder_grace: Duration,
+        startup_reconciliation_grace: Duration,
+    ) -> Self {
+        Self::with_uploader_and_disconnect_grace(
+            recordings_dir,
+            None,
+            None,
+            recordings_index_pool,
+            disconnected_recorder_grace,
+            startup_reconciliation_grace,
         )
     }
 
@@ -310,10 +353,14 @@ impl RecordingAggregator {
     /// process started, for example because the previous daemon died before it
     /// could observe recorder disconnects.
     ///
-    /// This task waits for the disconnected-recorder grace period before
-    /// scanning so a recorder that survived a transient daemon restart can
-    /// reconnect and keep the session running. Sessions with no active
-    /// recorder after the grace period are marked stopped.
+    /// This task waits for the startup grace period
+    /// ([`DEFAULT_STARTUP_RECONCILIATION_GRACE`]) before scanning so a
+    /// recorder that survived a transient daemon restart can reconnect — its
+    /// event producer or its control link — and keep the session running.
+    /// Sessions with no active recorder after the grace period are marked
+    /// stopped, row and recording, with a mark that says the daemon's start
+    /// stopped them: a recorder that returns later revives the session
+    /// ([`crate::session_adoption`]).
     pub fn spawn_startup_stale_recording_reconciliation(&self) {
         self.spawn_startup_stale_recording_reconciliation_then(|_| async {});
     }
@@ -333,7 +380,7 @@ impl RecordingAggregator {
     {
         let this = self.clone();
         tokio::spawn(async move {
-            let grace = this.inner.disconnected_recorder_grace;
+            let grace = this.inner.startup_reconciliation_grace;
             if !grace.is_zero() {
                 tokio::time::sleep(grace).await;
             }
@@ -343,7 +390,7 @@ impl RecordingAggregator {
             // never "stale" here, and a status event written into it would
             // take the sequence number of the origin's next record.
             let uploaded = this.direct_session_ids().await;
-            let marked = this.mark_stale_recordings_stopped_except(&uploaded);
+            let marked = this.mark_stale_recordings_stopped_except(&uploaded).await;
             if marked > 0 {
                 tracing::info!(
                     marked,
@@ -355,16 +402,16 @@ impl RecordingAggregator {
     }
 
     #[doc(hidden)]
-    pub fn mark_stale_recordings_stopped_for_tests(&self) -> usize {
-        self.reconcile_stale_recordings_on_startup()
+    pub async fn mark_stale_recordings_stopped_for_tests(&self) -> usize {
+        self.reconcile_stale_recordings_on_startup().await
     }
 
     /// Immediately reconcile non-terminal recordings left by a previous daemon.
     /// Production daemon startup normally uses
     /// [`Self::spawn_startup_stale_recording_reconciliation`] so live recorders
     /// have a reconnect grace period.
-    pub fn reconcile_stale_recordings_on_startup(&self) -> usize {
-        self.mark_stale_recordings_stopped()
+    pub async fn reconcile_stale_recordings_on_startup(&self) -> usize {
+        self.mark_stale_recordings_stopped_except(&HashSet::new()).await
     }
 
     /// [`Self::handle_connection_from`] for a connection whose peer the kernel
@@ -501,7 +548,10 @@ impl RecordingAggregator {
         // Asked before this connection is registered: whether the session is
         // one this daemon already knows, from an earlier connection or as one
         // a previous daemon left.
-        let reconnect = self.reconnect_of(&session_id, self.session_connected_before(&session_id));
+        let reconnect = self.reconnect_of(
+            &session_id,
+            self.event_producer_connected_before(&session_id),
+        );
         // Initialize / update the per-session de-dup cursor based on the
         // claim from the recorder and what's already on disk. We prefer
         // an existing in-memory cursor (set by an earlier connection
@@ -510,6 +560,7 @@ impl RecordingAggregator {
         self.initialize_session_cursor(&session_id, claimed_last_seq);
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
+        self.adopt_reconnected_session(&session_id).await;
         if let Some(upstream) = self.direct_upstream.as_ref() {
             upstream.session_started(&session_id);
         }
@@ -570,9 +621,14 @@ impl RecordingAggregator {
     /// * a sender for the outbound direction is registered with the controller,
     ///   so delivery to a CLI-launched session reaches its PTY.
     ///
-    /// This connection is deliberately NOT a session-event connection: it does
-    /// not take part in the disconnected-recorder status bookkeeping, which
-    /// belongs to the recorder's `DaemonSessionClient` connection. Without a
+    /// The connection is the session's recorder, so while it is open the
+    /// session has a live recorder: the startup reconciliation spares it, a
+    /// session the daemon's start had stopped is adopted again when it
+    /// registers ([`Self::adopt_reconnected_session`]), and the
+    /// disconnected-recorder marker waits for it as for the recorder's event
+    /// producer (`DaemonSessionClient`). The control link reconnects within
+    /// seconds of a daemon restart, while an idle session's event producer
+    /// only does so with its next event. Without a
     /// controller (a daemon serving no REST) the frames have nowhere to go, but
     /// the connection is still held open and drained rather than dropped, so
     /// the recorder does not see a dead channel.
@@ -688,6 +744,8 @@ impl RecordingAggregator {
             "control_link",
             self.reconnect_of(&session_id, self.control_link_connected_before(&session_id)),
         );
+        let connection_generation = self.register_session_connection(&session_id);
+        self.adopt_reconnected_session(&session_id).await;
         debug!(session_id = %session_id, attached, "RecordingAggregator: recorder control registered");
         let writer_finished_first = loop {
             tokio::select! {
@@ -721,6 +779,11 @@ impl RecordingAggregator {
                 controller.detach_recorder_control(&session_id, &sender).await;
             }
         }
+        self.schedule_disconnected_recorder_marker(
+            &session_id,
+            connection_generation,
+            SessionStatus::Stopped,
+        );
         Ok(())
     }
 
@@ -746,7 +809,12 @@ impl RecordingAggregator {
         connection_generation: u64,
         disconnected_status: SessionStatus,
     ) {
-        let should_schedule = {
+        // The marker is owed when the session's LAST connection closes,
+        // whichever registered last: a recorder holds two (its event producer
+        // and its control link), and they close in either order. It is keyed
+        // by the latest registration, so a connection that registers during
+        // the grace cancels it.
+        let marker_generation = {
             let mut guard = match self.inner.session_connections.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -755,14 +823,13 @@ impl RecordingAggregator {
                 return;
             };
             state.active_generations.remove(&connection_generation);
-            state.generation == connection_generation
-                && state.active_generations.is_empty()
-                && state.last_status.as_ref().is_some_and(|status| !is_terminal_status(status))
+            if !state.active_generations.is_empty()
+                || state.last_status.as_ref().is_none_or(is_terminal_status)
+            {
+                return;
+            }
+            state.generation
         };
-
-        if !should_schedule {
-            return;
-        }
 
         let this = self.clone();
         let session_id = session_id.to_string();
@@ -773,7 +840,7 @@ impl RecordingAggregator {
             }
             this.mark_disconnected_recorder_if_stale(
                 &session_id,
-                connection_generation,
+                marker_generation,
                 disconnected_status,
             )
             .await;
@@ -809,10 +876,6 @@ impl RecordingAggregator {
         self.sync_recordings_index(session_id).await;
     }
 
-    fn mark_stale_recordings_stopped(&self) -> usize {
-        self.mark_stale_recordings_stopped_except(&HashSet::new())
-    }
-
     /// The direct sessions this daemon's database holds (sessions another
     /// machine registered and uploads; `ah_local_db::DirectSessions`). Empty
     /// without a database, or when it cannot be read.
@@ -826,7 +889,7 @@ impl RecordingAggregator {
             .unwrap_or_default()
     }
 
-    fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
+    async fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
         let mut marked = 0;
         for session_id in &self.inner.startup_reconciliation_candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
@@ -837,22 +900,38 @@ impl RecordingAggregator {
             if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
                 continue;
             }
-            let Ok(status) = latest_status_from_events_file(&events_path) else {
+            // Decided and written under the adoption lock, so a recorder that
+            // registers meanwhile either is seen here or sees this stop.
+            let _adoption = self.inner.adoption.lock().await;
+            if self.session_has_active_connection(session_id) {
+                continue;
+            }
+            let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
                 continue;
             };
-            let Some(status) = status else {
+            let Some(status) = lifecycle.latest_status.as_ref() else {
                 continue;
             };
-            if is_terminal_status(&status) {
+            if is_terminal_status(status) {
                 continue;
             }
 
             let ts = chrono::Utc::now().timestamp_millis() as u64;
-            let event = SessionEvent::status(SessionStatus::Stopped, ts);
-            self.write_event(session_id, &event);
+            // Marked as the start's own stop, so the session's recorder can
+            // still revive it. A session whose agent's exit is recorded has
+            // ended: its stop is unmarked and nothing revives it.
+            if !lifecycle.exited {
+                self.write_event(session_id, &startup_reconciliation_mark(ts));
+            }
+            self.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Stopped, ts),
+            );
             // A terminal marker for a session nobody records any more.
             self.inner.registry.finalize_session(session_id);
-            self.spawn_recordings_index_sync(session_id);
+            self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
+                .await;
+            self.sync_recordings_index(session_id).await;
             tracing::info!(
                 event = "daemon_startup_session_marked_stale",
                 session_id = %session_id,
@@ -863,6 +942,86 @@ impl RecordingAggregator {
             marked += 1;
         }
         marked
+    }
+
+    /// Adopt a session whose recorder just registered (its event producer or
+    /// its control link): if only a daemon's startup reconciliation had
+    /// stopped it, it runs again — a `running` status event in its recording,
+    /// and its row `running` with no end (`specs/Auto-Daemonization.md`
+    /// § Foreground reconnection). A session that ended any other way is left
+    /// as it ended.
+    ///
+    /// The first registration of a session this daemon has not seen also
+    /// learns the session's recorded status, so the disconnected-recorder
+    /// marker can tell when its recorder leaves again.
+    async fn adopt_reconnected_session(&self, session_id: &str) {
+        let known = self.known_session_status(session_id);
+        // A status this daemon saw that is not `stopped` is current; only an
+        // unknown or stopped session can need adopting.
+        if known.as_ref().is_some_and(|status| *status != SessionStatus::Stopped) {
+            return;
+        }
+        if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
+            return;
+        }
+        let _adoption = self.inner.adoption.lock().await;
+        let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        let lifecycle = match RecordedLifecycle::read(&events_path) {
+            Ok(lifecycle) => lifecycle,
+            Err(err) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "cannot read the recording of a reconnecting recorder's session"
+                );
+                return;
+            }
+        };
+        let Some(stopped_at) = lifecycle.stopped_by_startup_reconciliation_at else {
+            if known.is_none() {
+                if let Some(status) = lifecycle.latest_status {
+                    self.record_session_status_if_unknown(session_id, status);
+                }
+            }
+            return;
+        };
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+        self.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Running, ts),
+        );
+        self.update_session_row(session_id, SessionRowChange::Revived).await;
+        self.sync_recordings_index(session_id).await;
+        tracing::info!(
+            event = "daemon_restart_session_adopted",
+            session_id = %session_id,
+            stopped_ms_ago = ts.saturating_sub(stopped_at),
+            "adopted a session the daemon's start had stopped: its recorder reconnected, so it runs again"
+        );
+    }
+
+    /// Apply `change` to the session's row in the daemon database, if this
+    /// aggregator has one and the row exists.
+    async fn update_session_row(&self, session_id: &str, change: SessionRowChange) {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return;
+        };
+        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+            return;
+        };
+        let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
+        let result = match change {
+            SessionRowChange::Stopped { at_ms } => {
+                let ended_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
+                    .unwrap_or_else(chrono::Utc::now)
+                    .to_rfc3339();
+                store.publish_terminal_status(session_id, "stopped", &ended_at).await
+            }
+            SessionRowChange::Revived => store.revive_stopped_session(session_id).await,
+        };
+        if let Err(error) = result {
+            warn!(%session_id, ?change, %error, "could not update the session's row");
+        }
     }
 
     /// The sessions with a recorder connected right now.
@@ -878,16 +1037,14 @@ impl RecordingAggregator {
             .collect()
     }
 
-    /// Whether an event producer of `session_id` connected to this daemon
-    /// before (its connection bookkeeping outlives the connection). A status
-    /// recorded without a connection (`record_session_status`) leaves the
-    /// generation at 0, which no connection is given.
-    fn session_connected_before(&self, session_id: &str) -> bool {
-        let guard = match self.inner.session_connections.lock() {
+    /// Whether an event producer of `session_id` registered with this daemon
+    /// before; records that one has now.
+    fn event_producer_connected_before(&self, session_id: &str) -> bool {
+        let mut guard = match self.inner.event_producers_seen.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.get(session_id).is_some_and(|state| state.generation != 0)
+        !guard.insert(session_id.to_string())
     }
 
     /// Whether a control link of `session_id` registered with this daemon
@@ -918,6 +1075,25 @@ impl RecordingAggregator {
         guard.get(session_id).is_some_and(|state| !state.active_generations.is_empty())
     }
 
+    /// The latest status this daemon recorded for the session, if any.
+    fn known_session_status(&self, session_id: &str) -> Option<SessionStatus> {
+        let guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id).and_then(|state| state.last_status.clone())
+    }
+
+    fn record_session_status_if_unknown(&self, session_id: &str, status: SessionStatus) {
+        let mut guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(state) = guard.get_mut(session_id) {
+            state.last_status.get_or_insert(status);
+        }
+    }
+
     fn record_session_status(&self, session_id: &str, status: SessionStatus) {
         let mut guard = match self.inner.session_connections.lock() {
             Ok(g) => g,
@@ -938,11 +1114,16 @@ impl RecordingAggregator {
     /// - If we already have an in-memory cursor (this daemon has seen this
     ///   session before during its current lifetime), keep it. It is
     ///   monotonic and authoritative.
-    /// - Otherwise: open `events.ahr` (if any), count records, set the
-    ///   cursor to the max seq present.
-    /// - If the recorder claims it has confirmed more than what's on
-    ///   disk, log a warning and trust the file's max — the recorder
-    ///   will replay the missing events and dedup will keep them.
+    /// - Otherwise the cursor is the producer's claim. A
+    ///   `DaemonSessionClient` claims the last seq it wrote whole and resends
+    ///   only what follows it, so every frame it sends after the claim is
+    ///   new. The record count of `events.ahr` is no cursor: the file also
+    ///   holds records the producer never numbered (the daemon's own status
+    ///   marks, its startup stop and adoption, exit and command-output logs,
+    ///   events of other writers), and a cursor at that count dropped as
+    ///   many of the producer's first events after every daemon restart
+    ///   (`specs/Auto-Daemonization.md` § Foreground reconnection: "No agent
+    ///   state is lost").
     fn initialize_session_cursor(&self, session_id: &str, claimed_last_seq: u64) {
         let mut guard = match self.inner.last_seen_seq.lock() {
             Ok(g) => g,
@@ -952,14 +1133,9 @@ impl RecordingAggregator {
             return;
         }
         let path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        // The recording's event count seeds the session's acknowledged-event
+        // count (the recordings index), not the de-dup cursor.
         let on_disk_max = if path.exists() {
-            // We persist `event_idx` in the AHR record. For sessions that
-            // wrote via the legacy globally-incrementing index (M7 pre-M9
-            // events), the durable count is the number of agent events; the
-            // highest seq we expose to the producer is the count itself,
-            // since M9 recorders assign seq starting from 1. This conflates
-            // seq with arrival order, which is fine — the producer's
-            // sequencing is private.
             match count_agent_events(&path) {
                 Ok(events) => events as u64,
                 Err(err) => {
@@ -975,23 +1151,19 @@ impl RecordingAggregator {
             0
         };
 
-        let cursor = if claimed_last_seq <= on_disk_max {
-            on_disk_max
-        } else {
-            // Producer claims more durable than the daemon actually has.
-            // Trust the producer's view and let it re-send: setting the
-            // cursor to claimed_last_seq prevents older events from
-            // sneaking in but accepts everything > claimed.
+        if claimed_last_seq > on_disk_max {
+            // The producer wrote more than the file holds: frames the previous
+            // daemon had not read when it went away are lost, and the producer
+            // will not resend them.
             warn!(
                 session_id = %session_id,
                 claimed_last_seq,
                 on_disk_max,
-                "recorder claims more durable than daemon has; trusting producer view"
+                "recorder claims more events than the recording holds; resuming after its claim"
             );
-            claimed_last_seq
-        };
+        }
 
-        guard.insert(session_id.to_string(), cursor);
+        guard.insert(session_id.to_string(), claimed_last_seq);
         drop(guard);
 
         let mut counts = match self.inner.event_counts.lock() {
@@ -1059,17 +1231,6 @@ impl RecordingAggregator {
         index.spawn_update(session_id.to_string(), acknowledged_seq);
     }
 
-    fn spawn_recordings_index_sync(&self, session_id: &str) {
-        if self.inner.recordings_index.is_none() {
-            return;
-        }
-        let this = self.clone();
-        let session_id = session_id.to_string();
-        tokio::spawn(async move {
-            this.sync_recordings_index(&session_id).await;
-        });
-    }
-
     async fn sync_recordings_index(&self, session_id: &str) {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return;
@@ -1119,22 +1280,9 @@ impl RecordingAggregator {
         let Some(model) = payload["model"].as_str().filter(|model| !model.trim().is_empty()) else {
             return;
         };
-        // The runner names only its session; the row names the owning tenant.
-        let tenant =
-            match ah_local_db::SessionStore::tenant_id_for_session(&index.pool, session_id).await {
-                Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {
-                    Ok(org_id) => ah_local_db::TenantContext::new(org_id),
-                    Err(error) => {
-                        warn!(%session_id, %error, "Session row names an invalid tenant");
-                        return;
-                    }
-                },
-                Ok(None) => return,
-                Err(error) => {
-                    warn!(%session_id, %error, "Could not resolve the session's tenant");
-                    return;
-                }
-            };
+        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+            return;
+        };
         let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
         if let Err(error) = store.update_selected_model(session_id, model).await {
             warn!(%session_id, %error, "Could not persist acknowledged session model");
@@ -1430,6 +1578,35 @@ fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect:
     }
 }
 
+/// A change [`RecordingAggregator::update_session_row`] makes to a session's
+/// row.
+#[derive(Debug, Clone, Copy)]
+enum SessionRowChange {
+    /// The startup reconciliation stopped the session at `at_ms`.
+    Stopped { at_ms: u64 },
+    /// Its recorder returned: running again, with no end.
+    Revived,
+}
+
+/// The tenant whose row `session_id` is: the recorder names only its session.
+/// `None` when there is no row or it cannot be read.
+async fn session_tenant(pool: &AnyPool, session_id: &str) -> Option<ah_local_db::TenantContext> {
+    match ah_local_db::SessionStore::tenant_id_for_session(pool, session_id).await {
+        Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {
+            Ok(org_id) => Some(ah_local_db::TenantContext::new(org_id)),
+            Err(error) => {
+                warn!(%session_id, %error, "Session row names an invalid tenant");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            warn!(%session_id, %error, "Could not resolve the session's tenant");
+            None
+        }
+    }
+}
+
 fn capture_startup_reconciliation_candidates(recordings_dir: &std::path::Path) -> BTreeSet<String> {
     let Ok(entries) = std::fs::read_dir(recordings_dir) else {
         return BTreeSet::new();
@@ -1470,16 +1647,6 @@ fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: 
 
 fn is_terminal_status(status: &SessionStatus) -> bool {
     status.is_terminal()
-}
-
-fn latest_status_from_events_file(path: &std::path::Path) -> Result<Option<SessionStatus>> {
-    let mut latest = None;
-    visit_session_info_events(path, |event| {
-        if let SessionEvent::Status(status) = event {
-            latest = Some(status.status);
-        }
-    })?;
-    Ok(latest)
 }
 
 fn variant_name(msg: &TaskManagerMessage) -> &'static str {
@@ -3587,7 +3754,7 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(
-            restarted.mark_stale_recordings_stopped_for_tests(),
+            restarted.mark_stale_recordings_stopped_for_tests().await,
             1,
             "daemon startup should reconcile non-terminal sessions left by the previous daemon"
         );
@@ -3678,7 +3845,7 @@ mod tests {
 
         let restarted =
             RecordingAggregator::with_disconnect_grace_for_tests(recordings, Duration::ZERO);
-        let marked = restarted.mark_stale_recordings_stopped_for_tests();
+        let marked = restarted.mark_stale_recordings_stopped_for_tests().await;
         log.write(format!("marked={marked}"));
         assert_eq!(
             marked, 0,
@@ -3717,7 +3884,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let marked = tokio::time::timeout(Duration::from_secs(3), async {
-            restarted.mark_stale_recordings_stopped_for_tests()
+            restarted.mark_stale_recordings_stopped_for_tests().await
         })
         .await
         .expect("startup reconciliation should not replay noisy non-session payloads");
