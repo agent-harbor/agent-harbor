@@ -1241,8 +1241,20 @@ object instead ([REST API](#rest-api)). A client that predates AL48 never sees t
 a current server it sees an absent account's windows without the superseded 5-hour row (below),
 so it shows "no 5-hour window" (`-`), never a stale or bogus 5-hour share. One mixed-version case
 remains: a current device that synchronizes to a server older than AL48. That server serves the
-marker as an ordinary `other` window, labelled `absent` or `present`. The bars, the order and
-the availability do not read `other` windows.
+marker as an ordinary `other` window, labelled `absent` or `present`, with no share and no reset,
+and it serves no `five_hour_limit`, so the account reads as before AL48. The bars, the order and
+the availability do not read `other` windows, and a marker never reaches 90 % for a
+notification. A current client also leaves a served marker out of every window it shows or reads
+(`dense::shown_windows` on the CLI and the TUI, `windowsInForce` in the view model). Only a client
+as old as that server lists it, as an `other` window with its label and no value.
+
+A sender-side guard was considered and not built: the device would omit markers from its pushes
+until the hub's `accepted` (AL39) advertised AL48. The device learns that only from an
+acknowledgement, after its first batch, and a batch is acknowledged as a contiguous range of
+`local_seq`, so omitted markers would be acknowledged without being stored. The hub would get them
+again only from a later reading that appends history (a changed verdict, or one every
+`HISTORY_DEDUP_PERIOD_MS`), and the capability would have to be remembered across restarts. That
+is more machinery than a cosmetic row on an old client warrants; upgrading the hub ends the case.
 
 ##### Recognizing a verified account: the two signals
 

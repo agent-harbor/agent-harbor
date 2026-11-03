@@ -2824,9 +2824,8 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if awaits_first_observation(account) {
         return NO_DATA_CELL.to_string();
     }
-    let others: Vec<&AccountLimitWindow> = account
-        .windows
-        .iter()
+    // AL48: a 5-hour-limit marker a pre-AL48 hub serves is not a window.
+    let others: Vec<&AccountLimitWindow> = dense::shown_windows(account)
         .filter(|window| !is_common_window(window) && !is_reset_credits_row(window))
         .collect();
     let base = match others.as_slice() {

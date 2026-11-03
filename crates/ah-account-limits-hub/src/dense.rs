@@ -349,9 +349,14 @@ fn is_superseded(account: &AccountLimits, window: &AccountLimitWindow) -> bool {
 }
 
 /// The account's windows as every rule here reads them: all of them, except
-/// a superseded 5-hour window (AL48).
+/// a superseded 5-hour window and a 5-hour-limit marker row (AL48). A
+/// current server never serves a marker; a hub that predates AL48 serves
+/// one as an ordinary `other` window, and this client still shows none.
 pub fn shown_windows(account: &AccountLimits) -> impl Iterator<Item = &AccountLimitWindow> {
-    account.windows.iter().filter(move |window| !is_superseded(account, window))
+    account.windows.iter().filter(move |window| {
+        !is_superseded(account, window)
+            && !ah_account_limits::is_five_hour_limit_marker_str(&window.window_kind, &window.scope)
+    })
 }
 
 /// The account-wide window of `kind` (`rolling_5h`, `weekly`); never the
@@ -1408,5 +1413,43 @@ mod tests {
             ("Pace", "5h pace")
         );
         assert_eq!(five_hour_limit_detail(&unknown, NOW), None);
+    }
+
+    /// AL48, the mixed-version case: a hub that predates AL48 serves a
+    /// 5-hour-limit marker row as an ordinary `other` window (and no
+    /// `five_hour_limit`). No rule here reads it: it is not shown, not the
+    /// newest reading, and the account reads exactly as without it.
+    #[test]
+    fn test_al48_a_marker_served_by_a_pre_al48_hub_is_no_window() {
+        let mut weekly = window("weekly", Some(10.0), "ok", Some(NOW + 5 * DAY_MS));
+        weekly.observed_at_ms = NOW - 12 * MINUTE_MS;
+        let five = window("rolling_5h", Some(40.0), "ok", Some(NOW + 2 * HOUR_MS));
+        let plain = account("claude:mixed", vec![five, weekly]);
+        let mut marker = window("other", None, "ok", None);
+        marker.scope = "five_hour_limit/api".into();
+        marker.label = Some("absent".into());
+        marker.observed_at_ms = NOW;
+        let mut with_marker = plain.clone();
+        with_marker.windows.push(marker);
+
+        assert_eq!(shown_windows(&with_marker).count(), 2);
+        assert!(
+            shown_windows(&with_marker).all(|window| window.window_kind != "other"),
+            "the marker is shown"
+        );
+        assert_eq!(
+            data_cell(&with_marker, NOW, true),
+            data_cell(&plain, NOW, true)
+        );
+        assert_eq!(
+            resets_in_cell(&with_marker, NOW),
+            resets_in_cell(&plain, NOW)
+        );
+        assert_eq!(pace_phrase(&with_marker, NOW), pace_phrase(&plain, NOW));
+        // Without a served state the 5-hour window is read as before.
+        assert!(matches!(
+            bar_of(&with_marker, WindowKind::Rolling5h, NOW),
+            BarCell::Bar(_)
+        ));
     }
 }

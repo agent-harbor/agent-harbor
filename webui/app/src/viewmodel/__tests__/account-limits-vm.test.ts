@@ -63,6 +63,8 @@ import {
   limitEtaOf,
   limitEtasOf,
   fiveHourLimitNote,
+  isFiveHourLimitMarker,
+  shownWindows,
   NO_FIVE_HOUR_CAP_LABEL,
   NO_FIVE_HOUR_CAP_TITLE,
   pacingLabel,
@@ -3698,6 +3700,30 @@ describe('account-limits view model binds a verified account on its weekly limit
     expect(disagreeCard.pacing.basis).toBe('rolling_5h');
     expect(disagreeCard.fiveHourLimitNote).toBe('5-hour limit: signals disagree');
     expect(beforeCard.fiveHourLimitNote).toBeNull();
+  });
+
+  it('shows no 5-hour-limit marker a hub that predates AL48 serves as an other window', () => {
+    // Such a hub serves the marker row as an ordinary `other` window and no
+    // `five_hour_limit`: the page shows no meter for it, never counts it as
+    // the newest reading, and reads the account exactly as without it.
+    const marker = window({
+      window_kind: 'other',
+      scope: 'five_hour_limit/api',
+      label: 'absent',
+      used_percent: null,
+      reset_at_ms: null,
+      observed_at_ms: NOW,
+    });
+    const plain = account('claude:mixed', {}, [window({ used_percent: 40 }), weeklyWindow(10)]);
+    const mixed = { ...plain, windows: [...plain.windows, marker] };
+    expect(isFiveHourLimitMarker(marker)).toBe(true);
+    expect(shownWindows(mixed)).toEqual(plain.windows);
+    const card = toAccountCardModel(mixed, NOW, UTC);
+    const before = toAccountCardModel(plain, NOW, UTC);
+    expect(card.meters).toEqual(before.meters);
+    expect(card.provenance).toEqual(before.provenance);
+    expect(card.pacing).toEqual(before.pacing);
+    expect(card.fiveHour).toEqual(before.fiveHour);
   });
 
   it('applies the five_hour_limit a window_updated carries, and keeps it when the event has none', () => {

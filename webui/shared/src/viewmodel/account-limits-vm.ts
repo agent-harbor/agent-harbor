@@ -997,16 +997,28 @@ function isAccountWideFiveHour(window: AccountLimitWindow): boolean {
 }
 
 /**
- * `windows` without the superseded account-wide 5-hour row when `limit` is
- * absent; `windows` itself otherwise. Scoped 5-hour windows are kept.
+ * Whether `window` is a 5-hour-limit marker row (kind `other`, scope
+ * `five_hour_limit/…`; `ah_account_limits::is_five_hour_limit_marker`). A
+ * current server never serves one; a hub that predates AL48 serves it as an
+ * ordinary `other` window, and the page still shows none.
+ */
+export function isFiveHourLimitMarker(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'other' && window.scope.startsWith('five_hour_limit/');
+}
+
+/**
+ * `windows` without any 5-hour-limit marker row and, when `limit` is
+ * absent, without the superseded account-wide 5-hour row. Scoped 5-hour
+ * windows are kept.
  */
 export function windowsInForce(
   windows: AccountLimitWindow[],
   limit: AccountFiveHourLimit | null | undefined,
 ): AccountLimitWindow[] {
-  return isFiveHourLimitAbsent(limit)
-    ? windows.filter(window => !isAccountWideFiveHour(window))
-    : windows;
+  const absent = isFiveHourLimitAbsent(limit);
+  return windows.filter(
+    window => !isFiveHourLimitMarker(window) && !(absent && isAccountWideFiveHour(window)),
+  );
 }
 
 /** The windows of `account` every rule reads ({@link windowsInForce}). */
