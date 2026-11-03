@@ -52,7 +52,7 @@
 
 * Resolution
 
-  Fixed by db9363922 (Live-Upgrades LU-M2, OD-6). The first recorder of a session
+  Fixed by a96e98985 (Live-Upgrades LU-M2, OD-6). The first recorder of a session
   tree advertises its IPC socket, pid and daemon PID file
   (=AH_DAEMON_SPAWN_SOCKET=, =_OWNER_PID=, =_PID_FILE=); a daemon spawn
   anywhere below it, for that daemon, asks the recorder (=EnsureDaemon=),

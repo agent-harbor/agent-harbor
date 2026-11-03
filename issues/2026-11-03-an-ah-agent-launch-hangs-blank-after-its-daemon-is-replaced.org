@@ -59,7 +59,7 @@
 
   1. *The replacement itself* is the LU-M1 defect (the replaced daemon was
      an unstamped one its build's clients did not recognise), fixed on
-     =agents= by f54d688f2, and LU-M2's rule (db9363922) that a client never replaces
+     =agents= by f54d688f2, and LU-M2's rule (a96e98985) that a client never replaces
      the current daemon.
   2. *The zombie* is fixed on =agents= by 7241cc749 (a launcher reaps the
      daemon children it spawns); the fleet pin predates it.

@@ -130,7 +130,7 @@
 
 * Resolution
 
-  Fixed by db9363922 (Live-Upgrades LU-M2), for hosts whose environment names an
+  Fixed by a96e98985 (Live-Upgrades LU-M2), for hosts whose environment names an
   activation store (the Home Manager module exports =AH_ACTIVATION_STORE=;
   the fleet gets it with dotfiles branch =lu-m2-per-user-daemon-activation=,
   to merge with a pin that carries LU-M1 and LU-M2):
