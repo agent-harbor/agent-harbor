@@ -32,6 +32,7 @@ from scheduler import Conditions, NoteScheduler
 from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
 from timeline import Timeline, short
 from transcripts import SAME, change as transcript_change, normalize, stable
+from turns import PROVISIONAL
 
 STARTED = time.time()
 CACHE = Path(os.environ.get("CONDUCTOR_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/conductor"))
@@ -115,7 +116,14 @@ def parse_args(argv=None):
     g.add_argument("--screen-stt-prompt", action="store_true",
                    help="--screen: pass the on-screen identifiers to STT as its prompt (screen.stt_prompt)")
     g.add_argument("--vad-stop-secs", type=float, default=0.2)
-    g.add_argument("--no-smart-turn", action="store_true", help="end the turn at every VAD pause")
+    g.add_argument("--smart-turn", choices=["off", "gate", "veto"], default="gate",
+                   help="what Smart Turn does at a VAD pause (README.md \"Turn end: gate or veto\"): gate ends "
+                        "the turn only when it says complete; veto ends it at the pause at once and lets Smart "
+                        "Turn retract that end; off ends it at every pause (default %(default)s)")
+    g.add_argument("--no-smart-turn", action="store_true", help="the same as --smart-turn off")
+    g.add_argument("--turn-fallback-secs", type=float, default=3.0, metavar="SECS",
+                   help="with Smart Turn: the turn ends after this much silence whatever it said "
+                        "(default %(default)s)")
     g = ap.add_argument_group("audio")
     g.add_argument("--input-device", help="PortAudio input device (index or name)")
     g.add_argument("--output-device", help="PortAudio output device (index or name)")
@@ -148,6 +156,8 @@ def parse_args(argv=None):
             raise SystemExit(f"{args.config}: unknown keys {sorted(unknown)}")
         ap.set_defaults(**config)
         args = ap.parse_args(argv)
+    if args.no_smart_turn:
+        args.smart_turn = "off"
     return args
 
 
@@ -189,6 +199,11 @@ class Conductor:
         self.turns = {}  # n -> metrics
         self.cur = None
         self.turn_audio = bytearray()
+        # Detector events come from frames (on_frame) and from Smart Turn's
+        # verdicts, which arrive on their own (turns.py): one at a time.
+        self.turn_lock = asyncio.Lock()
+        if hasattr(detector, "listener"):
+            detector.listener = self._on_verdict
         # brain
         self.brain_events = [{"type": "conversation_start", "turn": 0}]
         self.brain_trigger = asyncio.Event()
@@ -250,11 +265,13 @@ class Conductor:
         playing, idle_since = self.player.snapshot()
         busy = bool(self.requests or self.deferred) or self.active is not None or playing
         return Conditions(user_speaking=self.detector.speaking, user_turn_open=self.detector.turn_open,
-                          talker_busy=busy, quiet_since=max(self.quiet_since, idle_since))
+                          talker_busy=busy, quiet_since=max(self.quiet_since, idle_since),
+                          turn_end_provisional=getattr(self.detector, "provisional", None) is not None)
 
     def settled(self):
         """Nothing left to happen without new input (file mode's end)."""
-        return not (self.detector.turn_open or self.talker_busy or self.brain_busy or self.brain_pending_user
+        return not (self.detector.turn_open or getattr(self.detector, "provisional", None) is not None
+                    or self.talker_busy or self.brain_busy or self.brain_pending_user
                     or self.stt_running or self.scheduler.pending)
 
     def _true_eos(self, n):
@@ -276,8 +293,29 @@ class Conductor:
             frame = bytes(FRAME_BYTES)
         if self.recorder is not None:
             self.recorder.add("user", time.time(), frame)
+        async with self.turn_lock:
+            sent = await self._detector_events(await self.detector.process(frame))
+            if not sent and self.detector.turn_open:
+                await self._send_audio(frame)
+        if self.args.stt_partials and self.stt is not None and self.detector.turn_open:
+            self._maybe_partial()
+        await self.maybe_deliver()
+
+    def _on_verdict(self, judgement):
+        """turns.TurnDetector.listener: a Smart Turn verdict is ready (on the loop)."""
+        task = asyncio.create_task(self._verdict(judgement))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _verdict(self, judgement):
+        async with self.turn_lock:
+            await self._detector_events(self.detector.apply(judgement))
+        await self.maybe_deliver()
+
+    async def _detector_events(self, events):
+        """Act on the detector's events; True when the current frame was sent with the pre-roll."""
         sent = False
-        for event in await self.detector.process(frame):
+        for event in events:
             kind = event[0]
             if kind == "speech_started":
                 await self._speech_started(event[1])
@@ -293,14 +331,28 @@ class Conductor:
                 self.mark("vad_pause", event[1], self.turn_no, vad_eos=event[2])
                 if self.cur_utt is None or self.tl.eos is None:
                     self.tl.eos = event[2]  # file mode keeps the true end of speech
-                self.tl.event(f"pause ({self.args.vad_stop_secs:.1f}s of silence): end-of-turn check")
+                if self.args.smart_turn != "veto":
+                    self.tl.event(f"pause ({self.args.vad_stop_secs:.1f}s of silence): end-of-turn check")
+            elif kind == "judging":
+                self.mark("smart_turn_submitted", event[1], self.turn_no, seq=event[2]["seq"],
+                          audio_secs=round(event[2]["audio_secs"], 3))
+            elif kind == "verdict":
+                j = event[2]
+                self.mark("smart_turn_verdict", event[1], self.turn_no, seq=j["seq"], p=j.get("p"),
+                          secs=j.get("secs"), outcome=j.get("outcome"), error=j.get("error"),
+                          submitted=j["submitted"])
+                if j.get("error"):
+                    self.tl.event(f"Smart Turn failed ({j['error']}): the turn ends", event[1])
+                elif str(j.get("outcome", "")).startswith("stale"):
+                    self.tl.event(f"Smart Turn's verdict (p={j['p']:.2f}) came too late to count "
+                                  f"({j['outcome']})", event[1])
             elif kind == "turn_complete":
                 await self._turn_complete(event[1], event[2])
-        if not sent and self.detector.turn_open:
-            await self._send_audio(frame)
-        if self.args.stt_partials and self.stt is not None and self.detector.turn_open:
-            self._maybe_partial()
-        await self.maybe_deliver()
+            elif kind == "turn_confirmed":
+                self._turn_confirmed(event[1], event[2])
+            elif kind == "retracted":
+                await self._retract(event[1], event[2])
+        return sent
 
     async def _send_audio(self, frame):
         self.turn_audio += frame
@@ -360,14 +412,20 @@ class Conductor:
 
     async def _turn_complete(self, now, how):
         p = self.detector.last_probability
+        provisional = how == PROVISIONAL
         self.cur["turn_end"] = now
         self.cur["turn_end_how"] = how
+        self.cur["provisional"] = provisional
         if how == "smart turn":
             self.cur["smart_turn_p"] = p
         self.mark("turn_complete", now, self.turn_no, how=how,
-                  smart_turn_p=p if how == "smart turn" else None)
-        how = f"{how}, p={p:.2f}" if how == "smart turn" and p is not None else how
-        self.tl.event(f"turn complete ({how}) -> talker + STT")
+                  smart_turn_p=p if how == "smart turn" else None, provisional=provisional)
+        if provisional:
+            self.tl.event(f"pause ({self.args.vad_stop_secs:.1f}s of silence): turn ends -> talker "
+                          "(Smart Turn may still veto; STT once it stands)")
+        else:
+            how = f"{how}, p={p:.2f}" if how == "smart turn" and p is not None else how
+            self.tl.event(f"turn complete ({how}) -> talker + STT")
         n = self.turn_no
         self.cur["commit_sent"] = time.time()
         self.mark("commit_sent", self.cur["commit_sent"], n)
@@ -382,8 +440,83 @@ class Conductor:
             self.requests.append({"kind": "reply", "turn": n})
             await self.talker.commit_and_respond()
         self.quiet_since = now
-        if self.stt is not None:
+        if self.stt is not None and not provisional:
             asyncio.create_task(self._transcribe(n, bytes(self.turn_audio)))
+
+    def _turn_confirmed(self, now, how):
+        """Veto: Smart Turn (or the silence fallback) let the provisional end stand."""
+        p = self.detector.last_probability
+        t = self.cur
+        t["turn_confirmed"] = now
+        t["turn_confirmed_how"] = how
+        if how == "smart turn":
+            t["smart_turn_p"] = p
+        self.mark("turn_confirmed", now, self.turn_no, how=how, smart_turn_p=p if how == "smart turn" else None,
+                  secs=now - t["turn_end"])
+        what = f"{how}, p={p:.2f}" if how == "smart turn" and p is not None else how
+        self.tl.event(f"turn end stands ({what}, {(now - t['turn_end']) * 1000:.0f} ms after it) -> STT", now)
+        if self.stt is not None:
+            asyncio.create_task(self._transcribe(self.turn_no, bytes(self.turn_audio)))
+
+    async def _retract(self, now, how):
+        """Veto: the provisional end is withdrawn (README.md "Turn end: gate or
+        veto"). The reply it started is cancelled: not yet begun, it is
+        cancelled as soon as the talker starts it; being generated, the talker
+        is told to stop and its late audio is dropped; already playing, playback
+        stops at once (the user heard the start of it, as after a barge-in, and
+        the talker's memory is truncated to what was played). The same turn
+        then goes on: the audio since the pause is streamed after all, STT has
+        not run, and the next turn end commits the rest, which the talker
+        answers together with the first part."""
+        n = self.turn_no
+        t = self.cur
+        rec = {"provisional_end": t.get("turn_end"), "retracted": now, "how": how,
+               "lag": now - t["turn_end"] if t.get("turn_end") else None, "p": self.detector.last_probability}
+        state = "none"
+        for request in self.requests:
+            if request.get("turn") == n and request["kind"] == "reply":
+                request["cancel"] = True  # cancelled as soon as the talker starts it
+                state = "requested"
+        for request in [r for r in self.deferred if r.get("turn") == n and r["kind"] == "reply"]:
+            self.deferred.remove(request)  # never asked for: nothing to cancel
+            state = "deferred"
+        resp = next((r for r in self.responses.values() if r["turn"] == n and r["kind"] == "reply"
+                     and not r.get("retracted") and not r.get("interrupted")), None)
+        if resp is not None:
+            rid = resp["id"]
+            resp["retracted"] = now
+            if self.player.playing:
+                self.player.flush()  # only this reply can be playing: notes wait for an idle talker
+            heard = self.player.played.get(rid, 0) / 2 / OUT_RATE
+            resp["interrupted"] = True
+            resp["heard_secs"] = heard
+            if not resp.get("done"):
+                self.cancelled.add(rid)  # its late audio is dropped
+                await self.talker.cancel(response_id=rid, item_id=resp.get("item_id"), audio_end_ms=heard * 1000)
+                state = "playing" if heard else "generating"
+            else:
+                # Fully generated already (a very late verdict): what had not played is dropped,
+                # and the brain, told what the talker said, learns what was heard.
+                state = "played"
+                total = resp["audio_bytes"] / 2 / OUT_RATE or 1
+                self._brain_event({"type": "talker_interrupted", "turn": n,
+                                   "heard": heard_part(resp["text"], heard / total)})
+            rec.update(response_id=rid, audio_received_secs=resp["audio_bytes"] / 2 / OUT_RATE, heard_secs=heard)
+        rec["reply_state"] = state
+        t.setdefault("retractions", []).append(rec)
+        t.pop("turn_end", None)
+        t.pop("provisional", None)
+        self.mark("turn_retracted", now, n, **{k: v for k, v in rec.items() if k != "retracted"})
+        heard = rec.get("heard_secs") or 0.0
+        why = "Smart Turn says the user is not done" if how == "smart turn" else "the user went on"
+        what = (f"{heard:.2f}s of the reply was heard" if heard else "nothing of the reply was heard")
+        p = f", p={rec['p']:.2f}" if how == "smart turn" and rec["p"] is not None else ""
+        self.tl.event(f"turn end withdrawn ({why}{p}, {rec['lag'] * 1000:.0f} ms after it): reply cancelled, "
+                      f"{what}; the turn goes on", now)
+        self.quiet_since = now
+        await self.talker.begin_user_audio()  # Gemini: stops its reply; Realtime: an empty buffer for the rest
+        for f in self.detector.take_held():
+            await self._send_audio(f)
 
     def stt_prompt(self):
         """The STT prompt: the identifiers of the latest screen reading (--screen-stt-prompt), or None."""
@@ -1053,6 +1186,7 @@ class Conductor:
             "vad_eos": last.get("eos"),  # the VAD's estimate of the end of speech
             "vad_pause": last.get("pause"),
             "turn_complete": last.get("turn_end"),
+            "turn_confirmed": last.get("turn_confirmed"),  # --smart-turn veto: when the end was confirmed
             "commit_sent": last.get("commit_sent"),
             "talker_committed": last.get("committed"),
             "stt_request": last.get("stt_request"),
@@ -1115,6 +1249,7 @@ class Conductor:
                 "transcript": " ".join(t.get("text", "") for t in ts).strip(),
                 "turn_end_how": ts[-1].get("turn_end_how") if ts else None,
                 "smart_turn_p": ts[-1].get("smart_turn_p") if ts else None,
+                "retractions": [r for t in ts for r in t.get("retractions", [])],
                 "reply_text": (self._reply_of(turns[-1:]) or self._reply_of(turns) or {}).get("text"),
                 "note": next((t["note"] for t in ts if t.get("note")), None),
                 "early": {"text": self.early.get(turns[-1]), "confirmed": "early_confirmed" in ts[-1],
@@ -1203,7 +1338,8 @@ async def run(args):
     if brain is not None and not await brain.check():
         await brain.close()
         raise SystemExit(f"nothing answers at {args.brain}/v1/models: start ../brain/run.sh, or pass --brain none")
-    detector = TurnDetector(vad_stop_secs=args.vad_stop_secs, smart_turn=not args.no_smart_turn)
+    detector = TurnDetector(vad_stop_secs=args.vad_stop_secs, mode=args.smart_turn,
+                            fallback_secs=args.turn_fallback_secs)
     if stt is not None:
         t = time.time()
         await stt.warm()
@@ -1228,7 +1364,8 @@ async def run(args):
         "talker_connect_secs": round(connect_secs, 4), "prefill_requested": args.talker_prefill,
         "prefill_echo": talker.prefill_echo, "stt": stt.name if stt else None, "brain": args.brain,
         "stt_partials": args.stt_partials, "brain_early": args.brain_early,
-        "vad_stop_secs": args.vad_stop_secs, "smart_turn": not args.no_smart_turn,
+        "vad_stop_secs": args.vad_stop_secs, "smart_turn": args.smart_turn != "off",
+        "smart_turn_mode": args.smart_turn,
         "context_chars": len(context), "context_update_chars": len(update_text),
         "instructions_chars": len(instructions), "audible_rms": args.audible_rms, "load_start": load_start,
         "host": os.uname().nodename,
@@ -1283,6 +1420,7 @@ async def run(args):
             secs = conductor.recorder.write(out_path)
             print(f"Recording (L user, R talker): {out_path} ({secs:.1f}s)", flush=True)
         await talker.close()
+        detector.close()
         if screen_sources is not None:
             await screen_sources.close()
         if stt is not None:

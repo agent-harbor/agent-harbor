@@ -32,6 +32,25 @@ mic ─► VAD / turn detection ─┬─► TALKER (speech-to-speech) ───
   brain, and inserts the brain's findings into the talker's conversation. It
   prints a live, timestamped event timeline (the Pipecat demo's format).
 
+## Turn end
+
+The conductor decides when the user has finished (`conductor/turns.py`;
+`conductor/README.md` "Turn end: gate or veto"). Silero VAD reports a pause
+after its stop window of silence; Smart Turn v3, a small audio model on the
+CPU, judges whether the turn so far sounds finished. Smart Turn always runs
+on a worker thread, never on the event loop, and audio keeps flowing to the
+talker while it runs. Two ways to combine them:
+
+- **Gate**: the turn ends only when Smart Turn says "complete" (or after 3 s
+  of silence). Its inference is on the reply's path.
+- **Veto**: the turn ends at the VAD pause and the reply starts at once;
+  Smart Turn's "not done" retracts that end. The talker's reply is cancelled
+  (before any audio in practice: Smart Turn answers in tens of
+  milliseconds, the talker's first audible audio comes 0.6 s or more after
+  `response.create`; later, playback stops as at a barge-in), the turn
+  re-opens, and the talker later answers the whole turn. Its inference is
+  off the reply's path; each retraction costs one cancelled talker response.
+
 ## Screen context
 
 What is on the user's screen reaches each part in the form it can use
