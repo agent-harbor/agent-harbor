@@ -2353,10 +2353,14 @@ const FIVE_HOUR_SIGNAL_LABELS: Record<string, string> = {
 };
 
 /**
- * The row detail's line on the 5-hour limit (AL48): `Verified: no 5-hour
- * limit (usage API, 12m ago)` when it is absent, `5-hour limit: signals
- * disagree` when the two signals disagree (the 5-hour bar is shown as
- * before); `null` otherwise, where the bar says all there is.
+ * The row detail's line on the 5-hour limit (AL48), worded as the terminal
+ * surfaces word it (`ah_account_limits_hub::dense::five_hour_limit_detail`):
+ * `Verified: no 5-hour limit (usage API, 12m ago)` when it is absent and
+ * served verified, `5-hour limit: none (…)` when absent but not served
+ * verified, `5-hour limit: signals disagree` when the two signals disagree
+ * (the 5-hour bar is shown as before); `null` otherwise, where the bar says
+ * all there is. A signal this version does not know reads `other signal`,
+ * so a served free-text value is never shown.
  */
 export function fiveHourLimitNote(
   limit: AccountFiveHourLimit | null | undefined,
@@ -2365,10 +2369,14 @@ export function fiveHourLimitNote(
   if (!limit) return null;
   if (isFiveHourLimitAbsent(limit)) {
     const evidence = limit.evidence;
-    if (!evidence) return 'Verified: no 5-hour limit';
-    const signal = FIVE_HOUR_SIGNAL_LABELS[evidence.signal] ?? evidence.signal;
-    const age = formatAge(Math.max(0, nowMs - evidence.observed_at_ms));
-    return `Verified: no 5-hour limit (${signal}, ${age})`;
+    const detail = evidence
+      ? ` (${FIVE_HOUR_SIGNAL_LABELS[evidence.signal] ?? 'other signal'}, ${formatAge(
+          Math.max(0, nowMs - evidence.observed_at_ms),
+        )})`
+      : '';
+    return limit.verified === true
+      ? `Verified: no 5-hour limit${detail}`
+      : `5-hour limit: none${detail}`;
   }
   if (limit.state === 'unknown' && limit.reason === 'signals_disagree') {
     return '5-hour limit: signals disagree';

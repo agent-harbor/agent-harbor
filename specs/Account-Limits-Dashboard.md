@@ -1454,7 +1454,9 @@ under the same header ([One adaptive layout](#one-adaptive-layout-operator-princ
   5-hour side is a dash. The plan line of the Account cell reads `Claude · Ultra` (the
   `plan.label`; `Claude · Max or Ultra` for a bare `max`). The row detail says "Verified: no
   5-hour limit (usage API, 12m ago)" from `evidence` (`usage_page` reads "usage page", `window`
-  "5-hour reading"), and the pace line says "Pace: 0.40× ideal pace (weekly)" in place of "5h
+  "5-hour reading", a signal this version does not know "other signal"; an absent limit not
+  served `verified: true` says "5-hour limit: none (…)"; the CLI and the TUI use the same words
+  and rule, each with its own age format), and the pace line says "Pace: 0.40× ideal pace (weekly)" in place of "5h
   pace: …".
 - **TUI** (the `ah tui` limits page): the 5h column draws `no 5h cap` in place of the bar.
 - **CLI** (`ah account-limits` and `ah credentials status`): the 5H cell reads `no 5h cap`, and

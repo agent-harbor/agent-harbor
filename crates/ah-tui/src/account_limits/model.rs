@@ -140,10 +140,10 @@ impl AccountLimitsPageModel {
                     // server that predates them) drops the stale one.
                     account.credential_summary = update.credential_summary.clone();
                     account.subscription = update.subscription.clone();
-                    // Milestone AL48: the renamed plan tier, when served.
-                    if let Some(plan) = &update.plan {
-                        account.plan = Some(plan.clone());
-                    }
+                    // Milestone AL48: the renamed plan tier, replaced with
+                    // the event's like `plan_tier` (none from another
+                    // provider or a server that predates AL48).
+                    account.plan = update.plan.clone();
                 });
                 if applied {
                     self.clock_offset_ms = update.now_ms.saturating_sub(received_at_ms);

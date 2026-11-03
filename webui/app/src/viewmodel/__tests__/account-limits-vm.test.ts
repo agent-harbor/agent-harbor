@@ -3679,6 +3679,16 @@ describe('account-limits view model binds a verified account on its weekly limit
     expect(fiveHourLimitNote({ state: 'absent', verified: true }, NOW)).toBe(
       'Verified: no 5-hour limit',
     );
+    // Worded as the terminal surfaces word it
+    // (`dense::five_hour_limit_detail`): absent but not served verified says
+    // so, and a signal this version does not know is never echoed.
+    expect(fiveHourLimitNote({ state: 'absent', verified: null }, NOW)).toBe('5-hour limit: none');
+    expect(
+      fiveHourLimitNote(
+        { ...absent, evidence: { ...absent.evidence!, signal: 'invented_future_signal' } },
+        NOW,
+      ),
+    ).toBe('Verified: no 5-hour limit (other signal, 12m ago)');
     expect(pacingLabel({ ...card.pacing, state: 'unknown', score: null })).toBe(
       'unknown (no weekly reading)',
     );

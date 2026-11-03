@@ -1492,11 +1492,12 @@ fn apply_credentials_update(
     };
     account.signed_in = update.signed_in.clone();
     account.plan_tier = update.plan_tier.clone();
-    // Milestone AL48: the renamed plan tier, when the server serves one; a
-    // server that predates it sends none, and the account keeps what it had.
-    if let Some(plan) = &update.plan {
-        account.plan = Some(plan.clone());
-    }
+    // Milestone AL48: the renamed plan tier, replaced with the event's like
+    // `plan_tier` beside it (and as the WebUI's `applyCredentialsUpdated`
+    // replaces it), so a label never outlives the plan tier it was read
+    // from; an event without one (another provider, or a server that
+    // predates AL48) drops it.
+    account.plan = update.plan.clone();
     account.availability = update.availability.clone();
     account.credentials = update.credentials.clone();
     // A server that predates AL4b sends no summary: the renderer then
@@ -5097,8 +5098,10 @@ claude:work-a
     }
 
     /// AL48: a `window_updated` event carries the account's 5-hour limit
-    /// and a `credentials_updated` event its plan; an event from a server
-    /// that predates AL48 (neither member) keeps what the account had.
+    /// and a `credentials_updated` event its plan. A `window_updated` from a
+    /// server that predates AL48 keeps the 5-hour limit the account had; a
+    /// `credentials_updated` replaces the plan with the event's, as it does
+    /// `plan_tier`.
     #[test]
     #[serial_test::parallel(env)]
     fn test_al48_events_carry_the_five_hour_limit_and_the_plan() {
@@ -5143,9 +5146,13 @@ claude:work-a
         assert!(apply_credentials_update(&mut list, &credentials));
         assert_eq!(list.accounts[0].plan, ultra.plan);
         assert_eq!(AccountCells::of(&list.accounts[0], NOW).plan, "Ultra");
+        // An event without a plan (a server that predates AL48) drops it,
+        // as the WebUI does: a label never outlives its plan tier.
         credentials.plan = None;
+        credentials.plan_tier = Some("max_5x".into());
         assert!(apply_credentials_update(&mut list, &credentials));
-        assert_eq!(list.accounts[0].plan, ultra.plan);
+        assert_eq!(list.accounts[0].plan, None);
+        assert_eq!(AccountCells::of(&list.accounts[0], NOW).plan, "max_5x");
     }
 
     /// The parser follows the WHATWG event-stream rules: CR, LF and CR LF end
