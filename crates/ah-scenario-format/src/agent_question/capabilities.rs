@@ -1751,7 +1751,9 @@ mod tests {
     /// on `UnknownAgentVersion`.
     #[test]
     fn claude_rolling_cli_question_capability_covers_window_boundaries() {
-        for version in ["2.1.140", "2.1.142", "2.1.221", "2.1.272", "2.1.286"] {
+        for version in [
+            "2.1.140", "2.1.142", "2.1.260", "2.1.272", "2.1.300", "2.1.316",
+        ] {
             let capability = capability_for(QuestionAgent::Claude, Some(version))
                 .unwrap_or_else(|| panic!("missing Claude capability for {version}"));
             assert_eq!(capability.question_tool, Some("AskUserQuestion"));

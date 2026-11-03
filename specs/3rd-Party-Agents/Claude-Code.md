@@ -484,14 +484,15 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 
 | Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
 | ----------------- | ------------------ | ------------------ | ---------------------- |
-| 2.1.140 – 2.1.300 | kept A (4 retries) | B on the 1st retry | B                      |
+| 2.1.140 – 2.1.316 | kept A (4 retries) | B on the 1st retry | B                      |
 
-| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529      | ui-login, 401                               |
-| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ------------------ | ------------------------------------------- |
-| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
-| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529          | ui-login, 401                               |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ---------------------- | ------------------------------------------- |
+| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.312  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | no retry (turn failed) | no retry (turn failed)                      |
 
-Measured 2026-10-26.
+Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312).
 
 **What the runs show:**
 
@@ -500,7 +501,8 @@ Measured 2026-10-26.
 - The session's next turn uses the rewritten login (TUI and SDK stream), so Claude Code checks the file between turns.
 - **Second-session login** (`claude auth login` in another process, the paste flow `code#state`): the login completes and writes the file; the running session then behaves exactly as for a rewritten file. The login process first looks up the current login's profile; it revokes nothing.
 - **Programmatic** (the SDK control requests `claude_authenticate`, `claude_oauth_callback`, `claude_oauth_wait_for_completion`, sent to the session's own process while the turn is pending): the login completes in-process and behaves as a rewritten file: kept on a `529` retry, used after a `401` and from the next turn.
-- **UI login** (`/login` typed while the turn is pending): the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+- **UI login** (`/login` typed while the turn is pending), 2.1.272 and 2.1.300: the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+- **UI login on 2.1.312** differs: the queued `/login` is sent with `ctrl+x ctrl+s` while the turn is pending, the login dialog opens and the login completes as account B (an `authorization_code` grant), and the pending turn then fails without a retry, on a `529` and on a `401` alike. The native-file, second-session and programmatic results are unchanged, so the selected strategy is too.
 
 **Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
 

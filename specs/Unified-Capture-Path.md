@@ -363,12 +363,13 @@ refreshes such logins
 
 ## Open Questions
 
-None in this document. The two questions the operator's answers raised
-for switching are open in
-[Credential-Switching.md § Open questions](3rd-Party-Agents/Credential-Switching.md#open-questions):
-Q3 (cloaking: refused outright, or an opt-in with a disclaimer) and Q4 (the
-substitution that predates the amended ACS-AREQ1, and who blesses a
-closed-source version).
+None. The questions the operator's answers raised for switching were decided
+on 2026-11-03 and are recorded in
+[Credential-Switching.md § Decisions](3rd-Party-Agents/Credential-Switching.md#decisions):
+Q3 (cloaking is an opt-in with a disclaimer), Q4 (today's substitution is
+reviewed against the amended ACS-AREQ1 and put behind configuration flags,
+ACS-M1 to ACS-M4) and Q5 (an agent blesses a closed-source version after an
+independent review).
 
 ## What this replaces
 

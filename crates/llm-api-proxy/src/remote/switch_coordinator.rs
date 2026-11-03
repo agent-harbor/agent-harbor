@@ -1635,7 +1635,7 @@ mod tests {
         for (agent, version, layout) in [
             (
                 AgentSoftware::Claude,
-                "2.1.312",
+                "2.1.317",
                 ConfigRoot::ClaudeSecureStorage,
             ),
             (
