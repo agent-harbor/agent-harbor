@@ -24,6 +24,10 @@ view of the same history going forward.
   per-user `ah` daemon; and `ah gc zfs-snapshots --apply` destroys through
   the snapshots daemon and exits non-zero when any destroy fails. See
   [specs/FS-Snapshots/FS-Snapshots-Overview.md](specs/FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
+- A provider set in the `fs-snapshots` configuration key (or
+  `AH_FS_SNAPSHOTS`) now does opt a launch into continuous snapshots. Until
+  now the launcher's own `--fs-snapshots auto` default masked it, so only
+  the flag could turn them on.
 
 ### Added
 
