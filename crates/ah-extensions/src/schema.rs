@@ -733,19 +733,15 @@ fn is_cron_shaped(text: &str) -> bool {
             .all(|f| f.bytes().all(|b| b.is_ascii_alphanumeric() || b"*/,-?LW#".contains(&b)))
 }
 
-/// Whether `text` has the shape of a request category (`task.create`,
-/// `legal.approve`). Membership in the closed `RequestCategory` vocabulary is
-/// enforced by `ah-org-context` when the template's `[org]` blocks are applied
-/// to a workspace, not here.
+/// Whether `text` is a member of the closed `RequestCategory` vocabulary
+/// (`task.create`, `legal.approve`, ...; `specs/Organizational-Context.md`
+/// §"Request categories"). Membership is decided by `ah-org-context`, the owner of
+/// the vocabulary, so a template that would be refused when its `[org]` blocks
+/// are applied to a workspace is refused here instead (Workspace-Templates.md
+/// §"Manifest Schema and Validation Rules"). The `"*"` wildcard and the
+/// `default` escalation key are handled by the callers.
 fn is_category_token(text: &str) -> bool {
-    let mut parts = text.split('.');
-    let valid = |p: Option<&str>| {
-        p.is_some_and(|p| {
-            !p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-    };
-    valid(parts.next()) && valid(parts.next()) && parts.next().is_none()
+    ah_org_context::is_request_category(text)
 }
 
 impl WorkspaceTemplateSpec {
@@ -2355,6 +2351,50 @@ owner_role = "marketing_owner"
         }
         // An unknown autonomy mode is an unknown variant, not a silent default.
         assert!(error_of(&mutated("\"department-owner\"", "\"hybrid\"")).contains("hybrid"));
+    }
+
+    #[test]
+    fn test_workspace_template_categories_are_checked_against_the_closed_vocabulary() {
+        // `legal.approve` is a member of the closed vocabulary: accepted as a
+        // grant and as an escalation key.
+        let legal = mutated(
+            "grants = [\"publication.approve\", \"task.create\"]",
+            "grants = [\"legal.approve\", \"requirements.change\", \"task.create\"]",
+        )
+        .replace(
+            "[workspace_template.escalation]\n",
+            "[workspace_template.escalation]\n\"legal.approve\" = [\"founder_owner\"]\n",
+        );
+        let spec = parse(&legal).expect("legal.approve is a known category").workspace_template;
+        let spec = spec.expect("template table present");
+        assert!(spec.escalation.contains_key("legal.approve"));
+
+        // Well-shaped names that are not in the vocabulary are rejected as
+        // grants and as escalation keys: the retired draft spellings, a typo,
+        // and a plausible-but-unknown category.
+        for unknown in [
+            "requirements.approve",
+            "release.approve",
+            "legal.sign",
+            "task.destroy",
+        ] {
+            let as_grant = error_of(&mutated(
+                "grants = [\"publication.approve\", \"task.create\"]",
+                &format!("grants = [\"{unknown}\"]"),
+            ));
+            assert!(
+                as_grant.contains(unknown) && as_grant.contains("request category"),
+                "grant '{unknown}' should be rejected by name, got: {as_grant}"
+            );
+            let as_key = error_of(&mutated(
+                "\"publication.approve\" = [",
+                &format!("\"{unknown}\" = ["),
+            ));
+            assert!(
+                as_key.contains(unknown) && as_key.contains("request category"),
+                "escalation key '{unknown}' should be rejected by name, got: {as_key}"
+            );
+        }
     }
 
     #[test]
