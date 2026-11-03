@@ -585,3 +585,25 @@ git add -A && git commit --no-gpg-sign -m "fix: ACP compatibility"
 cd ../..
 nix flake update opencode-local
 ```
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                             |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `opencode --session <id>`; the id is in `opencode.db` (§ Session continuation). Verified in code (`session_forker.rs`). |
+| `quit`             | assumption: `/exit`.                                                                                                    |
+| `idle_prompt`      | assumption.                                                                                                             |
+| `turn_end_report`  | the root `session.status` idle event, read by the AH plugin (in code; not observed in this work).                       |
+| `sub_agent_report` | assumption: child sessions in `session.status`.                                                                         |
+| `background_store` | assumption: none beyond the process tree.                                                                               |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                 |
+| `rearm`            | the resume summary names background commands.                                                                           |
+| `quirks`           | no `AH_OPENCODE_BINARY` override, so the pending-upgrade check resolves it from the search path only.                   |
+| `tested_versions`  | none yet.                                                                                                               |

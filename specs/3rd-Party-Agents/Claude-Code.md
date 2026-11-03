@@ -701,3 +701,25 @@ Reproduce locally:
 - Ensure `tmux` and Python `pexpect` are installed; run from repo root:
   - `python3 docs/research/Tools/SessionFileExperiments/claude.py`
 - If hooks don’t capture `transcript_path`, the script reports the latest transcript discovered under `~/.claude/projects/<sanitized-cwd>/` and makes a backup before attempting a trim.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `claude --resume <id>`; AH can fix the id at launch with `--session-id` (§ Session continuation). Verified in code (`session_forker.rs`).                                                                                                                                                                                         |
+| `quit`             | `/exit` at the idle prompt (assumption). On `SIGHUP` (its pane killed) it exited and printed `Resume this session with: claude --resume <id>` (verified, 2.1.312, lab).                                                                                                                                                           |
+| `idle_prompt`      | the `❯` input box between two rules, with the mode line below (verified, 2.1.312).                                                                                                                                                                                                                                                |
+| `turn_end_report`  | the `Stop` hook, which the recorder turns into `Session awaiting input` (verified, lab).                                                                                                                                                                                                                                          |
+| `sub_agent_report` | `SubagentStop` hook (assumption: not yet wired to the activity record).                                                                                                                                                                                                                                                           |
+| `background_store` | background shells (relay keepers reparented to the session supervisor) and Monitor watchers (non-relayed shell children of `claude`) are processes in the session tree and do not survive a restart (verified, 2.1.312); scheduled wakeups and crons are agent state that AH cannot read except from the transcript (assumption). |
+| `watcher_classes`  | a Bash tool call is an `ah-command-relay` child of `claude`; an auto-backgrounded call keeps its relay keeper, reparented to the session's supervisor; a Monitor watcher is a direct shell child of `claude` that is **not** relayed (all verified, 2.1.312 on ah 0.6.16).                                                        |
+| `rearm`            | the resume summary names each background command and Monitor so the agent can start them again; wakeups and crons are named only when observable.                                                                                                                                                                                 |
+| `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                      |
+| `tested_versions`  | 2.1.312 (observations above); no automated test yet.                                                                                                                                                                                                                                                                              |

@@ -1,0 +1,276 @@
+#+TITLE: Live Upgrades Milestones
+
+* Document
+  :PROPERTIES:
+  :status: in_progress
+  :current_milestone: LU-M1
+  :last_updated: 2026-11-03
+  :executive_summary: Make every layer of a running Agent Harbor installation upgradable without interrupting sessions, starting with the `ai --ah-lite` launch shape the fleet runs: daemon hand-over that the next launch keeps (M1), daemon restarts that never mark live sessions stopped or downgrade (M2), the agent PTY moved out of the viewer into a headless runner (M3), in-place viewer upgrades behind an "upgrading" placeholder (M4), a safe-checkpoint detector (M5), agent upgrade policies and version transitions (M6), and `ah upgrade` plus the fleet procedure (M7).
+  :next_steps: LU-M1 in progress (this session). LU-M2, LU-M3 and LU-M5 can start in parallel in separate sessions once the spec is approved.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator's decisions of 2026-11-03, recorded as LU-AREQ1 to LU-AREQ10 in specs/Live-Upgrades.md.
+  :related_specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/CLI/session.md][CLI/session.md]]
+  :END:
+
+  Every milestone lands on =agents= with a failing test first (proven by
+  reverting the fix) and is read by a separate adversarial reviewer session
+  before it is pushed. "Implementer" names who builds it; "parallel" says
+  whether it needs its own session.
+
+** Dependency Graph
+
+   #+begin_example
+   M1 ── M2 ──────────────┐
+          │               ├── M7 (ah upgrade, fleet procedure, dotfiles)
+   M3 ── M4               │      (M2 and M3 share the parenting model:
+    │                     │       the daemon spawns runners, LU-M2 first)
+    │                     │
+    └──── M6 ─────────────┘
+   M5 ───┘
+   #+end_example
+
+   - M1, M3 and M5 have no dependencies and can run at the same time.
+   - M2 follows M1 (same files: daemon startup and the client's version
+     policy).
+   - M3 follows M2 for the parenting model (the daemon's =SpawnRunner=);
+     M3's viewer work can start in parallel.
+   - M4 follows M3 (the viewer must be a follower before it can re-exec).
+   - M6 needs M3 (runner replacement) and M5 (checkpoints).
+   - M7 needs M1 and M2 for the daemon step, M4 for viewers, M6 for agents.
+     Its dotfiles step can land after M1 and M2 alone.
+
+* Milestones
+
+** LU-M1: The daemon publishes the payload identity its clients compute
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: the live-upgrades worker session on nixos-ci-bare-003 (this one)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on:
+   :END:
+
+   Issue =2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon=.
+   Spec: Live-Upgrades.md § Daemon identity (LU-M1). A defect fix under the
+   already-governing Daemon-Hot-Upgrades.md (its successor must be the serving
+   daemon), so it does not wait for Live-Upgrades.md to be approved.
+
+*** Deliverables
+    - [ ] A daemon given no =AH_DAEMON_PAYLOAD_VERSION= publishes the identity
+      of its identity executable (=AH_BIN= when set, else the running
+      executable), the rule its clients apply; the successor and rollback
+      daemons get =AH_BIN= set to their own binary.
+    - [ ] The hand-over successor is no longer stamped with the
+      installed-version directory's name.
+    - [ ] Existing hand-over tests assert the identity instead of the
+      directory name.
+
+*** Verification
+    - test_name: unstamped_daemon_publishes_its_executable_identity
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: A daemon its spawner did not stamp publishes the identity its build's clients compute.
+      status: pending (fails without the fix, verified 2026-11-03)
+    - test_name: handover_completes_when_the_predecessor_drains_longer_than_the_prepare_budget
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: The successor publishes this build's identity (asserted for every successful hand-over test through assert_handover_succeeded).
+      status: pending (fails without the fix, verified 2026-11-03)
+    - test_name: successor_behind_a_wrapper_publishes_the_identity_its_clients_compute
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: A successor whose bin/ah is a Nix-style wrapper publishes the wrapper's identity, not the stale AH_BIN the coordinator inherited.
+      status: pending (fails with the AH_BIN fix disabled, verified 2026-11-03)
+
+** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel), or this session after LU-M1
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M1
+   :depends_on: LU-M1
+   :END:
+
+   Issues =2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped=,
+   =2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades=,
+   =2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends=.
+   Spec: Live-Upgrades.md § Daemon replacement (LU-M2); OD-5, OD-6.
+
+*** Deliverables
+    - [ ] Startup marks =running= rows =reconnecting= and stops only sessions
+      whose runner did not re-register in the grace window and whose runner
+      PID is gone; a re-registering runner restores =running=.
+    - [ ] The PID file publishes =activation_version=; "current" is defined
+      with and without an activation store.
+    - [ ] A client never replaces the current daemon; recorders spawn a
+      missing daemon from the current launcher, not their own build.
+    - [ ] A daemon spawn from inside a supervised agent tree escapes it.
+    - [ ] OD-18 as decided (the PATH part of the daemon identity).
+
+*** Verification
+    - =strict_launch_after_handover_keeps_the_successor=,
+    - =daemon_restart_keeps_live_sessions_running=,
+      =older_client_does_not_downgrade_the_current_daemon=,
+      =daemon_spawned_in_an_agent_tree_outlives_the_session= (Live-Upgrades.md § Tests).
+
+** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Issue =2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent=.
+   Spec: Live-Upgrades.md § Target Process Model, § What the foreground
+   viewer still owes the person who launched it; OD-1.
+
+*** Deliverables
+    - [ ] The foreground launch starts the runner exactly as =--detach= does
+      and execs =ah session attach --launched <id>= in the same terminal.
+    - [ ] The runner serves a session socket whose snapshot carries the
+      cursor and terminal modes.
+    - [ ] Exit status, Ctrl-C, resize and the close command (=Ctrl+^= leader,
+      then =F10=) behave as today; closing the pane follows OD-1 once decided.
+    - [ ] The parenting model of § Who starts the runner (systemd transient
+      scope, or the spawn helper), shared with the daemon spawn of LU-M2.
+    - [ ] The pane marker (=@ah_attach_session=, =@ah_agent_pid=), and
+      dotfiles =ai-restore-sessions= reading it instead of walking
+      =pane_pid='s tree.
+    - [ ] The attach viewer offers every command of today's in-process viewer
+      (overlay, Agent Activity view, leader commands).
+
+*** Verification
+    - =foreground_launch_survives_pane_kill=,
+      =foreground_launch_exit_status_is_the_agents=.
+
+** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel with M5/M6 once M3 lands)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M3
+   :depends_on: LU-M3
+   :END:
+
+   Spec: Live-Upgrades.md § Viewer Upgrades; OD-3.
+
+*** Deliverables
+    - [ ] Trigger (activation pointer, =ViewerUpgradeRequested=), the
+      placeholder, the restart state file, =execve= of the new build, and
+      the fallback to the previous build.
+    - [ ] The =--check-viewer= pre-flight before the =execve=, and the wait
+      while the session reports =RunnerReplacing=.
+    - [ ] Only if OD-3 is decided (b): a respawn operation on the
+      =Multiplexer= trait (tmux =respawn-pane -k=, kill-then-spawn in the same
+      =AhPane=).
+
+*** Verification
+    - =viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
+      =viewer_upgrade_falls_back_to_previous_build=. (=viewer_and_agent_upgrade_at_once=
+      needs LU-M6 and is verified there.)
+
+** LU-M5: The activity record, safe checkpoints and the restart capture
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture
+   (LU-AREQ8, LU-AREQ9, LU-AREQ10); OD-4, OD-15.
+
+*** Deliverables
+    - [ ] The awaiting-input event carries a kind (turn finished, question
+      pending), so the detector never reads the =claude-stop-hook= label.
+    - [ ] =tool_executions= for every agent from the agent's direct command
+      relays (background keepers and watchers are recorded but do not block,
+      LU-AREQ8).
+    - [ ] The activity record from the generic signals (command relay and
+      keepers, process tree, listening sockets, PTY screen, hook events,
+      =ah agent list-background=), and the checkpoint the daemon can query.
+    - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
+      from the hub's =serve-remote= needs its own spec change
+      (Remote-LLM-Proxy.md) first and is not part of this milestone.
+    - [ ] =session.restart.capture= before every restart, the activity record
+      in the manifest for unplanned ones, redaction through secret shielding,
+      =session.activity.discrepancy= events.
+    - [ ] The Live-upgrade declarations verified per agent and version, with
+      the version probe in =RecoveryCapability=.
+
+*** Verification
+    - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,
+      =checkpoint_waits_for_draft=, =checkpoint_waits_for_sub_agent=,
+      =checkpoint_not_blocked_by_watcher=,
+      =capture_lists_background_watchers_schedules_menus_queue_<agent>=,
+      =capture_is_redacted=, =discrepancy_is_logged=,
+      =declaration_version_probe_<agent>=.
+
+** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M3 and LU-M5
+   :depends_on: LU-M3, LU-M5
+   :END:
+
+   Spec: Live-Upgrades.md § Agent Upgrades, § Which Binaries a Restart Uses;
+   Agent-Session-Supervision.md §3, §5, §7.5; OD-2, OD-7, OD-9 to OD-12.
+
+*** Deliverables
+    - [ ] Pending-upgrade detection (agent executable and runner build).
+    - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, =eager=)
+      and =runner-policy= (as OD-14 is decided).
+    - [ ] =PrepareUpgrade=, the native-session-file copy, the
+      =RunnerReplacing= fence and input rule, the hand-off file and =--adopt=
+      (workspace, sandbox, mounts, account), initial-prompt stripping, the
+      socket and =.ahr= hand-over by generation, =version_transition= events
+      and epochs, and rollback (as OD-11 is decided).
+    - [ ] The restart binary rule for every cause, and live references (Nix
+      GC roots) for recorded agent executables.
+    - [ ] AntiGravity resume argv (today restored by prompt replay).
+    - [ ] The resume summary (format, 2 KiB / 20-item cap, delivery per OD-17)
+      for upgrades and for every Agent-Session-Supervision recovery.
+
+*** Verification
+    - =eager_upgrade_resumes_conversation_<agent>= for claude, codex, grok,
+      opencode, agy; =new_sessions_policy_leaves_running_sessions=;
+      =upgrade_rollback_to_previous_executable=; =restart_binary_matrix=;
+      =crash_recovery_new_sessions_keeps_recorded_agent=;
+      =crash_recovery_eager_moves_to_current_agent=;
+      =version_transition_appends_profile_change_and_new_epoch=;
+      =old_version_is_kept_while_an_open_session_records_it=;
+      =removed_recorded_executable_falls_forward=;
+      =resume_summary_in_first_prompt=;
+      =unplanned_restart_uses_the_last_activity_record=;
+      =agent_upgrade_keeps_the_pane_and_exit_status=;
+      =events_continue_across_runner_generations=;
+      =input_before_the_fence_aborts_the_transition=;
+      =upgrade_with_two_viewers=; =viewer_and_agent_upgrade_at_once=.
+
+** LU-M7: `ah upgrade` and the fleet procedure
+   :PROPERTIES:
+   :status: planned
+   :implementer: this session (CLI), with the dotfiles change after LU-M1 and LU-M2
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on: LU-M1, LU-M2, LU-M4, LU-M6
+   :END:
+
+   Spec: Live-Upgrades.md § CLI, § Display, § Fleet Procedure, § Fleet Test
+   Plan; OD-8. Dotfiles issue
+   =2026-11-03-home-switch-never-hands-the-per-user-daemon-over=.
+
+*** Deliverables
+    - [ ] =ah upgrade status|apply|now=; the =UPGRADE= column; WebUI and hub
+      fields. =now= as OD-13 is decided.
+    - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
+      LU-M1 and LU-M2), then =ah upgrade apply=.
+    - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
+
+*** Verification
+    - =upgrade_apply_end_to_end=; the Fleet Test Plan's three stages.
