@@ -181,6 +181,16 @@ struct Counts {
 /// sends anything, registrations accepted, and every append answered
 /// `append_status`.
 async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_server_on(listener, append_status, counts)
+}
+
+/// [`start_server`] on `listener`.
+fn start_server_on(
+    listener: tokio::net::TcpListener,
+    append_status: StatusCode,
+    counts: Arc<Counts>,
+) -> String {
     let registrations = counts.clone();
     let appends = counts;
     let app = Router::new()
@@ -213,7 +223,6 @@ async fn start_server(append_status: StatusCode, counts: Arc<Counts>) -> String 
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1143,13 +1152,13 @@ async fn a_session_start_logs_the_servers_it_is_owed_to() {
     local_pool.shutdown();
 }
 
-/// A server that joins the pool after a session started holds no outbox for
-/// it, so it is never sent that session (see the ignored test below). Until
-/// that is fixed the skip is at least visible: one WARN per session and
-/// server, `upstream_session_not_owed`.
+/// A server that joins the pool while a session runs is owed that session
+/// from then on: its upload worker creates the outbox `session_started` would
+/// have, and logs that once per session and server,
+/// `upstream_session_owed_late`. The session is not reported as not owed.
 #[tokio::test(flavor = "current_thread")]
-async fn a_live_session_a_later_server_is_not_owed_is_reported_once() {
-    let log = TestLog::new("session-not-owed");
+async fn a_live_session_a_later_server_is_owed_is_reported_once() {
+    let log = TestLog::new("session-owed-late");
     let tmp = tempfile::tempdir().unwrap();
     let counts = Arc::new(Counts::default());
     let url = start_server(StatusCode::OK, counts).await;
@@ -1165,27 +1174,32 @@ async fn a_live_session_a_later_server_is_not_owed_is_reported_once() {
     pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
     assert!(
         wait_until(Duration::from_secs(20), || {
-            !log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]).is_empty()
+            !log.lines_with(&["upstream_session_owed_late", "session_id=s-early"]).is_empty()
         })
         .await,
-        "the skip is reported"
+        "the late server's claim on the session is reported"
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let reported = log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]);
+    let reported = log.lines_with(&["upstream_session_owed_late", "session_id=s-early"]);
     assert_eq!(reported.len(), 1, "reported once: {reported:#?}");
-    assert!(reported[0].contains(" WARN "), "{}", reported[0]);
+    assert!(reported[0].contains(" INFO "), "{}", reported[0]);
     assert!(reported[0].contains("server=late"), "{}", reported[0]);
+    let not_owed = log.lines_with(&["upstream_session_not_owed", "session_id=s-early"]);
+    assert!(not_owed.is_empty(), "{not_owed:#?}");
+    let outbox = read_outbox(tmp.path(), "s-early", "late");
+    assert!(
+        outbox.as_ref().is_some_and(|o| !o.finalized && o.abandoned.is_none()),
+        "{outbox:?}"
+    );
     upstream.shutdown();
     pool.shutdown();
 }
 
 /// AD-AREQ1 and AD-AREQ5: every session that runs on this machine is made
-/// known to each server it is connected to. A server added to the catalog
-/// while a session runs is not sent it. Ignored until
-/// `issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org`
-/// is fixed; run with `--run-ignored only` to see it fail.
+/// known to each server it is connected to, including a server added to the
+/// catalog while the session runs
+/// (`issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org`).
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org"]
 async fn a_server_added_while_a_session_runs_is_sent_that_session() {
     let _log = TestLog::new("late-server-gets-session");
     let tmp = tempfile::tempdir().unwrap();
@@ -1210,6 +1224,207 @@ async fn a_server_added_while_a_session_runs_is_sent_that_session() {
         .await,
         "the running session is registered with the server added after it started"
     );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// AD-AREQ2 for a server added while a session runs: the server is owed the
+/// session from when it joins, even while it is down, so it is sent the
+/// session when it comes up although the session ended in the meantime.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_added_while_a_session_runs_and_down_until_it_ended_is_sent_that_session() {
+    let _log = TestLog::new("late-server-down");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    // Reserve a port nothing listens on until the server comes up.
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let url = format!("http://{addr}");
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-early", 2);
+    upstream.session_started("s-early");
+    pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-early", "late").is_some()
+        })
+        .await,
+        "the server is owed the running session while it is down"
+    );
+    upstream.session_disconnected("s-early");
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    start_server_on(listener, StatusCode::OK, counts.clone());
+    assert!(
+        wait_until(Duration::from_secs(30), || counts
+            .registrations
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await,
+        "the session is registered with the server once it is up"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A live session a server holds no outbox for is claimed by that server's
+/// worker on every pass, not only when the pass reaches it: a pass stops at
+/// the first session whose upload is retried, so a later session would wait
+/// unclaimed and, ending meanwhile, never be sent there. Here the later
+/// session's outbox could not be written when it started (as for one that
+/// started before the server joined, the server's worker is the only one
+/// left to write it) while the earlier session's uploads keep failing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_session_is_claimed_though_an_earlier_sessions_upload_keeps_failing() {
+    let log = TestLog::new("claim-behind-failing-session");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::INTERNAL_SERVER_ERROR, counts.clone()).await;
+    let pool = pool_with_servers(&[("hub", url.as_str())]);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("hub").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-a-failing", 2);
+    write_events(tmp.path(), "s-b-later", 2);
+    // A file where the outbox directory goes: the outbox cannot be written.
+    let blocker = outbox_path(tmp.path(), "s-b-later", "hub").parent().unwrap().to_path_buf();
+    std::fs::write(&blocker, b"").unwrap();
+    upstream.session_started("s-a-failing");
+    upstream.session_started("s-b-later");
+    assert_eq!(read_outbox(tmp.path(), "s-b-later", "hub"), None);
+    assert!(
+        wait_until(Duration::from_secs(20), || counts
+            .appends
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await,
+        "the earlier session's upload is retried"
+    );
+    std::fs::remove_file(&blocker).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            read_outbox(tmp.path(), "s-b-later", "hub").is_some()
+        })
+        .await,
+        "the later session is claimed while the earlier one keeps failing"
+    );
+    let claimed = log.lines_with(&["upstream_session_owed_late", "session_id=s-b-later"]);
+    assert_eq!(claimed.len(), 1, "{claimed:#?}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A server removed from the catalog and added again while a session runs
+/// keeps the outbox it had: a settled one is not reset to owe the session
+/// again, and the session is not sent there again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_added_again_keeps_the_settled_outbox_it_had() {
+    let log = TestLog::new("late-server-settled");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::OK, counts.clone()).await;
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    write_events(tmp.path(), "s-settled", 2);
+    let path = outbox_path(tmp.path(), "s-settled", "late");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let settled = br#"{"acked":2,"finalized":false,"abandoned":"refused","reregistrations":0}"#;
+    std::fs::write(&path, settled).unwrap();
+    upstream.session_started("s-settled");
+    pool.reconcile(&catalog_of(&[("late", url.as_str())], None));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("late").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(std::fs::read(&path).unwrap(), settled.to_vec());
+    assert_eq!(counts.registrations.load(Ordering::SeqCst), 0);
+    let late = log.lines_with(&["upstream_session_owed_late"]);
+    assert!(late.is_empty(), "{late:#?}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A URL nothing listens on: a server that stays offline.
+async fn closed_url() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// Whether a session that ended before a server joined is sent to it is an
+/// open product decision (the issue above): today it is not, and the skip is
+/// reported once per session and server, `upstream_session_not_owed`. The
+/// session stays tracked here because the offline `hub` is still owed it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ended_session_is_not_sent_to_a_server_added_after_it_ended() {
+    let log = TestLog::new("session-not-owed");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::OK, counts.clone()).await;
+    let offline = closed_url().await;
+    let pool = pool_with_servers(&[("hub", offline.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || pool.status().len() == 1).await);
+    write_events(tmp.path(), "s-ended", 2);
+    upstream.session_started("s-ended");
+    upstream.session_disconnected("s-ended");
+    pool.reconcile(&catalog_of(
+        &[("hub", offline.as_str()), ("late", url.as_str())],
+        None,
+    ));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            !log.lines_with(&["upstream_session_not_owed", "session_id=s-ended"]).is_empty()
+        })
+        .await,
+        "the skip is reported"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let reported = log.lines_with(&["upstream_session_not_owed", "session_id=s-ended"]);
+    assert_eq!(reported.len(), 1, "reported once: {reported:#?}");
+    assert!(reported[0].contains(" WARN "), "{}", reported[0]);
+    assert!(reported[0].contains("server=late"), "{}", reported[0]);
+    let late = log.lines_with(&["upstream_session_owed_late"]);
+    assert!(late.is_empty(), "{late:#?}");
+    assert_eq!(read_outbox(tmp.path(), "s-ended", "late"), None);
+    assert_eq!(counts.registrations.load(Ordering::SeqCst), 0);
     upstream.shutdown();
     pool.shutdown();
 }

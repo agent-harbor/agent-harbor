@@ -1141,6 +1141,8 @@ AD-AREQ5):
    that it owes each connected server a registration of that session, and
    registers it over that server's connection (§ Daemon as local proxy,
    item 1) when the connection is live — at once, or when it comes back.
+   A server added to the catalog while the session runs is owed it from
+   then on, as if it had been connected when the session registered.
    The registration precedes the session's first upload to that server.
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The
