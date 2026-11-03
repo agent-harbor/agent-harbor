@@ -1110,6 +1110,32 @@ AD-AREQ5):
    last acknowledged offset, after any registration still owed
    (step 0).
 
+**Logged events of the daemon's startup and connections.** Why a server
+lists fewer sessions than its machines run must be answerable from the
+logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event
+carries a stable `event` field; none names a session's working directory,
+prompt, repository or environment, and a server's error text passes
+through `redact_secrets`.
+
+- `daemon_startup_session_marked_stale` (INFO), one per session either
+  startup pass marks stopped, besides the pass's count: `session_id`,
+  `pass` (`persisted_rows` for the persisted `running` rows,
+  `recordings` for the recordings with no recorder after the reconnect
+  grace) and `reason`.
+- `local_session_registered` (INFO), once per connection that registers
+  on `task_manager_sock`, a recorder's or its control link's:
+  `session_id`, `kind` (`event_producer`, `runner`, `control_link`),
+  `reconnect=false`. A connection to a session this daemon already knows
+  (one of the same kind connected earlier, or a previous daemon left its
+  recording) is `recorder_reconnected` instead, with `reconnect=true` and
+  `previous_daemon`.
+- `upstream_server_reconnect_failed` (WARN) once per failure streak, when
+  a server's connection goes down or its first attempt fails: `server`,
+  `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while
+  the server stays offline. `upstream_server_online` (INFO) when it
+  connects: `server`, `protocol`, `recovered` (whether it ends a streak),
+  `outage_ms` and `failures`.
+
 This mirrors the executor-enrollment streaming model: a worker
 produces events locally; a long-lived coordinator forwards them
 reliably to the central authority.

@@ -839,6 +839,37 @@ impl ClientCache {
     }
 }
 
+/// The failure streak a server's connection is in, from its first failed
+/// attempt to the connection that ends it: what the pool logs about it
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+#[derive(Default)]
+struct Outage {
+    /// When the first attempt of the streak failed; `None` outside a streak.
+    since: Option<std::time::Instant>,
+    /// The failed attempts and dropped connections of the streak.
+    failures: u32,
+}
+
+impl Outage {
+    fn failed(&mut self) {
+        self.since.get_or_insert_with(std::time::Instant::now);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.since.map_or(0, |since| since.elapsed().as_millis() as u64)
+    }
+}
+
+/// What one server's connection loop carries from attempt to attempt.
+#[derive(Default)]
+struct AttemptState {
+    /// Resolved once per generation, and again after the server refused it.
+    clients: ClientCache,
+    /// The failure streak the connection is in, if any.
+    outage: Outage,
+}
+
 async fn run_connection(
     weak: Weak<PoolInner>,
     name: String,
@@ -849,8 +880,7 @@ async fn run_connection(
 ) {
     let mut jitter = Jitter::seeded(&name, generation);
     let mut failures: u32 = 0;
-    // Resolved once per generation, and again after the server refused it.
-    let mut clients = ClientCache::default();
+    let mut state = AttemptState::default();
     loop {
         let attempt = failures.saturating_add(1);
         let alive = with_slot(&weak, &name, generation, |_, inner| {
@@ -864,13 +894,7 @@ async fn run_connection(
         }
 
         let (ending, stable) = match connect_and_serve(
-            &weak,
-            &name,
-            &entry,
-            generation,
-            &config,
-            &resolver,
-            &mut clients,
+            &weak, &name, &entry, generation, &config, &resolver, &mut state,
         )
         .await
         {
@@ -886,11 +910,14 @@ async fn run_connection(
             failures = 0;
         }
         if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
-            clients.reset();
+            state.clients.reset();
         }
 
         failures = failures.saturating_add(1);
         let delay = config.backoff.delay(failures, jitter.next_unit());
+        state.outage.failed();
+        // The server's own error text may quote what it was sent.
+        let error = ah_rest_api_contract::redaction::redact_secrets(&ending.message);
         let alive = with_slot(&weak, &name, generation, |slot, inner| {
             let was = slot.status.state;
             slot.status.state = ConnectionState::Offline;
@@ -900,11 +927,16 @@ async fn run_connection(
             slot.status.last_error = Some(ending.message.clone());
             slot.status.online_since = None;
             if was != ConnectionState::Offline {
+                // The one WARN of the failure streak; its repeats are DEBUG, and
+                // the connection that ends it reports it (`upstream_server_online`,
+                // `recovered=true`).
                 warn!(
+                    event = "upstream_server_reconnect_failed",
                     server = %name,
+                    failures = state.outage.failures,
                     failure = ?ending.kind,
-                    error = %ending.message,
-                    "upstream server offline"
+                    error = %error,
+                    "upstream server offline; retrying (repeats are logged at DEBUG until it recovers)"
                 );
                 let _ = inner.events.send(PoolEvent::Presence {
                     server: name.clone(),
@@ -912,7 +944,14 @@ async fn run_connection(
                 });
                 notify(inner, |observer| observer.presence_changed(&name, false));
             } else {
-                debug!(server = %name, failure = ?ending.kind, error = %ending.message, attempt = failures, "upstream reconnect failed");
+                debug!(
+                    event = "upstream_server_reconnect_failed",
+                    server = %name,
+                    failures = state.outage.failures,
+                    failure = ?ending.kind,
+                    error = %error,
+                    "upstream reconnect failed"
+                );
             }
             let _ = inner.events.send(PoolEvent::RetryScheduled {
                 server: name.clone(),
@@ -939,16 +978,16 @@ async fn connect_and_serve(
     generation: u64,
     config: &ServerPoolConfig,
     resolver: &Arc<dyn UpstreamResolver>,
-    clients: &mut ClientCache,
+    state: &mut AttemptState,
 ) -> Option<(Ending, bool)> {
-    let resolved = match clients.target(name, entry, resolver) {
+    let resolved = match state.clients.target(name, entry, resolver) {
         Ok(resolved) => resolved,
         Err(ending) => return Some((ending, false)),
     };
 
     let mut version = preferred_version(&resolved.url);
     let (client, stream) = loop {
-        let client = match clients.client(&resolved, config, version) {
+        let client = match state.clients.client(&resolved, config, version) {
             Ok(client) => client,
             Err(ending) => return Some((ending, false)),
         };
@@ -1003,7 +1042,16 @@ async fn connect_and_serve(
         // resets it (see `supervise`).
         slot.status.next_retry_ms = None;
         slot.status.connects += 1;
-        info!(server = %name, protocol = %protocol, stream = has_stream, "upstream server online");
+        info!(
+            event = "upstream_server_online",
+            server = %name,
+            protocol = %protocol,
+            stream = has_stream,
+            recovered = state.outage.since.is_some(),
+            outage_ms = state.outage.duration_ms(),
+            failures = state.outage.failures,
+            "upstream server online"
+        );
         let _ = inner.events.send(PoolEvent::Presence {
             server: name.to_string(),
             online: true,
@@ -1013,6 +1061,8 @@ async fn connect_and_serve(
     if !alive {
         return None;
     }
+    // The streak, if any, ended with this connection.
+    state.outage = Outage::default();
 
     Some(supervise(weak, name, generation, config, &client, stream).await)
 }

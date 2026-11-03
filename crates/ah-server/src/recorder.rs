@@ -41,7 +41,7 @@ use crate::uploader::{AhrUploader, EncodedFrame};
 use ah_ipc::BoxedIpcStream;
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 const DEFAULT_DISCONNECTED_RECORDER_GRACE: Duration = Duration::from_secs(2);
 
@@ -119,6 +119,9 @@ struct RecordingAggregatorInner {
     /// directory at execution time would also capture sessions launched by the
     /// new daemon and incorrectly classify them as leftovers from a crash.
     startup_reconciliation_candidates: BTreeSet<String>,
+    /// Sessions whose recorder control link has registered with this daemon,
+    /// so a later registration is logged as a reconnection.
+    control_links_seen: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -245,6 +248,7 @@ impl RecordingAggregator {
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
                 startup_reconciliation_candidates,
+                control_links_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
             direct_upstream: None,
@@ -388,7 +392,7 @@ impl RecordingAggregator {
             .await
             .context("reading RegisterSession handshake from recorder")?;
 
-        let (session_id, claimed_last_seq, runner_protocol_version) = match first {
+        let (session_id, claimed_last_seq, runner_protocol_version, kind) = match first {
             TaskManagerMessage::RegisterSession(payload) => {
                 let session_id = String::from_utf8(payload.session_id)
                     .context("session id is not valid UTF-8")?;
@@ -396,6 +400,7 @@ impl RecordingAggregator {
                     session_id,
                     payload.last_event_seq,
                     RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED,
+                    "event_producer",
                 )
             }
             TaskManagerMessage::RegisterRunner(payload) => {
@@ -413,6 +418,7 @@ impl RecordingAggregator {
                     session_id,
                     payload.last_event_seq,
                     payload.runner_protocol_version,
+                    "runner",
                 )
             }
             TaskManagerMessage::RegisterPromptSubscriber(session_id) => {
@@ -492,6 +498,10 @@ impl RecordingAggregator {
             );
         }
 
+        // Asked before this connection is registered: whether the session is
+        // one this daemon already knows, from an earlier connection or as one
+        // a previous daemon left.
+        let reconnect = self.reconnect_of(&session_id, self.session_connected_before(&session_id));
         // Initialize / update the per-session de-dup cursor based on the
         // claim from the recorder and what's already on disk. We prefer
         // an existing in-memory cursor (set by an earlier connection
@@ -504,6 +514,7 @@ impl RecordingAggregator {
             upstream.session_started(&session_id);
         }
 
+        log_local_session_registered(&session_id, kind, reconnect);
         debug!(
             session_id = %session_id,
             claimed_last_seq,
@@ -672,6 +683,11 @@ impl RecordingAggregator {
             }
         });
 
+        log_local_session_registered(
+            &session_id,
+            "control_link",
+            self.reconnect_of(&session_id, self.control_link_connected_before(&session_id)),
+        );
         debug!(session_id = %session_id, attached, "RecordingAggregator: recorder control registered");
         let writer_finished_first = loop {
             tokio::select! {
@@ -837,6 +853,13 @@ impl RecordingAggregator {
             // A terminal marker for a session nobody records any more.
             self.inner.registry.finalize_session(session_id);
             self.spawn_recordings_index_sync(session_id);
+            tracing::info!(
+                event = "daemon_startup_session_marked_stale",
+                session_id = %session_id,
+                pass = "recordings",
+                reason = "no active connection after the startup grace",
+                "marked a stale recording session stopped"
+            );
             marked += 1;
         }
         marked
@@ -853,6 +876,38 @@ impl RecordingAggregator {
             .filter(|(_, state)| !state.active_generations.is_empty())
             .map(|(session_id, _)| session_id.clone())
             .collect()
+    }
+
+    /// Whether an event producer of `session_id` connected to this daemon
+    /// before (its connection bookkeeping outlives the connection). A status
+    /// recorded without a connection (`record_session_status`) leaves the
+    /// generation at 0, which no connection is given.
+    fn session_connected_before(&self, session_id: &str) -> bool {
+        let guard = match self.inner.session_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id).is_some_and(|state| state.generation != 0)
+    }
+
+    /// Whether a control link of `session_id` registered with this daemon
+    /// before; records that one has now.
+    fn control_link_connected_before(&self, session_id: &str) -> bool {
+        let mut guard = match self.inner.control_links_seen.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        !guard.insert(session_id.to_string())
+    }
+
+    /// How a registering connection relates to what this daemon knows of
+    /// `session_id`: `earlier_connection` is whether one of the same kind
+    /// connected to it before.
+    fn reconnect_of(&self, session_id: &str, earlier_connection: bool) -> Reconnect {
+        Reconnect {
+            earlier_connection,
+            previous_daemon: self.inner.startup_reconciliation_candidates.contains(session_id),
+        }
     }
 
     fn session_has_active_connection(&self, session_id: &str) -> bool {
@@ -1327,6 +1382,51 @@ impl RecordingAggregator {
     /// Borrow the uploader if one is configured.
     pub fn uploader(&self) -> Option<AhrUploader> {
         self.inner.uploader.clone()
+    }
+}
+
+/// Whether a connection registering on `task_manager_sock` reconnects to a
+/// session this daemon already knows ([`RecordingAggregator::reconnect_of`]).
+#[derive(Clone, Copy)]
+struct Reconnect {
+    /// A connection of the same kind registered for the session earlier in
+    /// this daemon's lifetime.
+    earlier_connection: bool,
+    /// The session's recording was here when this daemon started: a previous
+    /// daemon left it.
+    previous_daemon: bool,
+}
+
+impl Reconnect {
+    fn is_reconnect(self) -> bool {
+        self.earlier_connection || self.previous_daemon
+    }
+}
+
+/// Log, once per connection, that a session's recorder (`event_producer`,
+/// `runner`) or its control link (`control_link`) registered: as
+/// `recorder_reconnected` when it reconnects to a session this daemon already
+/// knows, else as `local_session_registered` (`specs/Auto-Daemonization.md`
+/// § AHR streaming upstream, "Logged events").
+fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect: Reconnect) {
+    if reconnect.is_reconnect() {
+        info!(
+            event = "recorder_reconnected",
+            session_id = %session_id,
+            kind,
+            reconnect = true,
+            previous_daemon = reconnect.previous_daemon,
+            "a session's recorder reconnected"
+        );
+    } else {
+        info!(
+            event = "local_session_registered",
+            session_id = %session_id,
+            kind,
+            reconnect = false,
+            previous_daemon = false,
+            "a session's recorder registered"
+        );
     }
 }
 
@@ -2021,6 +2121,9 @@ where
     stream.write_all(&bytes).await.context("sending RegisterSession handshake")?;
     Ok(stream)
 }
+
+#[cfg(test)]
+mod logging_tests;
 
 #[cfg(test)]
 mod tests {

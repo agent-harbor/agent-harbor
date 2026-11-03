@@ -1251,10 +1251,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
                     .context("marking stale persisted VM sessions failed")?;
-                let stopped_sessions = session_store
-                    .mark_running_sessions_stopped(&ended_at)
-                    .await
-                    .context("marking stale persisted running sessions stopped")?;
+                let stopped_sessions =
+                    mark_stale_persisted_running_sessions_stopped(&session_store, &ended_at)
+                        .await?;
                 (failed_vm_sessions, stopped_sessions)
             };
             reconcile_startup_image_artifacts(&db).await;
@@ -3542,6 +3541,34 @@ fn autostart_self_heal_targets_this_daemon(
     ah_core::resident::daemon_profile_environment(registered_environment)
         == ah_core::resident::daemon_profile_environment(running_environment)
 }
+
+/// Mark the persisted `running` sessions a previous daemon left behind
+/// stopped, before any recorder can reconnect (`ah_local_db::SessionStore::
+/// mark_running_sessions_stopped`), logging each one
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+/// Returns how many it stopped.
+async fn mark_stale_persisted_running_sessions_stopped(
+    store: &ah_local_db::SessionStore,
+    ended_at: &str,
+) -> Result<u64> {
+    let stopped = store
+        .mark_running_sessions_stopped_returning_ids(ended_at)
+        .await
+        .context("marking stale persisted running sessions stopped")?;
+    for session_id in &stopped {
+        info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "persisted running when this daemon started",
+            "marked a stale persisted session stopped"
+        );
+    }
+    Ok(stopped.len() as u64)
+}
+
+#[cfg(test)]
+mod reconciliation_logging_tests;
 
 #[cfg(test)]
 mod tests {

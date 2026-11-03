@@ -1,0 +1,123 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The daemon's startup reconciliation logs each persisted session it marks
+//! stopped (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged
+//! events"), besides the count.
+//!
+//! The test captures its own thread's tracing output (a current-thread
+//! runtime), writes it to a log file, and prints the path and size only on
+//! failure.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use super::mark_stale_persisted_running_sessions_stopped;
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured logs").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+struct TestLog {
+    path: PathBuf,
+    captured: Captured,
+}
+
+impl TestLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.captured.0.lock().expect("captured logs")).into_owned()
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.path, self.text());
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Two `running` rows and a `completed` one: one INFO line per row it stops,
+/// naming the session, and none for the row it leaves alone.
+#[tokio::test(flavor = "current_thread")]
+async fn the_startup_pass_logs_each_persisted_session_it_stops() {
+    let log = TestLog {
+        path: std::env::temp_dir().join(format!(
+            "ah-cli-daemon-reconciliation-logging-{}.log",
+            std::process::id()
+        )),
+        captured: Captured::default(),
+    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let db = ah_local_db::Database::open_in_memory().await.expect("open the database");
+    let tenant = ah_local_db::TenantContext::default();
+    let org_id = tenant.org_id().as_str().to_string();
+    for id in ["sess-stale-a", "sess-stale-b", "sess-done"] {
+        ah_local_db::test_insert_minimal_session_row(db.pool(), id, &org_id)
+            .await
+            .expect("insert a session row");
+    }
+    let store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+    store
+        .update_status("sess-done", "completed", Some("2026-11-01T00:00:00Z"))
+        .await
+        .expect("end one session");
+
+    let stopped = mark_stale_persisted_running_sessions_stopped(&store, "2026-11-03T06:08:34Z")
+        .await
+        .expect("mark the stale sessions stopped");
+    assert_eq!(stopped, 2);
+
+    let text = log.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains(" INFO ")
+                && line.contains("event=\"daemon_startup_session_marked_stale\"")
+                && line.contains("pass=\"persisted_rows\"")
+                && line.contains("reason=")
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "one line per stopped session: {lines:?}");
+    for id in ["sess-stale-a", "sess-stale-b"] {
+        assert!(
+            lines.iter().any(|line| line.contains(&format!("session_id={id}"))),
+            "{id} is named: {lines:?}"
+        );
+    }
+    assert!(
+        !text.contains("sess-done"),
+        "an ended session is not touched"
+    );
+}
