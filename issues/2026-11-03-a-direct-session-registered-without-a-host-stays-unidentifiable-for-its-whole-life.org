@@ -1,0 +1,196 @@
+#+TITLE: A direct session registered without a host stays unidentifiable for its whole life, and nothing reports the host as missing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ fadea0ad5 (agents); hub =macbook-2012= read with =ah 0.6.16-dev= (=/nix/store/03fbvq7y0pg04155zkjp86z5sa1khram-agent-harbor-cli-0.6.16/bin/ah=)
+  :area: crates/ah-rest-server/src/handlers/direct_sessions.rs (=runtime_config=, =origin_header=, =register_direct_session=), crates/ah-rest-api-contract/src/direct_sessions.rs (=DirectSessionRegistration::host=, =DIRECT_SESSION_ORIGIN_HEADER=), crates/ah-cli/src/session_cmd.rs (the =Host:= line), specs/Auto-Daemonization.md AD-AREQ6, specs/CLI/session.md § =ah session list=
+  :END:
+
+* Observed
+
+  Since =6b292044f5= (2026-11-02) a direct session's registration may carry
+  the machine's device name, and most now do. Four live sessions do not, and
+  for those the hub says nothing at all about where they run — not even that
+  the field is missing.
+
+  =ah session show 269ade17-dc07-45e6-a6a0-f45cfa78f764 --server macbook-2012=,
+  2026-11-03:
+
+  #+begin_example
+  ID:        269ade17-dc07-45e6-a6a0-f45cfa78f764
+  Status:    running
+  Priority:  normal
+  Input:     awaiting input
+             signal: claude-stop-hook
+  Agent:     claude, version not reported (model: not reported, count: 1)
+  Runtime:   Local
+  Workspace: not disclosed by its host
+  Prompt:    not disclosed by its host
+  Created:   2026-11-02T07:02:15.973Z
+  Updated:   2026-11-03T06:15:06.063Z
+  #+end_example
+
+  The same command on a session whose registration did carry one:
+
+  #+begin_example
+  Agent:     claude 2.1.312 (model: not reported, count: 1)
+  Workspace: not disclosed by its host (runs on m3)
+  Host:      m3
+  #+end_example
+
+  Two things to read off the first output. The agent's unknown version prints
+  as =version not reported=; the unknown host prints as *nothing* — the
+  =Host:= line is absent, so a reader cannot tell that a host is a field this
+  record could have. And the session is not stale: it was created on
+  2026-11-02 at 07:02 and was still being updated 23 hours later, at
+  2026-11-03T06:15:06Z. Updates reach the hub for its whole life and never
+  bring a host with them.
+
+** How many, and which population
+
+   =ah session list --server macbook-2012 --all --json=, 2026-11-03: 291
+   records. They are two populations, and only the first is routable:
+
+   | records | shape                                                                   | host present |
+   |---------+-------------------------------------------------------------------------+--------------|
+   |      76 | direct registrations (=withheld= = workspace, prompt, vcs)              | yes          |
+   |       4 | direct registrations, same shape                                        | *no*         |
+   |     211 | not direct registrations: no =withheld=, =mountPath= =/tmp/workspace=, =snapshotProvider= =in_place=, prompt =Unknown task=, agent version =unknown= or =latest= | n/a          |
+
+   All 211 are terminal (139 completed, 45 failed, 27 stopped) and six carry
+   hand-written test ids (=footprint-warm=, =footprint-load-0=,
+   =footprint-load-1=, =daemon-restart-stale-session=,
+   =disconnected-recorder-session=, =recorder-channel-pty-session=; three of
+   them dated =1970-01-01T00:00:01Z=). They are not sessions a manager routes
+   to, so a count of "sessions with no =workspace.host=" taken over the whole
+   list mixes them in. Over the 80 direct registrations the figure is 4.
+
+   The four, all registered inside one seven-minute window:
+
+   | session                              | created              | last update          | awaiting input |
+   |--------------------------------------+----------------------+----------------------+----------------|
+   | =2c827615-b10f-4096-a310-00f9e29b196e= | 2026-11-02T06:55:36Z | 2026-11-02T13:18:14Z | yes            |
+   | =334c6d28-3eea-4641-9527-49889558b078= | 2026-11-02T06:57:39Z | 2026-11-03T04:57:46Z | no             |
+   | =707e8c3d-20bd-46d3-b95b-1eb6f75e4c20= | 2026-11-02T06:58:00Z | 2026-11-02T07:00:05Z | yes            |
+   | =269ade17-dc07-45e6-a6a0-f45cfa78f764= | 2026-11-02T07:02:15Z | 2026-11-03T06:15:06Z | yes            |
+
+   Each also reports an empty agent version, and the earliest registration
+   that does carry a host is =2026-10-31T13:28:16Z=. The shape is consistent
+   with one machine's daemon predating =6b292044f5=: a daemon that holds a
+   running session is never replaced under it, so these four keep registering
+   from the older binary for as long as they run. Three of the eight sessions
+   awaiting input on this hub are among them.
+
+* Expected
+
+  *That an unknown host is reported as unknown is specified, and is not what
+  happens.* specs/Auto-Daemonization.md AD-AREQ6, marked ✓ Met: "A field the
+  server does not know is shown as not reported or withheld, never as a
+  placeholder value." The version and model obey this; the host does not.
+  =crates/ah-cli/src/session_cmd.rs= prints the line under
+  =if let Some(host) = &session.workspace.host=, so an absent host removes the
+  line instead of rendering it as not reported. The regression test
+  =direct_launch_is_identified_on_the_hub_by_host_agent_and_description=
+  asserts the positive case (=Host:      build-07=) and pins nothing for the
+  absent one.
+
+  *That the host may be absent at all is specified, so that half is not a
+  defect.* specs/CLI/session.md § =ah session list= states the host is shown
+  "when the session names the machine it runs on", and AD-AREQ6 has the
+  registration name each field "only when known". A session that does not
+  name its machine is therefore conformant as written.
+
+  *Not specified. Proposed:* the hub does not in fact need the optional field
+  to answer "which machine". =origin_header()= refuses any registration that
+  does not name the caller —
+
+  #+begin_quote
+  the X-AH-Device-Id header must name the calling machine's device id
+  #+end_quote
+
+  — and =register_direct_session= stores that value as
+  =DirectSessionRecord::origin_device_id=, which
+  =require_direct_upload_origin()= then enforces on every later upload of the
+  session. =DIRECT_SESSION_ORIGIN_HEADER= has been mandatory since
+  =b774f8b1c0e= (2026-10-29), three days before the =host= field existed, so
+  the hub holds an origin for all four of these sessions right now.
+  =runtime_config()= could fall back to it, and the read-back could render it
+  as an origin rather than omitting the line.
+
+  The trade-off is real and should be stated with the proposal: a =DeviceId=
+  is 128 bits as 32 lowercase hex characters (=DeviceId::derive=), so it
+  identifies a machine without naming one. Sessions from one machine would
+  group together and a manager could learn the mapping once, which is more
+  than the nothing shown today, but it is not the device name.
+  Resolving one to a name is what a device registry would do, and
+  =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org=
+  records that gap: =vault_devices= carries =device_id= and =device_name=, but
+  no production path enrolls a second device and the roster is not synced.
+
+  *Also unspecified, and inferred from the code rather than measured:* nothing
+  preserves a host an earlier registration reported. =agent_config()= takes a
+  =previous= argument for exactly this, so that "a registration that knows
+  less never erases what the server learned"; =runtime_config()= has no
+  equivalent and rebuilds the workspace object from the current registration
+  alone. A daemon that reported a host and then re-registered without one
+  would drop it. I did not observe this happening.
+
+* Nothing says which window either
+
+  Even with the host, a manager driving tmux cannot match a session to a
+  window. specs/State-Persistence.md's session table carries =mux_session= and
+  =mux_window= (and the CLI sets a tmux pane option =@ah_attach_session= on
+  every attach placement, specs/CLI/session.md § =ah session attach=), but
+  =session_record()= in =direct_sessions.rs= sets =mux_session=,
+  =mux_window=, =pane_left= and =pane_right= to =None= for every direct
+  registration, and =DirectSessionRegistration= has no field for any of them.
+
+  *Not specified. Proposed:* either the registration carries the multiplexer
+  coordinates the launching machine already knows, or — since a window name
+  often is the working directory, which item 6 withholds — the sanctioned
+  route stays the operator's label, in which case what unblocks the manager is
+  decision 1 of
+  =issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org=.
+  Which of the two it is, is a disclosure decision, not an implementation
+  choice. Worth noting for whoever takes it: *0 of the 291 records on this hub
+  carry a description*, so the label route currently labels nothing.
+
+* Evidence
+
+  Read-only, from a workstation that is not the hub:
+
+  #+begin_src sh
+  ah --version                                              # ah 0.6.16-dev (channel release)
+  ah session list --server macbook-2012 --all --json        # 291 records, counted above
+  ah session show 269ade17-dc07-45e6-a6a0-f45cfa78f764 --server macbook-2012
+  ah session show 3b75e6d4-b6c0-49d2-be61-057ed15ea7e9 --server macbook-2012
+  #+end_src
+
+  The hub itself carries =6b292044f5= or later: it serves =workspace.host= for
+  76 sessions, and that key is written only by the =runtime_config()= that
+  commit added. So the four blank hosts are not a stale hub.
+
+  The counts and the tables are from the =--json= output of the listing above.
+  The claim about which daemon registered the four is inferred from their
+  seven-minute window, their empty agent versions and the roll-out dates; it
+  was not confirmed on the host.
+
+  First reported by the =main-manager= session, which measured 6 of 10
+  awaiting-input sessions with an empty =workspace.host= at about 08:10 on
+  2026-11-03. The re-measurement here puts it at 3 of 8 awaiting input and 4
+  of 80 direct registrations; the difference is the mixed population above and
+  sessions that ended in between.
+
+* Related
+
+  - =issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org=
+    — the label half of the same manager's problem, blocked on a product
+    decision. Host and label are wanted together: either alone leaves several
+    sessions on one machine reading alike.
+  - =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org=
+    — why an origin device id cannot be resolved to a device name today.
+  - =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=
+    — the operator decision of 2026-10-27 that withholds the working
+    directory, which is what makes the host load-bearing.

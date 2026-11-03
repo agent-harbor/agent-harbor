@@ -50,3 +50,39 @@
   Either one, once decided, is a spec change to item 6 and the API.md
   request, a field in =DirectSessionRegistration=, and the daemon filling it
   in =AppStateLocalSessions::describe=.
+
+* 2026-11-03: measured on a live hub — the label route labels nothing, and a manager is asking for the decision
+
+  Decision 1 above is now blocking an operator rather than waiting in the
+  abstract. =ah session list --server macbook-2012 --all --json=, 2026-11-03,
+  read with =ah 0.6.16-dev=: *0 of 291 records carry a =description=*, and 80
+  of those are direct registrations the field applies to. Eight sessions are
+  awaiting input, every one of them =claude=, every one with an empty prompt
+  and no label:
+
+  #+begin_example
+  3b75e6d4  host m3                 awaiting input   claude 2.1.312
+  03ea4027  host m1                 awaiting input   claude 2.1.312
+  3f5ac930  host nixos-ci-bare-003  awaiting input   claude 2.1.312
+  882e9629  host m1-mini            awaiting input   claude 2.1.312
+  4d1c914f  host nixos-ci-bare-002  awaiting input   claude
+  269ade17  (no host)               awaiting input   claude
+  707e8c3d  (no host)               awaiting input   claude
+  2c827615  (no host)               awaiting input   claude
+  #+end_example
+
+  So the five that do name a host are distinguishable only by that host, and
+  two of them share nothing else; the three with no host are distinguishable
+  only by their uuid. The =main-manager= session asked for "every session to
+  record its host and a human-readable name", because without one it cannot
+  match a session to the tmux window it runs in.
+
+  This does not change what is written above: AD-AREQ6 settled on 2026-10-31
+  that no label is derived from the working directory, and that is an operator
+  decision, not an oversight. What it adds is the cost of the decision staying
+  open, measured: with =--description= unused everywhere, the hub's list of
+  live sessions carries no human-readable identifier at all.
+
+  The host half, including why the hub could name the origin machine without
+  the optional field, is in
+  =issues/2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life.org=.
