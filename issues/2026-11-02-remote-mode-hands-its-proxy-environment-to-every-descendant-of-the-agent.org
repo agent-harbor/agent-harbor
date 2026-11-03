@@ -67,8 +67,8 @@
     until the unified capture path replaces the relay (UCP-M1, UCP-M2).
   - Only agent processes are wired through the proxy; every other descendant
     is left alone (=specs/Unified-Capture-Path.md= § Decisions, UCP-Q2).
-    Whether a nested agent joins its parent's session or launches on its own
-    is UCP-Q5, open.
+    A nested agent of the parent's type joins its session; another type is
+    launched on its own (UCP-Q5).
 
 * Direction considered before the decision
 

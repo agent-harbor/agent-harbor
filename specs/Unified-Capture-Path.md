@@ -3,9 +3,9 @@
 > **Status:** ☐ Planned. The authoritative requirements below were stated by
 > the operator on 2026-11-01. The design is a proposal: nothing here is
 > implemented yet, and the sections it supersedes describe what runs today
-> (§ What this replaces). The operator answered UCP-Q1 to UCP-Q3 on
-> 2026-11-03 (§ Decisions). Two follow-up questions those answers raise,
-> UCP-Q4 and UCP-Q5, are open for the operator.
+> (§ What this replaces). The operator answered UCP-Q1 to UCP-Q5 on
+> 2026-11-03 (§ Decisions). UCP-Q6, raised by those answers, is open for
+> the operator.
 >
 > Namespace `UCP` (unified capture path): requirements `UCP-AREQn`,
 > milestones `UCP-Mn`, questions `UCP-Qn`.
@@ -103,7 +103,7 @@ where measurements rule out every other way. ACS-AREQ1 is stated for
 switching accounts. The operator's answer to UCP-Q1 (§ Decisions) refines
 when the proxy may touch an agent's auth headers, per agent and version. How
 that applies to the credential a remote-mode session **starts** with is
-UCP-Q4. Nothing in this design depends on the answers, except the remote
+UCP-Q4, also decided. Nothing in this design depends on the answers, except the remote
 proxy's header handling.
 
 ## Design
@@ -298,53 +298,63 @@ Asked what to do until UCP-M1 and UCP-M2 land: nothing. Remote mode keeps
 handing `HTTPS_PROXY` to descendants until this design replaces the relay
 ([issue 2026-11-02, remote mode hands its proxy environment to every descendant](../issues/2026-11-02-remote-mode-hands-its-proxy-environment-to-every-descendant-of-the-agent.org)).
 
+### UCP-Q4: What does a remote-mode session start with? (decided)
+
+> "This can still be decided on a per-agent/version basis following the
+> rules in my previous messages. For Claude Code, we prepare proper
+> credentials on the device before launching the session for example. If
+> from study of the Codex sources, we've concluded that using placeholders
+> is safe and simplifies the implementation, we can bless it for the
+> versions where we've confirmed that, etc."
+
+- The start-up credential follows UCP-Q1's rules per agent and version, as
+  a switch does.
+- **Claude Code** starts with the selected account's real login, written
+  into the session's home on the device before the launch. The proxy
+  forwards its auth headers untouched.
+- **Codex** (open source) may keep the placeholder, with the proxy
+  supplying the credential, for each version whose source study shows that
+  to be safe and simpler. Such a version is blessed for it.
+- Every agent's spec records its start-up credential per version range,
+  next to its switching strategy.
+
+### UCP-Q5: Is a nested agent its own launch, or part of its parent's session? (decided)
+
+Same type joins, another type launches on its own. The shim recognizes an
+agent process by its executable (the known agent CLIs).
+
+- **A nested agent of the parent's type** (Claude Code running `claude`)
+  joins the parent's session. Its requests go under the parent's capture
+  session and account, and its exchanges are recorded in the parent's AHR
+  file. It reads the parent's login through the inherited `HOME`.
+- **A nested agent of another type** (Claude Code running `codex`) is
+  started through `ah` as a launch of its own, with its own capture
+  session, account selection and AHR file.
+
 ## Open Questions
 
-### UCP-Q4: What does a remote-mode session start with, under UCP-Q1's rules?
+### UCP-Q6: Who refreshes a rotating login that the device holds?
 
 > **Decision Needed (operator).**
 
-Rule 4 restarts an agent "with new start-up credentials", so an agent can be
-started with an account's real credential. Today every remote launch starts
-with a placeholder, and the proxy substitutes the selected account's
-credential on every request
-([Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)).
-That is a header intervention from the first request. Under rule 3 it would
-need a blessed version.
+UCP-Q4 puts Claude Code's real login on the device. Claude Code's
+claude.ai login rotates its refresh token on every refresh, and a reused
+refresh token revokes the whole token family
+([Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)).
+Today only the proxy host refreshes such logins, so each has one holder
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)). With
+the login on the device, the agent refreshes it there, and a second holder
+of the same account (another device's session, or the proxy host) spends a
+refresh token the first one already rotated.
 
-- **(a) Real start-up credentials for every agent.** The launch writes the
-  selected account's login into the session's home in the agent's own
-  format, and the proxy forwards the agent's headers untouched unless the
-  version is blessed for intervention (rule 3) or chosen for it (rule 2).
-  The device then holds a real login. Rotating logins (Claude Code, Codex,
-  grok, Amp) refresh their tokens, and today only the proxy host refreshes
-  them, so that one holder exists per login
-  ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)). The
-  device's agent would refresh too, unless the proxy answers the agent's
-  refresh itself.
-- **(b) A placeholder for blessed and chosen versions, a real credential for
-  the rest.** Placeholder sessions keep today's held logins. The rest take a
-  real login onto the device, with (a)'s refresh question for those agents
-  only.
-
-### UCP-Q5: Is a nested agent its own launch, or part of its parent's session?
-
-> **Decision Needed (operator).**
-
-UCP-Q2 sends only agents to the proxy, so the shim has to recognize an agent
-process. The natural test is the executable: the known agent CLIs, by binary
-identity. Then:
-
-- **(a) A nested agent is part of its parent's session.** Its requests go
-  under the parent's capture session and account, and its exchanges are
-  recorded in the parent's AHR file. This covers same-type reuse without a
-  second account selection. An agent of another type (Claude Code running
-  `codex`) then has no account of its own on that capture session.
-- **(b) A nested agent is a launch of its own.** The shim, or a wrapper `ah`
-  puts first on the agent's `PATH`, starts it through `ah`, with its own
-  capture session, account selection and AHR file. That selection prefers
-  the parent's account for the same agent type on the same machine.
-- **(c) Same type joins the parent; another type launches on its own.**
+- **(a) The proxy answers the agent's refresh.** The agent's refresh
+  request goes through the capture listener to the proxy host, which stays
+  the one holder: it refreshes the login itself and returns the new tokens
+  to the agent. That changes no auth header of the agent's own, though it
+  does answer one of the agent's requests on the provider's behalf.
+- **(b) The device becomes the holder.** One login is never held by two
+  places at once. Account selection hands a login to one device session at
+  a time and takes the rotated tokens back when the session ends.
 
 ## What this replaces
 
@@ -375,5 +385,6 @@ everything on the proxy host except its header handling (UCP-Q1, UCP-Q4).
   the notification sink), macOS, and the removal of the device relay's
   `CONNECT` path.
 - **UCP-M3.** Devcontainer and VM guests (RLP-AREQ5).
-- **UCP-M4.** UCP-Q1's rules for the remote proxy's header handling, and
-  UCP-Q4 and UCP-Q5 once the operator decides them.
+- **UCP-M4.** UCP-Q1's and UCP-Q4's rules for the start-up credential and
+  the remote proxy's header handling, UCP-Q5's nested agents, and UCP-Q6
+  once the operator decides it.
