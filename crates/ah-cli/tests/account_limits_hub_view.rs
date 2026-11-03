@@ -1647,13 +1647,18 @@ async fn e2e_al49_a_hub_reachable_only_through_its_fallback_is_the_hub() {
     assert!(!stderr.contains("127.0.0.2"), "{stderr}");
 
     let logs = b.logs();
-    // The account-limits paths (the reader, the relay, the sync worker). The
-    // session federation's server pool (`ah_server::server_pool`), which also
-    // reads the catalog and logs an upstream's `url` at info, is not one of
-    // them; it is recorded as an issue of its own.
+    // Every line of B's log. One line of another component is known to carry
+    // the entry's `url`: the session federation's server pool announcing an
+    // upstream at info, recorded in
+    // issues/2026-11-03-the-daemons-server-pool-logs-a-catalog-entrys-address-at-info.org.
+    // Only that exact line (its target and its message) is left out.
+    let known_issue = |line: &str| {
+        line.contains("ah_server::server_pool")
+            && line.contains("upstream server joined the connection pool")
+    };
     let leaked: Vec<&str> = logs
         .lines()
-        .filter(|line| line.contains("127.0.0.2") && !line.contains("ah_server::server_pool"))
+        .filter(|line| line.contains("127.0.0.2") && !known_issue(line))
         .collect();
     assert!(leaked.is_empty(), "an address reached B's log: {leaked:#?}");
 }
