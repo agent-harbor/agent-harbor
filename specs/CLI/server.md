@@ -285,7 +285,14 @@ OPTIONS (server identity — fleet QUIC TLS)
                               the API-key session exchange signs its
                               sessions with another key derived from
                               it, so `ah login` sessions survive
-                              restarts as well.
+                              restarts as well. Without the flag, such
+                              a server uses the file `token-signing.key`
+                              in the agent-harbor state directory
+                              (`$AH_HOME`, else the platform default),
+                              generated the same way on first start. An
+                              unreadable default file, or one that cannot be created, is
+                              a startup error naming its path and this
+                              flag.
                               `ah server executor-gateway` never
                               generates identity material: absent
                               files are an error there.

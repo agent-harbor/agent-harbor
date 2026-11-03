@@ -1675,7 +1675,9 @@ pub struct FleetServerIdentityArgs {
     /// Persistent token-signing key file. Bootstrap tokens (and, on an
     /// API-key server without `AH_JWT_SECRET`, exchanged login sessions)
     /// are signed with keys derived from it, so they stay valid across
-    /// restarts. Generated on first start (mode 0600) when absent.
+    /// restarts. Generated on first start (mode 0600) when absent. Without
+    /// this flag, an API-key server uses `token-signing.key` in its state
+    /// directory instead (Self-Hosted-Fleet.md §3.3).
     #[arg(long = "server-token-key")]
     pub server_token_key: Option<PathBuf>,
 
@@ -1692,6 +1694,23 @@ pub struct FleetServerIdentityArgs {
     /// Expected SPIFFE ID for the access point's own SVID (spiffe mode).
     #[arg(long = "server-spiffe-id")]
     pub spiffe_server_id: Option<String>,
+}
+
+/// File name of the token-signing key an API-key hub provisions when
+/// `--server-token-key` is absent (Self-Hosted-Fleet.md §3.3).
+const DEFAULT_TOKEN_SIGNING_KEY_FILE: &str = "token-signing.key";
+
+/// The default token-signing key path: [`DEFAULT_TOKEN_SIGNING_KEY_FILE`] in
+/// the agent-harbor state directory, resolved by the same
+/// `ah_domain_types::ah_state_base_dir` that places the state database
+/// (State-Persistence.md). `$AH_HOME` is honoured, so a test or a relocated
+/// hub keeps its key with its database.
+fn default_token_signing_key_path() -> Result<PathBuf> {
+    let base = ah_domain_types::ah_state_base_dir().context(
+        "no agent-harbor state directory to hold the default token-signing key; set AH_HOME or \
+         pass --server-token-key <PATH>",
+    )?;
+    Ok(base.join(DEFAULT_TOKEN_SIGNING_KEY_FILE))
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -3198,7 +3217,8 @@ impl AccessPointArgs {
     }
 
     /// Load (or, on first start, generate) the persistent token-signing key
-    /// named by `--server-token-key`. `None` without the flag.
+    /// named by `--server-token-key`, or the default one on an API-key hub
+    /// ([`Self::token_signing_key_path`]). `None` when the server has none.
     /// The signer of enrolled executors' recording-upload tokens
     /// (Self-Hosted-Fleet.md §3.5), resolved on first use and then shared by
     /// the fleet gateway and the in-process REST stack.
@@ -3251,12 +3271,33 @@ impl AccessPointArgs {
             .clone()
     }
 
+    /// The token-signing key file this server uses, or `None` when it has none.
+    ///
+    /// An explicit `--server-token-key` always wins. Without it, an API-key
+    /// hub with no `AH_JWT_SECRET` uses [`default_token_signing_key_path`], so
+    /// its exchanged sessions are signed with a key that survives restarts
+    /// (Self-Hosted-Fleet.md §3.3). A hub with no API-key authentication gets
+    /// no file. The executor gateway never provisions the default: it never
+    /// generates identity material.
+    fn token_signing_key_path(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.fleet_identity.server_token_key.clone() {
+            return Ok(Some(path));
+        }
+        if self.fleet_identity.require_existing_identity
+            || crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
+            || !crate::daemon::runtime::api_key_auth_configured_from_env()
+        {
+            return Ok(None);
+        }
+        default_token_signing_key_path().map(Some)
+    }
+
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
         use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
 
-        let Some(path) = self.fleet_identity.server_token_key.clone() else {
+        let Some(path) = self.token_signing_key_path()? else {
             return Ok(None);
         };
         let policy = self.fleet_identity.generation_policy();
@@ -3265,7 +3306,14 @@ impl AccessPointArgs {
             move || TokenSigningKey::load_or_generate(&path, policy)
         })
         .await
-        .context("join token-signing key loader")??;
+        .context("join token-signing key loader")?
+        .with_context(|| {
+            format!(
+                "token-signing key {} could not be loaded or generated; pass \
+                 --server-token-key <PATH> to use another file",
+                path.display()
+            )
+        })?;
         if origin == MaterialOrigin::Generated {
             info!(path = %path.display(), "generated a persistent token-signing key (first start)");
         } else {

@@ -180,7 +180,7 @@ pub struct UnifiedServerConfig {
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
-fn nonempty_env(name: &str) -> Option<String> {
+pub(crate) fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
