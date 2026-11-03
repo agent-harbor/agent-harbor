@@ -5680,13 +5680,29 @@ fn build_live_switchable_session(
 /// Render the live viewer's active view: the agent's terminal (its row metadata
 /// refreshed with auto-follow first, so it is current whenever it is shown) or
 /// the Agent Activity view.
+///
+/// The frame is committed to the terminal in one piece with its cursor
+/// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ5): it starts by hiding the
+/// cursor, so the cursor is never seen at a cell being drawn, and ends with
+/// what ratatui does not write (a hidden cursor's cell, the shape).
 fn render_live_viewer(
     switchable: &mut SwitchableSession,
     viewer_config: &ViewerConfig,
     terminal: &mut LiveTerminal,
+    hold: &crate::live_relay::FrameHold,
 ) -> std::io::Result<()> {
+    use std::io::Write as _;
     update_row_metadata_with_autofollow(switchable.native_mut(), viewer_config);
-    switchable.render(terminal)
+    hold.hold();
+    // Writes to the held output only append to the frame: they cannot fail.
+    let _ = terminal.backend_mut().write_all(b"\x1b[?25l");
+    let drawn = switchable.render(terminal);
+    if drawn.is_ok() {
+        let _ = terminal.backend_mut().write_all(&switchable.cursor_frame_suffix());
+    }
+    hold.release();
+    let committed = terminal.backend_mut().flush();
+    drawn.and(committed)
 }
 
 /// What the agent asks of the mouse, for the live viewer's mouse mirror and
@@ -11847,7 +11863,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
+        let hold = live_relay.as_ref().map(|relay| relay.frame_hold()).unwrap_or_default();
+        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal, &hold) {
             error!("Failed to render initial viewer frame: {}", e);
         }
     }
@@ -13575,8 +13592,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     if relay.begin_draw() {
                         if relay.take_full_redraw() {
                             let _ = terminal.clear();
+                            // A refused frame may have carried a shape change.
+                            switchable.forget_cursor_shape();
                         }
-                        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
+                        let hold = relay.frame_hold();
+                        if let Err(e) =
+                            render_live_viewer(switchable, viewer_config, terminal, &hold)
+                        {
                             error!("Failed to render viewer: {}", e);
                             relay.frame_refused();
                         }

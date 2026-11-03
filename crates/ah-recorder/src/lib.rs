@@ -121,8 +121,8 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, SavedMainScreen, ScreenLineIndex, TermFeatures,
-    TerminalState,
+    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
+    TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 

@@ -1,0 +1,191 @@
+#+TITLE: The live viewer shows the terminal cursor away from the agent's input line: its shape, a hidden cursor's cell, overlays and wide characters are not the agent's
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor 2abe089055 (agents), `ah agent record` and `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` in a private tmux 3.6a server, Claude Code 2.1.312
+  :area: crates/ah-tui/src/view/session_viewer.rs (cursor placement, line rendering), crates/ah-tui/src/switchable.rs (render, command palette), crates/ah-tui/src/record.rs (render_live_viewer), crates/ah-tui/src/live_relay.rs (TerminalOutput), crates/ah-recorder/src/terminal_state.rs (TermCallbacks)
+  :END:
+
+* Observed
+
+  Operator report (Finding E): in =ai --ah-lite= sessions (=ah claude
+  --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host -- ...= in a tmux window, through the live recorder
+  and its session viewer) the terminal cursor is in the wrong place in
+  Claude Code's input line. In idle panes tmux reported the cursor right
+  after the =❯= prompt, so idle redraws may hide it.
+
+  Reproduction, in a private tmux server (=tmux -S <tmpdir>/s -f
+  /dev/null=, =TMUX= unset, every per-user location isolated: HOME,
+  AH_HOME, XDG_RUNTIME_DIR, XDG_CACHE_HOME, AH_SOCKET_DIR, AH_LOG_FILE),
+  100x30 panes. Each case ran the same program twice, once directly in a
+  pane ("direct") and once under the recorder ("rec"), and read
+  =#{cursor_x},#{cursor_y} #{cursor_flag} #{cursor_shape}
+  #{cursor_blinking}= with =tmux display -p=.
+
+  The stand-in agent (bash, raw mode) draws a prompt box, parks its cursor
+  after => = with CUP in a steady underline (DECSCUSR 4), echoes typed
+  letters and moves the cursor after them, streams lines above the box
+  (CUP away and back), hides (=?25l=) and shows (=?25h=) the cursor and
+  selects a blinking block (DECSCUSR 1) on keys. Recorder: =ah agent record
+  -- bash agent.sh=.
+
+  | Case                                   | Direct (expected)          | Recorder before the fix              |
+  |----------------------------------------+----------------------------+--------------------------------------|
+  | startup, after the prompt              | 4,10 shown, underline      | 4,10 shown, *bar*                    |
+  | typed =abc=                            | 7,10 shown                 | 7,10 shown, *bar*                    |
+  | streaming above the box (40 samples)   | 6,11 every sample          | 6,11 every sample                    |
+  | second input line                      | 6,11                       | 6,11                                 |
+  | hidden (=?25l=)                        | 7,11 hidden                | 7,11 hidden (no cell drawn meanwhile) |
+  | shape: blinking block                  | block, blinking            | *bar, steady*                        |
+  | pane resized to 90x26                  | 7,11                       | 7,11                                 |
+  | leader mode                            | cursor stays at 7,10       | 7,10                                 |
+  | command palette open, query =scr=      | at the palette's search    | *7,10: the agent's prompt, under the palette* |
+  | palette closed                         | 7,10                       | 7,10                                 |
+  | scrolled up (leader PgUp)              | hidden                     | hidden                               |
+  | search open (leader Ctrl+F), =hist=    | after =/hist=              | *7,10; the search field is not drawn at all (the status bar covers it)* |
+  | Agent Activity view                    | hidden                     | hidden                               |
+  | back to the native view                | the agent's cursor         | the agent's cursor                   |
+
+  Real Claude Code 2.1.312, isolated HOME with an onboarding-complete
+  =.claude.json= and no login (folder trust confirmed, then typing at the
+  prompt; no prompt submitted). By default Claude Code hides the terminal
+  cursor and draws its own inverse-video cursor, but keeps the hidden
+  hardware cursor at the input (an input method opens its composition
+  there). With =CLAUDE_CODE_NATIVE_CURSOR=1= (also enabled by
+  =CLAUDE_CODE_ACCESSIBILITY= or the =tengu_native_cursor= feature flag) it
+  shows it:
+
+  | Case                                       | Direct (expected)    | Recorder before the fix                  |
+  |--------------------------------------------+----------------------+------------------------------------------|
+  | default, at the prompt                     | 2,6 hidden           | *98,9* hidden (the last cell drawn)       |
+  | default, typed =hello=                     | 7,6 hidden           | *8,6* hidden                             |
+  | default, =Left= x3                         | 10,6 hidden          | *13,6* hidden: did not move              |
+  | native cursor, at the prompt / typing / =Left= / multi-line / =C-u= | 2,6 / 7,6 / 10,6 / 8,7 / 2,7, shown, default shape | same cells, shown, *bar* |
+  | native cursor, typed =日本語 abc=           | 12,6; line =❯ 日本語 abc= | 12,6; line *=❯ 日 本 語  abc=*: the cursor shows on =b= |
+  | native cursor, typed =🙂 ok=                | 7,6; line =❯ 🙂 ok=  | 7,6; line *=❯ 🙂  ok=*: the cursor shows on =k= |
+  | 6 words typed in a burst                   | 41,6                 | 10,6 at 0 s, 41,6 from 0.15 s on         |
+
+  Not checked: streaming during a real Claude Code turn (no model is
+  reachable from the test HOME); the instruction overlay (leader =Ctrl+N=
+  did not open it in the live recorder: the typed keys reached the agent);
+  =ah session attach= from a second client (a raw byte relay of the
+  agent's terminal, whose cursor is the agent's own); =ah session view=
+  from a second client (it renders through the same =SwitchableSession= as
+  the live viewer, so it gets the same fix, but it was not run).
+
+* Expected
+
+  =specs/ah-agent-record.md= §6.0.6 "The Cursor" (added with this issue;
+  no spec said anything about the cursor before): the viewer keeps each
+  nested terminal's cursor (position, DECTCEM visibility, DECSCUSR shape)
+  and, like tmux, puts the hardware cursor at the focused terminal's cursor
+  cell, translated by the region's offset and the scroll position, visible
+  exactly when the program shows it, in the program's shape (CUR-AREQ1,
+  CUR-AREQ2); an overlay of Agent Harbor's own that takes the keys owns the
+  cursor and gives it back on close (CUR-AREQ3); a cursor scrolled off
+  screen is hidden (CUR-AREQ4); the cursor is written with its frame, in
+  one write (CUR-AREQ5).
+
+* Cause
+
+  The viewer already put a visible agent cursor on the right cell (the
+  cases where position matched), but:
+
+  1. *Shape.* =terminal::setup_terminal= selects a steady bar for every
+     TUI, and nothing tracked or mirrored the agent's DECSCUSR: the vt100
+     parser does not model it (=CSI Ps SP q= reaches =unhandled_csi=, which
+     ignored it). The bar was never reset on exit either.
+  2. *Hidden cursor.* ratatui positions only a cursor it shows; a frame
+     without a cursor position leaves the hardware cursor at the end of the
+     last cell run it drew. tmux moves the cursor to a pane's hidden cursor
+     as well, and terminals use that cell for input methods and screen
+     readers.
+  3. *Overlays.* =render_session_viewer= set the agent's cursor while
+     drawing the agent's lines, and the overlays drawn over it (the command
+     palette, the search field, the recorded-changes modal, the =?= help)
+     neither replaced nor hid it. ratatui has no way to unset a frame's
+     cursor once set. The search field was also drawn before the status
+     bar, which painted over it.
+  4. *Wide characters.* =ansi_content_to_spans= drew a space for the
+     continuation cell of every wide character, after the character itself
+     already covered two columns, so everything after a wide character on a
+     line was one column right of the agent's grid per wide character,
+     while the cursor was placed in grid columns.
+
+  The live relay committed ratatui's frame in several pieces (the cells
+  with a show, then the move), so a terminal could show a frame with the
+  cursor where the drawing left it.
+
+* Fix
+
+  - =ah_mux_ah::cursor= (new): the per-pane cursor model a multiplexer can
+    reuse: =PaneCursor= (a pane's cursor in its grid), =PaneViewport= (where
+    the grid is drawn, including the scroll offset), =OverlayCursor=,
+    =FrameCursor::resolve= (overlay over focused pane; hidden cursors keep
+    their cell) and =CursorShapeSync= (DECSCUSR only on change).
+    =ah_mux_ah::terminal_state::TerminalState::pane_cursor= tracks DECSCUSR
+    for in-house panes too.
+  - =ah_recorder::TerminalState::program_cursor= (new): position,
+    visibility and the DECSCUSR shape, tracked in =TermCallbacks=
+    (=CSI Ps SP q=, undefined =Ps= ignored, DECSTR resets).
+  - Session viewer: =render_session_viewer_frame= returns the frame's
+    =FrameCursor=: the agent's cursor placed through each span of drawn
+    lines as a viewport (scroll offset, inline instruction entry), unless
+    the instruction entry, the search field (now drawn over the status bar,
+    after it), the recorded-changes modal or the help own it. Wide
+    characters' continuation cells are no longer drawn as spaces.
+  - =SwitchableSession::render= resolves the compositor layer (a focused
+    live hosted pane shows its own cursor; a popup menu hides it) and the
+    command palette (cursor after its search text; the drawn =▁= marker is
+    gone) over it, and keeps the frame's cursor; =cursor_frame_suffix=
+    gives what ratatui does not write (a hidden cursor's CUP, a changed
+    shape).
+  - Live recorder: =render_live_viewer= holds the relay's output
+    (=FrameHold=) while it writes =?25l=, the frame and the suffix, and
+    commits them as one write; a refused frame forgets the written shape.
+    =ah session view= writes the suffix after each frame.
+    =cleanup_terminal= restores the terminal's default shape.
+
+  Tests: =ah-mux-ah= =cursor::tests=, =ah-recorder=
+  =program_cursor_tracks_position_visibility_and_shape=, =ah-tui=
+  =live_relay::tests::a_held_frame_is_committed_once_at_its_end= and
+  =tests/live_recorder_cursor.rs=, =ah-cli= =recorder_terminal_input_e2e=
+  =recorder_mirrors_the_agents_cursor= (the real binary in tmux).
+
+  After the fix, the same runs (stand-in and Claude Code, both cursor
+  modes) report the direct pane's cell, visibility and shape in every row
+  of both tables: the shape follows DECSCUSR (underline, then a blinking
+  block), a hidden Claude Code cursor sits at its input (2,6 / 7,6 / 10,6
+  / 8,7 / 2,7), =❯ 日本語 abc= and =❯ 🙂 ok= render as in the direct pane,
+  the palette's cursor is after its search text (and back at 7,10 in the
+  underline once it closes), and the search field is drawn with the
+  cursor after it.
+
+* Decided here (conservative choices)
+
+  - Agent Harbor's own inputs (palette search, search field, instruction
+    entry) use the terminal's default shape (=CSI 0 SP q=, the user's
+    configured cursor), not the agent's and not a bar.
+  - A popup menu or modal without a text input hides the cursor.
+  - Leader mode does not move the cursor.
+
+* Left open
+
+  - The Agent Activity view's own composer (not shown in the live
+    recorder) still positions its cursor itself; with a compositor popup
+    over it the cursor cannot be hidden, because ratatui cannot unset a
+    frame cursor once set.
+  - RIS (=ESC c=) does not reset the tracked shape: the vt100 parser
+    handles it without a callback.
+  - The live recorder's incremental search takes the typed keys but never
+    updates its query (=SessionViewerViewModel::update_search= has no
+    caller), so the field always shows =/=; the cursor is placed after
+    whatever the query holds.
+  - The operator's exact trigger was not reproduced with plain ASCII
+    input: with Claude Code's native cursor every idle and typing position
+    matched. The cases above that differed (wide characters, the shape,
+    the hidden cursor's cell, overlays) are what the fix covers; a turn's
+    streaming with a real model was not observed.
