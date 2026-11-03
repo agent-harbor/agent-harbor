@@ -426,7 +426,7 @@ impl PassphraseArgs {
 /// Read a passphrase from `file` (its first line) or, without one, from the
 /// terminal with echo off (or from standard input when it is not a terminal).
 #[allow(clippy::disallowed_methods)] // user-facing prompts and results (specs/Logging-Guidelines.md)
-fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroizing<String>> {
     if let Some(path) = file {
         let text = Zeroizing::new(
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,

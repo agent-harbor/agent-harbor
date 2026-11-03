@@ -470,6 +470,35 @@ OPTIONS
 
 - `--json`: Format footprint metrics as structured JSON (default true).
 
+### ah server set-password
+
+```text
+ah server set-password [--password-file <PATH>]
+```
+
+DESCRIPTION
+
+Sets, or replaces, the password the hub's WebUI signs in with
+(`Self-Hosted-Fleet.md` §3.9, step 2a). The password is read from:
+
+- the first line of `--password-file`, when given;
+- otherwise the terminal, with echo off, asked twice; or
+- otherwise standard input, one line, when standard input is not a terminal.
+
+It is never read from an argument or an environment variable: no flag or
+variable takes it. The command refuses a password under 12 characters or over
+1024 bytes.
+
+The hash is written to `webui-password.json` beside the daemon database
+(`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
+is never written, logged or echoed. A running hub reads the file at each
+sign-in, so no restart is needed. Sessions already signed in stay valid until
+they expire (12 hours) or the hub restarts.
+
+OPTIONS
+
+- `--password-file <PATH>`: Read the password from the first line of this file.
+
 ### ah server autostart / ah server remote-tasks
 
 ```text

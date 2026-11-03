@@ -142,7 +142,8 @@ struct NamedKeySession {
     binding: String,
 }
 
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
+/// The JSON error body of the OSS session routes (`{"error", "message"}`).
+pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
