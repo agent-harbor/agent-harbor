@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-03, 72b0f9caac)
   :recorded: 2026-11-03
   :observed_in: agent-harbor 2abe089055 (agents), `ah agent record` and `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` in a private tmux 3.6a server, Claude Code 2.1.312
   :area: crates/ah-tui/src/view/session_viewer.rs (cursor placement, line rendering), crates/ah-tui/src/switchable.rs (render, command palette), crates/ah-tui/src/record.rs (render_live_viewer), crates/ah-tui/src/live_relay.rs (TerminalOutput), crates/ah-recorder/src/terminal_state.rs (TermCallbacks)
@@ -119,7 +119,7 @@
   with a show, then the move), so a terminal could show a frame with the
   cursor where the drawing left it.
 
-* Fix
+* Fix (72b0f9caac)
 
   - =ah_mux_ah::cursor= (new): the per-pane cursor model a multiplexer can
     reuse: =PaneCursor= (a pane's cursor in its grid), =PaneViewport= (where
