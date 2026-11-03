@@ -10307,6 +10307,37 @@
 
     *Shared-vector gap closed in review of the work*: no vector had a verified account whose superseded 5-hour row reads depleted while its weekly window does not. The WebUI mutation "depletionKeyOf reads the superseded row" survived the vectors. A tenth account, =claude:verified-5h-stale-out=, was added, and Rust and the view model agree on it.
 
+*** Review (2026-11-03)
+    A review agent re-checked the work, re-ran the legs and the mutations, and fixed six defects, each with a test that fails without its fix:
+    1. *Header flip-back (decision for Open Question 25).* An unlimited =anthropic-ratelimit-unified-5h-*= reading flipped an =absent= verdict back to present, so headers that keep coming on a verified account would make the state alternate with every proxied response. Header readings (=proxy_header=, or the verify probe's header-family =source_detail=: =is_header_reading=) now flip it only when =limited=; any other 5-hour reading still flips it (=FiveHourReading::can_flip_absent=). Specified in the derivation's step 3, with the accepted failure mode, and in Open Question 25.
+    2. *The refresh's window count counted the marker.* "refreshed from the provider API (6 windows)" and the refresh records counted the marker; =record_collected= no longer does (the AL48 count changes in =account_limits_auto_refresh= and =account_limits_browser= reverted to the window counts).
+    3. *The fallback exercise compared markers.* A fallback that shared only the marker with the primary read as agreeing; =exercise::compare= now leaves markers out.
+    4. *A pre-AL48 hub's marker reached the current clients.* =dense::shown_windows= (CLI, TUI) and =windowsInForce= (view model) now drop marker rows, so a current client of an older hub shows none; the CLI's OTHER cell reads through =shown_windows=. A sender-side guard was considered and not built (spec § "Representation").
+    5. *DOM partial evidence.* A page with a meter of a length no kind names beside the weekly meter read =absent=; it is now no evidence (the session bar may be drawn with another length).
+    6. *Surface wording drift between the delegated surfaces.* The WebUI's detail line ignored =verified= and echoed an unknown evidence signal verbatim; it now words it as the terminal surfaces do ("5-hour limit: none (…)", "other signal"). The CLI and TUI kept a stale =plan= on a =credentials_updated= without one while replacing =plan_tier=; they now replace it, as the WebUI does.
+    Also specified: =ultra= and =default_claude_max_5x= as assumptions; =plan= beside AL31's =subscription= (disjoint providers, one plan line).
+
+    Review runs (=AH_TEST_RESOURCE_GUARD=1 cargo nextest run= in =scripts/nix-env.sh=; 2254 GB or more free on =/home=):
+    | Run | Result |
+    |-----+--------|
+    | ah-account-limits, ah-account-limits-hub, ah-cred-test-server | 251 of 251 |
+    | ah-rest-api-contract (=utoipa=, the OpenAPI golden included) | 346 of 346 |
+    | ah-rest-server lib =account_limits= | 34 of 34 |
+    | ah-rest-server =account_limits_*= binaries | 90 of 90 on SQLite; the 3 =_on_postgres= executor-report tests 32 of 32 with ah-local-db's store binary through =scripts/with-ephemeral-postgres.sh= |
+    | ah-local-db (all, through =scripts/with-ephemeral-postgres.sh=) | 735 of 735 |
+    | ah-credentials account-limits, plan and facts | pass |
+    | ah-tui =account_limits_page=, =account_limits_view_tests= | 17 of 17 |
+    | ah-cli =credentials::= lib | 186 of 186 |
+    | ah-cli =account_limits_cli_hub=, =credentials_status=, =account_limits_hub_view=, =account_limits_browser= (the AL48 browser test runs, not skipped) | 43 of 43 |
+    | llm-api-proxy =account_limits_breakage=, =account_limits_recording= (shim built with =cargo build -p ah-command-trace-shim=, the =build-command-trace-shim= recipe; =https_proxy= unset) | 17 of 17 |
+    | Every =al48= Rust test, five times | 30 of 30 each time |
+    | webui focused vitest files, five times; tsc, eslint, prettier | 182 of 182 each time; clean |
+    | =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts= | 9 of 9 |
+    | clippy =-D warnings= on the ten touched crates | clean |
+    The two llm-api-proxy failures of the implementation run were the missing shim: with it built they pass.
+
+    Mutations re-run, all red: M1-M9; MB1 (headers flip an absent verdict, in the unit tests and the REST e2e), MB2 (a limited header cannot flip it), MB3 (the DOM ignores an unclassified meter), MB4 (the verify probe's header family not recognised), MA1 (=shown_windows= keeps markers), MA2 (the refresh counts markers), MA3 (the exercise compares markers), MG (a stale plan kept), the dense =bar_of= ignoring the state (TUI), and in the view model =pacingOf= ignoring the state, the marker filter removed, the =verified= wording and the raw signal.
+
 *** Deliverables
     - [X] Spec:
       - =specs/Account-Limits-Dashboard.md=: § "Accounts with no 5-hour limit (AL48, operator 2026-11-03)" (new); the AL48 notes in § Window kinds and scopes, § =account_credential_facts= (=plan_tier=), § Rank 4 (the 5-hour-limit signal), § Merge rule ("A reading without a 5-hour window"), § REST API, § =ah account-limits=, § One adaptive layout (state row), § TUI limits page; Open Question 25; Implementation Status; Planned Changes 10.

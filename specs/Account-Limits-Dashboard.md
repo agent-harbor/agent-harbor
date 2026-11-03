@@ -1394,12 +1394,23 @@ window. Extending the marker to it is not part of AL48.
 | anything else, or none                                          | `unknown`   | as stated, or none |
 
 `ultra` is listed because it is the announced name. Whether a renamed `subscriptionType` will read
-`ultra` is not confirmed (Open Question 25); the mapping costs nothing if it never does. The stored
+`ultra` is not confirmed (Open Question 25); the mapping costs nothing if it never does. Both
+`ultra` and `default_claude_max_5x` are **assumptions** with no fixture behind them: the first is
+the announced name, the second the counterpart of the fixtures' `default_claude_max_20x`. The stored
 credential's `rateLimitTier` (`default_claude_max_20x` in the existing fixtures) tells the two Max
 plans apart. So the facts derivation stores `max_20x` or `max_5x` as `plan_tier` when
 `subscriptionType` is `max` and `rateLimitTier` is one of those two values
 ([`account_credential_facts`](#account_credential_facts-expiry-and-health-latest-per-account)).
 Account selection does not read `plan_tier`.
+
+**`plan` and AL31's `subscription`.** The two never describe the same account. `subscription` is
+served only for a limit provider with a modelled subscription family
+(`ah_subscriptions::account_plan::plan_view`: Grok, MiniMax and the others it lists), and that
+list has no `anthropic` family. `plan` is served only for `anthropic` accounts. Both are read from
+the same `plan_tier`, which stays served unchanged beside them. A surface shows the subscription's
+`Family · Tier` when it is served, else the `plan.label`, else the raw `plan_tier`
+(`dense::plan_label`, the view model's plan line). If an `anthropic` subscription family is ever
+modelled, its tier names must be this table's, and the precedence above keeps one plan line.
 
 ##### Pacing, the ETA and the orders when the 5-hour limit is absent
 
