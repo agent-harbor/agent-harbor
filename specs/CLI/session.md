@@ -2078,7 +2078,7 @@ OPTIONS
 Launch (`ah session new` and every launcher sharing its options):
 
 ```text
-  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner)
+  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner, else the launcher itself)
   --label <KEY[=VALUE]>  Record a label (repeatable; also AH_LABELS=k=v,k2)
 ```
 
@@ -2102,14 +2102,14 @@ the status when the session is actionable. `awaiting_input` stays and equals
 ```text
 ah session label <SESSION_ID> [--owner <NAME>] [--label <KEY[=VALUE]>]... [--unlabel <KEY>]...
 ah session ack <SESSION_ID>...
-ah session prompt <SESSION_ID> --keys <KEY>... --expect <SINCE> [--force]
+ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
 ```
 
 `label` changes the record after launch (recorded with the caller and time).
-`ack` marks the session's current attention handled (a session-level record, cleared when the state changes).
+`ack` marks the session's current attention handled (driver or owner permission; a session-level record, cleared when the state or prompt changes).
 `prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`,
 or one printable character) to the session's terminal, so a modal menu a text prompt cannot dismiss
-can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `since` given by `--expect` (`--force`
+can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `prompt_id` given by `--expect` (`--force`
 skips both checks), needs driver permission, and is recorded with the caller.
 
 ---

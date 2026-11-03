@@ -927,7 +927,7 @@ session's queue to a selected set of sessions across hosts (`--owner`, `--host`,
 daemon, an `attention` state per session and a one-line `--format line`. With no
 flag inside a session the command streams this session's own queue, unchanged,
 merged with the sessions it owns. Event ids stay per session; the global key of an
-event is the session id plus its id.
+event is its queue, epoch and id.
 
 ### Event shape
 

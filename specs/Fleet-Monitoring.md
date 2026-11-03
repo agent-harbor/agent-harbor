@@ -169,9 +169,11 @@ that is re-pointed to a replacement session (rolling restart,
 [Manager-Agent.md](Manager-Agent.md) FM-AREQ24) keeps its sessions: owner names are
 matched as typed.
 
-A session is _mine_ when its owner equals my alias or my id. `ah session label
-<ID> [--owner] [--label] [--unlabel]` edits the record afterwards, recorded with
-caller and time.
+**Membership has one definition, used everywhere** (selector, default scope, snapshot): session S is _mine_ when S's owner, as typed, equals my alias or my id, or when S was launched by me, transitively. Matching is by the name as typed (an alias follows its re-pointed session; an id does not, so owners should be given as aliases). An alias is unique per server.
+
+**Who may set it.** `--owner` and `AH_OWNER` may name only a session the caller owns or drives, or the caller's own alias or id; `ah session label` needs driver permission on the session and the same rule for the new owner. Otherwise any launcher could put sessions into another manager's stream. A re-own sends `session.reowned` to the previous and the new owner, regardless of `--include-info`. Whether a session visible through both owner and launcher is delivered to each is yes: each reader has its own position (D14).
+
+`ah session label <ID> [--owner] [--label] [--unlabel]` edits the record afterwards, recorded with caller and time. "Owner" here is the accountable manager, unrelated to the session participant role of that name.
 
 Serves: FMON-AREQ1, FMON-AREQ2.
 
@@ -218,16 +220,23 @@ Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
 | `idle`     | Turn ended, nothing pending, for `idle_after`        | `done_reported`, `no_report`                                                      | turn-end signal                       |
 | `ok`       | Working                                              | —                                                                                 | —                                     |
 
-Rows are in **precedence order**: the first that holds is the state. `reason`
-`other` carries no free text. `unknown` replaces a previously known state once the
-session's source has been silent for `source_timeout`, so a session that was
-`input` when its host died stops showing `input`.
+Rows are in **precedence order**: the first that holds is the primary state, and
+the other conditions that hold are listed in `also`. `reason` `other` carries no
+free text. Overlaps are fixed, not left to the order: a prompt screen the
+classifier recognises as a provider matter (a usage-limit menu, a login screen) is
+`provider` with `menu: true`, not `input`; `host` and `unknown` never hide a live
+prompt, they appear in `also` while a prompt is open. `unknown` replaces a
+previously known state once the session's source has been silent for
+`source_timeout`, so a session that was `input` when its host died stops showing
+`input`. Whenever the state is `input`, or `provider` with `menu: true`, attention
+carries a `prompt_id`, an opaque value that changes for every new prompt screen,
+even when state and reason do not.
 
-`actionable` is true for every state but `ok`. `ended/completed` and every `idle`
-become non-actionable when acknowledged with `ah session ack`, which records that
-the session's current state was handled (session-level, stored at the origin and
-relayed, not per caller); any change of state clears it. Any other state is
-cleared only by the condition ending. `attention` appears as `activity.attention`
+`actionable` is true for every state but `ok`. Every actionable state becomes
+non-actionable when acknowledged with `ah session ack` (permission: driver or
+owner), which records that the session's current state was handled (session-level,
+stored at the origin and relayed, not per reader; D6); any change of state, or
+`prompt_id`, clears it. `attention` appears as `activity.attention`
 in the session wire object on every server, so `ah session list|show --json` agree
 with the stream; `awaiting_input` stays and equals `state == input`.
 
@@ -274,24 +283,50 @@ ignores them; hook and drain-endpoint shapes are unchanged.
   "cursor": "c1:…", "id": 41, "epoch": 1, "late": false,
   "ts": "2026-11-03T11:03:22Z",
   "kind": "session.awaiting_input", "severity": "warning", "source": "executor:host-a",
-  "session": { "id": "ses_01JD8Z…", "alias": "@m-dev", "host": "host-a",
-               "server": "hub", "owner": "main", "labels": { "campaign": "pf" } },
+  "session": { "id": "ses_01JD8Z…", "alias": "@worker-1", "host": "host-a",
+               "server": "hub", "owner": "main", "labels": { "campaign": "alpha" } },
   "attention": { "state": "input", "reason": "menu", "since": "…", "actionable": true },
-  "summary": "m-dev is waiting on a menu with 3 options",
+  "summary": "worker-1 is waiting on a menu with 3 options",
   "follow_up": "ah session show ses_01JD8Z…", "trust": "substrate"
 }
 ```
 
-- **Identity.** An event's key is `session.id` + `epoch` + `id`. `cursor` is opaque.
-- **Dedup.** The reader's daemon keeps, per (session, epoch), the contiguous prefix
-  of delivered ids plus the set of delivered ids above it, and drops any event whose
-  key it holds. A late event with a lower id than one already delivered is therefore
-  **delivered**, not dropped. State is dropped when the session ends and is
-  acknowledged past retention.
-- **Ordering.** Within a session, `id`; across sessions, the order a feed appended
-  them. `ts` is the origin's clock, not monotonic across sessions, and a drained
-  outbox event is `late: true`. Nothing infers causality from `ts`.
-- Retraction and supersession are the channel spec's.
+- **Subject and queue.** `session` is the **subject** (the session the event is
+  about). `queue` is the id sequence the event was written to: a subject's own
+  queue, its parent's queue (today's `session.finished`, `session.awaiting_input`,
+  which the channel spec publishes to the launcher), or the subject's
+  **attention journal**, a separate per-session id sequence for the kinds this spec
+  adds. `id` is the position in `queue`.
+- **Where new kinds go.** The new kinds (`session.idle`, `session.provider_blocked`,
+  `session.children_lost`, `session.lost`, `host.*`, `session.reowned`) are written
+  to the attention journal and the feed **only**: never to the subject's own queue,
+  hook or proxy note, so a worker is not woken by its own idleness. Existing kinds
+  keep their recipients and are additionally relayed to the feed.
+- **Identity.** An event's key is `queue` + `epoch` + `id`. `cursor` is opaque.
+  The own-queue part and the fleet part of one reader report the keys they deliver
+  to the same dedup state, so a same-host child's `session.finished` reaches a
+  manager once, not once per part.
+- **Epoch.** Assigned by the server the session registers with (the local daemon for
+  the local feed) at each registration. When a session re-registers (moves host,
+  restarts from scratch) the previous registrant's undrained outbox is still
+  accepted for `source_timeout` x 10, so nothing is lost across the move.
+- **Dedup.** Per (queue, epoch) the reader's daemon keeps a delivered prefix and the
+  delivered ids above it, and drops an event whose key it holds. A late event with a
+  lower id than one already delivered is **delivered**. Ids this reader will never
+  see (not selected, informational, folded, dropped on overflow) would stall the
+  prefix, so the origin and hub emit a `settled_through` watermark per (queue,
+  epoch) that advances it; the set is bounded to 10 000 keys, past which the reader
+  gets `feed.gap` and a snapshot rather than unbounded state.
+- **Host events.** `host.*` events are about no session. Their schema is `{kind,
+  host, affects: {count, ids}, hseq}`; the key is `host` + hub epoch + `hseq`, a
+  sequence the hub (or, for `host.problem`, the host's daemon) assigns.
+- **Ordering.** Within a queue, `id`. Across queues and sources there is **no**
+  order: lines appear in the order the reader's daemon received them. `ts` is the
+  origin's clock, and a drained outbox event is `late: true`. Nothing infers
+  causality from `ts`.
+- **Cursor.** A line's `cursor` encodes the positions of **every** source at that
+  line (a vector of source to `seq`), so resuming from any line is sound.
+- Retraction and supersession are the channel spec's; the line format marks them.
 
 ### Cost control
 
@@ -304,7 +339,7 @@ Events of one session within two seconds fold into the last one _of the same kin
 (a different kind is never folded away). When at least `burst_fold` sessions of one
 host would each produce a line while a `host.problem` or `host.unreachable` for that
 host is open, one host line with `affects` (count and ids) is printed instead; the
-casualties' keys count as delivered and their state stays in the snapshot.
+casualties' keys count as delivered and their state stays in the snapshot. Folding is also per **source**: a `source.degraded` subsumes the `unknown` transitions it causes into that one line (with a count), and recovery is one line too, so a hub outage never wakes the reader once per session.
 
 Serves: FMON-AREQ8.
 
@@ -431,19 +466,38 @@ ah agent monitor [SELECTOR] [--session <ID>...] [--local | --server <NAME|URL>]
 (`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-AREQ23 filters Manager Journal
 entries, a different thing; the selector uses other names so the two never collide.)
 
-**Default scope.** With no selector and no `--session`: inside a session, the
-**own** queue (today's behaviour, including the `monitor` presence heartbeat and
-proxy-note de-duplication, still keyed `monitor` for that part) **merged with**
-`--owner <my alias, else id>`; outside a session, `AH_OWNER` if set, else the
-command **refuses**, listing the options. The process evaluates ownership
-continuously, also while it owns nothing, so the monitor the proxy bootstrap
-starts at session start becomes a manager's fleet monitor the moment it owns a
-session, with no restart. `--name` and the stored position apply to the fleet part
-only. A session that owns nothing sees today's stream.
+**Default scope.** With no selector and no `--session`, **or** with a lone
+`--session` naming the caller's own session (`AH_SESSION_ID`; `--database` then
+only locates the own queue): inside a session, the **own** queue (today's
+behaviour, including the `monitor` presence heartbeat and proxy-note
+de-duplication, still keyed `monitor` for that part, and `--since <int>` applying
+to it) **merged with** `--owner <my alias, else id>`; outside a session,
+`AH_OWNER` if set, else the command **refuses**, listing the options. The lone
+own-`--session` form is what the proxy bootstrap and re-arm commands already run
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
+command), so they need no change and the monitor they start becomes a manager's
+fleet monitor the moment it owns a session. The process evaluates ownership
+continuously, also while it owns nothing. `--name` and the stored position apply
+to the fleet part only. A session that owns nothing sees today's stream. The
+default scope ends when the own session ends, as today.
+
+**Sandbox.** Where the capability-token route is absent, the _default_ scope is
+exactly today's own-queue stream, silently (one `debug` log line), because no
+fleet scope was asked for; an _explicit_ selector fails in-band, naming the missing
+route. Until the route ships, a sandboxed manager therefore gets no fleet part
+(§ Dependencies).
 
 Exit: `0` after `--snapshot`/`--until-event` or when a single `--session` ends; `2`
-usage; `75` the stream cannot be maintained (restart it). A fleet stream otherwise
-never ends.
+usage; `75` the stream cannot be maintained (restart it), also when a newer attach
+with the same reader name supersedes this one. An explicit-selector stream
+otherwise never ends. `--until-event` with nothing actionable blocks until there is
+an event; it never exits immediately. `--snapshot` with nothing actionable prints
+nothing and exits 0.
+
+**Reader names** are scoped to the authenticated principal, so no session can read
+or advance another's position. One reader name has one attached monitor: a newer
+attach takes over and the older exits 75, so a re-arm racing a stale process cannot
+corrupt the position.
 
 Serves: FMON-AREQ1, FMON-AREQ9.
 
@@ -458,11 +512,12 @@ AH-CTL <ts> <kind> <detail>
 ```
 
 ```text
-AH 2026-11-03T11:03:22Z warning input/menu ses_01JD8Z4C… @m-dev host-a: waiting on a menu with 3 options -> ah session show ses_01JD8Z4C…
+AH 2026-11-03T11:03:22Z warning input/menu ses_01JD8Z4C… @worker-1 host-a: waiting on a menu with 3 options -> ah session show ses_01JD8Z4C…
 AH-CTL 2026-11-03T11:09:00Z source.degraded hub unreachable since 11:08:30Z; local sessions only
 ```
 
-- The session id is printed **in full** (JSON and line agree); a human may shorten it.
+- The session id and `server` are printed in full (JSON and line agree) and only if they match `[A-Za-z0-9._:-]+` (else the line is dropped and counted in a `source.degraded` detail), since `follow_up` is built from them and an agent may run it.
+- A line whose event supersedes an earlier one is prefixed `AH~` for a retraction (the earlier need is over) and `AH=` for a replacement (it still holds, restated); `late` events carry a trailing `[late]`. `AH-CTL` lines carry a `follow_up` where one exists.
 - `alias` and `host` are printed only if they match `[A-Za-z0-9._@-]+` (else `?`);
   `summary` is substrate-templated and contains no `trust: external` text and no
   `reason: other` text. Control characters are escaped. A line is data, never an
@@ -476,7 +531,7 @@ AH-CTL 2026-11-03T11:09:00Z source.degraded hub unreachable since 11:08:30Z; loc
 | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code in Agent Harbor                   | Nothing: the bootstrapped monitor covers owned sessions. By hand: Monitor tool, `ah agent monitor --format line`, persistent           |
 | Claude Code outside Agent Harbor              | Launch the sessions it manages with `AH_OWNER=<name>` in their environment; Monitor tool, `ah agent monitor --owner <name> --format line` |
-| Hook-delivered agents (Codex, Gemini CLI, Cline…) | Nothing: `ah agent notification-hook` drains the same scope as reader `hook:<session>`, and defers to an attached monitor stream of that session by its presence record |
+| Hook-delivered agents (Codex, Gemini CLI, Cline…) | Nothing: `ah agent notification-hook` drains the same scope as reader `hook:<session>`, and defers to an attached monitor stream of that session by its presence record (fleet notices are a distinct projection added to the hook with a protocol bump, since the drain notice refuses unknown keys; the hook needs the same sandbox route) |
 | Any agent with a background-command facility  | Background command `ah agent monitor --owner <name> --until-event --format line`; its exit wakes the agent, which re-runs it           |
 | Any agent with a scheduler                    | Each wake: `ah agent monitor --owner <name> --snapshot --format line`                                                                    |
 
@@ -490,7 +545,7 @@ id route through the local daemon to the right host
 
 | Attention             | `follow_up`                          | Then                                                                                                    |
 | --------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `input`, `provider` with a menu | `ah session show <id>`     | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --keys … --expect <since>` |
+| `input`, `provider` with a menu | `ah session show <id>`     | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --keys … --expect <prompt_id>` |
 | `provider`            | `ah session show <id>`               | prompt to resume after the cause clears                                                                 |
 | `stalled`             | `ah agent evidence show <bundle>`    | `ah session logs <id> --tail`, `ah agent kill`                                                          |
 | `idle`, `ended`       | `ah session report <id>`             | new work via `ah session prompt`, or `ah session ack <id>`                                              |
@@ -501,13 +556,14 @@ id route through the local daemon to the right host
 dismiss a modal menu, so:
 
 ```text
-ah session prompt <SESSION_ID> --keys <KEY>... --expect <SINCE> [--force]
+ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
 ```
 
 `--keys` takes `Enter Up Down Left Right Escape Tab Space` or a single printable
-character. `--expect` is the `attention.since` the manager read: the keys are sent
-only if the session's attention is still `input` (or `provider` with a menu reason)
-**with that `since`**, so keys aimed at one menu cannot land on the next screen.
+character. `--expect` is the `attention.prompt_id` the manager read: the keys are
+sent only if the session still shows that prompt (state `input`, or `provider` with
+`menu: true`), whatever `host` or `unknown` also holds, so keys aimed at one menu
+cannot land on the next screen, even one that appears in the same second.
 `--force` skips both checks. Driver permission is required and the keys are recorded
 with the caller in the session history.
 
@@ -534,6 +590,8 @@ and the hub-session-identity work); aliases
 ([CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
 as how a manager is named (until they ship, its id); and the capability-token daemon
 route of § Architecture, point 5, which does not exist today.
+
+**Pending amendments** (not yet made, each needed before implementation): REST `/api/v1/feed/*` and the launch API fields for owner and labels in `REST-Service/API.md` (a launch placed through the hub cannot rely on `AH_OWNER`); a daemon-channel operation for sending keys; the capability-token route in `Sensitive-Data-Sources.md`; the withheld-fields amendment of `Auto-Daemonization.md` item 6; the full synopsis of `ah agent monitor` in the channel spec; hook protocol bump; new kinds in the Triggers table's immediate list.
 
 Amendments made with this draft, all marked draft: the channel spec (many-session
 form; new kinds; an owner on another host is reached by the feed, since a queue
@@ -577,7 +635,7 @@ credentials between every pair of hosts.
 **D6. Acknowledgement.** (a) `ah session ack` as above _(recommended: without it
 finished sessions fill every snapshot)_. (b) No ack.
 
-**D7. Answering modal menus.** (a) Include `prompt --keys --expect` here
+**D7. Answering modal menus.** (a) Include `prompt --keys --expect <prompt_id>` here
 _(recommended: finding a menu without being able to answer it only moves the manual
 step)_. (b) Specify it separately.
 
@@ -604,6 +662,24 @@ not requirements: the operator may change any.
 the organization's where the server already grants org-wide read _(recommended)_.
 (b) Own user only. (c) Whole organization always.
 
+**D14. Who may set owner, relabel and acknowledge; what readers share.** (a) Owner
+may name only sessions the caller owns or drives; `label` and `ack` need driver or
+owner permission; `ack` is per session; each reader has its own position
+_(recommended)_. (b) Anyone may label; ack per reader. (c) Owner set only by the
+server's administrator.
+
+**D15. Flag names.** (a) Keep `--owner`, `--label`, `--host` as drafted
+_(recommended: the words people use; `--owner` is unrelated to the participant
+role of that name, `--label` takes KEY[=VALUE] unlike `session snapshot --label
+<TEXT>`)_. (b) `--campaign` for owner, `--executor` for host (matches
+`ah session attach`), `--tag` for labels.
+
+**D16. Relation to the workspace feed.** (a) Separate feed for session attention;
+the workspace feed (commits, plans, issues) is unchanged _(recommended: different
+consumers, retention and cursors)_. (b) Fold session attention into the workspace
+feed's one ordered log. The canonical Manager monitor of FM-AREQ23 (`--scope`, journal deltas) is a
+different filter on the same command and merges into the same stream.
+
 ## Tests to add
 
 Integration tests with real processes, SQLite and PTYs. The one fake is a scripted
@@ -615,9 +691,7 @@ says so.
    launch and an `ssh`-like env re-exec; `AH_OWNER` is consumed, not inherited by
    the agent's children; label merge; `ah session label` records caller and time
    and emits `session.reowned` to the previous owner despite the filter.
-2. **Selector parity:** one fixture fleet; the five selectors choose identical sets
-   from `ah session list`, `ah inbox list` and `ah agent monitor --snapshot`;
-   `--status` passes the `ended` event of a formerly running session.
+2. **Selector parity:** one fixture fleet; the five selectors choose the same sessions in `ah session list` and in `ah agent monitor --snapshot --include-info`, and the sessions of the items `ah inbox list` returns are a subset of them. `--status` is evaluated at event time on a stream and at call time in `list`/`--snapshot`; a test pins both, and the `ended` event of a formerly running session passes a `--status running` stream.
 3. **Selection change:** a session already in `input` that is re-owned or labelled
    into a selection produces an `attention.snapshot` line.
 4. **Attention table:** from recorded screen fixtures per agent version (question,
@@ -655,8 +729,8 @@ says so.
 13. **Tenancy and privacy:** a reader cannot select or learn of others' sessions per
     D13; no `trust: external` text reaches the hub.
 14. **Cross-host action:** event on host A, `show|logs|prompt|attach` from host B by
-    the id in the line; `prompt --keys --expect` dismisses a modal in the scripted
-    TUI and is refused when the screen changed (stale `since`).
+    the id in the line; `prompt --keys --expect <prompt_id>` dismisses a modal in the scripted
+    TUI and is refused when the screen changed (stale `prompt_id`).
 15. **Refusals:** no selector outside a session lists the options; `--database` with
     a fleet scope; a bare integer `--since` with a selector.
 
@@ -678,4 +752,4 @@ sandbox route and `--keys` follow.
 - [Auto-Daemonization.md](Auto-Daemonization.md) — daemon, hub connection, withheld fields.
 - [Agent-Session-Supervision.md](Agent-Session-Supervision.md) — reconciliation that detects lost sessions.
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) — stall detectors.
-- [Workspace-Feed.md](Workspace-Feed.md) — the other feed (workspace activity).
+- [Workspace-Feed.md](Workspace-Feed.md) — the other feed (workspace activity); see D16.
