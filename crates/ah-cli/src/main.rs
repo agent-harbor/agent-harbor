@@ -1055,6 +1055,12 @@ async fn run() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::StopAll(ref args) => {
+                        args.clone().stop().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Resume(ref args) => {
+                        args.clone().resume().await
+                    }
                     ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
                         args.clone().run().await
                     }

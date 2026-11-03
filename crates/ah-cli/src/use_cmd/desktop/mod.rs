@@ -16,6 +16,7 @@ pub mod capture_native_macos;
 #[cfg(all(target_os = "windows", feature = "native-desktop-snapshot"))]
 pub mod capture_native_windows;
 pub mod convenience;
+pub mod daemon_input;
 pub mod doctor;
 pub mod elements;
 pub mod lifecycle;
@@ -164,6 +165,11 @@ pub enum DesktopCommands {
     ProfileLogin(browser_profile::ProfileLoginArgs),
     /// Run as an MCP stdio server for desktop automation tools
     McpServer(mcp_server::McpServerArgs),
+    /// Revoke every desktop capability and refuse desktop input until
+    /// `ah desktop resume` (the kill switch of DMI-AREQ1)
+    StopAll(daemon_input::KillSwitchArgs),
+    /// Re-enable desktop input after `ah desktop stop-all`
+    Resume(daemon_input::KillSwitchArgs),
     /// Hidden lifecycle host process used by `session new`.
     #[command(name = "internal-session-host", hide = true)]
     InternalSessionHost(session::InternalSessionHostArgs),
