@@ -370,3 +370,26 @@ export const geminiSettingsSelectors = {
    */
   shareButton: 'button:has-text("Share")',
 };
+
+/**
+ * Gemini Live controls (the browser voice-dialogue backend, voice/).
+ *
+ * UNVERIFIED, and possibly absent from the web app: Google's help article
+ * "Go Live with Gemini in Chrome" (https://support.google.com/gemini/answer/16363185)
+ * starts Live on a computer from Chrome's own "Ask Gemini" control at the
+ * top of the browser, which is browser UI that page automation cannot click,
+ * not from gemini.google.com. These candidates are for a Live control in the
+ * web app itself, if the operator's account has one; `microphoneButton` above
+ * is dictation (speech to text in the prompt box), not Live. A live probe
+ * must confirm them before a benchmark run.
+ */
+export const geminiVoiceModeSelectors = {
+  /** Candidates for the button that starts Gemini Live, tried in order. */
+  start: [
+    'button[aria-label="Start Gemini Live"]',
+    'button[aria-label="Gemini Live"]',
+    'button[aria-label*="Live" i]',
+  ],
+  /** Candidates for the control that ends Live. */
+  stop: ['button[aria-label="End Live"]', 'button[aria-label="End"]', 'button:has-text("End")'],
+};

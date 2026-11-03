@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -686,6 +686,50 @@ provisional until its latency is measured on an idle m4
 same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
 real speech, and Smart Turn was trained on real speech: these rates hold
 for this synthetic set; how it does on recorded speech is not measured.
+
+## Browser voice (VMP-M7)
+
+`browser_bench.py` (`./run.sh browser`) speaks the bench's single-turn
+utterances (smalltalk, question, long; the same `say -o` WAVs) into a web
+voice mode through the browser voice-dialogue backend
+(`electron-app/src/main/browser-automation/voice/`), one Chromium launch per
+run (`electron-app/scripts/browser-voice-turn.ts`). The page's microphone is
+Chromium's fake capture device playing the WAV
+(`--use-file-for-fake-audio-capture=<wav>%noloop`, after 1.5 s of silence);
+the reply is recorded inside the page by an audio tap (Web Audio, media
+elements, WebRTC remote streams), and the browser runs with `--mute-audio
+--disable-audio-output`, so nothing reaches the speakers. Every run checks
+that the microphone was the fake device and that no process of the browser
+ran CoreAudio input or output (per process, CoreAudio process objects), and
+rejects it otherwise.
+
+Stages, from the true end of speech (the onset of the speech the page
+received plus its length in the file), with the conductor's "audible" rule
+(20 ms windows above RMS 300): first audible reply, last audible reply, last
+audible microphone window (a cross-check), and the transcripts the page
+shows.
+
+```bash
+./run.sh browser --service local-test --repeat 3 --stamp S --export results/<date>-m4-browser-local
+./run.sh browser --service chatgpt --profile-dir DIR --copy-profile --headed --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-chatgpt     # a provider: waits for the operator's login
+python3 check_browser_results.py results/<stem>.json
+```
+
+`--service local-test` is a **functional** run against the local voice test
+page (it replies 0.6 s after the user stops plus a 0.3 s delay), not a
+measurement, so it neither waits for an idle host nor takes the bench lock;
+the load is recorded anyway. A provider run is a measurement: bench lock,
+guard.IdleThreshold on m4 before and after each run.
+
+Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
+[results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
+and its `.json`. All 9 runs accepted; end of speech → first audible reply
+0.88–0.96 s: the page's own 0.6 s silence and 0.3 s delay, counted from
+where its VAD (a higher threshold than the bench's) last heard speech, plus
+its reply's leading silence, as designed; the captured reply matches the page's reply file
+(spectrogram correlation 0.95–0.98). No provider has been run: they wait for
+the operator's logged-in profiles (VMP-M7).
 
 ## Next
 

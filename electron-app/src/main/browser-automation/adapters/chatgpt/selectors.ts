@@ -240,3 +240,26 @@ export const chatGptFeatureSelectors = {
    */
   fileInput: 'input[type="file"]',
 };
+
+/**
+ * Voice mode controls (the browser voice-dialogue backend, voice/).
+ *
+ * UNVERIFIED: not yet observed on a logged-in chatgpt.com. They follow OpenAI's
+ * help article "Voice Mode FAQ" (https://help.openai.com/articles/8400625),
+ * which starts a voice conversation on chatgpt.com from the Voice icon on the
+ * right side of the prompt window and shows its transcript in the chat
+ * (unless "Separate mode" is on), and the composer's data-testid naming the
+ * adapter already relies on. A live probe
+ * (voice/web-voice-session.ts `probeVoiceMode`) must confirm them before a
+ * benchmark run; the first logged-in run records what the page really has.
+ */
+export const chatGptVoiceModeSelectors = {
+  /** Candidates for the composer's "start voice mode" button, tried in order. */
+  start: [
+    'button[data-testid="composer-speech-button"]',
+    'button[aria-label="Start voice mode"]',
+    'button[aria-label="Start Voice"]',
+  ],
+  /** Candidates for the control that ends voice mode. */
+  stop: ['button[aria-label="End voice mode"]', 'button[aria-label="End"]'],
+};

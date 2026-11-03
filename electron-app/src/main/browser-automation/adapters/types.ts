@@ -35,6 +35,19 @@ export enum ChatFeature {
   FileUpload = 'file_upload',
   /** Voice input */
   VoiceInput = 'voice_input',
+  /**
+   * Full voice conversation in the web UI (ChatGPT voice mode, Gemini Live,
+   * Grok voice). Never advertised statically: specs/Voice-Backend-System.md
+   * requires a live capability probe against the user's profile, so adapters
+   * report it only from `probeVoiceMode` (voice/web-voice-session.ts).
+   */
+  VoiceConversation = 'voice_conversation',
+  /** The web UI shows the voice conversation's transcript in the DOM */
+  VoiceTranscriptExtraction = 'voice_transcript_extraction',
+  /** The reply audio the page plays can be captured (voice/audio-tap.ts) */
+  BrowserAudioOutputCapture = 'browser_audio_output_capture',
+  /** Audio files can be attached to a text-chat turn */
+  AudioFileUpload = 'audio_file_upload',
 
   // === UI Features ===
   /** Artifacts panel (Claude) */
