@@ -58,7 +58,10 @@ class HttpSTT:
     async def warm(self):
         await self.transcribe(np.zeros(RATE // 2, dtype=np.int16).tobytes())
 
-    async def transcribe(self, pcm16: bytes) -> str:
+    async def transcribe(self, pcm16: bytes, prompt: str | None = None) -> str:
+        """The utterance's text. `prompt`: text the model conditions on (the
+        API's `prompt` field; Whisper's initial prompt), such as on-screen
+        identifiers (screen.stt_prompt)."""
         import aiohttp
 
         if self._session is None:
@@ -69,6 +72,8 @@ class HttpSTT:
         form.add_field("response_format", "json")
         if self.language:
             form.add_field("language", self.language)
+        if prompt:
+            form.add_field("prompt", prompt)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         async with self._session.post(self.url, data=form, headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=60)) as r:
@@ -92,19 +97,19 @@ class LocalSTT:
         self.name = f"mlx-whisper {self.model}"
         self._pool = ThreadPoolExecutor(max_workers=1)
 
-    def _run(self, pcm16):
+    def _run(self, pcm16, prompt=None):
         import mlx_whisper
 
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
         result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language="en",
-                                        condition_on_previous_text=False)
+                                        condition_on_previous_text=False, initial_prompt=prompt or None)
         return (result.get("text") or "").strip()
 
     async def warm(self):
         await self.transcribe(np.zeros(RATE // 2, dtype=np.int16).tobytes())
 
-    async def transcribe(self, pcm16: bytes) -> str:
-        return await asyncio.get_running_loop().run_in_executor(self._pool, self._run, pcm16)
+    async def transcribe(self, pcm16: bytes, prompt: str | None = None) -> str:
+        return await asyncio.get_running_loop().run_in_executor(self._pool, self._run, pcm16, prompt)
 
     async def close(self):
         self._pool.shutdown(wait=False)

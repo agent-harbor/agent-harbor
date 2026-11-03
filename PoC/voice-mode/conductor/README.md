@@ -85,7 +85,9 @@ POST http://127.0.0.1:8787/v1/brain/events
             {"type": "talker", "text": "Let me check that for you."},
             {"type": "talker", "text": "Once upon a", "interrupted": true},
             {"type": "talker_interrupted", "heard": "…"},
-            {"type": "note", "text": "…", "status": "spoken" | "interrupted" | "withdrawn"}]}
+            {"type": "note", "text": "…", "status": "spoken" | "interrupted" | "withdrawn"},
+            {"type": "screen", "trigger": "speech_start" | "focus_change" | "start", "app", "window",
+             "focus", "selection", "identifiers": [...], "text": "…", "sources", "errors"}]}  (--screen)
 → application/x-ndjson, one event per line as it happens:
   {"event": "accepted", "id", "t", "amends"?: {"id": "4711-1", "state": "running" | "completed" | …}}
   {"event": "working",  "id", "t", "tool", "kind"?, "status": "started" | "completed" | "failed"}
@@ -159,6 +161,90 @@ seconds while the user speaks. The rules are in `transcripts.py`:
   arrives later from the superseded request is dropped. So only answers to
   the words the user said are spoken.
 
+## Screen context (`--screen mac`)
+
+The design is in `../conductor-design.md` ("Screen context"); the code is
+`screen.py`, and the costs of each source are in `../screen-context/README.md`.
+
+**Summary** (`Snapshot.compact()`, the format the screen-context bench
+measured, 60-160 tokens with 40 identifiers):
+
+```text
+app: Visual Studio Code
+window: screen.py — conductor
+focus: conductor/screen.py:42
+selection: def stt_prompt(ids, max_chars)
+visible: CappedItem voice-campaign capped_item max_tokens ScreenContext …
+```
+
+`focus` is the editor title's file plus the status bar's `Ln N`, until the
+Accessibility source gives the focused element; `selection` comes only from
+that source. `visible` is up to `--screen-ids` (40) identifiers from the
+window's text (AX text first, then OCR), ranked by occurrences plus 2 for a
+code-like token (snake_case, CamelCase, a.b, paths, kebab-case), ties in the
+order first seen; keywords, common words, numbers, tokens under 3 or over
+80 characters and commit-hash-like strings are dropped.
+
+**The talker's item** is `[screen update] What is on the user's screen
+now:\n<summary>`, at most `--screen-max-tokens` (2000) tokens by tiktoken
+`cl100k_base` (UTF-8 bytes, an upper bound, if the tokenizer file cannot
+load). Truncation is deterministic and total (any reading fits): identifiers
+go first, from the lowest-ranked; then the selection is cut (longest prefix
+that fits, plus "…"), then the window title, then the focus (an editor
+title's project part makes it as long as the title), then the app name; only
+a cap below the bare template cuts the item itself. If building the item
+still fails, the talker misses that one reading (`error` in its record,
+`screen_item_failed` in the events log); the brain has already been given it.
+
+**When the screen is read** (`ScreenContext`):
+
+- at VAD speech start, at once (a task: it never delays the turn);
+- on a focus change: the front window is polled every `--screen-poll` (1 s;
+  CGWindowList is fresh without an AppKit run loop), and a change of app,
+  window or title is read once the front window has stayed the same for
+  `--screen-debounce` (0.5 s) — so the effective debounce is the larger of
+  the two (the debounce rounded up to whole polls), 1 s at the defaults — and
+  only if it differs from the last reading's window;
+- once at the start of the conversation.
+
+One reading runs at a time; requests meanwhile are remembered as one (the
+latest trigger) and run right after, so a burst of N requests gives at most
+two readings.
+
+**Where a reading goes**: the brain gets it in full (every identifier, the
+visible text, the sources and any errors) as a `screen` event with its next
+request, before that turn's user event, and only the newest one. The talker
+gets the item only while the user is silent and the talker idle (no reply
+requested, generating or playing): not mid-reply, and not during the user's
+turn (the talker would prefill it after the user's audio, on the reply's
+path). It waits until then, and a newer reading replaces it. A reading
+whose item equals the last one queued is not sent again (`unchanged`), nor
+is a reading whose content (everything but the trigger) equals the last one
+the brain was given.
+`--screen-stt-prompt` passes the latest reading's first 40 identifiers to
+STT as its `prompt` (`screen.stt_prompt`: comma-separated, at most 600
+characters, so inside Whisper's 224-token prompt window); the effect on word
+error rate is in `../latency/README.md` ("STT prompt").
+
+**Sources** (`ScreenSources`): `window()` (always), `ocr()` (Screen
+Recording) and `ax()` (Accessibility). `--screen mac` runs
+`../screen-context/run.sh source` as a warm child process
+(`HelperSources`, JSON lines; `../screen-context/source.py`): the front
+window from CGWindowList, ScreenCaptureKit with CGWindowListCreateImage as
+fallback, Vision OCR accurate without language correction, no OCR when the
+window's pixels are unchanged, and a locked screen or a blank capture
+reported as an error (the summary then has the window fields only). `ax()`
+returns None: the Accessibility source is the next step once its cost is
+measured (`../screen-context/run.sh --only ax`), and plugs in as
+`AxReading(focus, selection, texts)` without other changes.
+`--screen-no-ocr` keeps the window fields only.
+
+The report (`--report-json`) has `screen`: every reading's item (trigger,
+times, sources, errors, tokens, kept and dropped identifiers, truncated
+fields, when it was sent, or `unchanged` / `replaced`, or `error`), every
+request, the coalesced count and `failures` (readings whose handler raised); the events log has `screen_reading` and
+`screen_update_sent`.
+
 ## Running
 
 The dev shell (`../flake.nix`, `direnv allow` in `PoC/voice-mode`) provides
@@ -207,6 +293,7 @@ FAKE_TALKER_ARGS="--hear http://gpu-server-002.home.arpa:8771 --hear-model deepd
 --brain-early                 # with partials: a stable partial goes to the brain at once
 --context-file screen.txt     # appended to the talker's instructions as what is on the user's screen
 --context-update screen.txt [--context-update-at 0]  # inserted mid-session as a system item
+--screen mac [--screen-stt-prompt]  # screen context from the front window (above)
 --audible-rms 300             # talker audio is "audible" from the first 20 ms window above this RMS
 ```
 

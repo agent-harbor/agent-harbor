@@ -468,6 +468,58 @@ Ways to cut it, with the estimate and how it was made:
 | Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
 | No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
 
+## STT prompt: on-screen identifiers (VMP-M6)
+
+<!-- cspell:ignore Wilcoxon mishearings Sergison Reproboiled spawnsession -->
+
+Does passing the identifiers on screen as the STT `prompt` (the conductor's
+`--screen-stt-prompt`) fix how identifiers are transcribed?
+`stt_prompt_bench.py` (`./run.sh stt-prompt --repeat 3 --export
+results/2026-11-03-m4-stt-prompt`) says 40 identifier-heavy utterances
+(`say -o`, Samantha and Daniel; code names, repo, branch and crate names)
+over 10 screens to voice-stt on gpu-server-002 (faster-whisper large-v3
+turbo) through the conductor's `stt.HttpSTT`, with no prompt, with the
+prompt the conductor builds from that screen (`screen.identifiers`, first
+40, `screen.stt_prompt`), and with another screen's prompt (control). The
+metrics were fixed before the runs (the export's `criterion`): exact WER
+keeps `capped_item`, `screen.py` and `voice-campaign` as one token each;
+word WER splits them; identifier recall counts the reference's identifiers
+found exactly. Results:
+[results/2026-11-03-m4-stt-prompt.md](results/2026-11-03-m4-stt-prompt.md),
+checked by `check_stt_prompt_results.py`.
+
+| condition | exact WER (95 % CI) | word WER (95 % CI)  | identifier recall (56) | utterances exact |
+| --------- | ------------------- | ------------------- | ---------------------- | ---------------- |
+| none      | 0.743 (0.648-0.847) | 0.280 (0.204-0.364) | 0.00                   | 0/40             |
+| screen    | 0.486 (0.368-0.611) | 0.146 (0.078-0.228) | 0.27                   | 12/40            |
+| other     | 0.760 (0.650-0.872) | 0.331 (0.231-0.439) | 0.00                   | 1/40             |
+
+- The screen's identifiers cut exact WER by 0.26 (95 % CI 0.15-0.38; 22
+  utterances better, 2 worse, 16 the same; Wilcoxon p = 6e-5) and word WER
+  by 0.13 (0.05-0.22, p = 0.002): the prompt also fixes ordinary
+  mishearings of names ("Sergison", "arrest client", "Reproboiled PM").
+  Without it no identifier comes back as written.
+- Another screen's prompt changes nothing measurable (exact +0.02, CI
+  -0.03 to +0.07, p = 0.41): the gain is the right identifiers, not any
+  prompt.
+- Still missed with the prompt: Whisper often keeps the spoken spacing
+  ("call ID", "gpu server 002", "speech started") or glues words
+  ("spawnsession", "LinkMilestonesFiles.md"), and the prompt sometimes
+  holds only a longer chain (`navigator.mediaDevices.getUserMedia` for a
+  spoken "get user media", which got worse). Recall is 0.27, so the
+  conductor's own correction step (specs/Voice-Channel.md, the
+  vocabulary-matching `DomainErrorCorrector`) is still needed after STT.
+- Transcripts are deterministic: 0 of 240 repeats differed, in each of two
+  runs (04:33 and 04:41 EET), which gave the same WER.
+- Latency: **BLOCKED**. m4's 1-minute load was 7.8-20.1 in the exported
+  run's rounds (20-26 in the first run), against the 4.0 threshold, so no
+  round counts. As diagnostics only, the prompt
+  added a median +0.001 s per request (0.239 s without, 0.240 s with; paired
+  Wilcoxon p = 0.38). gpu-server-002 was at load 5-20 of 24 CPUs, GPUs 0 %
+  busy before each round (the bench waits 5 s first, so the GPU sample does
+  not show its own previous requests). WER does not depend on m4's load (the
+  transcripts are the server's, greedy at temperature 0), so it counts.
+
 ## Next
 
 1. Done on m4 (above): on an idle conductor host the talker is the wait.
@@ -484,5 +536,6 @@ Ways to cut it, with the estimate and how it was made:
    transcript differs. Still open: the measurement on an idle m4, and a fast
    first stage (a quick LLM that decides "work or nothing" in < 1 s before
    the agent runs).
-5. Put screen context in mid-session items while the user is silent, not in
-   the instructions.
+5. Done in VMP-M6 (conductor `--screen`): screen context goes to the talker
+   as mid-session items while the user is silent and the talker idle, not in
+   the instructions; the identifiers go to STT as its prompt (above).

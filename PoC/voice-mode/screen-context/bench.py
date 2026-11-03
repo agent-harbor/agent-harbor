@@ -13,6 +13,8 @@ Stages (README.md has the results and the recommendation):
            on/off, cold and warm, accuracy against synthetic screenshots (render.py)
   live     OCR of real captures of this machine's screen (latency and size only)
   summary  the compact screen summary and its token count
+  chrome   capture + OCR + summary of a Chrome window the bench opens itself (temporary
+           profile, a local page with known text; only with --only chrome)
 
 Every measurement runs several times; the table shows median and p90 wall time,
 the process CPU time and, on Apple Silicon, the process energy reported by the
@@ -560,59 +562,26 @@ def stage_live_ocr(reps: int, files: dict[str, Path]) -> dict:
 
 # ---------------------------------------------------------------- 6. summary
 
-STOP = set("""
-and the for with from that this not are was were but you your have has had all any can
-def return import class self none true false else elif while try except finally raise
-pass break continue lambda yield async await global nonlocal assert del print len str
-int float dict list set tuple bool range open file line lines text name path out res
-let mut pub use crate impl struct enum match const static fn type where mod
-""".split())
+# The identifier ranking, the focus heuristic and the summary format are the
+# conductor's (../conductor/screen.py), so this bench measures exactly what
+# the conductor sends. screen.py is standard library only.
+sys.path.insert(0, str(HERE.parent / "conductor"))
+import screen as conductor_screen  # noqa: E402
 
-
-HASHLIKE = re.compile(r"^(?=.*\d)[0-9a-fA-F]{6,40}$")  # commit ids, addresses
+STOP = conductor_screen.STOP
+HASHLIKE = conductor_screen.HASHLIKE
+focus_from_title = conductor_screen.focus_from_title
 
 
 def identifiers(lines: list[str], limit: int) -> list[str]:
-    """Identifier-like tokens, deduplicated, most frequent first (ties: first seen)."""
-    seen: Counter = Counter()
-    order: dict[str, int] = {}
-    for line in lines:
-        for m in re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:[.:/-][A-Za-z0-9_]+)*", line):
-            if len(m) < 3 or m.lower() in STOP or m.isdigit() or HASHLIKE.match(m):
-                continue
-            # Words that look like plain prose (lowercase dictionary words) carry
-            # less value than code identifiers, file names and CamelCase.
-            seen[m] += 1
-            order.setdefault(m, len(order))
-    ranked = sorted(seen, key=lambda k: (-(seen[k] + 2 * bool(re.search(r"[_.A-Z0-9/]", k[1:]))), order[k]))
-    return ranked[:limit]
+    """Identifier-like tokens, deduplicated, ranked (conductor/screen.py identifiers)."""
+    return conductor_screen.identifiers(lines, limit)
 
 
 def compact_summary(app: str, title: str | None, focus: str | None, lines: list[str],
                     selection: str | None = None, limit: int = 40) -> str:
     """The format the talker and the brain get: a few short fields, one line each."""
-    parts = [f"app: {app}"]
-    if title:
-        parts.append(f"window: {title}")
-    if focus:
-        parts.append(f"focus: {focus}")
-    if selection:
-        parts.append(f"selection: {selection[:200]}")
-    ids = identifiers(lines, limit)
-    if ids:
-        parts.append("visible: " + " ".join(ids))
-    return "\n".join(parts)
-
-
-def focus_from_title(app: str, title: str | None, lines: list[str]) -> str | None:
-    """Editor titles carry the file; the status bar carries the cursor line."""
-    if not title:
-        return None
-    m = re.match(r"(?:● )?([^—–-]+?\.[A-Za-z0-9]+)\s+[—–-]\s+(.+)", title)
-    ln = next((re.search(r"Ln (\d+), Col (\d+)", l) for l in lines if "Ln " in l), None)
-    if m:
-        return f"{m.group(2).strip()}/{m.group(1).strip()}" + (f":{ln.group(1)}" if ln else "")
-    return None
+    return conductor_screen.compact_summary(app, title, focus, identifiers(lines, limit), selection)
 
 
 def stage_summary(screens: dict[str, dict]) -> dict:
@@ -638,6 +607,138 @@ def stage_summary(screens: dict[str, dict]) -> dict:
                 res[f"{name} ids<={limit}"]["example"] = s
         res[f"{name} title-only"] = {"summary_tokens": tokens(f"app: {app}\nwindow: {title}")}
     return res
+
+
+# ---------------------------------------------------------------- 7. Chrome window
+
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME_TITLE = "screen.py — chrome-probe"
+
+
+def chrome_page(dirpath: Path, n: int = 34) -> tuple[Path, list[str]]:
+    """A harmless local page with known text: a stretch of ../conductor/screen.py
+    in a <pre>, titled like an editor tab. Returns its path and the lines drawn."""
+    import html
+
+    src = (HERE.parent / "conductor" / "screen.py").read_text().splitlines()
+    start = next(i for i, line in enumerate(src) if line.startswith("def identifiers"))
+    lines = [line.rstrip() for line in src[start:start + n]]
+    page = dirpath / "chrome-probe.html"
+    page.write_text(
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{html.escape(CHROME_TITLE)}</title>"
+        "<style>body{margin:16px;background:#fff;color:#1f1f1f}"
+        "pre{font:15px/1.35 Menlo,monospace;margin:0}</style></head><body><pre>"
+        + html.escape("\n".join(lines)) + "</pre></body></html>\n")
+    return page, [line.strip() for line in lines if line.strip()]
+
+
+def is_blank(img) -> bool:
+    """Every sampled pixel is the same (a locked screen gives all-zero, transparent windows)."""
+    import Quartz
+
+    data = bytes(Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img)))
+    bpp = max(1, Quartz.CGImageGetBitsPerPixel(img) // 8)
+    step = bpp * 997  # a prime stride: rows and columns both vary
+    return len({data[i:i + bpp] for i in range(0, len(data) - bpp, step)}) <= 1
+
+
+def window_of(pid: int, title: str) -> dict | None:
+    return next((w for w in window_list()["windows"] if w["pid"] == pid and w["layer"] == 0
+                 and w["title"] == title and w["bounds"].get("Width", 0) > 400), None)
+
+
+def stage_chrome(reps: int, tmp: Path) -> dict:
+    """Capture + OCR + summary of a Chrome window this bench opens itself
+    (temporary profile, a local page with known text); no other window is
+    captured. Needs Screen Recording and an unlocked screen."""
+    res: dict = {"screen_recording": permissions()["screen_recording"], "screen_locked": screen_locked()}
+    if not res["screen_recording"]:
+        res["skipped"] = "no Screen Recording permission"
+        return res
+    if not Path(CHROME).exists():
+        res["skipped"] = f"{CHROME} not found"
+        return res
+    page, truth = chrome_page(tmp)
+    profile = tmp / "chrome-profile"
+    proc = subprocess.Popen([CHROME, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+                             "--disable-sync", "--disable-extensions", "--new-window", "--window-size=1400,1000",
+                             "--window-position=40,40", page.as_uri()],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        win = None
+        for _ in range(150):  # up to 15 s for the window and its title
+            win = window_of(proc.pid, CHROME_TITLE)
+            if win:
+                break
+            time.sleep(0.1)
+        if win is None:
+            res["skipped"] = "Chrome's window did not appear within 15 s"
+            return res
+        time.sleep(1.0)  # let the page paint
+        wid = win["id"]
+        res["window_size_pt"] = [win["bounds"]["Width"], win["bounds"]["Height"]]
+        res["truth_lines"] = len(truth)
+        probe = cg_window_image(wid)["image"]
+        res["capture_blank"] = is_blank(probe)
+        if res["capture_blank"]:
+            res["skipped"] = ("the capture is blank (every pixel the same)"
+                              + ("; the screen is locked, and a locked screen's windows capture blank"
+                                 if res["screen_locked"] else ""))
+            try:
+                sck_capture(sck_content(), wid)
+            except Exception as e:  # noqa: BLE001
+                res["sck_error"] = str(e)[:300]
+            return res
+        content = sck_content()
+        try:
+            st, out = measure(lambda: sck_capture(content, wid), reps, warmup=1)
+            st["pixels"] = [out["width"], out["height"]]
+            res["SCScreenshotManager (Chrome window, in-memory CGImage)"] = st
+            img = out["image"]
+        except Exception as e:  # noqa: BLE001 - SCK refused this Chrome window before (-3811)
+            res["SCScreenshotManager (Chrome window, in-memory CGImage)"] = {"error": str(e)[:300]}
+            img = None
+        st, out = measure(lambda: cg_window_image(wid), reps, warmup=1)
+        st["pixels"] = [out["width"], out["height"]]
+        res["CGWindowListCreateImage (Chrome window, deprecated)"] = st
+        img = img or out["image"]
+        for label, acc in [("fast", False), ("accurate", True)]:
+            st, o = measure(lambda: ocr(img, acc, False), reps, warmup=1)
+            text = "\n".join(o["lines"])
+            st.update(accuracy(truth, o["lines"]))
+            st.update(text_chars=len(text), output_tokens=tokens(text), truth_tokens=tokens("\n".join(truth)))
+            res[f"OCR {label} (Chrome window)"] = st
+
+        def chrome_pipeline(accurate: bool) -> Out:
+            # As pipeline(), but for this window rather than the frontmost one.
+            w = window_of(proc.pid, CHROME_TITLE) or win
+            try:
+                im = sck_capture(content, w["id"])["image"]
+            except (RuntimeError, StopIteration):
+                im = cg_window_image(w["id"])["image"]
+            lines = ocr(im, accurate, False)["lines"]
+            return Out(summary=compact_summary("Google Chrome", w["title"],
+                                               focus_from_title("Google Chrome", w["title"], lines), lines),
+                       lines=lines)
+
+        for label, acc in [("fast", False), ("accurate", True)]:
+            st, o = measure(lambda: chrome_pipeline(acc), reps, warmup=1)
+            truth_ids = set(identifiers(truth, 10_000))
+            kept = set(identifiers(o["lines"], 40))
+            st.update(output_tokens=tokens(o["summary"]),
+                      summary_identifiers_correct=round(len(kept & truth_ids) / max(1, len(kept)), 3))
+            res[f"pipeline: Chrome window -> capture -> OCR {label} -> summary"] = st
+            if acc:
+                res["example_summary"] = o["summary"]  # our own page's text, not the user's screen
+        return res
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(profile, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- 5. VLM
@@ -701,7 +802,7 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--cold-reps", type=int, default=3)
     ap.add_argument("--only", nargs="*", default=None,
-                    choices=["window", "ax", "capture", "ocr", "live", "summary", "vlm"])
+                    choices=["window", "ax", "capture", "ocr", "live", "summary", "vlm", "chrome"])
     ap.add_argument("--out", default=str(HERE / "results.json"))
     ap.add_argument("--show-live", action="store_true", help="print the live summary (never saved)")
     args = ap.parse_args()
@@ -739,6 +840,8 @@ def main() -> None:
             results["summary"] = stage_summary(screens)
         if want("vlm"):
             results["vlm"] = stage_vlm()
+        if args.only is not None and "chrome" in args.only:  # opens a window: only when asked for
+            results["chrome"] = stage_chrome(args.reps, tmp)
         results["meta"]["load_at_end"] = [round(x, 1) for x in os.getloadavg()]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)  # live captures never outlive the run

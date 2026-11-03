@@ -10,6 +10,7 @@
 #   ./run.sh pytest [-k ...]        the bench's own tests (tests/: overlap guard, results check)
 #   ./run.sh first-audio --label L  first-audio sweep of the deployed talker (first_audio.py)
 #   ./run.sh brain --repeat 3 ...   brain first-useful-event bench (brain_bench.py; starts its own brains)
+#   ./run.sh stt-prompt --export S  STT word error rate with and without the on-screen identifiers as prompt
 # Uses the conductor's environment: ../flake.nix (../dev-shell.sh), and the
 # conductor's venv (~/.cache/agent-harbor/voice-poc/conductor/venv).
 # Results: ~/.cache/agent-harbor/voice-poc/latency/results/ (--out DIR).
@@ -28,6 +29,10 @@ fi
 if [[ "${1:-}" == brain ]]; then
   shift
   exec "$CACHE/venv/bin/python" "$HERE/brain_bench.py" "$@"
+fi
+if [[ "${1:-}" == stt-prompt ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/stt_prompt_bench.py" "$@"
 fi
 if [[ "${1:-}" == first-audio ]]; then
   shift

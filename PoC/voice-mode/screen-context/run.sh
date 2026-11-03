@@ -6,6 +6,8 @@
 #   ./run.sh                       every stage, 5 repetitions
 #   ./run.sh --reps 9 --only ocr   one stage
 #   ./run.sh --show-live           also print the live screen summary (stdout only)
+#   ./run.sh --only chrome         capture + OCR of a Chrome window it opens itself
+#   ./run.sh source                the conductor's screen source (source.py, JSON lines)
 # Venv, uv cache, tokenizer and rendered screenshots: ~/.cache/agent-harbor/voice-poc/screen-context/.
 # uv and Python come from ./flake.nix; the script enters that shell through
 # ../dev-shell.sh (direnv) when needed.
@@ -18,4 +20,9 @@ export SCREEN_CONTEXT_CACHE="$cache" UV_PROJECT_ENVIRONMENT="$cache/venv" UV_CAC
 export TIKTOKEN_CACHE_DIR="$cache/tiktoken" PYTHONUNBUFFERED=1
 cd "$here"
 uv sync --frozen --quiet
+if [[ "${1:-}" == source ]]; then
+  # The conductor's warm screen source (source.py; ../conductor/screen.py HelperSources).
+  shift
+  exec "$UV_PROJECT_ENVIRONMENT/bin/python" source.py "$@"
+fi
 exec "$UV_PROJECT_ENVIRONMENT/bin/python" bench.py "$@"

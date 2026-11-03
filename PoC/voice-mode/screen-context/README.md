@@ -16,6 +16,8 @@ cd PoC/voice-mode/screen-context
 ./run.sh                        # every stage, 5 repetitions (~10 min on a busy M1 Pro)
 ./run.sh --reps 9 --only ocr    # one or more stages: window ax capture ocr live summary vlm
 ./run.sh --show-live            # also print the summary of your real screen (stdout only)
+./run.sh --only chrome          # capture + OCR + summary of a Chrome window it opens itself
+./run.sh source                 # the conductor's warm screen source (source.py, JSON lines)
 ```
 
 `run.sh` enters this directory's flake (uv + Python 3.12) when needed and
@@ -160,6 +162,45 @@ Other observations:
 - `NSWorkspace.frontmostApplication` is only fresh when the process runs an
   AppKit run loop; a real service listens for
   `NSWorkspaceDidActivateApplicationNotification` instead of polling.
+
+## Chrome window (`--only chrome`, VMP-M6)
+
+The bench launches Chrome itself with a temporary profile
+(`--user-data-dir` in its temporary directory, deleted afterwards) on a
+local page with known text (34 lines of `../conductor/screen.py` in a
+`<pre>`, titled `screen.py — chrome-probe`), finds that window by the
+process it started, and measures ScreenCaptureKit and
+CGWindowListCreateImage on it, Vision OCR fast and accurate with recall
+against the page's lines, and the whole pipeline (capture → OCR → the
+conductor's summary). No other window is captured, and only that page's
+text appears in `results.json` (`example_summary`).
+
+m4 (Apple M4 Max, macOS 26.5.1), 2026-11-03 04:39 EET: **not measured, the
+screen was locked.** Both permissions are granted to the terminal session
+the bench runs in (`CGPreflightScreenCaptureAccess()` and
+`AXIsProcessTrusted()` return true), the Chrome window appeared
+(1400×1000 pt), but CGWindowListCreateImage returned only transparent
+zero pixels (2400×1600, one distinct value) and ScreenCaptureKit refused
+the window (`SCStreamErrorDomain -3811`). A locked session's windows
+capture blank, so the stage records `capture_blank` and the lock and
+stops. To measure: unlock m4's screen (keep the display awake for the
+run), then `./run.sh --only chrome`.
+
+## Screen source for the conductor (`source.py`)
+
+`../conductor/screen.py` (`HelperSources`, `--screen mac`) runs
+`./run.sh source`: a warm process in this directory's environment, JSON
+lines on stdin and stdout (ops `window`, `ocr`, `permissions`). It applies
+the recommendation below: the front window from CGWindowListCopyWindowInfo
+(front to back; fresh without an AppKit run loop, unlike NSWorkspace),
+ScreenCaptureKit with CGWindowListCreateImage as fallback, Vision OCR
+accurate without language correction, kept warm, and no OCR when the window
+and a hash of its pixels are unchanged. A locked screen or a blank capture
+is an error, not empty text. The identifier ranking and the summary format
+are the conductor's (`screen.identifiers`, `screen.compact_summary`), which
+this bench now imports: they changed in two details since the results
+above (kebab-case counts as code-like, and tokens over 80 characters are
+dropped).
 
 ## Recommendation
 

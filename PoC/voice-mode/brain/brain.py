@@ -375,6 +375,29 @@ def parse_note(raw):
     return text if len(text) <= 400 else None
 
 
+SCREEN_WHEN = {"speech_start": "when the user began speaking", "focus_change": "after the user switched windows",
+               "start": "when the conversation started"}
+
+
+def describe_screen(e):
+    """A screen reading from the conductor (its README.md "Screen context"),
+    in full: the fields, every identifier and the visible text."""
+    when = SCREEN_WHEN.get(e.get("trigger"), "just now")
+    parts = [f"(The user's screen {when}, read from the front window"
+             f"{' (' + ', '.join(e['sources']) + ')' if e.get('sources') else ''}; use it to resolve \"this\", "
+             "file names and misheard identifiers:"]
+    for label, key in (("app", "app"), ("window", "window"), ("focus", "focus"), ("selection", "selection")):
+        if e.get(key):
+            parts.append(f"{label}: {e[key]}")
+    if e.get("identifiers"):
+        parts.append("identifiers: " + " ".join(e["identifiers"]))
+    if e.get("text"):
+        parts.append("visible text:\n" + e["text"])
+    if e.get("errors"):
+        parts.append("not read: " + "; ".join(f"{k}: {v}" for k, v in e["errors"].items()))
+    return "\n".join(parts) + ")"
+
+
 def describe(events, stopped=None):
     """The lines of a thinker prompt for conductor events (Brain.think).
 
@@ -404,6 +427,8 @@ def describe(events, stopped=None):
             lines.append(f'Talker: "{e.get("text", "")}"{cut}')
         elif kind == "talker_interrupted":
             lines.append(f'(The user interrupted the talker; they heard only: "{e.get("heard", "")}")')
+        elif kind == "screen":
+            lines.append(describe_screen(e))
         elif kind == "note":
             fate = {"spoken": "was spoken to the user",
                     "withdrawn": "was withdrawn before the user heard it: it answered a misheard partial"}.get(
@@ -538,7 +563,9 @@ class Brain:
         "conversation_start"}, {"type": "user", "text", "partial"?,
         "corrects"?, "change"?}, {"type": "talker", "text", "interrupted"?},
         {"type": "talker_interrupted", "heard"}, {"type": "note", "text",
-        "status": "spoken" | "interrupted" | "withdrawn"}.
+        "status": "spoken" | "interrupted" | "withdrawn"}, {"type": "screen",
+        "trigger", "app", "window", "focus", "selection", "identifiers",
+        "text", "sources", "errors"} (describe_screen).
 
         With "amends", the request it names is superseded: if it is still
         queued it never runs, if it is running its turn is cancelled

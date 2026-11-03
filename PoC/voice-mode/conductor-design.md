@@ -32,6 +32,29 @@ mic ─► VAD / turn detection ─┬─► TALKER (speech-to-speech) ───
   brain, and inserts the brain's findings into the talker's conversation. It
   prints a live, timestamped event timeline (the Pipecat demo's format).
 
+## Screen context
+
+What is on the user's screen reaches each part in the form it can use
+(`conductor/screen.py`; `conductor/README.md` "Screen context";
+`screen-context/README.md` for what each source costs):
+
+- **When it is read**: at the start of each user turn (VAD speech start),
+  so the turn can refer to what the user is looking at, and after a focus
+  change (another app, window or title) once the focus has settled. One
+  reading at a time; requests meanwhile coalesce into one more.
+- **Talker**: a compact summary (app, window, file:line, selection, up to 40
+  identifiers), at most 2000 tokens, as a mid-session `system` item. It is
+  given only while the user is silent and the talker idle: never in the
+  middle of a reply, and not during the user's turn, where the talker would
+  prefill it after the user's audio, on the reply's path. A reading that
+  says what the last one said is not sent again.
+- **Brain**: the whole reading (every identifier and the visible text) as a
+  `screen` event with its next request; not again while the screen says the
+  same, whatever triggered the reading. It gets the reading even when the
+  talker's item cannot be built.
+- **STT**: the on-screen identifiers as the transcription `prompt`, so
+  spoken identifiers come back spelled as on screen.
+
 ## One protocol per capability
 
 Every swappable part speaks an existing, widely implemented protocol, so

@@ -48,7 +48,9 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   (`../conductor/`). Takes what the user said and what the talker said,
   returns `{"note": "..." | null}`; with `"stream": true` it streams the
   request's events as NDJSON instead (`accepted`, `working`, `note`,
-  `done`). A request with `"amends": <id>` supersedes request `<id>`: if
+  `done`). A `screen` event (the conductor's `--screen`) is described to
+  the agent in full: app, window, focus, selection, identifiers and the
+  visible text (`describe_screen`). A request with `"amends": <id>` supersedes request `<id>`: if
   that one is still running its turn is cancelled and it ends `superseded`
   with no note. The first call primes the session as the silent thinking
   partner (so restart the brain before using it from the other prototypes

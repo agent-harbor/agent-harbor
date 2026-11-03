@@ -29,6 +29,7 @@ from audio_io import (FRAME, FRAME_BYTES, IN_RATE, OUT_RATE, ClockOutput, Player
                       voiced_span)
 from brain_client import BrainClient
 from scheduler import Conditions, NoteScheduler
+from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
 from timeline import Timeline, short
 from transcripts import SAME, change as transcript_change, normalize, stable
 
@@ -98,6 +99,21 @@ def parse_args(argv=None):
     g.add_argument("--context-update-at", type=float, default=0.0, metavar="SECS",
                    help="when to insert --context-update: seconds after the conversation starts (file mode: "
                         "after feeding begins; default %(default)s)")
+    g.add_argument("--screen", choices=["off", "mac"], default="off",
+                   help="screen context (README.md \"Screen context\"): mac reads the front window and OCRs it "
+                        "through ../screen-context/source.py (Screen Recording permission) on speech start and on "
+                        "a focus change; the talker gets the compact summary as a system item, the brain all of it")
+    g.add_argument("--screen-max-tokens", type=int, default=2000, metavar="N",
+                   help="--screen: the talker's screen item is at most N tokens (default %(default)s)")
+    g.add_argument("--screen-ids", type=int, default=40, metavar="N",
+                   help="--screen: identifiers in the talker's summary and the STT prompt (default %(default)s)")
+    g.add_argument("--screen-debounce", type=float, default=0.5, metavar="SECS",
+                   help="--screen: read the screen once the focus has stayed put this long (default %(default)s)")
+    g.add_argument("--screen-poll", type=float, default=1.0, metavar="SECS",
+                   help="--screen: how often to check which window is in front (default %(default)s)")
+    g.add_argument("--screen-no-ocr", action="store_true", help="--screen: window info only, no capture or OCR")
+    g.add_argument("--screen-stt-prompt", action="store_true",
+                   help="--screen: pass the on-screen identifiers to STT as its prompt (screen.stt_prompt)")
     g.add_argument("--vad-stop-secs", type=float, default=0.2)
     g.add_argument("--no-smart-turn", action="store_true", help="end the turn at every VAD pause")
     g = ap.add_argument_group("audio")
@@ -148,7 +164,7 @@ def heard_part(text, fraction):
 
 
 class Conductor:
-    def __init__(self, args, talker, stt, brain, timeline, detector):
+    def __init__(self, args, talker, stt, brain, timeline, detector, screen_sources=None):
         self.args = args
         self.talker = talker
         self.stt = stt
@@ -196,6 +212,16 @@ class Conductor:
         self.partial_task = None
         self.context_updates = []
         self.feed_lag = 0.0  # file mode: how far feeding fell behind real time, at most
+        # screen context (README.md "Screen context")
+        self.screen = None
+        self.screen_items = []  # every reading's talker item: {"reading", "text", "tokens", "sent"?, ...}
+        self.screen_pending = None  # the newest item not yet given to the talker (older ones are replaced)
+        self.screen_last_text = None  # the last item queued for the talker: an identical reading is not resent
+        self.screen_brain_last = None  # the last full reading queued for the brain
+        if screen_sources is not None:
+            self.screen = ScreenContext(screen_sources, self._on_screen, debounce=args.screen_debounce,
+                                        poll=args.screen_poll, use_ocr=not args.screen_no_ocr)
+            self.screen_tokens = TokenCounter()
 
     # -- latency report ---------------------------------------------------
     def mark(self, stage, t=None, turn=None, **data):
@@ -291,6 +317,8 @@ class Conductor:
             self.cur["utt"] = self.cur_utt["i"]
             self.cur_utt["turns"].append(self.turn_no)
         self.mark("vad_speech_start", self.cur["detected"], self.turn_no, vad_start=t)
+        if self.screen is not None:
+            self.screen.speech_started()  # read the screen while the user speaks (a task; never waits)
         self.tl.new_turn(t)
         self.tl.event("speech detected (VAD)")
         if self.talker_busy:
@@ -357,6 +385,19 @@ class Conductor:
         if self.stt is not None:
             asyncio.create_task(self._transcribe(n, bytes(self.turn_audio)))
 
+    def stt_prompt(self):
+        """The STT prompt: the identifiers of the latest screen reading (--screen-stt-prompt), or None."""
+        if not self.args.screen_stt_prompt or self.screen is None or self.screen.latest is None:
+            return None
+        return stt_prompt(self.screen.latest.ids[: self.args.screen_ids])
+
+    async def _stt(self, pcm, record):
+        prompt = self.stt_prompt()
+        if prompt is None:
+            return await self.stt.transcribe(pcm)
+        record["stt_prompt_chars"] = len(prompt)
+        return await self.stt.transcribe(pcm, prompt=prompt)
+
     async def _transcribe(self, n, pcm):
         self.stt_running += 1
         started = time.time()
@@ -365,7 +406,7 @@ class Conductor:
         partial_busy = self.partial_task is not None and not self.partial_task.done()
         self.mark("stt_request", started, n, audio_secs=len(pcm) / 2 / IN_RATE, partial_in_flight=partial_busy)
         try:
-            text = await self.stt.transcribe(pcm)
+            text = await self._stt(pcm, t)
         except Exception as e:
             self.tl.event(f"STT failed: {e}")
             if self.early.get(n) is not None:
@@ -474,7 +515,7 @@ class Conductor:
         partial = {"started": started, "audio_secs": len(pcm) / 2 / IN_RATE}
         t.setdefault("partials", []).append(partial)
         try:
-            text = await self.stt.transcribe(pcm)
+            text = await self._stt(pcm, partial)
         except Exception as e:
             partial["error"] = str(e)
             self.tl.event(f"STT partial failed: {e}")
@@ -750,7 +791,8 @@ class Conductor:
     async def _ask(self, events, early=False, amends=None, change=None):
         """One brain request (README.md "The brain protocol"): send, record its
         streamed events, then schedule, hold or drop its note."""
-        order = {"conversation_start": -1, "note": -0.5, "user": 0, "talker": 1, "talker_interrupted": 2}
+        order = {"conversation_start": -1, "screen": -0.7, "note": -0.5, "user": 0, "talker": 1,
+                 "talker_interrupted": 2}
         events = sorted(events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
         said = sum(e["type"] == "talker" for e in events)
         users = [e["text"] for e in events if e["type"] == "user"]
@@ -828,6 +870,7 @@ class Conductor:
         await self.maybe_deliver()
 
     async def maybe_deliver(self):
+        await self._deliver_screen()
         if not self.scheduler.pending:
             return
         now = time.time()
@@ -843,6 +886,68 @@ class Conductor:
             t["note_injected"] = now
         self.mark("note_injected", now, notes[-1].user_turn, waited=waited, text=text)
         await self.talker.inject_text(NOTE_TEMPLATE.format(note=text), role=self.args.note_role)
+
+    # -- screen context (README.md "Screen context") ------------------------------
+    async def _on_screen(self, snap):
+        """A screen reading finished: queue its full form for the brain and its
+        compact item for the talker, unless it says what the last one said.
+
+        The brain's part comes first and the talker's is guarded, so a failure
+        in building the talker's item (a defect in capped_item or the token
+        counter) costs the talker that one reading, never the brain. The
+        failure is in the reading's record (`error`), the events log and the
+        timeline."""
+        content = snap.content()
+        if self.brain is not None and content != self.screen_brain_last:
+            # Compared without the trigger: the same screen read for another
+            # reason (start, then speech start) is not news to the brain.
+            self.screen_brain_last = content
+            # Only the newest reading rides with the next brain request.
+            self.brain_events = [e for e in self.brain_events if e["type"] != "screen"]
+            self._brain_event({"type": "screen", "turn": self.turn_no, **snap.full()})
+        rec = {"reading": len(self.screen.readings), "trigger": snap.trigger, "started": snap.started,
+               "finished": snap.finished, "sources": list(snap.sources), "errors": snap.errors,
+               "counter": self.screen_tokens.name, "turn": self.turn_no}
+        self.screen_items.append(rec)
+        try:
+            item = capped_item(snap, self.args.screen_max_tokens, self.screen_tokens, max_ids=self.args.screen_ids)
+        except Exception as e:  # noqa: BLE001 - the talker misses this reading; the brain already has it
+            rec["error"] = f"{type(e).__name__}: {e}"
+            self.mark("screen_item_failed", snap.finished, self.turn_no, trigger=snap.trigger, error=rec["error"])
+            self.tl.event(f"screen item for the talker failed: {rec['error']}")
+            return
+        rec.update(text=item.text, tokens=item.tokens, ids_kept=item.ids_kept, ids_dropped=item.ids_dropped,
+                   truncated=item.truncated)
+        self.mark("screen_reading", snap.finished, self.turn_no, trigger=snap.trigger,
+                  secs=round(snap.finished - snap.started, 4), tokens=item.tokens, sources=list(snap.sources))
+        if item.text == self.screen_last_text:
+            rec["unchanged"] = True
+        else:
+            if self.screen_pending is not None:
+                self.screen_pending["replaced"] = True  # never sent: a newer reading came first
+            self.screen_pending = rec
+            self.screen_last_text = item.text
+        await self.maybe_deliver()
+
+    async def _deliver_screen(self):
+        """Give the talker the pending screen item only while the user is
+        silent and the talker idle (conductor-design.md "Screen context"):
+        never in the middle of a reply, and not during the user's turn, where
+        the talker would prefill it after the user's audio, on the reply's
+        path (../latency/README.md "Screen context size"). Until then it
+        waits, and a newer reading replaces it. The brain and STT get the
+        reading at once."""
+        rec = self.screen_pending
+        if rec is None or self.talker_busy or self.detector.speaking or self.detector.turn_open:
+            return
+        self.screen_pending = None
+        rec["sent"] = time.time()
+        update = {"sent": rec["sent"], "chars": len(rec["text"]), "screen_reading": rec["reading"]}
+        self.context_updates.append(update)
+        self.mark("screen_update_sent", rec["sent"], self.turn_no, reading=rec["reading"], tokens=rec["tokens"],
+                  trigger=rec["trigger"])
+        self.tl.event(f"screen update to the talker ({rec['trigger']}, {rec['tokens']} tokens)")
+        await self.talker.inject_text(rec["text"], role="system", respond=False)
 
     async def send_context_update(self, text, delay):
         await asyncio.sleep(max(0.0, delay))
@@ -1036,6 +1141,10 @@ class Conductor:
             "utterances": utterances,
             "brain_requests": self.brain_requests,
             "context_updates": self.context_updates,
+            "screen": None if self.screen is None else {
+                "items": self.screen_items, "requests": [[round(t, 4), why] for t, why in self.screen.requests],
+                "coalesced": self.screen.coalesced,
+                "failures": [list(f) for f in self.screen.failures]},
             "events": self.log,
         }
 
@@ -1125,8 +1234,12 @@ async def run(args):
         "host": os.uname().nodename,
     }
 
-    conductor = Conductor(args, talker, stt, brain, tl, detector)
+    screen_sources = HelperSources() if args.screen == "mac" else None
+    conductor = Conductor(args, talker, stt, brain, tl, detector, screen_sources=screen_sources)
     tasks = [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
+    if conductor.screen is not None:
+        conductor.screen.request("start")
+        tasks.append(asyncio.create_task(conductor.screen.watch()))
     if brain is not None:
         tasks.append(asyncio.create_task(conductor.brain_loop()))
     if update_text:
@@ -1170,6 +1283,8 @@ async def run(args):
             secs = conductor.recorder.write(out_path)
             print(f"Recording (L user, R talker): {out_path} ({secs:.1f}s)", flush=True)
         await talker.close()
+        if screen_sources is not None:
+            await screen_sources.close()
         if stt is not None:
             await stt.close()
         if brain is not None:
