@@ -62,6 +62,9 @@ const DAY = 24 * HOUR;
 /** The dense table's column headers, in order, in every state. */
 const HEADERS = ['Account', '5h limit', 'Weekly limit', 'Resets in', 'Resets', 'Data'];
 
+/** The 5h cell's name for an account with no 5-hour limit (AL48). */
+const NO_CAP_NAME = 'No 5-hour limit: verified account; the weekly limit is the only one';
+
 // =============================================================================
 // Contract-typed fixtures (invented)
 // =============================================================================
@@ -191,6 +194,49 @@ function mixedAccounts(now: number): AccountLimits[] {
   ];
 }
 
+/**
+ * AL48: a verified account with no 5-hour limit as a current server sends it
+ * (no 5-hour row, the weekly pacing basis, the plan), one whose superseded
+ * 5-hour row is still in its windows, and a capped account beside them.
+ */
+function noFiveHourLimitAccounts(now: number): AccountLimits[] {
+  const absent = {
+    five_hour_limit: {
+      state: 'absent',
+      verified: true,
+      evidence: {
+        signal: 'usage_api',
+        verdict: 'absent',
+        source: 'provider_api',
+        observed_at_ms: now - 10 * MINUTE,
+        device_id: 'device-one-layout-invented',
+      },
+    },
+    plan_tier: 'max_20x',
+    plan: { tier: 'ultra', label: 'Ultra', raw_tier: 'max_20x' },
+    pacing: {
+      state: 'paced',
+      score: 0.4,
+      used_fraction: 0.2,
+      expected_fraction: 0.5,
+      depleted_window: null,
+      nearest_reset_at_ms: now + 3 * DAY,
+      basis: 'weekly',
+    },
+    limit_eta: { weekly: { state: 'not_before_reset', at_ms: null } },
+  } satisfies Partial<AccountLimits>;
+  return [
+    currentAccount(now, 'claude:verified-a', [weekly(now, { used_percent: 20 })], absent),
+    currentAccount(
+      now,
+      'claude:verified-b',
+      [window(now, { used_percent: 95 }), weekly(now, { used_percent: 20 })],
+      absent,
+    ),
+    currentAccount(now, 'claude:capped-c', [window(now), weekly(now)]),
+  ];
+}
+
 const HUB: AccountLimitsView = { origin: 'hub', hub: 'hub-invented', as_of_ms: null };
 
 function fallbackView(now: number): AccountLimitsView {
@@ -301,11 +347,22 @@ function expectOneLayout(expected: Expected): void {
     // Each bar has its ETA line under it, or the cell its named placeholder.
     for (const bar of ['5h', 'weekly']) {
       const meter = row.querySelector(`[data-testid="account-limits-${bar}-${id}-meter"]`);
+      const noCap = row.querySelector(`[data-testid="account-limits-${bar}-${id}-no-cap"]`);
       if (meter !== null) {
+        expect(noCap, `${id} ${bar}: a bar or "No 5h cap", never both`).toBeNull();
         const eta = row.querySelector(`[data-testid="account-limits-${bar}-${id}-eta"]`);
         expect(eta, `${id} ${bar} eta`).not.toBeNull();
         expect(eta!.getAttribute('title')).toBeTruthy();
         expect((eta!.textContent ?? '').trim()).not.toBe('');
+      } else if (noCap !== null) {
+        // AL48: the 5h cell of an account with no 5-hour limit adapts to
+        // "No 5h cap", named; no bar, marker, share or ETA line.
+        expect(bar).toBe('5h');
+        expect(noCap.textContent).toBe('No 5h cap');
+        expect(noCap.getAttribute('aria-label')).toBe(NO_CAP_NAME);
+        expect(noCap.getAttribute('title')).toBe(NO_CAP_NAME);
+        expect(row.querySelector(`[data-testid="account-limits-${bar}-${id}-eta"]`)).toBeNull();
+        expect(noCap.closest('td')!.querySelector('[role="meter"]')).toBeNull();
       } else {
         const none = row.querySelector(`[data-testid="account-limits-${bar}-${id}-none"]`);
         expect(none, `${id} ${bar} placeholder`).not.toBeNull();
@@ -321,6 +378,10 @@ function expectOneLayout(expected: Expected): void {
       if (reset.getAttribute('data-testid')!.endsWith('-none')) {
         expect(reset.getAttribute('title')).toBe('No reset time reported');
         expectNamedDash(reset, 'No reset time reported');
+      } else if (reset.getAttribute('data-testid')!.endsWith('-rolling_5h-no-cap')) {
+        // AL48: an absent 5-hour limit has no reset; its side is a named dash.
+        expect(reset.getAttribute('title')).toBe(NO_CAP_NAME);
+        expectNamedDash(reset, NO_CAP_NAME);
       } else {
         expect(reset.textContent).toMatch(/^(5h|wk) \S+$/);
         expect(reset.getAttribute('title')).toMatch(/resets at .*\d{2}:\d{2}$/);
@@ -601,6 +662,29 @@ const PAGE_CASES: PageCase[] = [
       expect(unknown.textContent).toBe('No ETA');
       expect(unknown.querySelector('.sr-only')).not.toBeNull();
       expect(unknown.getAttribute('title')).toMatch(/^No ETA/);
+    },
+  },
+  {
+    state: 'verified, no 5-hour limit (AL48): only the 5h cell adapts',
+    answer: now => list(now, noFiveHourLimitAccounts(now), HUB),
+    expected: {
+      rows: 3,
+      origin: 'hub',
+      banner: false,
+      viewText: 'Fleet view from hub hub-invented',
+    },
+    extra: () => {
+      for (const id of ['claude-verified-a', 'claude-verified-b']) {
+        expect(screen.getByTestId(`account-limits-5h-${id}-no-cap`).textContent).toBe('No 5h cap');
+        expect(screen.queryByTestId(`account-limits-5h-${id}-meter`)).toBeNull();
+        expect(screen.getByTestId(`account-limits-weekly-${id}-meter`)).toBeTruthy();
+        expect(screen.getByTestId(`account-limits-reset-${id}-rolling_5h-no-cap`)).toBeTruthy();
+        expect(screen.getByTestId(`account-limits-plan-${id}`).textContent).toBe('Claude · Ultra');
+      }
+      expect(screen.getAllByRole('img', { name: NO_CAP_NAME })).toHaveLength(2);
+      // The capped account keeps its bar in the same column.
+      expect(screen.getByTestId('account-limits-5h-claude-capped-c-meter')).toBeTruthy();
+      expect(screen.queryByTestId('account-limits-5h-claude-capped-c-no-cap')).toBeNull();
     },
   },
   {

@@ -19,6 +19,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type {
   AccountCredentialFacts,
+  AccountFiveHourLimit,
   AccountCredentialSummary,
   AccountLimitWindow,
   AccountLimits,
@@ -60,6 +61,11 @@ import {
   formatCompactDuration,
   formatFriendlyDate,
   limitEtaOf,
+  limitEtasOf,
+  fiveHourLimitNote,
+  NO_FIVE_HOUR_CAP_LABEL,
+  NO_FIVE_HOUR_CAP_TITLE,
+  pacingLabel,
   nearestResetAtMs,
   pacingOf,
   depletionKeyOf,
@@ -3382,5 +3388,391 @@ describe('the table placeholder (one adaptive layout)', () => {
     expect(toPendingDashboardModel('unavailable').placeholder?.hint).toBe(
       'The list could not be read; the page keeps trying.',
     );
+  });
+});
+
+// =============================================================================
+// AL48: accounts with no 5-hour limit (spec § "Accounts with no 5-hour limit")
+// =============================================================================
+
+describe('account-limits view model binds a verified account on its weekly limit alone (AL48)', () => {
+  /**
+   * The vectors `ah_account_limits::pacing_with`, `limit_etas_with`,
+   * `depletion_key_with` and the terminal surfaces' order and 5h cell are
+   * tested against too. Each account carries its served `five_hour_limit`
+   * (`null`: a server that predates AL48) and, for an absent account, the
+   * superseded 5-hour row a hub that predates AL48 would still serve, so that
+   * leaving it out is what is checked. The `derivation` vectors are the
+   * server's rule; the page reads the served state and never derives it.
+   */
+  interface AbsentVectorAccount {
+    account_id: string;
+    limit_provider: string;
+    plan_tier: string | null;
+    five_hour_limit: AccountFiveHourLimit | null;
+    windows: Array<Partial<AccountLimitWindow>>;
+    expected: {
+      pacing: {
+        state: string;
+        score: number | null;
+        used_fraction: number | null;
+        expected_fraction: number | null;
+        depleted_window: string | null;
+        nearest_reset_at_ms: number | null;
+        basis: string;
+      };
+      limit_eta: {
+        rolling_5h: { state: string; at_ms: number | null } | null;
+        weekly: { state: string; at_ms: number | null } | null;
+      };
+      depleted_group: 'weekly' | 'five_hour' | null;
+      weekly_remaining_percent: number | null;
+      plan: { tier: string; label: string | null };
+      verified: boolean | null;
+      five_hour_cell: 'no_cap' | 'bar';
+    };
+  }
+  interface AbsentVector {
+    name: string;
+    accounts: AbsentVectorAccount[];
+    expected: {
+      underutilization: string[];
+      provider: Array<{ limit_provider: string; accounts: string[] }>;
+    };
+  }
+  const absentFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/pacing/five_hour_limit_vectors.json',
+  );
+  const absentVectors = JSON.parse(readFileSync(absentFile, 'utf8')) as {
+    now_ms: number;
+    vectors: AbsentVector[];
+  };
+
+  const near = (actual: number | null, expected: number | null, label: string) => {
+    if (expected === null) {
+      expect(actual, label).toBeNull();
+    } else {
+      expect(actual, label).not.toBeNull();
+      expect(Math.abs((actual ?? NaN) - expected), label).toBeLessThan(1e-9);
+    }
+  };
+
+  /** The account as a current server serves it, `plan` built from the expected tier and label. */
+  const served = (row: AbsentVectorAccount): AccountLimits =>
+    account(
+      row.account_id,
+      {
+        limit_provider: row.limit_provider,
+        plan_tier: row.plan_tier,
+        ...(row.five_hour_limit ? { five_hour_limit: row.five_hour_limit } : {}),
+        plan: {
+          tier: row.expected.plan.tier,
+          label: row.expected.plan.label,
+          ...(row.plan_tier ? { raw_tier: row.plan_tier } : {}),
+        },
+      },
+      row.windows.map(fields => window({ label: null, ...fields })),
+    );
+
+  it('agrees with the server rule on every account of every shared AL48 vector', () => {
+    expect(absentVectors.now_ms).toBe(NOW);
+    expect(absentVectors.vectors.length).toBeGreaterThanOrEqual(1);
+    let absentSeen = 0;
+    for (const vector of absentVectors.vectors) {
+      for (const row of vector.accounts) {
+        const label = `${vector.name}: ${row.account_id}`;
+        const expected = row.expected;
+        const windows = row.windows.map(fields => window({ label: null, ...fields }));
+        const limit = row.five_hour_limit;
+
+        const pacing = pacingOf(windows, NOW, limit);
+        expect(pacing.state, label).toBe(expected.pacing.state);
+        near(pacing.score, expected.pacing.score, `${label}: score`);
+        near(pacing.usedFraction, expected.pacing.used_fraction, `${label}: used`);
+        near(pacing.expectedFraction, expected.pacing.expected_fraction, `${label}: expected`);
+        expect(pacing.depletedWindow, label).toBe(expected.pacing.depleted_window);
+        expect(pacing.nearestResetAtMs, label).toBe(expected.pacing.nearest_reset_at_ms);
+        expect(pacing.basis, label).toBe(expected.pacing.basis);
+
+        const etas = limitEtasOf(windows, NOW, limit);
+        for (const kind of ['rolling_5h', 'weekly'] as const) {
+          const want = expected.limit_eta[kind];
+          const got = etas[kind];
+          expect(
+            got === null ? null : { state: got.state, at_ms: got.atMs },
+            `${label}: ${kind}`,
+          ).toEqual(want);
+        }
+
+        const key = depletionKeyOf(windows, NOW, limit);
+        const group = key.group === 'rolling_5h' ? 'five_hour' : key.group;
+        expect(group, `${label}: group`).toBe(expected.depleted_group);
+        expect(key.weeklyRemainingPercent, `${label}: weekly remaining`).toBe(
+          expected.weekly_remaining_percent,
+        );
+
+        // The row: the 5h cell, the plan line, the verified note, the pace line.
+        const card = toAccountCardModel(served(row), NOW, UTC);
+        if (expected.five_hour_cell === 'no_cap') {
+          absentSeen += 1;
+          expect(card.fiveHour, `${label}: no bar`).toBeNull();
+          expect(card.noFiveHourCap, label).toEqual({
+            label: NO_FIVE_HOUR_CAP_LABEL,
+            title: NO_FIVE_HOUR_CAP_TITLE,
+          });
+          // No meter of the superseded row in the detail either.
+          expect(
+            card.meters.some(meter => meter.key === 'rolling_5h:'),
+            `${label}: no 5h meter`,
+          ).toBe(false);
+        } else {
+          expect(card.fiveHour, `${label}: bar`).not.toBeNull();
+          expect(card.noFiveHourCap, label).toBeNull();
+        }
+        expect(card.planLabel, `${label}: plan`).toBe(
+          expected.plan.label === null ? null : `Claude · ${expected.plan.label}`,
+        );
+        expect(
+          card.fiveHourLimitNote?.startsWith('Verified: no 5-hour limit') ?? false,
+          label,
+        ).toBe(expected.verified === true);
+        expect(card.pacingLabel.endsWith('ideal pace (weekly)'), `${label}: pace line`).toBe(
+          expected.pacing.basis === 'weekly' && expected.pacing.state === 'paced',
+        );
+      }
+
+      // Both orders, the default one through the dashboard's single group.
+      const accounts = vector.accounts.map(served);
+      expect(
+        sortAccounts(accounts, 'underutilization', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.underutilization);
+      const flat = toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC);
+      expect(
+        flat.groups[0]!.cards.map(card => card.accountId),
+        vector.name,
+      ).toEqual(vector.expected.underutilization);
+      expect(
+        sortAccounts(accounts, 'provider', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.provider.flatMap(group => group.accounts));
+      const grouped = toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC);
+      expect(
+        grouped.groups.map(g => ({
+          limit_provider: g.provider,
+          accounts: g.cards.map(card => card.accountId),
+        })),
+        vector.name,
+      ).toEqual(vector.expected.provider);
+    }
+    expect(absentSeen).toBeGreaterThanOrEqual(2);
+  });
+
+  const absent: AccountFiveHourLimit = {
+    state: 'absent',
+    verified: true,
+    evidence: {
+      signal: 'usage_api',
+      verdict: 'absent',
+      source: 'provider_api',
+      observed_at_ms: NOW - 12 * MINUTE,
+      device_id: 'device-a',
+    },
+  };
+  const weeklyWindow = (used: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: used,
+      reset_at_ms: NOW + 5 * DAY,
+      window_seconds: 604_800,
+      ...overrides,
+    });
+
+  it('never reads the superseded 5-hour row: nearest reset, soonest available, stale filter', () => {
+    const superseded = window({
+      used_percent: 95,
+      reset_at_ms: NOW + HOUR,
+      freshness: 'stale',
+    });
+    const verified = account('claude:verified', { five_hour_limit: absent }, [
+      superseded,
+      weeklyWindow(20),
+    ]);
+    const capped = account('claude:capped', {}, [
+      window({ used_percent: 30, reset_at_ms: NOW + 3 * HOUR }),
+      weeklyWindow(20),
+    ]);
+    // Its 5-hour reset is not a reset: the capped account's comes first.
+    expect(sortAccounts([verified, capped], 'nearest_reset', NOW).map(a => a.account_id)).toEqual([
+      'claude:capped',
+      'claude:verified',
+    ]);
+    // The peak share is the weekly 20 %, not the superseded 95 %.
+    expect(peakUsedPercentAt(verified, NOW)).toBe(20);
+    // A stale superseded row does not make the account stale.
+    expect(filterAccounts([verified], { provider: 'all', state: 'stale' }, NOW)).toEqual([]);
+  });
+
+  it('never puts a verified account in the 5h-depleted group, whatever the superseded row reads', () => {
+    const exhausted = window({ used_percent: 100, status: 'limited', reset_at_ms: NOW + HOUR });
+    const windows = [exhausted, weeklyWindow(40)];
+    // Before AL48 (or with the state unknown) the 5-hour row decides the group.
+    expect(depletionKeyOf(windows, NOW).group).toBe('rolling_5h');
+    expect(depletionKeyOf(windows, NOW, absent)).toEqual({
+      group: null,
+      resetAtMs: null,
+      weeklyRemainingPercent: 60,
+    });
+    expect(pacingOf(windows, NOW, absent)).toMatchObject({
+      state: 'paced',
+      depletedWindow: null,
+      basis: 'weekly',
+    });
+    // Weekly-depleted only when the weekly window is, by its reset.
+    const weeklyOut = weeklyWindow(100, { status: 'limited', reset_at_ms: NOW + DAY });
+    expect(depletionKeyOf([exhausted, weeklyOut], NOW, absent)).toEqual({
+      group: 'weekly',
+      resetAtMs: NOW + DAY,
+      weeklyRemainingPercent: 0,
+    });
+    // In both orders it ranks among the accounts that are not depleted.
+    const verified = account('claude:verified', { five_hour_limit: absent }, windows);
+    const fiveOut = account('claude:five-out', {}, [
+      window({ used_percent: 100, status: 'limited', reset_at_ms: NOW + 2 * HOUR }),
+      weeklyWindow(90),
+    ]);
+    for (const sort of ['underutilization', 'provider'] as const) {
+      expect(
+        sortAccounts([fiveOut, verified], sort, NOW).map(a => a.account_id),
+        sort,
+      ).toEqual(
+        sort === 'provider'
+          ? // The depleted groups first in the by-provider order.
+            ['claude:five-out', 'claude:verified']
+          : ['claude:verified', 'claude:five-out'],
+      );
+    }
+  });
+
+  it('words the cell, the evidence and the weekly pace; signals_disagree reads as before', () => {
+    const verified = account('claude:verified', { five_hour_limit: absent }, [
+      window({ used_percent: 90 }),
+      weeklyWindow(10),
+    ]);
+    const card = toAccountCardModel(verified, NOW, UTC);
+    expect(card.noFiveHourCap).toEqual({
+      label: 'No 5h cap',
+      title: 'No 5-hour limit: verified account; the weekly limit is the only one',
+    });
+    expect(card.fiveHourLimitNote).toBe('Verified: no 5-hour limit (usage API, 12m ago)');
+    expect(card.pacing.basis).toBe('weekly');
+    expect(card.pacingLabel).toMatch(/^\d+\.\d{2}× ideal pace \(weekly\)$/);
+    expect(
+      fiveHourLimitNote(
+        { ...absent, evidence: { ...absent.evidence!, signal: 'usage_page' } },
+        NOW,
+      ),
+    ).toBe('Verified: no 5-hour limit (usage page, 12m ago)');
+    expect(fiveHourLimitNote({ state: 'absent', verified: true }, NOW)).toBe(
+      'Verified: no 5-hour limit',
+    );
+    expect(pacingLabel({ ...card.pacing, state: 'unknown', score: null })).toBe(
+      'unknown (no weekly reading)',
+    );
+
+    // Disagreeing signals: the 5-hour bar, its ETA and the 5-hour pace as
+    // before AL48, and a detail line that says so.
+    const disagree = account(
+      'claude:disagree',
+      { five_hour_limit: { state: 'unknown', reason: 'signals_disagree', verified: null } },
+      [window({ used_percent: 90 }), weeklyWindow(10)],
+    );
+    const before = account('claude:disagree', {}, [window({ used_percent: 90 }), weeklyWindow(10)]);
+    const disagreeCard = toAccountCardModel(disagree, NOW, UTC);
+    const beforeCard = toAccountCardModel(before, NOW, UTC);
+    expect(disagreeCard.fiveHour).toEqual(beforeCard.fiveHour);
+    expect(disagreeCard.fiveHour).not.toBeNull();
+    expect(disagreeCard.noFiveHourCap).toBeNull();
+    expect(disagreeCard.pacing).toEqual(beforeCard.pacing);
+    expect(disagreeCard.pacing.basis).toBe('rolling_5h');
+    expect(disagreeCard.fiveHourLimitNote).toBe('5-hour limit: signals disagree');
+    expect(beforeCard.fiveHourLimitNote).toBeNull();
+  });
+
+  it('applies the five_hour_limit a window_updated carries, and keeps it when the event has none', () => {
+    const verified = account('claude:verified', { five_hour_limit: absent }, [weeklyWindow(10)]);
+    const state = stateFromList({ accounts: [verified], now_ms: NOW } as AccountLimitsList, NOW);
+    // A 5-hour reading after the verdict flips the account back to present.
+    const reading = window({ used_percent: 30, observed_at_ms: NOW + MINUTE });
+    const flipped = applyWindowUpdated(
+      state,
+      {
+        account_id: 'claude:verified',
+        availability: verified.availability,
+        window: reading,
+        five_hour_limit: {
+          state: 'present',
+          verified: false,
+          evidence: { ...absent.evidence!, signal: 'window', verdict: 'present' },
+        },
+        now_ms: NOW + MINUTE,
+      },
+      NOW + MINUTE,
+    );
+    const after = flipped.state.accounts[0]!;
+    expect(after.five_hour_limit?.state).toBe('present');
+    const card = toAccountCardModel(after, NOW + MINUTE, UTC);
+    expect(card.noFiveHourCap).toBeNull();
+    expect(card.fiveHour?.percent).toBe(30);
+    expect(card.pacing.basis).toBe('rolling_5h');
+    // The input state is not modified.
+    expect(state.accounts[0]!.five_hour_limit?.state).toBe('absent');
+
+    // An event without the field (an older server) keeps the served state.
+    const kept = applyWindowUpdated(
+      state,
+      {
+        account_id: 'claude:verified',
+        availability: verified.availability,
+        window: weeklyWindow(12),
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(kept.state.accounts[0]!.five_hour_limit).toEqual(absent);
+  });
+
+  it('replaces the plan from a credentials_updated, and drops it when the event has none', () => {
+    const ultra = account('claude:ultra', {
+      plan_tier: 'max',
+      plan: { tier: 'unknown', label: 'Max or Ultra', raw_tier: 'max' },
+    });
+    expect(toAccountCardModel(ultra, NOW).planLabel).toBe('Claude · Max or Ultra');
+    const state = stateFromList({ accounts: [ultra], now_ms: NOW } as AccountLimitsList, NOW);
+    const update = {
+      account_id: 'claude:ultra',
+      signed_in: 'signed_in',
+      plan_tier: 'max_20x',
+      availability: ultra.availability,
+      credentials: [],
+      now_ms: NOW,
+    };
+    const { state: updated } = applyCredentialsUpdated(
+      state,
+      { ...update, plan: { tier: 'ultra', label: 'Ultra', raw_tier: 'max_20x' } },
+      NOW,
+    );
+    expect(updated.accounts[0]?.plan).toEqual({
+      tier: 'ultra',
+      label: 'Ultra',
+      raw_tier: 'max_20x',
+    });
+    expect(toAccountCardModel(updated.accounts[0]!, NOW).planLabel).toBe('Claude · Ultra');
+    // From a server that predates AL48: the stale plan is dropped, and the
+    // row falls back to the raw plan tier.
+    const { state: older } = applyCredentialsUpdated(updated, update, NOW);
+    expect(older.accounts[0]?.plan).toBeUndefined();
+    expect(toAccountCardModel(older.accounts[0]!, NOW).planLabel).toBeNull();
   });
 });
