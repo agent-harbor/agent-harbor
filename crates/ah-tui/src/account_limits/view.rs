@@ -311,6 +311,11 @@ fn bar_spans(bar: &BarView, columns: &Columns, theme: &Theme) -> Vec<Span<'stati
             cell("—", width),
             tone_style(Tone::Muted, theme),
         )],
+        // Milestone AL48: the cell adapts; the column and its width stay.
+        BarView::NoFiveHourCap => vec![Span::styled(
+            cell(ah_account_limits_hub::dense::NO_FIVE_HOUR_CAP, width),
+            tone_style(Tone::Muted, theme),
+        )],
         BarView::Bar {
             fill,
             marker,

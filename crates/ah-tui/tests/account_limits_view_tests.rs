@@ -22,6 +22,9 @@
 //! * the page applies the stream's events in place, re-reads the list for an
 //!   unknown account and the named accounts for a `device_status_updated`;
 //! * a source that cannot be read is reported, not drawn as "no accounts";
+//! * an account with no 5-hour limit (milestone AL48) draws `no 5h cap` in
+//!   the 5h column, never its superseded window; its detail names the absent
+//!   limit and its evidence; the stream carries the state and the plan;
 //! * the keys: `keys:open-account-limits` (F7) opens the page from the
 //!   dashboard, `keys:dismiss-overlay` closes it, `s` cycles the WebUI's
 //!   orders and the choice is kept for the next opening.
@@ -796,4 +799,108 @@ async fn closing_the_page_stops_its_feed() {
     vm.update(Msg::Key(key(KeyCode::Esc))).expect("a key");
     assert!(!vm.account_limits_open());
     assert!(wait(dropped).await, "the closed page's stream is dropped");
+}
+
+/// The served 5-hour limit of a verified Ultra account (milestone AL48),
+/// decided by the usage API a minute ago.
+fn absent_limit() -> ah_rest_api_contract::AccountFiveHourLimit {
+    ah_rest_api_contract::AccountFiveHourLimit {
+        state: "absent".to_string(),
+        reason: None,
+        verified: Some(true),
+        evidence: Some(ah_rest_api_contract::AccountFiveHourEvidence {
+            signal: "usage_api".to_string(),
+            verdict: "absent".to_string(),
+            source: "provider_api".to_string(),
+            source_detail: Some("/api/oauth/usage".to_string()),
+            observed_at_ms: NOW_MS - MINUTE_MS,
+            device_id: "device-al48-fixture".to_string(),
+        }),
+    }
+}
+
+/// AL48: an account with no 5-hour limit draws `no 5h cap` in the 5h
+/// column, its weekly bar as before, and no superseded 5-hour window in its
+/// detail (its per-model windows stay); the detail names the absent limit
+/// and its evidence. The stream's `window_updated` carries the state and
+/// `credentials_updated` the plan, so a watched page adapts in place.
+#[test]
+fn test_al48_an_account_with_no_five_hour_limit_reads_no_5h_cap() {
+    let mut model = model_of(list());
+    let claude_row = |model: &AccountLimitsPageModel| {
+        project(model, NOW_MS, UTC)
+            .rows
+            .into_iter()
+            .find(|row| row.account_id == "claude:work")
+            .expect("claude")
+    };
+    assert!(matches!(claude_row(&model).five_hour, BarView::Bar { .. }));
+
+    let event = AccountLimitWindowUpdated {
+        account_id: "claude:work".to_string(),
+        availability: list().accounts[0].availability.clone(),
+        window: window("weekly", "", Some(20.0), "ok"),
+        five_hour_limit: Some(absent_limit()),
+        now_ms: NOW_MS,
+    };
+    assert!(model.apply(PageMsg::WindowUpdated(event.clone()), NOW_MS));
+    let row = claude_row(&model);
+    assert_eq!(row.five_hour, BarView::NoFiveHourCap);
+    assert!(
+        matches!(&row.weekly, BarView::Bar { fill: Some(fill), .. } if (*fill - 0.2).abs() < 1e-9),
+        "{:?}",
+        row.weekly
+    );
+    assert!(row.resets_in.0.starts_with("5h -"), "{:?}", row.resets_in);
+    // An event from a server that predates AL48 keeps the state.
+    let mut older = event;
+    older.five_hour_limit = None;
+    assert!(model.apply(PageMsg::WindowUpdated(older), NOW_MS));
+    assert_eq!(claude_row(&model).five_hour, BarView::NoFiveHourCap);
+
+    let credentials = ah_rest_api_contract::AccountCredentialsUpdated {
+        account_id: "claude:work".to_string(),
+        signed_in: "signed_in".to_string(),
+        plan_tier: Some("max_20x".to_string()),
+        subscription: None,
+        plan: Some(ah_rest_api_contract::AccountPlan {
+            tier: "ultra".to_string(),
+            label: Some("Ultra".to_string()),
+            raw_tier: Some("max_20x".to_string()),
+        }),
+        availability: list().accounts[0].availability.clone(),
+        credentials: Vec::new(),
+        credential_summary: None,
+        now_ms: NOW_MS,
+    };
+    assert!(model.apply(PageMsg::CredentialsUpdated(credentials), NOW_MS));
+    assert_eq!(claude_row(&model).provider_plan, "anthropic · Ultra");
+
+    let index = project(&model, NOW_MS, UTC)
+        .rows
+        .iter()
+        .position(|row| row.account_id == "claude:work")
+        .expect("listed");
+    for _ in 0..index {
+        model.move_selection(1, NOW_MS);
+    }
+    model.toggle_detail(NOW_MS);
+    let detail = project(&model, NOW_MS, UTC).detail.expect("open").1;
+    let text: Vec<&str> = detail.iter().map(|line| line.text.as_str()).collect();
+    assert!(
+        text.contains(&"Verified: no 5-hour limit (usage API, 1m ago)"),
+        "{text:#?}"
+    );
+    assert!(
+        !text.iter().any(|line| line.starts_with("5h: ")),
+        "the superseded window is listed: {text:#?}"
+    );
+    assert!(
+        text.iter().any(|line| line.starts_with("rolling 5h opus: 91% used")),
+        "a per-model window is not superseded: {text:#?}"
+    );
+    assert!(
+        text.iter().any(|line| line.starts_with("Weekly: 20% used")),
+        "{text:#?}"
+    );
 }

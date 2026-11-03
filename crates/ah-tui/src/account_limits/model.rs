@@ -112,6 +112,11 @@ impl AccountLimitsPageModel {
             PageMsg::WindowUpdated(update) => {
                 let applied = self.with_account(&update.account_id, |account| {
                     account.availability = update.availability.clone();
+                    // Milestone AL48: the 5-hour limit after the change; an
+                    // event from a server that predates it keeps the account's.
+                    if let Some(limit) = &update.five_hour_limit {
+                        account.five_hour_limit = Some(limit.clone());
+                    }
                     match account.windows.iter_mut().find(|window| {
                         window.window_kind == update.window.window_kind
                             && window.scope == update.window.scope
@@ -135,6 +140,10 @@ impl AccountLimitsPageModel {
                     // server that predates them) drops the stale one.
                     account.credential_summary = update.credential_summary.clone();
                     account.subscription = update.subscription.clone();
+                    // Milestone AL48: the renamed plan tier, when served.
+                    if let Some(plan) = &update.plan {
+                        account.plan = Some(plan.clone());
+                    }
                 });
                 if applied {
                     self.clock_offset_ms = update.now_ms.saturating_sub(received_at_ms);
