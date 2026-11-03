@@ -264,8 +264,12 @@ impl Spawner for ProductionSpawner {
                  signalling readiness will surface as a timeout instead of promptly"
             );
         }
-        // Safe to drop now: `watch_child` kept its own duplicate of the handle,
-        // and the child is detached so dropping neither kills nor waits for it.
+        // Safe to drop now: `watch_child` kept its own duplicate of the handle.
+        // Dropping the detached handle neither kills the daemon nor waits for
+        // it here; it hands the daemon to a reaper thread, so a daemon that
+        // exits — during initialisation, which the retry loop below respawns,
+        // or hours later — does not stay a zombie of this launcher
+        // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
         drop(child);
         Ok(Some(waiter))
     }

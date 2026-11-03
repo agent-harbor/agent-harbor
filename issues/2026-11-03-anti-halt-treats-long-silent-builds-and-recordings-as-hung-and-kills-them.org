@@ -1,0 +1,57 @@
+#+TITLE: Anti-halt moves a silent build or recording to the background after 60 s and kills it at 5 minutes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor-cli 0.6.16 (ah-lite, Claude Code); zah/dotfiles @ a4bf9d9 (fleet config)
+  :area: specs/Agent-Anti-Halting.md (=[anti_halting.process_timeouts]=, =[anti_halting.interactive_background]=); crates/ah-background-proc/src/manager.rs (=DEFAULT_TIMEOUT=); crates/ah-hang-diag/src/category.rs (=BusyLoop=)
+  :END:
+
+* Observed
+
+  A tool command that prints nothing for a while is treated as hung. Under the defaults:
+
+  - after =initial_timeout = "60s"= of silence the command is "moved to background"
+    (=mode = "auto"= resolves to =auto_background= for Claude Code, per the spec's
+    capability rule), and the agent gets =[AH-ANTI-HALT] Process moved to background=;
+  - the backgrounded process is terminated after =[anti_halting.interactive_background]
+    timeout = "5m"= (the spec's default, and =ah-background-proc= =DEFAULT_TIMEOUT= = 5 min),
+    with synthetic exit code 130.
+
+  In one fleet session (2026-11-03, =ct-ah-eval=) this killed three first-time Rust builds
+  (=just build-once= 1h06m, =just build-ct-mcr=, =just build-cli-dev=), a =ct-mcr record= of a
+  command with 29 min of pre-processing, and a =ct record --backend rr= of 33 min. The
+  build-failure notifications looked like real build errors. Every recording of a
+  non-trivial Rust binary takes longer than 5 minutes, so no recording of one survives.
+
+  The fleet config does not set either key; the defaults apply on every host (the stowed
+  config is =stow/agent-harbor/.config/agent-harbor/config.toml=). The fleet now sets both
+  (=initial_timeout = "15m"=, =interactive_background timeout = "4h"=), which is the
+  workaround, not the fix.
+
+* Expected
+
+  Two things, in the order of importance:
+
+  1. A command that is busy (CPU-bound, or writing to a file) is not a stall. A build or an
+     rr recording that uses CPU is silent by design. The classifier's =BusyLoop= category
+     ("CPU-bound infinite loop", =ah-hang-diag/src/category.rs=) is the wrong label for such
+     a command, and silence alone (no output for 60 s) should not move a command to the
+     background at all.
+  2. The 5-minute termination of a backgrounded process must not kill a command whose
+     process is still making progress. If a timeout is kept, it should measure no progress
+     (no CPU, no file or pipe activity), not wall time since the command was backgrounded.
+
+* Why this matters for the fleet
+
+  The fleet's agents are Claude Code sessions in ah-lite. They cannot tell a killed build from
+  a failed one from the notification alone, and the only workaround a session has found is
+  =setsid nohup=, which bypasses the session's own recording and monitoring. A default that
+  kills long work is a product default, not a per-host tuning.
+
+* Questions for the owner
+  - Is the 60 s =initial_timeout= intended to classify silence as a stall for Claude Code, or is
+    it meant for interactive prompts only (the docs describe the background move as "when an
+    interactive prompt is detected", =apps/docs.agent-harbor.com/.../long-horizon-tasks/page.mdx=)?
+  - Should a process with CPU activity be exempt from the stall classification?

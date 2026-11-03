@@ -95,6 +95,6 @@
   The identity also fingerprints the host tools on =PATH=. A successor
   started with a different =PATH= from the person's shells (an activation
   hook, a systemd unit) is still replaced by the first strict launch.
-  specs/Live-Upgrades.md OD-18 holds the options; until it is decided, run
+  specs/Live-Upgrades.md OD-18 decided both fixes (LU-M2); until they land, run
   =ah server activate-installed-version= from a shell with the same =PATH=
   as the sessions'.

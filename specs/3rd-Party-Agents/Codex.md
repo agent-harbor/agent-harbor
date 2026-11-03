@@ -561,5 +561,7 @@ records for each version range.
 | `background_store` | assumption: background terminals are recorded in the rollout.                                                                                                                 |
 | `watcher_classes`  | assumption: every command runs through the command relay, so background terminals appear as relay keepers.                                                                    |
 | `rearm`            | the resume summary names background terminals.                                                                                                                                |
+| `resume_behavior`  | unmeasured (measured by `resume_behavior_codex`).                                                                                                                             |
+| `draft`            | assumption: read from the `›` composer on screen; no draft store known.                                                                                                       |
 | `quirks`           | none recorded.                                                                                                                                                                |
 | `tested_versions`  | none yet.                                                                                                                                                                     |

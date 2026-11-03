@@ -22,6 +22,7 @@ pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
+pub mod session_adoption;
 pub mod session_index;
 pub mod session_router;
 pub mod spawn;

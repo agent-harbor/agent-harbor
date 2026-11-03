@@ -1251,10 +1251,22 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
                     .context("marking stale persisted VM sessions failed")?;
-                let stopped_sessions = session_store
-                    .mark_running_sessions_stopped(&ended_at)
-                    .await
-                    .context("marking stale persisted running sessions stopped")?;
+                // A row whose recording still awaits its recorder is left to
+                // the recording aggregator's grace-aware reconciliation, which
+                // stops it only if no recorder returns and adopts it if one
+                // does (Auto-Daemonization.md § Foreground reconnection).
+                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                    recordings_dir
+                        .clone()
+                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+                });
+                let stopped_sessions = mark_stale_persisted_running_sessions_stopped(
+                    db.pool(),
+                    &tenant,
+                    aggregated_recordings.as_deref(),
+                    &ended_at,
+                )
+                .await?;
                 (failed_vm_sessions, stopped_sessions)
             };
             reconcile_startup_image_artifacts(&db).await;
@@ -3542,6 +3554,42 @@ fn autostart_self_heal_targets_this_daemon(
     ah_core::resident::daemon_profile_environment(registered_environment)
         == ah_core::resident::daemon_profile_environment(running_environment)
 }
+
+/// Mark the persisted `running` sessions a previous daemon left behind
+/// stopped, before REST is served, except those whose recording under
+/// `recordings_dir` still awaits its recorder
+/// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
+/// each one it stops
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+/// Returns how many it stopped.
+async fn mark_stale_persisted_running_sessions_stopped(
+    pool: &ah_local_db::AnyPool,
+    tenant: &ah_local_db::TenantContext,
+    recordings_dir: Option<&Path>,
+    ended_at: &str,
+) -> Result<u64> {
+    let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
+        pool,
+        tenant,
+        recordings_dir,
+        ended_at,
+    )
+    .await
+    .context("marking stale persisted running sessions stopped")?;
+    for session_id in &stopped {
+        info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "persisted running when this daemon started",
+            "marked a stale persisted session stopped"
+        );
+    }
+    Ok(stopped.len() as u64)
+}
+
+#[cfg(test)]
+mod reconciliation_logging_tests;
 
 #[cfg(test)]
 mod tests {
