@@ -746,10 +746,12 @@ request made through the entry is confined to that set, not to a single URL.
 The UI and logs show the catalog name, never an address.
 
 **Order and attempts.** Addresses are tried in order: `url`, then each
-`fallback_urls` entry. One attempt is bounded by the smaller of the caller's
-remaining deadline and a per-address cap (default 1000 ms). The deadline is the
-binding limit; the cap only shortens a single attempt. Only transport failures
-(connection refused, connect timeout, TLS failure) move to the next address.
+`fallback_urls` entry. Each address has a per-address cap (default 1000 ms,
+[OQ-SF2](#oq-sf2)) that bounds connection establishment only: name resolution,
+TCP and TLS. An address that accepted the connection has the rest of the caller's
+remaining deadline to answer with response headers; the deadline, not the cap,
+bounds that wait. Only transport failures (connection refused, connect timeout,
+TLS failure) move to the next address.
 Any HTTP response is returned to the caller as is, with one exception:
 `421 Misdirected Request` may move to the next address, because the hub's proxy
 may route by host name. A `401` or `403` is a refusal, never an outage, and is
@@ -758,14 +760,35 @@ never retried through another address.
 **Typed outcome.** Exhausting the deadline and every address refusing are two
 different errors. A caller maps them to different fallback reasons, so the
 resolver returns `DeadlineExhausted` and `AllAddressesRefused` as distinct
-values.
+values. The daemon's connection pool reports them as the distinct failure kinds
+`DeadlineExhausted` and `AllAddressesRefused` in a server's `last_failure`.
 
 **Stickiness and re-probe.** The first address that answers is used for later
 requests. When it fails at the transport level, the order restarts at `url`.
 While a fallback is in use, `url` is re-probed once the re-probe interval has
 passed (default 60 s, [OQ-SF1](#oq-sf1)): the next request tries `url` first. If
 `url` answers, it is used again. If not, the fallback keeps serving and the
-failed probe is not counted as a failure of the entry.
+failed probe is not counted as a failure of the entry; the interval restarts.
+A re-probe is a health probe of `url`, not a stream open. When a streaming
+connection is held on a fallback, a successful probe of `url` makes the pool
+reconnect at `url`; the entry stays online throughout, so no presence change is
+published. A stream that drops at the transport level restarts the order at `url`
+for the next connect.
+
+**Connect path.** The daemon's upstream connection pool (`ah_server::server_pool`)
+is the connect path for a catalog entry. Each connection attempt walks the
+entry's addresses in the order above and opens the event stream at the first
+address that answers. The walk's deadline is the pool's connect deadline (default
+3 s, [OQ-SF3](#oq-sf3)), each address's connect is capped at 1000 ms
+(connection establishment only, [OQ-SF2](#oq-sf2)), and the header wait is bounded
+by the remaining deadline. The pool reports the index of the
+address that serves as `address_index` (`0` is `url`), so a status can show
+which address serves without revealing one. The one-shot clients that `--server`
+commands build (`ServerAccess::rest_client`) still use `url` alone; walking them
+is a follow-up, not part of this step. The `ah servers` listing and the pool's
+`url` status field still show the primary address, and the pool's "joined the
+connection pool" log line carries it; these predate this step and are a follow-up
+to make the UI and logs show the catalog name only.
 
 **Streams.** The deadline covers connection establishment only, up to the first
 response headers of a stream. Once the stream is open, the resolver never closes
@@ -781,7 +804,7 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 - <a id="oq-sf1"></a>**OQ-SF1 (operator):** the re-probe interval, default 60 s.
   Proposed on 2026-11-03 for the operator to confirm.
-- **OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
+- <a id="oq-sf2"></a>**OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
   budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what
@@ -795,6 +818,14 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   one request until the deadline, after which the order restarts at `url`.
   1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
   how long a dropped route costs each walk.
+  Adopted as the default on 2026-11-03, **pending operator confirmation**. The
+  cap bounds connection establishment of the one attempt of a single-address
+  entry too, as the text above reads; the operator may want it to apply to
+  fallbacks only.
+- <a id="oq-sf3"></a>**OQ-SF3 (operator):** the daemon pool's connect deadline,
+  default 3 s, the budget of one walk over a catalog entry's addresses. The
+  original contract does not name it; the implementer chose it on 2026-11-03 so
+  that the 1000 ms cap binds per address. **Pending operator confirmation.**
 
 ## 4. Platform split
 

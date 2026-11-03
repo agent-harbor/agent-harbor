@@ -150,7 +150,9 @@ impl ServerEntry {
     }
 }
 
-/// Default cap on one attempt at one address (Self-Hosted-Fleet.md §3.10, OQ-SF2).
+/// Default cap on connection establishment (name resolution, TCP, TLS) at one
+/// address (Self-Hosted-Fleet.md §3.10, OQ-SF2). It does not bound the wait for
+/// response headers: the caller's deadline does.
 pub const DEFAULT_ADDRESS_ATTEMPT_CAP: Duration = Duration::from_millis(1000);
 
 /// Default interval after which `url` is re-probed while a fallback serves
@@ -219,19 +221,17 @@ pub struct AddressSelector {
     /// `url` serves.
     fallback_since: Option<Instant>,
     reprobe_after: Duration,
-    attempt_cap: Duration,
 }
 
 impl AddressSelector {
     /// A selector over the entry's addresses, with the default re-probe
-    /// interval and per-address cap.
+    /// interval.
     pub fn new(entry: &ServerEntry) -> Self {
         Self {
             addresses: entry.addresses().map(str::to_string).collect(),
             sticky: 0,
             fallback_since: None,
             reprobe_after: DEFAULT_REPROBE_INTERVAL,
-            attempt_cap: DEFAULT_ADDRESS_ATTEMPT_CAP,
         }
     }
 
@@ -241,14 +241,29 @@ impl AddressSelector {
         self
     }
 
-    /// Replace the per-address attempt cap (OQ-SF2).
-    pub fn with_attempt_cap(mut self, cap: Duration) -> Self {
-        self.attempt_cap = cap;
-        self
+    /// When the next re-probe of `url` falls due, while a fallback serves;
+    /// `None` while `url` serves.
+    pub fn next_reprobe(&self) -> Option<Instant> {
+        self.fallback_since.and_then(|since| since.checked_add(self.reprobe_after))
     }
 
-    /// Start one request's walk. `deadline` is the caller's whole budget; it,
-    /// not the per-address cap, is the binding limit.
+    /// A re-probe of `url` failed while a fallback serves: the fallback keeps
+    /// serving, and the re-probe clock restarts at `now`.
+    pub fn reprobe_failed(&mut self, now: Instant) {
+        if self.sticky != 0 {
+            self.fallback_since = Some(now);
+        }
+    }
+
+    /// The connection that was served by the sticky address failed at the
+    /// transport level: the order restarts at `url`.
+    pub fn connection_lost(&mut self) {
+        self.sticky = 0;
+        self.fallback_since = None;
+    }
+
+    /// Start one request's walk. `deadline` is the caller's whole budget: it
+    /// bounds every attempt's wait for response headers.
     pub fn begin(&mut self, deadline: Instant, now: Instant) -> AddressRun<'_> {
         let count = self.addresses.len();
         let reprobe_due = self
@@ -273,8 +288,9 @@ impl AddressSelector {
 
 /// One request's walk through a multi-address entry's addresses.
 ///
-/// The caller drives it: [`Self::next`] gives the next address and the timeout
-/// for its attempt; the caller reports [`Self::refused`] for a transport
+/// The caller drives it: [`Self::next`] gives the next address and the time its
+/// attempt has to answer; the caller bounds the connection of each attempt by
+/// the per-address cap, which is not part of the walk. The caller reports [`Self::refused`] for a transport
 /// failure or a `421`, and [`Self::answered`] ends the walk with the address
 /// that served. Any other HTTP response is an answer, returned as is.
 #[derive(Debug)]
@@ -287,10 +303,12 @@ pub struct AddressRun<'a> {
 }
 
 impl AddressRun<'_> {
-    /// The next address to try, its index, and the timeout for its attempt
-    /// (the smaller of the remaining deadline and the per-address cap). Ends
-    /// with [`AddressFailure::DeadlineExhausted`] or
-    /// [`AddressFailure::AllAddressesRefused`], which are different outcomes.
+    /// The next address to try, its index, and the time left for its attempt
+    /// to answer with response headers, which is the remaining deadline. The
+    /// per-address cap is not applied here: it bounds only connection
+    /// establishment (OQ-SF2), so an address that accepted the connection has
+    /// the rest of the deadline. Ends with [`AddressFailure::DeadlineExhausted`]
+    /// or [`AddressFailure::AllAddressesRefused`], which are different outcomes.
     pub fn next(&mut self, now: Instant) -> Result<(usize, String, Duration), AddressFailure> {
         let remaining = self.deadline.saturating_duration_since(now);
         if remaining.is_zero() {
@@ -301,7 +319,7 @@ impl AddressRun<'_> {
         };
         self.position += 1;
         let address = self.selector.addresses[index].clone();
-        Ok((index, address, remaining.min(self.selector.attempt_cap)))
+        Ok((index, address, remaining))
     }
 
     /// The attempt at `index` failed at the transport level or got a `421`.
@@ -613,17 +631,21 @@ mod address_fallback_tests {
     }
 
     #[test]
-    fn attempt_timeout_is_the_smaller_of_remaining_budget_and_cap() {
+    fn header_wait_is_the_remaining_deadline_not_the_connect_cap() {
+        // The per-address cap bounds connection establishment only, which the
+        // pool enforces on the client. An attempt that connected may wait for
+        // its response headers until the caller's deadline, however long the
+        // cap is, so the walk never shortens that wait to the cap.
         let e = entry("http://a:1", &["http://b:1"]);
         let t0 = Instant::now();
         let mut sel = AddressSelector::new(&e);
         let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
-        let (_, _, timeout) = run.next(t0).unwrap();
-        assert_eq!(timeout, DEFAULT_ADDRESS_ATTEMPT_CAP);
+        let (_, _, wait) = run.next(t0).unwrap();
+        assert_eq!(wait, Duration::from_secs(3));
         let mut near = AddressSelector::new(&e);
         let mut run = near.begin(t0 + Duration::from_millis(300), t0);
-        let (_, _, timeout) = run.next(t0).unwrap();
-        assert_eq!(timeout, Duration::from_millis(300));
+        let (_, _, wait) = run.next(t0).unwrap();
+        assert_eq!(wait, Duration::from_millis(300));
     }
 
     #[test]
@@ -709,6 +731,44 @@ mod address_fallback_tests {
         assert_eq!(
             sel.begin(t0 + Duration::from_secs(3), t0).next(t0).unwrap().0,
             0
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_restarts_the_order_at_url() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        assert_eq!(sel.next_reprobe(), Some(t0 + Duration::from_secs(60)));
+        sel.connection_lost();
+        assert_eq!(sel.next_reprobe(), None);
+        assert_eq!(
+            sel.begin(t0 + Duration::from_secs(3), t0).next(t0).unwrap().0,
+            0
+        );
+    }
+
+    #[test]
+    fn a_failed_reprobe_keeps_the_fallback_and_restarts_only_the_clock() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        let at61 = t0 + Duration::from_secs(61);
+        sel.reprobe_failed(at61);
+        assert_eq!(sel.next_reprobe(), Some(at61 + Duration::from_secs(60)));
+        assert_eq!(
+            sel.begin(at61 + Duration::from_secs(3), at61).next(at61).unwrap().0,
+            1
         );
     }
 }
