@@ -94,7 +94,8 @@
 
   Left open:
   - *Product decision (not made here):* should a server added after a
-    session ended be sent that session? Today it is not. While the
+    session ended be sent that session? Today it is not. It is D16 in
+    specs/Fleet-Observability.md § 7, with its options. While the
     session is still tracked (it still owes another server), the worker
     logs WARN =upstream_session_not_owed= for it once. A session already
     settled everywhere is skipped without a log.
