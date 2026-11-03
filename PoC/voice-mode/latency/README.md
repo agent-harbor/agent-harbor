@@ -21,6 +21,7 @@ generated with `say -o` + `afconvert` and fed in real time, 20 ms frames.
 ./run.sh --summarize [--stamp <stamp>] [--export STEM]  # rewrite the summary (and export) from saved runs
 ./run.sh --preset context --dry-run               # the conductor command lines only
 ./run.sh pytest                                   # the bench's tests (tests/)
+./run.sh pytest tests/test_check_results.py        # only the given test files (paths relative to latency/)
 python3 check_results.py results/<stem>.json      # check an export: every case × repeat, load, breakdown
 ./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
 python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
@@ -251,7 +252,8 @@ not add up exactly to the end-to-end median.)
   They do not change the talker's path (differences here are within the
   run-to-run spread of ~0.2 s).
 - **Context** in the instructions costs about 0.4 s per 1000 tokens on the
-  first turn; 8000 tokens does not fit beside MiniCPM-o on the 24 GB card.
+  first turn; 8000 tokens does not fit beside MiniCPM-o on the 24 GB card
+  (VMP-M6a: the limit is about 4000, "Context limit" below).
 - **VAD and Smart Turn.** On an idle host Smart Turn adds only 0.04 s, so the
   VAD stop window is the whole turn-detection cost: 0.4 s costs ~0.2–0.3 s
   more than 0.2 s. VMP-M4 measures false cut-offs, which `say` speech does
@@ -520,12 +522,63 @@ checked by `check_stt_prompt_results.py`.
   not show its own previous requests). WER does not depend on m4's load (the
   transcripts are the server's, greedy at temperature 0), so it counts.
 
+## Context limit (VMP-M6a, 2026-11-03)
+
+`./run.sh context-limit --contexts 2000,3000,4000,6000,8000 --repeat 3 --export results/2026-11-03-gpu-server-002-context-limit`
+(`context_limit.py`; checked by `check_context_limit.py`). Each trial is a
+session with the conductor's talker instructions plus the bench's screen
+context of that size (the `ctx<N>` variants' text), commit prefill and the
+"question" utterance, then a follow-up session without context ("smalltalk"),
+as the next bench run would be. Results:
+[results/2026-11-03-gpu-server-002-context-limit.md](results/2026-11-03-gpu-server-002-context-limit.md),
+on the talker deploy started 2026-11-03T04:44:32Z (the VMP-M6a fix,
+`../talker/README.md`, "GPU state after out of memory").
+
+| context | KV tokens | answered | CUDA OOM | failure clean | follow-up clean |
+| ------- | --------- | -------- | -------- | ------------- | --------------- |
+| ~2000   | 2828      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~3000   | 3840      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~4000   | 4824      | 3 of 3   | 0        | –             | 3 of 3          |
+| ~6000   | 6966      | 2 of 3   | 1        | 1 of 1        | 3 of 3          |
+| ~8000   | 9116      | 1 of 3   | 2        | 2 of 2        | 3 of 3          |
+
+- **Limit: about 4000 tokens of context** (every repeat answered, one reply
+  9.8 s long). At 6000 and 8000 the prefill now always fits (in VMP-M2 the
+  8000-token prefill ran out of memory in 20 of 20 runs); the reply runs out
+  instead, after 1.76-1.79 s of audio, when the token2wav flow cache is
+  truncated and needs an 804 MiB copy ("Tried to allocate 804.00 MiB", 280-806
+  MiB free). A shorter reply does not reach that step, which is why some
+  6000- and 8000-token replies answered.
+- **Every failure is clean.** The talker reported `gpu_state_released`
+  (1.05-1.37 GB freed in 0.14-0.18 s), GPU memory was back at its idle level
+  (20 908 MiB allocated, to the byte) after the client left, and the
+  follow-up session answered with no `oom_recovery` or `replay`. That holds
+  for all 15 trials, so an over-long context no longer reaches the runs
+  after it.
+- **Validity.** Each trial waited for the bench's guard: the bench lock,
+  the talker free (0 clients before, 1 during), gpu-server-002 within
+  `guard.IdleThreshold` (load 8.7-16.4 of 24, GPUs idle) and GPU 0 holding
+  only the talker's process. m4's load (17.8-63.9) is recorded but not
+  required: what is measured is GPU memory on gpu-server-002, which the
+  conductor host's CPU cannot change (the client only sends a 2.3 s
+  utterance and reads the reply). The first-audio times in the results file
+  (1.5-3.6 s from response.create, which here includes the context's
+  prefill) are diagnostics, not latency results.
+- **Before the fix**, on the old deploy (04:35Z): an 8000-token session
+  failed in its prefill, and the next normal session recovered and replayed
+  (`oom_recovery`, `context_prefill`, `replay`) before answering. A first
+  fix deploy (04:35:52Z, without the token2wav release) answered 3 of 3 at
+  2000-6000 and 0 of 3 at 8000 (prefill OOM, cleanly released), and its
+  idle allocation moved by about 804 MiB between sessions; with that buffer
+  absent one 8000-token session answered. That deploy's run is superseded
+  and not kept.
+
 ## Next
 
 1. Done on m4 (above): on an idle conductor host the talker is the wait.
-   Keep contexts ≤ 2000 tokens until the talker survives 8000
-   (`oom_recovery`), and run the 8000-token cases on their own so their OOM
-   does not reach the other runs.
+   Keep contexts ≤ 4000 tokens: the talker answers up to about 4000 and its
+   failures above that are now clean, so they no longer reach later runs
+   (VMP-M6a, "Context limit" above).
 2. Done in VMP-M3 (below): the talker trims its replies' leading silence and
    starts speaking sooner (shorter first audio chunks).
 3. Move Smart Turn off the conductor's event loop (thread/process) or run it

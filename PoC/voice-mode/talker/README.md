@@ -1,6 +1,6 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
-<!-- cspell:ignore resampler logits minicpm minicpmo vocoder dBFS stepaudio preroll Zofia -->
+<!-- cspell:ignore resampler logits minicpm minicpmo vocoder dBFS stepaudio preroll Zofia hift -->
 
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
@@ -169,6 +169,7 @@ Durations only (seconds, server clock): the conductor runs on another host.
 | `replay`                    | rebuilding a conversation's items after a reset              | `items`                                                                                                   |
 | `rollback`                  | undoing a partly prefilled user turn                         | `item_id`                                                                                                 |
 | `oom_recovery`              | GPU out of memory: parked model states dropped (`secs` 0)    | `dropped`                                                                                                 |
+| `gpu_state_released`        | a job ran out of GPU memory: its conversation's state freed  | `job`, `allocated_before`, `allocated_after` (bytes, torch.cuda.memory_allocated)                         |
 | `cancel_received`           | `response.create` → the server handled `response.cancel`     | `response_id`                                                                                             |
 | `leading_silence_trimmed`   | seconds of leading silence dropped from the reply (onset.py) | `onset_secs` (where the first sound was, into the model's audio), `sound` (false: the reply was silent)   |
 
@@ -194,10 +195,14 @@ know whether it had the talker to itself:
 - `GET /health` on the same port (plain HTTP, answered before any WebSocket
   handshake, so it opens no session and does not touch the model) returns
   `{"status": "ok", "model": "minicpm-o-4.5", "clients": N, "started": …,
-"sources": {…}, "settings": {…}}`: besides the client count, the deploy
-  (when the server started, the sha256 of its sources, first 12 digits) and
-  the settings it runs with, so a measurement records which deploy it used
-  (the latency bench keeps it with every run).
+"sources": {…}, "settings": {…}, "gpu_memory": {…}, "conversations": {…}}`:
+  besides the client count, the deploy (when the server started, the sha256
+  of its sources, first 12 digits) and the settings it runs with, so a
+  measurement records which deploy it used (the latency bench keeps it with
+  every run). `gpu_memory` is the CUDA caching allocator's `allocated`,
+  `reserved` and `peak_allocated` bytes (null for a backend without one);
+  `conversations` says whether the model holds a conversation's state
+  (`held`) and how many are parked. Reading them does not touch the model.
 
 The conductor records the most clients it saw (`meta.talker_clients_max` in
 its report), and the latency bench rejects a run that was not alone
@@ -217,6 +222,9 @@ connect several times a minute with long prompts. Three fixes:
 - On CUDA OOM the server drops every parked model state and the current
   one, then retries the job once. Each conversation is rebuilt from its
   items (audio PCM kept) the next time it is used.
+- A job that still runs out of memory releases its conversation's GPU state
+  at once (`gpu_state_released`), and a client that leaves releases its
+  own (see "GPU state after out of memory" below).
 - A failed reset/replay in `_sync` used to leave `owner` pointing at the
   previous connection. That connection then generated from a half-reset
   model (one reply came out as "嗨嗨嗨…"). The owner is now cleared until
@@ -439,6 +447,70 @@ transcript of the reply audio against the talker's own text:
   next lever. It also changes how the TTS is conditioned, so it needs its own
   quality check and is not changed here.
 
+## GPU state after out of memory (VMP-M6a, 2026-11-03)
+
+The defect: after a reply failed with CUDA OOM (VMP-M2's 8000-token
+context), the talker kept that conversation's GPU memory once its client had
+left, and the next conversation ran out of memory itself, recovered and
+replayed (`oom_recovery`, `replay`) before it answered: 15 VMP-M2 bench runs.
+Reproduced on the old deploy on 2026-11-03 (04:35Z): an 8000-token session
+failed with "Tried to allocate 214.00 MiB … 106.25 MiB is free", and the
+next normal session showed `oom_recovery`, `context_prefill` and `replay`.
+
+What held the memory:
+
+- The failed job's exception. Its traceback keeps every frame the OOM
+  unwound through, and the model's forward pass had the half-built KV cache
+  and its activations in those frames' locals. The exception lives on in
+  reference cycles (the futures that carried it to the event loop, the
+  failed reply's coroutine frame, whose `pending` list holds the failed
+  prefill's task), which only a full garbage collection frees, and in this
+  process (torch, transformers) full collections are rare. The next
+  session's own OOM triggered one (`_recover_oom` → `free_memory` →
+  `gc.collect()`), which is why it then recovered. The stub test
+  (`latency/tests/test_talker_oom.py`) shows the same thing: the pinned
+  memory survives the client and is freed only by `gc.collect()`.
+- The model's conversation state: the last conversation's LLM and Whisper
+  KV caches stayed in the model until the next session reset it.
+- The last reply's token2wav streaming state
+  (`tts.audio_tokenizer.stream_cache`, `hift_cache_dict`): about 804 MiB
+  after some replies, and what decided whether an 8000-token prefill fits
+  (with it absent, an 8000-token session answered on the first fix's
+  deploy; with it present, the next one ran out of memory).
+
+The fix (`server.py`, `minicpm.py`):
+
+- `drop_frames()`: a failed job clears its traceback's finished frames
+  (`traceback.clear_frames`) before the exception leaves the model thread,
+  and `_recover_oom` does the same before it frees memory for the retry.
+- `Talker.job`: a job that still runs out of memory releases its
+  conversation (`_release`: the model's state via `MiniCpmTalker.release()`,
+  its parked state, its rollback snapshot), collects garbage and empties the
+  allocator's cache (`free_memory`), and reports `gpu_state_released` with
+  the allocated bytes before and after, before the failed reply's
+  `response.done`.
+- `Talker.forget`: a client that leaves releases its conversation the same
+  way. After a normal session the allocator's cache is kept (no
+  `free_memory`), so the next session starts as it did before: it resets the
+  model either way, and the token2wav streaming state is cloned afresh from
+  the voice's prompt cache before every reply's first audio chunk.
+- `MiniCpmTalker.release()`: `reset_session(reset_token2wav_cache=False)`
+  (what `reset()` already did), the speculative snapshot, and the token2wav
+  streaming state. The warm state (weights, the voice's token2wav prompt
+  cache) stays. Warm-up ends with a release, so idle always means "no
+  conversation in the model".
+- `GET /health` reports `gpu_memory` and `conversations`.
+
+Measured on gpu-server-002 (deploy 2026-11-03T04:44:32Z): idle allocated
+21 923 878 912 bytes (20 908 MiB) after start, after every one of 15
+context-limit trials' sessions and after every follow-up, exactly;
+before the fix it moved by about 804 MiB between sessions. After each OOM
+the talker released 1.0-1.3 GB (`allocated_before` 22.98-23.29 GB →
+`allocated_after` 21.92 GB) in 0.14-0.18 s, and every follow-up session
+answered with no `oom_recovery` or `replay`. Context limit:
+[latency/results/2026-11-03-gpu-server-002-context-limit.md](../latency/results/2026-11-03-gpu-server-002-context-limit.md)
+(and `../latency/README.md`, "Context limit").
+
 ## Known limits
 
 - **gpu speed depends on the host's CPU load.** At load average 50+ the reply
@@ -446,6 +518,13 @@ transcript of the reply audio against the talker's own text:
   or a CUDA-graph or vLLM-Omni serving path.
 - **gpu VRAM**: about 23 GB of GPU 0's 24 GB. Parked conversations live in
   VRAM; under memory pressure they are dropped and replayed (see above).
+- **Context limit** (VMP-M6a): up to about 4000 tokens of screen context
+  (4824 KV tokens with the instructions and the voice prompt) the talker
+  answered every time; at 6000 (6966) and 8000 (9116) the prefill fits but
+  a reply longer than about 1.75 s can run out of memory when the token2wav
+  flow cache is truncated (an 804 MiB copy), 1 of 3 and 2 of 3 replies. The
+  failure is clean: the conversation is released and the next one is not
+  affected.
 - **LFM2.5-Audio follows rules poorly.** With only the system prompt it
   explains how to check CI instead of saying "let me check". A short hint
   appended to every user audio turn (`DEFAULT_TURN_HINT` in `lfm_mlx.py`)

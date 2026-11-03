@@ -26,7 +26,15 @@ Replies start at their first sound: the leading silence the model generates
 is dropped before it is sent (onset.py; `--trim-rms 0` disables it), and an
 `x.talker.timing` `leading_silence_trimmed` event says how much. GET /health
 also reports the settings the talker runs with and when it started, so a
-measurement can say which deploy it used.
+measurement can say which deploy it used, and the GPU memory the backend's
+allocator holds (`gpu_memory`).
+
+A conversation's GPU state is released when its client leaves, and at once
+when one of its jobs runs out of GPU memory (an `x.talker.timing`
+`gpu_state_released` event before the failed reply's response.done). See
+`Talker.job` and `Talker.forget`: a failed job's traceback would otherwise
+keep the half-built KV cache and the activations alive until a full garbage
+collection, which in this process is rare.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ import resource
 import sys
 import threading
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 
@@ -84,6 +93,37 @@ def source_digest() -> dict:
             with open(path, "rb") as f:
                 out[name] = hashlib.sha256(f.read()).hexdigest()[:12]
     return out
+
+
+def is_oom(e: BaseException) -> bool:
+    """CUDA ran out of memory (torch.OutOfMemoryError, also reachable as
+    torch.cuda.OutOfMemoryError; matched by name so that this module does not
+    import torch)."""
+    return type(e).__name__ == "OutOfMemoryError"
+
+
+def drop_frames(e: BaseException) -> None:
+    """Clear the local variables of every finished frame in the tracebacks of
+    `e` and of the exceptions chained to it (traceback.clear_frames,
+    https://docs.python.org/3/library/traceback.html#traceback.clear_frames;
+    frames still executing are skipped).
+
+    Why: a traceback keeps every frame the exception unwound through, and a
+    model forward pass that ran out of memory has its activations and the KV
+    cache it was building in those frames' locals. The exception itself then
+    lives on in reference cycles (the futures that carried it to the event
+    loop, the failed reply's coroutine frame), which only a full collection
+    frees; until one ran, the next conversation found the GPU full (VMP-M2:
+    15 bench runs recovered and replayed after an 8000-token run's OOM). The
+    traceback's line numbers, all that logging needs, survive the clearing."""
+    stack, seen = [e], set()
+    while stack:
+        x = stack.pop()
+        if x is None or id(x) in seen:
+            continue
+        seen.add(id(x))
+        traceback.clear_frames(x.__traceback__)
+        stack += [x.__cause__, x.__context__]
 
 
 def load_backend(args):
@@ -151,6 +191,7 @@ class Session:
     outbox: list[dict] = field(default_factory=list)
     dirty: bool = True  # backend must be reset + replayed before next use
     closed: bool = False
+    oom: bool = False  # one of its jobs ran out of GPU memory (its client's exit frees the allocator cache)
 
     def describe(self) -> dict:
         return {
@@ -196,6 +237,9 @@ class Talker:
         settings = getattr(type(self.backend), "settings", None)
         self.backend_settings = settings(self.backend) if settings else {}
         self.owner: Session | None = None
+        # The model holds conversation state (its own, or what a failed
+        # reset or a finished session left in it) until it is released.
+        self.holding = False
         self.last_used = time.monotonic()
         self.parked: dict[str, tuple[Session, object]] = {}
         # Open client connections (event loop only). Their number goes out as
@@ -205,10 +249,32 @@ class Talker:
 
     def health(self) -> dict:
         """What GET /health reports: the backend, how many clients are
-        connected, and the deploy (start time, sources, settings)."""
+        connected, the deploy (start time, sources, settings), the GPU memory
+        its allocator holds, and whether a conversation's state is in the
+        model (or parked)."""
         return {"status": "ok", "model": self.backend.name, "clients": len(self.connections),
                 "started": self.started, "sources": self.sources,
-                "settings": dict(self.backend_settings, trim=self.trim.as_dict())}
+                "settings": dict(self.backend_settings, trim=self.trim.as_dict()),
+                "gpu_memory": self.memory(),
+                "conversations": {"held": self.holding, "parked": len(self.parked)}}
+
+    def _method(self, name: str):
+        """The backend's optional method `name`, bound, or None. Looked up on
+        the class, as settings() is: a backend without it may be a plain
+        object (or a test double that fails on any attribute)."""
+        fn = getattr(type(self.backend), name, None)
+        return None if fn is None else fn.__get__(self.backend)
+
+    def memory(self) -> dict | None:
+        """The backend's GPU memory in bytes ({"allocated", "reserved",
+        "peak_allocated"}: torch.cuda's counters), or None for a backend
+        without a GPU allocator. Reading the counters does not touch the
+        model, so any thread may ask."""
+        fn = self._method("memory")
+        try:
+            return fn() if fn else None
+        except Exception as e:  # noqa: BLE001  (a health check must answer)
+            return {"error": str(e)}
 
     async def client_count_changed(self, changed: Connection) -> None:
         """Tell every other open connection how many clients there are now."""
@@ -218,11 +284,38 @@ class Talker:
                 await conn.send({"type": "x.talker.clients", "clients": n})
 
     def forget(self, session: Session) -> None:
-        """(worker thread) A client left: drop its parked state."""
+        """(worker thread) A client left: drop everything of its conversation
+        on the GPU (its parked state, or the model's own state when the model
+        holds it). After a session that ran out of memory the allocator's
+        cache is emptied too; after a normal one it is kept, so the next
+        session starts exactly as it did before the release existed (it
+        resets the model either way)."""
         session.closed = True
+        self._release(session, free=session.oom)
+
+    def _release(self, session: Session, free: bool) -> None:
+        """(worker thread) Drop `session`'s GPU state: its parked state, its
+        rollback snapshot, and the model's conversation state (KV caches)
+        unless the model holds another session's. The session is rebuilt
+        from its items if it is used again. `free`: then also collect
+        garbage and empty the allocator's cache (backend.free_memory)."""
         self.parked.pop(session.id, None)
-        if self.owner is session:
+        if self.holding and (self.owner is session or self.owner is None):
+            # With no owner the model holds nobody's live conversation, only
+            # what a failed reset or a finished session left in it.
+            release = self._method("release")
+            if release is not None:
+                release()
+            self.holding = False
             self.owner = None
+        session.dirty = True
+        for utt in (session.model_utt, session.utt):
+            if utt is not None:
+                utt.snapshot = None
+        session.model_utt = None
+        free_memory = self._method("free_memory") if free else None
+        if free_memory is not None:
+            free_memory()
 
     async def run(self, fn, *a):
         self.last_used = time.monotonic()
@@ -232,13 +325,32 @@ class Talker:
             self.last_used = time.monotonic()
 
     async def job(self, session: Session, name: str, fn, *a, item_id=None):
-        """Run fn on the model thread; reports how long it waited for it."""
+        """Run fn on the model thread; reports how long it waited for it.
+
+        A job that fails leaves the model thread with its frames cleared
+        (drop_frames). One that ran out of GPU memory also releases the
+        session's GPU state right away and frees the allocator's cache, and
+        reports it (`gpu_state_released`, with the allocated bytes before
+        and after); the session replays its items if it goes on."""
         t_queued = time.monotonic()
 
         def timed():
             wait = time.monotonic() - t_queued
             session.outbox.append(timing("queue_wait", wait, job=name, item_id=item_id))
-            return fn(*a)
+            try:
+                return fn(*a)
+            except BaseException as e:
+                drop_frames(e)
+                if is_oom(e):
+                    session.oom = True
+                    t0, before = time.monotonic(), self.memory()
+                    self._release(session, free=True)
+                    after = self.memory()
+                    session.outbox.append(timing(
+                        "gpu_state_released", time.monotonic() - t0, job=name,
+                        allocated_before=(before or {}).get("allocated"),
+                        allocated_after=(after or {}).get("allocated")))
+                raise
 
         return await self.run(timed)
 
@@ -273,6 +385,7 @@ class Talker:
         # failed reset must not leave the previous owner using it).
         self.owner = None
         state = self.parked.pop(session.id, (None, None))[1]
+        self.holding = True  # from here on, even if what follows fails part-way
         if state is not None and not session.dirty:
             self.backend.load_state(state)
             self.owner = session
@@ -300,8 +413,12 @@ class Talker:
         """Out of GPU memory: drop every parked conversation's model state
         (KV caches) and the current one; each is rebuilt from its items the
         next time it is used. Returns False for other errors."""
-        if type(e).__name__ != "OutOfMemoryError":
+        if not is_oom(e):
             return False
+        session.oom = True
+        # Free what the failed attempt was building before the retry: its
+        # frames hold it while this handler runs (drop_frames).
+        drop_frames(e)
         dropped = [s for s, _ in self.parked.values()]
         self.parked.clear()
         if self.owner is not None:
@@ -312,8 +429,13 @@ class Talker:
             if s.model_utt is not None:
                 s.model_utt.snapshot = None
                 s.model_utt = None
-        if hasattr(self.backend, "free_memory"):
-            self.backend.free_memory()
+        release = self._method("release")
+        if release is not None:
+            release()  # the failed conversation's own state; it is rebuilt from its items
+            self.holding = False
+        free_memory = self._method("free_memory")
+        if free_memory is not None:
+            free_memory()
         log.warning("out of GPU memory: dropped the model state of %d conversations (they replay on next use)",
                     len(set(map(id, dropped + [session]))))
         session.outbox.append(timing("oom_recovery", 0.0, dropped=len(dropped)))

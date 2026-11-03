@@ -344,12 +344,48 @@ class MiniCpmTalker:
         self.user_turn_open, self._audio_pos = user_turn_open, audio_pos
         return self._tokens() == spec.llm_cache_length
 
+    def release(self) -> None:
+        """Drop the conversation the model holds: the LLM and Whisper KV
+        caches and the turn state (what reset() drops before it prefills a
+        new system prompt), the model's speculative snapshot, and the last
+        reply's token2wav streaming state (the flow estimator's attention
+        caches and the vocoder overlap, `audio_tokenizer.stream_cache` and
+        `hift_cache_dict`: up to about 0.8 GB on GPU 0, measured 2026-11-03,
+        and enough to decide whether an 8000-token prefill fits).
+        streaming_generate clones both afresh from `token2wav_cache` before
+        a reply's first audio chunk (modeling_minicpmo.py at MODEL_REVISION,
+        "self.tts.audio_tokenizer.stream_cache = torch_clone_recursive("),
+        so nothing reads them between replies. The warm state stays:
+        weights, the token2wav prompt cache of the voice
+        (reset_token2wav_cache=False, as in reset()), compiled kernels. The
+        server calls it when a client leaves and when a job runs out of GPU
+        memory; the next conversation calls reset() as it always did."""
+        self.model.reset_session(reset_token2wav_cache=False)
+        self.model.clear_speculative_snapshot()
+        tokenizer = getattr(getattr(self.model, "tts", None), "audio_tokenizer", None)
+        if tokenizer is not None and getattr(tokenizer, "stream_cache", None) is not None:
+            tokenizer.stream_cache = None
+            tokenizer.hift_cache_dict = {}
+        self.session_id = None
+        self.user_turn_open = False
+        self._audio_pos = 0
+
     def free_memory(self) -> None:
-        """After dropping parked conversations (out of GPU memory)."""
+        """After an out-of-memory failure: collect the garbage that still
+        holds tensors and return the allocator's cached blocks to the driver
+        (https://pytorch.org/docs/stable/notes/cuda.html#memory-management)."""
         import gc
 
         gc.collect()
         torch.cuda.empty_cache()
+
+    def memory(self) -> dict:
+        """The CUDA caching allocator's counters for this process, in bytes
+        (GET /health `gpu_memory`): allocated by live tensors, reserved by
+        the allocator (what nvidia-smi shows, minus the CUDA context), and
+        the peak allocated since the talker started."""
+        return {"allocated": torch.cuda.memory_allocated(), "reserved": torch.cuda.memory_reserved(),
+                "peak_allocated": torch.cuda.max_memory_allocated()}
 
     # ---- generation ---------------------------------------------------------
 
@@ -399,6 +435,7 @@ class MiniCpmTalker:
         self.add_text("user", "Say hello.")
         for _ in self.generate(lambda: False):
             pass
+        self.release()  # idle means no conversation in the model, as after every client
         log.info("warm-up %.1fs", time.monotonic() - t0)
 
 
