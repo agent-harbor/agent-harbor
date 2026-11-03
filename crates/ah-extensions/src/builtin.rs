@@ -50,7 +50,7 @@ use ah_lib_loader::{AhLib, AssetDir, AssetTier};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value as J};
 
-use crate::schema::ExtraManifest;
+use crate::schema::{ExtraManifest, WORKSPACE_TEMPLATE_CATEGORY};
 use crate::store::ExtensionStore;
 
 /// The ah-lib category built-in Extensions live under.
@@ -164,6 +164,14 @@ impl BuiltinCatalog {
         self.entries.get(name)
     }
 
+    /// The built-in Workspace Templates (`categories = ["workspace-template"]`),
+    /// by name. Ignores installed Extensions; use
+    /// [`LayeredExtensionStore::list_by_category`] for the shadowed view.
+    pub fn workspace_templates(&self) -> impl Iterator<Item = &BuiltinExtension> {
+        self.entries()
+            .filter(|entry| entry.manifest.has_category(WORKSPACE_TEMPLATE_CATEGORY))
+    }
+
     /// The built-ins that could not be read, one line each.
     pub fn problems(&self) -> &[String] {
         &self.problems
@@ -243,7 +251,105 @@ impl<'a> LayeredExtensionStore<'a> {
     }
 }
 
+/// Where an Extension found by [`LayeredExtensionStore::list_by_category`]
+/// came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionSource {
+    /// Installed in the store, at this directory (shadows any built-in).
+    Installed(PathBuf),
+    /// A built-in resolved from this overlay-chain tier.
+    Builtin(AssetTier),
+}
+
+/// One Extension carrying a category, with its validated manifest.
+#[derive(Debug, Clone)]
+pub struct CategorizedExtension {
+    /// The Extension name.
+    pub name: String,
+    /// The parsed, validated manifest.
+    pub manifest: ExtraManifest,
+    /// Whether it is installed or built in.
+    pub source: ExtensionSource,
+}
+
+/// The result of listing a category: the Extensions found, plus every
+/// installed or built-in Extension whose manifest could not be read (reported,
+/// never silently dropped).
+#[derive(Debug, Clone, Default)]
+pub struct CategoryListing {
+    /// The matching Extensions, sorted by name.
+    pub entries: Vec<CategorizedExtension>,
+    /// One line per unreadable Extension.
+    pub problems: Vec<String>,
+}
+
+impl LayeredExtensionStore<'_> {
+    /// Every Extension carrying `category`, installed ones first by shadowing:
+    /// an installed Extension replaces a built-in of the same name *whether or
+    /// not it carries the category* (it is what the name resolves to), so a
+    /// shadowed built-in never appears. An installed manifest that cannot be
+    /// read still shadows the built-in and is reported in
+    /// [`CategoryListing::problems`].
+    pub fn list_by_category(&self, category: &str) -> CategoryListing {
+        let mut listing = CategoryListing::default();
+        let installed_names = self.installed.extension_names();
+        for name in &installed_names {
+            let Some(dir) = self.installed.extension_dir(name) else {
+                continue;
+            };
+            match read_installed_manifest(&dir) {
+                Ok(manifest) if manifest.has_category(category) => {
+                    listing.entries.push(CategorizedExtension {
+                        name: name.clone(),
+                        manifest,
+                        source: ExtensionSource::Installed(dir),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => listing.problems.push(format!(
+                    "installed Extension {name} ({}): {error:#}",
+                    dir.display()
+                )),
+            }
+        }
+        for entry in self.builtins.entries() {
+            if installed_names.contains(&entry.name) || !entry.manifest.has_category(category) {
+                continue;
+            }
+            listing.entries.push(CategorizedExtension {
+                name: entry.name.clone(),
+                manifest: entry.manifest.clone(),
+                source: ExtensionSource::Builtin(entry.tier),
+            });
+        }
+        // A built-in that failed discovery is surfaced here too, so a broken
+        // template is visible to a `templates list`, not only to `discover`.
+        listing.problems.extend(self.builtins.problems().iter().cloned());
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        listing
+    }
+}
+
+/// Read and validate an installed Extension's manifest.
+fn read_installed_manifest(dir: &Path) -> Result<ExtraManifest> {
+    let path = ah_config_types::extensions::discover_manifest_in(dir)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .with_context(|| format!("no manifest in {}", dir.display()))?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let manifest: ExtraManifest = toml::from_str(&text).context("parse the manifest")?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
 impl ExtensionStore for LayeredExtensionStore<'_> {
+    fn extension_names(&self) -> Vec<String> {
+        let mut names: std::collections::BTreeSet<String> =
+            self.installed.extension_names().into_iter().collect();
+        names.extend(self.builtins.entries().map(|entry| entry.name.clone()));
+        names.into_iter().collect()
+    }
+
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return Some(dir);
@@ -307,6 +413,10 @@ impl InstalledWithBuiltins {
 }
 
 impl ExtensionStore for InstalledWithBuiltins {
+    fn extension_names(&self) -> Vec<String> {
+        LayeredExtensionStore::new(&self.installed, &self.builtins).extension_names()
+    }
+
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         LayeredExtensionStore::new(&self.installed, &self.builtins).extension_dir(name)
     }
@@ -524,6 +634,87 @@ mod tests {
         assert_eq!(layered.extension_dir("nowhere"), None);
     }
 
+    /// Writes a minimal valid Workspace Template Extension `name` under
+    /// `<dir>/<name>` (`dir` is an ah-lib `extensions/` directory or an
+    /// installed-store root).
+    fn write_template(dir: &Path, name: &str, title: &str) {
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(EXTENSION_MANIFEST_FILENAME),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{title}\"\n\
+                 categories = [\"workspace-template\"]\n\
+                 [workspace_template]\nautonomy_mode = \"department-owner\"\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    // No mocks: real directories, the real overlay chain and the real stores.
+    #[test]
+    fn test_layered_store_filters_workspace_template_category() {
+        let overlay = tempfile::tempdir().unwrap();
+        let ext = overlay.path().join(BUILTIN_CATEGORY);
+        write_template(&ext, "tpl-a", "built-in a");
+        write_template(&ext, "tpl-b", "built-in b");
+        // Same overlay, a non-template built-in: must not be listed.
+        write_builtin(overlay.path(), "plain", None);
+        let catalog = BuiltinCatalog::discover(&AhLib::new(None, Some(overlay.path().into())));
+        assert!(catalog.problems().is_empty(), "{:?}", catalog.problems());
+        let names: Vec<_> = catalog.workspace_templates().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["tpl-a", "tpl-b"]);
+
+        // Installed: a new template, an override of tpl-b,
+        // and one with a broken manifest.
+        let installed = tempfile::tempdir().unwrap();
+        write_template(installed.path(), "tpl-b", "installed b");
+        write_template(installed.path(), "tpl-c", "installed c");
+        std::fs::create_dir_all(installed.path().join("tpl-bad")).unwrap();
+        std::fs::write(
+            installed.path().join("tpl-bad").join(EXTENSION_MANIFEST_FILENAME),
+            "name = \"tpl-bad\"\nversion = \"1\"\ndescription = \"d\"\n\
+             categories = [\"workspace-template\"]\n",
+        )
+        .unwrap();
+        let store = DirExtensionStore::new(vec![installed.path().to_path_buf()]);
+        let layered = LayeredExtensionStore::new(&store, &catalog);
+        let listing = layered.list_by_category("workspace-template");
+
+        let seen: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.manifest.description.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("tpl-a", "built-in a"),
+                ("tpl-b", "installed b"),
+                ("tpl-c", "installed c"),
+            ],
+            "built-ins listed, installed tpl-b shadows the built-in, tpl-c is added"
+        );
+        assert_eq!(
+            listing.entries[0].source,
+            ExtensionSource::Builtin(AssetTier::Overlay)
+        );
+        assert!(matches!(
+            listing.entries[1].source,
+            ExtensionSource::Installed(_)
+        ));
+        // The broken installed manifest is reported, not dropped silently.
+        assert!(
+            listing.problems.iter().any(|p| p.contains("tpl-bad")),
+            "{:?}",
+            listing.problems
+        );
+        // Another category lists nothing; `plain` has no category at all.
+        assert!(layered.list_by_category("practice").entries.is_empty());
+        // The layered store resolves both layers by name.
+        assert!(layered.extension_names().contains(&"plain".to_string()));
+        assert!(layered.extension_names().contains(&"tpl-c".to_string()));
+    }
     #[test]
     fn test_embedded_builtin_materializes_once_into_a_content_addressed_copy() {
         let cache = tempfile::tempdir().unwrap();

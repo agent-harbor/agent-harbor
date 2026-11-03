@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Add workspace-template category and [workspace_template] manifest schema to crates/ah-extensions/src/schema.rs
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: Implement M2: ship the six built-in workspace-template Extensions under ah-lib/extensions/ (BuiltinCatalog::workspace_templates already lists them); first settle the RequestCategory vocabulary gap recorded in issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org
+  :last_updated: 2026-11-03
+  :current_milestone: M2
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
   :status: active
   :END:
@@ -51,38 +51,54 @@
 
 ** M1: Workspace Template Extension Schema and BuiltinCatalog Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
-    - [ ] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
-    - [ ] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
-    - [ ] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+    - [X] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [X] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
+    - [X] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
+    - [X] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+
+*** Spec Changes
+    - specs/Workspace-Templates.md, new subsection "Manifest Schema and Validation Rules": field tables for the `[workspace_template]` tables (including `[[triggers]]`, which the spec left undefined), the validation rules, the interpolating fields, and the listing/shadowing semantics.
+    - Known gap recorded there: `legal.approve`, `requirements.approve` and `release.approve` are absent from the `RequestCategory` vocabulary (open issue, needs a human decision before M2).
 
 *** Verification
     - test_name: test_workspace_template_manifest_parses_and_validates_all_sections
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that an extension.toml with categories = ["workspace-template"] and [workspace_template] roles, directories, schedules, escalation, and options parses cleanly and interpolates ${options.<key>} defaults
-      status: pending
+      status: passed
 
     - test_name: test_workspace_template_rejects_traversal_and_unknown_fields
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that directory paths containing .. or absolute roots and unknown TOML keys in [workspace_template] fail validation with clear diagnostics
-      status: pending
+      status: passed
 
     - test_name: test_layered_store_filters_workspace_template_category
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that BuiltinCatalog and LayeredExtensionStore return all workspace-template extensions and allow installed overrides to shadow built-ins
-      status: pending
+      status: passed
 
 *** Implementation Details
     Extend `ExtraManifest` with `pub workspace_template: Option<WorkspaceTemplateSpec>`.
     Ensure `ExtraManifest::resolve_options` interpolates option values into
     `[workspace_template.practice_options]`, `[[workspace_template.roles]]`
     spend caps, and `[[workspace_template.schedules]]` cron expressions.
+
+    Implemented: `ExtraManifest::resolve_workspace_template(overrides)` validates
+    overrides against the option schema and interpolates the three fields
+    (practice option values, role `monthly_spend_usd`, schedule `cron`), then
+    re-checks the results; `resolve_options` itself is unchanged.
+    `ExtensionStore` gained a defaulted `extension_names()` (implemented by
+    `DirExtensionStore`) so `LayeredExtensionStore::list_by_category` can
+    enumerate installed Extensions; it returns a `CategoryListing` with
+    unreadable manifests as `problems`. Escalation and grant categories are
+    validated for shape only; the closed `RequestCategory` vocabulary gap is
+    recorded in `issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org`.
+    Verified: `just test-rust-package ah-extensions` (178 passed).
 
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - Extension manifest types and validation

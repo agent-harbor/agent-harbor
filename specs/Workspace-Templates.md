@@ -266,6 +266,64 @@ owner_role = "founder_owner"
 prompt = "Synthesize all commits, spec updates, milestone transitions, financial reconciliations, and open blockers across Engineering, Marketing, Finance, and Legal from the last 24 hours into a concise executive digest."
 ```
 
+#### Manifest Schema and Validation Rules
+
+_Amended 2026-11-03 during milestone M1 (the schema is implemented in
+`crates/ah-extensions/src/schema.rs`); the example above stays illustrative._
+
+`[workspace_template]` is a closed schema (`deny_unknown_fields` at every
+level). `autonomy_mode` is required; everything else defaults to empty.
+
+| Table                  | Fields                                                                                                                                                            |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[workspace_template]` | `autonomy_mode`, `enabled_practices`, `recommended_connectors`, `practice_options`, `directories`, `roles`, `escalation`, `schedules`, `triggers`                 |
+| `[[...directories]]`   | `path` (required), `readme`                                                                                                                                       |
+| `[[...roles]]`         | `id` (required), `title`, `department`, `grants`, `monthly_spend_usd` (integer, `"unlimited"`, or an option reference)                                            |
+| `[...escalation]`      | `default` or a request category, each mapped to a non-empty ordered list of role IDs                                                                              |
+| `[[...schedules]]`     | `id`, `cron`, `target`, `prompt` (required); `title`, `department`, `owner_role`                                                                                  |
+| `[[...triggers]]`      | `id`, `source` (required); `title`, `mode`, `workflow`, `target`, `owner_role`, `prompt` (binding semantics are those of [Trigger Bindings](Trigger-Bindings.md)) |
+
+Validation is fail-closed and runs when the manifest is parsed, so a built-in
+or installed template that violates it is reported and never listed as usable:
+
+- The `workspace-template` category and the `[workspace_template]` table go
+  together: either without the other is rejected.
+- A directory `path` is a relative, portable, `/`-separated path. Absolute
+  paths, `..` and `.` components, backslashes, empty components (a trailing
+  slash), any component named `.git`, and repeated paths are rejected.
+- Role, schedule and trigger IDs are unique within their kind. `owner_role` and
+  every role named in `escalation` must be a declared role.
+- Escalation keys and role `grants` must have the shape of a request category
+  (`<noun>.<verb>`; a grant may also be `"*"` and an escalation key may also be
+  `default`). Whether a category belongs to the closed `RequestCategory`
+  vocabulary of [Organizational Context](Organizational-Context.md) is checked
+  by `ah-org-context` when the template's `[org]` blocks are applied to a
+  workspace, not at manifest validation.
+- A `cron` is a five-field cron expression or an `@alias`.
+- `${options.<key>}` may appear in `practice_options` values, role
+  `monthly_spend_usd` and schedule `cron`, and must name a declared
+  `[[options]]` key. `ExtraManifest::resolve_workspace_template(overrides)`
+  validates the overrides against the option schema, interpolates those three
+  fields, and re-checks the results: a spend cap must resolve to a
+  non-negative integer or `unlimited`, a `cron` to a cron shape. Resolved
+  `practice_options` values stay strings; the consumer coerces them to the
+  practice option's type.
+
+Templates are listed with
+`LayeredExtensionStore::list_by_category("workspace-template")` (and
+`BuiltinCatalog::workspace_templates()` for built-ins alone). An installed
+Extension of the same name shadows a built-in, even when the installed copy is
+not itself a template; an unreadable manifest is returned as a problem line,
+never dropped.
+
+> **Known gap (open):** this document and
+> [Department SaaS Connectors](Department-SaaS-Connectors.md) use the
+> categories `requirements.approve`, `legal.approve` and `release.approve`,
+> which are not in the `RequestCategory` table of Organizational Context.
+> Applying a template that routes them would be refused by `ah-org-context`.
+> The vocabulary must be settled before M2 ships the built-in templates; see
+> `issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org`.
+
 ### The Six Built-In Workspace Templates
 
 Agent Harbor ships six built-in Workspace Templates under
