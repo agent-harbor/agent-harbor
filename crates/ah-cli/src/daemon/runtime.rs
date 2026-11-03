@@ -246,6 +246,38 @@ pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
 /// a daemon really is running.
 const DAEMON_INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The exit status of a daemon start that found another daemon holding the
+/// instance lock (CLI/server.md § `ah server start`). It differs from the
+/// status of every other failed start so that a supervisor can tell "a daemon
+/// is already serving" from "the daemon could not start": the per-user login
+/// unit lists it in `SuccessExitStatus=`, so `Restart=on-failure` does not
+/// start the unit again beside the running daemon.
+pub const DAEMON_ALREADY_RUNNING_EXIT_STATUS: i32 = 3;
+
+/// A daemon start refused because another daemon holds the instance lock for
+/// the same PID file (Auto-Daemonization.md, "The instance lock"). `main`
+/// reports it and exits with [`DAEMON_ALREADY_RUNNING_EXIT_STATUS`].
+#[derive(Debug)]
+pub struct DaemonAlreadyRunning {
+    pid_file: PathBuf,
+    /// The running daemon's pid, when its PID file names one.
+    holder: Option<u32>,
+}
+
+impl std::fmt::Display for DaemonAlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holder = self.holder.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        write!(
+            f,
+            "another daemon is already running for {}{holder}: it holds {}",
+            self.pid_file.display(),
+            ah_server::pidfile::instance_lock_path(&self.pid_file).display()
+        )
+    }
+}
+
+impl std::error::Error for DaemonAlreadyRunning {}
+
 /// Take the per-PID-file daemon instance lock or explain who holds it.
 async fn acquire_daemon_instance_lock(
     pid_file_path: &Path,
@@ -254,18 +286,11 @@ async fn acquire_daemon_instance_lock(
     let deadline = std::time::Instant::now() + wait;
     match ah_server::pidfile::acquire_instance_lock(pid_file_path, deadline).await? {
         Some(lock) => Ok(lock),
-        None => {
-            let holder = read_pid_file_opt(pid_file_path)
-                .ok()
-                .flatten()
-                .map(|pf| format!(" (pid {})", pf.pid))
-                .unwrap_or_default();
-            bail!(
-                "another daemon is already running for {}{holder}: it holds {}",
-                pid_file_path.display(),
-                ah_server::pidfile::instance_lock_path(pid_file_path).display()
-            )
+        None => Err(DaemonAlreadyRunning {
+            pid_file: pid_file_path.to_path_buf(),
+            holder: read_pid_file_opt(pid_file_path).ok().flatten().map(|pf| pf.pid),
         }
+        .into()),
     }
 }
 

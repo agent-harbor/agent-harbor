@@ -1425,6 +1425,17 @@ rather than growing a fourth:
 | Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
 | Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
 
+On Linux the unit is started at once, and at every login, whether or not an
+on-demand daemon is already running. Beside a running daemon its own daemon
+finds the instance lock held and exits with status 3
+([CLI/server.md](CLI/server.md) § `ah server start`), which the unit lists in
+`SuccessExitStatus=`: the unit ends inactive instead of restarting in a loop,
+and the running daemon keeps serving. When that daemon later idles out or
+stops, the unit is not started again until the next login; the next `ah`
+command spawns a daemon on demand, as it would with the mode off. A unit
+written without that status reads stale, so the daemon's self-heal rewrites
+it.
+
 Four properties are non-negotiable:
 
 - **No privilege escalation, ever.** Neither toggle prompts for a password. A

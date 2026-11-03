@@ -389,6 +389,17 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- When another daemon holds the instance lock for the same PID file
+  (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
+  `ah server start` waits for it briefly, then reports "another daemon is
+  already running", naming the PID file, and exits with status **3**. A
+  hot-upgrade successor that finds the lock taken by another daemon after its
+  predecessor drained exits the same way. A start that fails with any other
+  error exits with status 1. The distinct status lets a
+  supervisor tell "a daemon is already serving" from "the daemon could not
+  start": the per-user login unit `ah server autostart enable` writes on Linux
+  lists 3 in `SuccessExitStatus=`, so its `Restart=on-failure` does not start
+  it again, every few seconds, beside a daemon that is already running.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
