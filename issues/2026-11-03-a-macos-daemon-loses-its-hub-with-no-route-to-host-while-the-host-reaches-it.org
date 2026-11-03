@@ -62,9 +62,9 @@
   Read-only, on both hosts, with the logging of b3f0262e33 now deployed on
   them:
   - *A new process connected at once, on the same address.* Both hosts'
-    daemons were restarted later on 2026-11-03, the first at 10:26Z. Each
-    new process joined =http://<hub>.local:39030= and was online within
-    0.4 s. The session stuck =running= since 06:06Z then had its end
+    daemons were restarted later on 2026-11-03, between 10:13Z and 10:26Z.
+    On the host whose log covers it, the new process joined
+    =http://<hub>.local:39030= and was online within 0.4 s. The session stuck =running= since 06:06Z then had its end
     delivered: no unsettled outbox is left for it on either host. So the
     =EHOSTUNREACH= belonged to the long-lived process, not to the host or
     the address.
