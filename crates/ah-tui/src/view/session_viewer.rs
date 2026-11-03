@@ -16,6 +16,7 @@ use crate::view_model::session_viewer_model::{
     SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
+use ah_plugin_protocol::compositor::cell_modifiers;
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
@@ -90,19 +91,10 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             let bg = cell.bgcolor();
             cell_style = cell_style.bg(map_vt100_bg_color(bg, default_bg));
 
-            // Text modifiers
-            if cell.bold() {
-                cell_style = cell_style.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic() {
-                cell_style = cell_style.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline() {
-                cell_style = cell_style.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse() {
-                cell_style = cell_style.add_modifier(Modifier::REVERSED);
-            }
+            // Text attributes, dim included: Claude Code draws its prompt
+            // placeholder and post-turn suggestion dim, and without it they
+            // read as text the user typed.
+            cell_style = cell_style.add_modifier(cell_modifiers(cell));
 
             // If style changed, flush current text as a span
             if cell_style != current_style && !current_text.is_empty() {
