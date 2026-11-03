@@ -291,3 +291,30 @@
 
   Defects the review found in the fix, not decisions, are in
   [[file:2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop.org][2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-sessions-row-misses-its-later-stop]].
+
+* 2026-11-04: the first daemon restart onto the fixed build, on L1
+
+  L1's per-user daemon moved to the pin carrying bfac0ed935 at
+  2026-11-03T22:23:06Z, on one probe launch. Its log (the events of
+  b3f0262e33 and 1ec4acaad1) shows the restart adopting every live
+  session:
+  - all ten live sessions' control links reconnected within 2 s
+    (=recorder_reconnected kind="control_link" previous_daemon=true);
+  - neither startup pass stopped anything: no
+    =daemon_startup_session_marked_stale= line at all;
+  - the hub accepted a =running= registration for six of them, with the
+    host and agent version (=upstream_session_registered status=running
+    host=… local_record=true=).
+
+  The other four (0120827e, ad1e9981, f6d66f37, 284dd464) are live in
+  tmux, and their recorders reconnected and are still writing.
+  =0120827e='s =events.ahr= grew a minute before the restart. But
+  pre-fix restarts had already stopped them, on 2026-11-03 at 06:04,
+  12:54, 17:55 and 19:44 UTC. Those stops carry no mark, so the fixed
+  daemon does not revive them: they read =stopped= locally. Their outboxes
+  say =finalized: true=, so the hub holds them sealed and gets nothing
+  more. This is the first item under "Left open" above, measured: on L1
+  it is four of ten live sessions. It shrinks only as those sessions end.
+
+  The hub's side (=direct_session_registered=, =direct_session_updated=) is
+  pending: the hub still runs a build from before 1ec4acaad1.

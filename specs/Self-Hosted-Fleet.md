@@ -123,18 +123,40 @@ and listener binding, and an API key read from a file.
 - `--server-token-key <P>` holds the token-signing key. Bootstrap tokens are
   signed with a key derived from it; on an API-key server without
   `AH_JWT_SECRET`, so are the sessions of the §3.1 exchange.
-  A hub started with neither `AH_JWT_SECRET` nor `--server-token-key` has no
-  session signing key. The §3.1 exchange then answers with the error code
-  `session_signing_unavailable` (HTTP 503) for every caller, device keys
-  included. A
-  deployment that serves API-key sessions therefore passes the flag; the NixOS
-  fleet-hub module is the place to set it declaratively.
+- **Default token-signing key.** When API-key authentication is configured
+  (`AH_API_KEY`, `AH_API_KEY_FILE` or `AH_API_KEYS_DIR`), `AH_JWT_SECRET` is
+  unset and no `--server-token-key` is given, the hub uses the token-signing
+  key at `token-signing.key` under the agent-harbor state directory (the
+  directory of [State-Persistence.md](State-Persistence.md): `$AH_HOME` when
+  set, otherwise the platform default). It is generated on first start (mode
+  `0600`) and reused on every later start, like an explicit
+  `--server-token-key` file, so `ah login` sessions survive restarts with no
+  flag. The default drives everything an explicit file does: bootstrap tokens,
+  the stateless-reset key of the fleet listener below, and the session secret.
+  An explicit `--server-token-key` always wins. A hub with no API-key
+  authentication creates no file and signs no session. The executor gateway
+  (`ah server executor-gateway`) never provisions this default, because it
+  never generates identity material.
+- If the default key cannot be loaded or generated (no state directory can be
+  resolved, the file cannot be read or created, or its content is shorter than
+  the minimum), startup fails with an error that names the file path and
+  `--server-token-key`. The hub does not start without a session key and does
+  not fall back to answering the §3.1 exchange with an error.
+- A hub with neither `AH_JWT_SECRET` nor a token key (none configured, and no
+  API-key authentication) has no session signing key. The §3.1 exchange then
+  answers `session_signing_unavailable` (HTTP 503) for every caller, device keys
+  included, and its message names `AH_JWT_SECRET` and `--server-token-key` as
+  the remedies. Since the default above, a hub that serves the exchange always
+  has a key, so this answer is a defensive fallback. A deployment that wants
+  the file at another path passes `--server-token-key`; the NixOS fleet-hub
+  module sets it declaratively.
 - An executor learns that its hub went away in one of two ways, and then
   reconnects with its existing SVID:
   - On SIGTERM or SIGINT the hub closes every fleet connection with a QUIC
     application close (RFC 9000 §10.2) before it exits, whether or not it has
     a token key.
-  - After a crash, with `--server-token-key`, the fleet listener's QUIC
+  - After a crash, with a token key (`--server-token-key` or the default of
+    §3.3), the fleet listener's QUIC
     stateless-reset key (RFC 9000 §10.3) is derived from the token key and its
     connection IDs are not bound to a per-process key, so the restarted hub
     resets executors' stale connections within one keep-alive interval. A hub
@@ -261,7 +283,8 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    secret — `AH_JWT_SECRET`, or the secret derived from `--server-token-key`
    (§3.3). It never validates as a user's access or refresh token.
    **A hub without a session secret** (no `AH_JWT_SECRET`, no
-   `--server-token-key`) signs with a random key that lives only as long as
+   `--server-token-key`, and no API-key authentication, which provisions the
+   default token key of §3.3) signs with a random key that lives only as long as
    the `ah server start` process, shared by its fleet gateway and its REST
    stack, and logs that it does so at startup. Recordings still reach the
    hub; tokens issued before a restart are refused after it and the executor
