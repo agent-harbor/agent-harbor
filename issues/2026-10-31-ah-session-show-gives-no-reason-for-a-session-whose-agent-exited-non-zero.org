@@ -1,0 +1,43 @@
+#+TITLE: =ah session show= says =failed= and nothing else for a session whose agent exited non-zero or was killed
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress branch ux-hunt (UX hunt, 2026-10-31)
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee
+  :area: the daemon's session record for direct launches (activity.failure_reason), crates/ah-cli/src/session_cmd.rs (format_session_detail)
+  :END:
+
+* Observed
+
+  A foreground =ah claude … -- -p …= launch ended by =SIGTERM= (its caller's
+  =timeout=):
+
+  : $ ah session show 9f78
+  : ID:        9f783e3c-…
+  : Status:    failed
+  : …
+  : Ended:     2026-10-31T14:33:20.892853663Z
+
+  No =Failure:= line. The only trace of why is a log entry,
+  =ah session logs 9f78= → =INFO  [exit] status=143=.
+
+* Expected
+
+  Not specified for direct launches. =format_session_detail= already prints
+  =Failure: <reason>= from =activity.failure_reason=, and the REST API sets it
+  for tasks that fail before starting (specs/REST-Service/API.md, "the session
+  fails with that reason (`failure_reason`, and an `error` event)"). Proposed: a
+  session that ends =failed= because its agent exited non-zero records that as
+  its failure reason — the exit status, and the signal when one ended it
+  (=agent exited with status 143 (SIGTERM)=) — so =show=, =list --json= and
+  the WebUI say why without reading logs.
+
+* Evidence
+
+  The daemon writes the exit only as =[exit] status=…= / =[pty:exit]= log events
+  (crates/ah-server/src/recorder.rs); =activity.failure_reason= stays unset.
+
+* Related
+
+  - issues/2026-10-28-the-three-session-state-views-disagree-for-a-stopped-session.org
