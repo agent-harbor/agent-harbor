@@ -248,12 +248,13 @@ whether it re-reads its login on one is not known until it is measured.
 
 ## Documents
 
-| Document                                                                   | Contents                                                                                                   |
-| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results |
-| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1, 2 and M1′ implemented; local mode deferred)    |
-| [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                             |
-| Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range             |
+| Document                                                                   | Contents                                                                                                    |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results  |
+| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1, 2 and M1′ implemented; local mode deferred)     |
+| [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                              |
+| [Credential-Substitution-Review.md](Credential-Substitution-Review.md)     | ACS-M1: every place the proxies change an agent's credential or identity, against ACS-AREQ1 and CLIProxyAPI |
+| Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range              |
 
 ## Milestones
 
@@ -267,6 +268,8 @@ From the operator's decision Q4 (2026-11-03).
   ([CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)). The result is,
   per agent and version range, the rule of ACS-AREQ1 that applies and what
   is missing for it: a source study, a blessing, or stop and resume.
+  ✓ Done 2026-11-03:
+  [Credential-Substitution-Review.md](Credential-Substitution-Review.md).
 - **ACS-M2: Flags.** What the proxy does today, put behind configuration flags:
   agent-side switching, substitution under a source study or a blessing,
   cloaking (off by default, with its disclaimer, Q3), and stop and resume.
