@@ -160,6 +160,56 @@ async fn ensure_daemon_retries_bounded_on_crash_during_init() {
     );
 }
 
+/// A daemon that neither signals readiness nor exits before the deadline is
+/// reported as a timeout, and the report must not claim the daemon exited.
+///
+/// Regression: the timed-out branch quoted the log with the exited-daemon
+/// wording, so a daemon wedged in initialisation (seen while recording
+/// `ah session list` under rr: the auto-spawned daemon blocked on its own
+/// migration `flock`, still alive) was reported as having "wrote nothing to its
+/// log ... before exiting". This drives the real launcher, so reverting the
+/// timed-out call site to the exited wording fails here.
+#[tokio::test]
+async fn ensure_daemon_timeout_does_not_claim_the_daemon_exited() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("server.pid");
+    let control_sock = dir.path().join("control.sock");
+    let log = dir.path().join("daemon.log");
+
+    // Holds the inherited readiness write end, never signals, writes nothing,
+    // and outlives the deadline. `sh -c` takes the trailing words as $0.. so
+    // `--log-file <path>` is visible to the launcher (which quotes that file)
+    // and inert for the script.
+    let mut opts = EnsureDaemonOptions::new(pid_file, control_sock);
+    opts.spawn_args = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "sleep 5".into(),
+        "sh".into(),
+        "--log-file".into(),
+        log.clone().into_os_string(),
+    ];
+    opts.overall_timeout = Duration::from_secs(1);
+
+    let res = ensure_daemon_running(opts).await;
+    let msg = format!("{:#}", res.err().expect("a never-ready daemon must fail"));
+    assert!(
+        msg.contains("timed out") && msg.contains("waiting for the daemon to signal readiness"),
+        "a never-ready, still-running daemon must surface as a readiness timeout, got: {msg}"
+    );
+    assert!(
+        msg.contains(&format!(
+            "the daemon wrote nothing to its log {} before the readiness timeout",
+            log.display()
+        )),
+        "the empty log must be reported with the timeout wording, got: {msg}"
+    );
+    assert!(
+        !msg.contains("exiting") && !msg.contains("exited"),
+        "a timeout proves nothing about an exit and must not claim one, got: {msg}"
+    );
+}
+
 /// M18 regression (happy recovery): a *transient* init crash must not be fatal.
 /// The first spawn dies during init; the respawn signals readiness and the
 /// launcher connects successfully — exactly the recovery the SSH cells need
