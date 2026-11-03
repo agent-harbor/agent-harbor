@@ -43,6 +43,9 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+/// A writer that never blocks its caller and never drops what it accepted:
+/// the live recorder's PTY input and terminal output.
+pub mod queued_writer;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
 /// The gate that decides whether Agent Harbor may answer a third-party

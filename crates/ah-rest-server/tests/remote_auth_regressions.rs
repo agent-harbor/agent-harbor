@@ -204,6 +204,7 @@ async fn metrics_subscription_accepts_authenticated_stream() {
     subscription.0.reconcile(&BTreeMap::from([(
         "direct-server".to_string(),
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: server.base_url.clone(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("synthetic-direct-test-key".to_string()),
@@ -266,6 +267,7 @@ async fn metrics_subscription_does_not_forward_credentials_on_redirect() {
     subscription.0.reconcile(&BTreeMap::from([(
         "test-server".to_string(),
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: source.base_url.clone(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("synthetic-redirect-test-key".to_string()),

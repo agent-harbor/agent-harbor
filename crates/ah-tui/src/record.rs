@@ -10,7 +10,7 @@ use crate::agent_session_loop::run_session_viewer;
 use crate::live_mouse::{AgentMouseTracking, MouseMirror};
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use crate::switchable::{
-    ActiveUi, CrosstermModeSwitch, LiveKeyOutcome, LiveMouseOutcome, SwitchableSession,
+    ActiveUi, LiveKeyOutcome, LiveMouseOutcome, SwitchableSession, WriterModeSwitch,
 };
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
@@ -140,8 +140,12 @@ fn validate_runtime_pty_event(event: &PtyEvent) -> Result<()> {
     Ok(())
 }
 
-/// The ratatui Terminal type used by both the session viewer and the overlay.
+/// The ratatui Terminal type used by the headless overlay viewer.
 type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
+/// The live viewer's Terminal: it draws into the relay's queued terminal
+/// output, never straight to stdout ([`crate::live_relay`]).
+type LiveTerminal =
+    ratatui::Terminal<ratatui::backend::CrosstermBackend<crate::live_relay::TerminalOutput>>;
 
 static SNAPSHOT_TRACE_LOG_LOCK: Mutex<()> = Mutex::new(());
 const NOTIFICATION_SOCKET_CONNECT_RETRIES: usize = 120;
@@ -5675,7 +5679,7 @@ fn build_live_switchable_session(
 fn render_live_viewer(
     switchable: &mut SwitchableSession,
     viewer_config: &ViewerConfig,
-    terminal: &mut RatatuiTerminal,
+    terminal: &mut LiveTerminal,
 ) -> std::io::Result<()> {
     update_row_metadata_with_autofollow(switchable.native_mut(), viewer_config);
     switchable.render(terminal)
@@ -5697,8 +5701,15 @@ fn live_agent_mouse_tracking(
 /// Mirror the agent's mouse tracking onto the recorder's terminal
 /// (LRK-AREQ8): write whatever mode change `mirror` computes for `tracking`,
 /// recording what is enabled so every exit path disables it
-/// (`terminal::cleanup_terminal`).
-fn sync_live_mouse_mirror(mirror: &mut MouseMirror, tracking: AgentMouseTracking) {
+/// (`terminal::cleanup_terminal`). `output` is the live relay's queued
+/// terminal output, so a terminal that is not draining never blocks the loop
+/// here and the change lands in order with the frames; the recorded modes
+/// stay a superset of what may be on until teardown releases them all.
+fn sync_live_mouse_mirror(
+    output: &mut impl std::io::Write,
+    mirror: &mut MouseMirror,
+    tracking: AgentMouseTracking,
+) {
     let bytes = mirror.sync(tracking);
     if bytes.is_empty() {
         return;
@@ -5707,7 +5718,7 @@ fn sync_live_mouse_mirror(mirror: &mut MouseMirror, tracking: AgentMouseTracking
         ?tracking,
         "Mirroring the agent's mouse tracking onto the recorder's terminal"
     );
-    if let Err(error) = terminal::write_mouse_mirror(&bytes, &mirror.enabled_modes()) {
+    if let Err(error) = terminal::write_mouse_mirror_on(output, &bytes, &mirror.enabled_modes()) {
         warn!(%error, "Failed to mirror the agent's mouse tracking");
     }
 }
@@ -6957,7 +6968,7 @@ fn write_operator_input(
     bytes: &[u8],
 ) {
     if let Some(bytes) = observe_operator_input(tui_injection, attended, source, bytes) {
-        let _ = session.write_input(bytes);
+        write_agent_input(session, bytes);
     }
 }
 
@@ -6994,7 +7005,18 @@ fn write_injected_input(
     bytes: &[u8],
 ) {
     if let Some(bytes) = observe_injected_input(tui_injection, attended, origin, bytes) {
-        let _ = session.write_input(bytes);
+        write_agent_input(session, bytes);
+    }
+}
+
+/// Write `bytes` to the agent's PTY. The PTY's writer queues them whole and
+/// in order for an agent that is not reading yet
+/// (`specs/ah-agent-record.md` § "Relay guarantees"); a write fails only
+/// when that queue is full or the agent's PTY has closed. The footer reports
+/// a full queue; the queue logs when it starts refusing.
+fn write_agent_input(session: &mut RecordingSession, bytes: &[u8]) {
+    if let Err(error) = session.write_input(bytes) {
+        debug!(%error, bytes = bytes.len(), "input refused by the agent's PTY");
     }
 }
 
@@ -11401,6 +11423,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Extract the PTY writer for direct use
     let pty_writer = recorder.take_writer();
     debug!("Extracted PTY writer: {}", pty_writer.is_some());
+    // How much input waits for the agent: the live viewer's footer reports it.
+    let pty_input_status = recorder.input_status();
 
     // Create recording session
     let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
@@ -11599,6 +11623,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // tracking (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8). In tmux, users can
     // still Shift+click to bypass application mouse tracking and access tmux
     // features (standard terminal convention).
+    //
+    // The viewer draws through the live relay (`crate::live_relay`): a
+    // terminal that stops draining never blocks this loop, and the footer
+    // says when the agent or the terminal holds the relay up.
+    let mut live_relay: Option<crate::live_relay::LiveRelay> = None;
     let mut viewer_setup = if !args.headless {
         info!("Setting up live viewer");
 
@@ -11638,7 +11667,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let live_config = config.clone();
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
-        let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+        let (relay, terminal_output) =
+            crate::live_relay::LiveRelay::start(pty_input_status.clone());
+        live_relay = Some(relay);
+        let backend = ratatui::backend::CrosstermBackend::new(terminal_output);
         debug!("Creating terminal");
         // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from running.
         // The Drop impl calls show_cursor() which can fail when stdout is closed
@@ -11850,6 +11882,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut one_shot_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     one_shot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // The live relay's footer notice is re-evaluated on this tick, which is
+    // also the loop's heartbeat while nothing else happens.
+    let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
+    relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -11867,6 +11904,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         trace!("Main loop tick start");
 
         let mut needs_redraw = false;
+        // The loop is alive: the relay watchdog paints "relay stalled" only
+        // when these beats stop.
+        if let Some(relay) = live_relay.as_mut() {
+            needs_redraw |= relay.beat();
+        }
+        let relay_drained = live_relay.as_ref().map(crate::live_relay::LiveRelay::drained);
+        let relay_redraw_deferred =
+            live_relay.as_ref().is_some_and(crate::live_relay::LiveRelay::redraw_deferred);
 
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
@@ -12031,7 +12076,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // Every other key goes through the leader-key router
                                 // (§6.0.5): the agent's unless it follows the leader.
                                 let app_cursor_mode = session.term_features().app_cursor_1;
-                                let mut switch = CrosstermModeSwitch;
+                                let mut switch = WriterModeSwitch(terminal.backend_mut());
                                 match switchable.handle_live_key(key, app_cursor_mode, &mut switch) {
                                     Ok(LiveKeyOutcome::Forward(key_bytes)) => {
                                         // If the user is scrolled up, snap back to the live
@@ -12083,7 +12128,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // The mouse follows the agent's mouse tracking
                                 // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
                                 let tracking = live_agent_mouse_tracking(&recording_terminal_state, exited);
-                                let mut switch = CrosstermModeSwitch;
+                                let mut switch = WriterModeSwitch(terminal.backend_mut());
                                 match switchable.handle_live_mouse(mouse_event, tracking, &mut switch) {
                                     Ok(LiveMouseOutcome::Forward(bytes)) => {
                                         switchable.native_mut().refocus_on_agent_input();
@@ -13351,6 +13396,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                 }
             }
+            // The live relay (`crate::live_relay`): re-evaluate the footer's
+            // relay notice, which also keeps the heartbeat going while the
+            // loop is otherwise idle.
+            _ = relay_tick.tick(), if live_relay.is_some() => {
+                if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
+                    if let Some(notice) = relay.refresh_notice() {
+                        switchable.native_mut().relay_notice = notice.clone();
+                        switchable.activity_mut().set_relay_notice(notice);
+                        needs_redraw = true;
+                    }
+                }
+            }
+            // The terminal took everything queued: draw the frame skipped
+            // while it was busy.
+            _ = async {
+                match &relay_drained {
+                    Some(drained) => drained.notified().await,
+                    None => future::pending::<()>().await,
+                }
+            }, if relay_redraw_deferred => {
+                needs_redraw = true;
+            }
             // Process IPC snapshot commands
             ipc_cmd = ipc_rx.recv() => {
                 match ipc_cmd {
@@ -13479,9 +13546,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
         }
 
-        if viewer_setup.is_some() {
+        if let Some((_, _, terminal)) = &mut viewer_setup {
             // Follow the agent's mouse modes as its output changes them.
             sync_live_mouse_mirror(
+                terminal.backend_mut(),
                 &mut live_mouse_mirror,
                 live_agent_mouse_tracking(&recording_terminal_state, exited),
             );
@@ -13489,8 +13557,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
         if needs_redraw {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-                if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
-                    error!("Failed to render viewer: {}", e);
+                // While the terminal is still taking an earlier frame, skip
+                // this one: the next is drawn once it drains.
+                if let Some(relay) = live_relay.as_mut() {
+                    if relay.begin_draw() {
+                        if relay.take_full_redraw() {
+                            let _ = terminal.clear();
+                        }
+                        if let Err(e) = render_live_viewer(switchable, viewer_config, terminal) {
+                            error!("Failed to render viewer: {}", e);
+                            relay.frame_refused();
+                        }
+                    }
                 }
             } else if record_mode == RecordMode::Overlay {
                 // Render the overlay viewer (headless mode with overlay active).
@@ -13514,9 +13592,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     }
 
+    // The loop is over: stop the relay watchdog, and give the terminal a
+    // moment to take the live view's last frames before anything below
+    // writes to it directly.
+    if let Some(relay) = live_relay.take() {
+        relay.finish(Duration::from_secs(2));
+    }
+
     // The agent exited or the session closed: the recorder's terminal tracks
-    // the mouse no longer (LRK-AREQ8).
-    sync_live_mouse_mirror(&mut live_mouse_mirror, AgentMouseTracking::default());
+    // the mouse no longer (LRK-AREQ8). Every mode mirrored through the relay
+    // is disabled on stdout now that the relay is finished, including one
+    // whose queued disable a stalled terminal never took.
+    terminal::release_mirrored_mouse_modes();
 
     // The child PTY can exit in the same scheduling window as the expected
     // event listener accepts LLM request events or protocol ToolResult

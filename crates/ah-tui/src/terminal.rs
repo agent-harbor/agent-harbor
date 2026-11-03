@@ -350,13 +350,21 @@ pub fn cleanup_terminal_now() {
 /// This is primarily used to temporarily relinquish mouse events back to tmux so users can
 /// scroll/enter copy-mode and select text without the dashboard intercepting mouse input.
 pub fn set_mouse_capture_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_mouse_capture_enabled_on(&mut io::stdout(), enabled)
+}
 
+/// [`set_mouse_capture_enabled`], writing the mode change to `out` instead of
+/// stdout: the live recorder's queued terminal output (`crate::live_relay`),
+/// so the change stays in order with the frames around it.
+pub fn set_mouse_capture_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnableMouseCapture)?;
+        out.execute(EnableMouseCapture)?;
         MOUSE_CAPTURE_ENABLED.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(DisableMouseCapture)?;
+        out.execute(DisableMouseCapture)?;
         MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
     }
 
@@ -373,12 +381,20 @@ pub fn mouse_capture_enabled() -> bool {
 /// (Session-Viewer-UI-Extensions M2) when the two UIs need different
 /// `TerminalConfig` alternate-screen settings.
 pub fn set_alternate_screen_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_alternate_screen_enabled_on(&mut io::stdout(), enabled)
+}
+
+/// [`set_alternate_screen_enabled`], writing the mode change to `out` (see
+/// [`set_mouse_capture_enabled_on`]).
+pub fn set_alternate_screen_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnterAlternateScreen)?;
+        out.execute(EnterAlternateScreen)?;
         ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(LeaveAlternateScreen)?;
+        out.execute(LeaveAlternateScreen)?;
         ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
     }
     Ok(())
@@ -391,12 +407,20 @@ pub fn alternate_screen_active() -> bool {
 /// Enable or disable bracketed paste at runtime, keeping the global bookkeeping
 /// (`BRACKETED_PASTE_ENABLED`) in sync for clean teardown (M2 runtime switch).
 pub fn set_bracketed_paste_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_bracketed_paste_enabled_on(&mut io::stdout(), enabled)
+}
+
+/// [`set_bracketed_paste_enabled`], writing the mode change to `out` (see
+/// [`set_mouse_capture_enabled_on`]).
+pub fn set_bracketed_paste_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnableBracketedPaste)?;
+        out.execute(EnableBracketedPaste)?;
         BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(DisableBracketedPaste)?;
+        out.execute(DisableBracketedPaste)?;
         BRACKETED_PASTE_ENABLED.store(false, Ordering::SeqCst);
     }
     Ok(())
@@ -412,7 +436,23 @@ pub fn bracketed_paste_enabled() -> bool {
 /// whatever is still on, on every exit path
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
 pub fn write_mouse_mirror(bytes: &[u8], now_enabled: &[u16]) -> io::Result<()> {
-    use std::io::Write as _;
+    write_mouse_mirror_on(&mut io::stdout(), bytes, now_enabled)?;
+    // stdout wrote synchronously: the terminal has exactly `now_enabled`.
+    set_mirrored_mouse_modes(|modes| *modes = now_enabled.to_vec());
+    Ok(())
+}
+
+/// [`write_mouse_mirror`] into `out`, which may only queue the bytes (the
+/// live relay's terminal output while the live viewer runs). A queue can be
+/// abandoned at exit with a disable still in it, so until cleanup every mode
+/// enabled through `out` may still be on: this only ever adds to the
+/// bookkeeping, and cleanup disables them all (disabling a mode that is
+/// already off changes nothing).
+pub fn write_mouse_mirror_on(
+    out: &mut impl io::Write,
+    bytes: &[u8],
+    now_enabled: &[u16],
+) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -425,11 +465,8 @@ pub fn write_mouse_mirror(bytes: &[u8], now_enabled: &[u16]) -> io::Result<()> {
             }
         }
     });
-    let mut stdout = io::stdout();
-    stdout.write_all(bytes)?;
-    stdout.flush()?;
-    set_mirrored_mouse_modes(|modes| *modes = now_enabled.to_vec());
-    Ok(())
+    out.write_all(bytes)?;
+    out.flush()
 }
 
 /// Update the mirrored-mode bookkeeping, recovering it if a panic poisoned it
@@ -1081,6 +1118,28 @@ mod tests {
         assert!(
             !term_has_terminfo(""),
             "Empty terminal name must not have a terminfo entry"
+        );
+    }
+
+    /// A mode change written through a queue (the live relay) may never land:
+    /// the queue can be abandoned at exit with a disable still in it. So a
+    /// queued disable must leave the mode recorded, and the release at
+    /// teardown must still turn it off on the terminal.
+    #[test]
+    fn a_queued_mouse_mirror_disable_keeps_the_mode_for_cleanup() {
+        let mut log = create_test_log("queued_mouse_mirror_disable");
+        let mut queued = Vec::new();
+        write_mouse_mirror_on(&mut queued, b"\x1b[?1002h\x1b[?1006h", &[1002, 1006])
+            .expect("queue the enable");
+        write_mouse_mirror_on(&mut queued, b"\x1b[?1002l\x1b[?1006l", &[])
+            .expect("queue the disable");
+        let recorded = MIRRORED_MOUSE_MODES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        use std::io::Write as _;
+        let _ = writeln!(log, "queued={queued:?} recorded={recorded:?}");
+        assert_eq!(
+            recorded,
+            vec![1002, 1006],
+            "a disable that was only queued must not drop the modes cleanup turns off"
         );
     }
 }

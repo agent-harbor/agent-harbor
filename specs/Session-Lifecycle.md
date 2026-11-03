@@ -181,6 +181,7 @@ process or a freshly resumed one is invisible above the `Session` boundary.
 never from the repository it was made from. The snapshot provider is the one that made the
 workspace when the session's recorded working-copy mode names it (`git_worktree` is the Git
 provider's); otherwise it is detected from the workspace's path.
+
 - On the Git and Btrfs providers the resume snapshots the dormant workspace with that provider
   and branches the resumed workspace from the snapshot: a Git worktree for Git, a copy-on-write
   clone for Btrfs. ZFS keeps its durable brancher.
@@ -191,6 +192,7 @@ provider's); otherwise it is detected from the workspace's path.
 **The relaunch runs as the first launch did.** It gets the same sandbox, tool allow-list,
 Extensions, model and the task's LLM provider (endpoint and credential), through the same code
 path.
+
 - The session record stores the provider's endpoint, API style and model, never a configured
   credential.
 - The credential is sealed in the device vault when the session is created, as a session

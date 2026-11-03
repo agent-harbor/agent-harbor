@@ -848,6 +848,12 @@ allowlist is a spec change, which is the intended friction — the failure mode 
 a channel like this is not a single bad event but a slow accumulation of
 individually defensible ones.
 
+☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
+operator approval; each needs the detector that spec names before it is
+registered): `session.provider_blocked`, `session.idle`, `session.lost`,
+`session.children_lost`, `host.problem` and `host.unreachable` (class 1 and 2),
+and `session.finished` gaining `outcome` and `abnormal`.
+
 ## The command
 
 ```text
@@ -913,6 +919,15 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   file. The monitor recognizes the hidden database by what the sandbox leaves
   at its path: not a regular file (the Linux sandbox binds `/dev/null` over
   it), or a path whose metadata it may not read (a Seatbelt deny).
+
+☐ **Many sessions (draft, awaiting operator approval).**
+[Fleet-Monitoring.md](Fleet-Monitoring.md) extends this command from one
+session's queue to a selected set of sessions across hosts (`--owner`, `--host`,
+`--label`, `--status`, `--launched-by`), with a reader cursor stored by the local
+daemon, an `attention` state per session and a one-line `--format line`. With no
+flag inside a session the command streams this session's own queue, unchanged,
+merged with the sessions it owns. Event ids stay per session; the global key of an
+event is its queue, epoch and id.
 
 ### Event shape
 
@@ -1341,6 +1356,13 @@ for its children" and "a run is its own session". Putting them the other way
 round would redirect every detached child's `session.finished` away from the
 supervisor that launched it, because a detached child holds a registration of
 its own.
+
+☐ **An owner is reached by the feed, not by its queue (draft).** A queue lives in
+one host's database, so a producer on another host cannot write into the queue of
+an owner that does not run there. The recipient rules above decide whose queue an
+event is published to on the producer's host; delivery to an owner elsewhere is by
+the feed of [Fleet-Monitoring.md](Fleet-Monitoring.md) § Architecture and data
+flow, which relays the same event, with the same ids, to the owner's reader.
 
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way

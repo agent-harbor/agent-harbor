@@ -504,6 +504,11 @@ pub struct SessionViewerViewModel {
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
 
+    /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+    /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
+    /// the left of the status row while the relay is degraded. `None` otherwise.
+    pub relay_notice: Option<String>,
+
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
     /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
@@ -678,6 +683,7 @@ impl SessionViewerViewModel {
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
             live_status: None,
+            relay_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),

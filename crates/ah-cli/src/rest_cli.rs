@@ -504,7 +504,7 @@ impl RestTarget {
             .map(ToOwned::to_owned);
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            bail!("REST request failed with HTTP {status}: {text}");
+            bail!("{}", describe_refusal(status, &text));
         }
         let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
         Ok(RawDocument {
@@ -587,7 +587,7 @@ impl RestTarget {
         let status = response.status();
         let text = response.text().await.context("failed to read REST response")?;
         if !status.is_success() {
-            bail!("REST request failed with HTTP {status}: {text}");
+            bail!("{}", describe_refusal(status, &text));
         }
         if text.trim().is_empty() {
             serde_json::from_value(serde_json::Value::Null)
@@ -654,6 +654,35 @@ pub fn describe_rest_client_error(error: &ah_rest_client::RestClientError) -> St
         }
     }
     message
+}
+
+/// The user-facing sentence for a refusal `status` whose body is `text`, for
+/// the requests this module sends itself rather than through
+/// [`RestClient`].
+///
+/// A body that is a problem document (RFC 9457,
+/// <https://www.rfc-editor.org/rfc/rfc9457#section-3.1>) carrying only the
+/// members [`ah_rest_api_contract::ProblemDetails`] models reads like a
+/// [`ah_rest_client::RestClientError::ServerError`]: its title, detail,
+/// status and field errors. Any other body, including a problem with
+/// extension members the sentence would drop, is kept verbatim after the
+/// status.
+#[must_use]
+pub fn describe_refusal(status: StatusCode, text: &str) -> String {
+    const PROBLEM_MEMBERS: [&str; 6] = ["type", "title", "status", "detail", "errors", "instance"];
+    let plain_problem = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .filter(|body| {
+            body.as_object().is_some_and(|members| {
+                members.keys().all(|key| PROBLEM_MEMBERS.contains(&key.as_str()))
+            })
+        })
+        .and_then(|body| serde_json::from_value::<ah_rest_api_contract::ProblemDetails>(body).ok());
+    match plain_problem {
+        Some(problem) => problem.describe_with_status(Some(status.as_u16())),
+        None if text.trim().is_empty() => format!("REST request failed with HTTP {status}"),
+        None => format!("REST request failed with HTTP {status}: {text}"),
+    }
 }
 
 /// Write one line of user-facing output (a warning, not a log record) to
@@ -1040,10 +1069,14 @@ fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
 ) -> Result<ah_server::client::EnsureDaemonOptions> {
     let this_build = matches!(mode, LocalDaemonEnsureMode::ThisBuild);
-    let executable = match std::env::var_os("AH_BIN") {
-        Some(bin) if !this_build => PathBuf::from(bin),
-        _ => std::env::current_exe().context("locating current executable for daemon spawn")?,
-    };
+    // The same rule the daemon identifies itself by
+    // (`crate::daemon::identity_executable`), so the two identities agree.
+    let executable = if this_build {
+        std::env::current_exe()
+    } else {
+        crate::daemon::identity_executable()
+    }
+    .context("locating current executable for daemon spawn")?;
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1056,10 +1089,11 @@ fn local_daemon_ensure_options(
     );
 
     let mut spawn_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    if this_build {
-        // The daemon launches its sessions with `AH_BIN` when it is set.
-        set_spawn_env_override(&mut spawn_env, "AH_BIN", executable.as_os_str());
-    }
+    // The daemon launches its sessions with `AH_BIN`, and identifies itself by
+    // it (`crate::daemon::identity_executable`): always the executable it is
+    // spawned from, whatever this process inherited (an empty value included,
+    // which its session launchers would read as a path).
+    set_spawn_env_override(&mut spawn_env, "AH_BIN", executable.as_os_str());
     Ok(local_daemon_ensure_options_with(
         executable,
         log_file,
@@ -1268,6 +1302,37 @@ mod tests {
         );
         let other = ah_rest_client::RestClientError::Timeout;
         assert_eq!(describe_rest_client_error(&other), other.to_string());
+    }
+
+    /// A refusal whose body is a plain problem document reads as the
+    /// problem's own words, like a [`ah_rest_client::RestClientError`] does;
+    /// any other body (not a problem, or a problem with extension members
+    /// the sentence would drop) is kept verbatim.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_describe_refusal_renders_a_problem_and_keeps_other_bodies() {
+        let problem = r#"{"type":"https://docs.example.com/errors/not-found","title":"Session Not Found","status":404,"detail":"Session with ID 'nope' not found"}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::NOT_FOUND, problem),
+            "Session Not Found: Session with ID 'nope' not found (HTTP 404)"
+        );
+
+        let not_a_problem = r#"{"error":"stale recording generation","recording_generation":3}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::CONFLICT, not_a_problem),
+            format!("REST request failed with HTTP 409 Conflict: {not_a_problem}")
+        );
+
+        let extended = r#"{"type":"about:blank","title":"Conflict","status":409,"detail":"busy","executor":"byo-1"}"#;
+        assert_eq!(
+            describe_refusal(StatusCode::CONFLICT, extended),
+            format!("REST request failed with HTTP 409 Conflict: {extended}")
+        );
+
+        assert_eq!(
+            describe_refusal(StatusCode::BAD_GATEWAY, ""),
+            "REST request failed with HTTP 502 Bad Gateway"
+        );
     }
 
     struct TestLog {

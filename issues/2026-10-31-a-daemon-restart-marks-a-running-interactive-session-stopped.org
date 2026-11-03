@@ -1,11 +1,11 @@
-#+TITLE: A daemon restart marks a running interactive session stopped, and its files and diff then fail
+#+TITLE: A daemon restart marks every running interactive session stopped, for good: its files and diff fail, and the fleet hub lists it stopped
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-31
   :observed_in: agent-harbor d64b90934f (debug =ah= built from origin/agents)
-  :area: crates/ah-cli/src/daemon/ (startup step "marking stale persisted sessions stopped"), crates/ah-rest-server/src/session_git.rs
+  :area: crates/ah-cli/src/daemon/runtime.rs (startup step "marking stale persisted sessions stopped"), crates/ah-server/src/recorder.rs (spawn_startup_stale_recording_reconciliation, mark_stale_recordings_stopped_except), crates/ah-server/src/direct_upstream.rs (step 3 finalize), crates/ah-rest-server/src/session_git.rs, specs/Auto-Daemonization.md § Foreground reconnection (daemon restart)
   :END:
 
 * Observed
@@ -41,6 +41,130 @@
   daemon had been auto-spawned from a process tree that was later torn down,
   so it received SIGTERM while the session ran.
 
-* Note
+* Observed on the fleet, 2026-11-03
 
-  Not fixed in the change that recorded it; recorded so that it is not lost.
+  The fleet manager counted 41 running =ai --ah-lite= sessions in tmux
+  across nine hosts. =ah session list --server <hub> --status
+  running= listed 12, about one per host (fleet pin b693fde, agent-harbor
+  7521d7f304). One of those hosts, checked at 08:3x local time:
+
+  - 10 =ah claude= processes run there. One runs with =--no-record= and so
+    has no session to register. Each of the other nine holds its
+    =recordings/<id>/= open, and each has an outbox
+    =recordings/<id>/upstream/<hub>.json=. So the daemon
+    registered and uploaded every recorded session, not one per host. The
+    sessions launched before the current pin (Nov 1, with the older binary)
+    are among them.
+  - Locally 8 of the 9 are =stopped=, and on the hub all 8 read =stopped=,
+    including the session that is writing this text. Their =ended_at=
+    (06:08:37Z) is when the current daemon started (08:08:33 local). Its log:
+
+    #+begin_example
+    06:08:34.350Z INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=9
+    06:08:37.137Z INFO ah_server::recorder: marked stale non-terminal recording sessions as stopped on daemon startup marked=9
+    06:08:39.084Z INFO ah_server::direct_upstream: the session's recording is on the server session_id=0d1bb905-… server=<hub> records=6
+    #+end_example
+
+  - Five of the eight outboxes are =finalized: true=. On the hub the
+    recording is sealed, so a later append is answered =409=, and the daemon
+    owes that server nothing more for the session.
+  - The one that still reads =running= (=4d1c914f=) was resumed after the
+    restart: =session_resumed= events at 06:24Z set it running again. A
+    session the operator keeps typing into in its terminal gets no such
+    event and stays =stopped=.
+
+  So the startup marking runs twice. The first pass, in
+  =runtime.rs=, flips every persisted =running= row before any recorder can
+  reconnect. The second, =mark_stale_recordings_stopped_except=, waits only
+  the 2 s =DEFAULT_DISCONNECTED_RECORDER_GRACE=, and an idle session's event
+  producer reconnects only on its next event. A recorder that reconnects
+  afterwards (its control link retries within 5 s, =recorder_control_link=)
+  does not make the session =running= again, locally or on the hub.
+
+  Each daemon restart therefore leaves only the sessions launched since then
+  listed =running=.
+
+** Across the fleet (read-only, every reachable host, 2026-11-03 ~07:30Z)
+
+   The daemons of L1, L2, L4, L5 and L6 restarted between 06:04 and
+   06:08Z, when the current pin was rolled out (L3 last restarted on
+   2026-11-02 at 16:54Z). Each restart logged both startup passes,
+   for example "marked stale persisted running sessions as stopped …
+   stopped_sessions=N". Each =ai --ah-lite= session runs as a recorded
+   =ah claude= with a supervised =ah claude --no-record= child. The child
+   is the same session, not one of its own, so the recorded processes are
+   the sessions:
+
+   | Host                | Recorded live | Outbox finalized (stopped on hub) | Running on hub |
+   |---------------------+---------------+-----------------------------------+----------------|
+   | Linux host L1       |             5 |                                 4 |              1 |
+   | Linux host L2       |             9 |      5 (3 more stopped, not final) |              1 |
+   | Linux host L3       |             7 |      1 (4 have no outbox, below)  | 2, +4 no host  |
+   | Linux host L4       |             6 |                                 5 |              1 |
+   | Linux host L5       |             2 |                                 2 |              0 |
+   | Linux host L6       |             3 |                                 3 |              0 |
+   | macOS host M1       |             1 |                                 0 |              1 |
+   | M2, M3, Linux L7    |             0 |                                 - | 1 stale each on M2, M3 |
+
+   The process scan can miss a session (it matches launcher command lines;
+   L1 has one more live session than it found), so the counts are lower
+   bounds. The restarts account for 20 of the live sessions that the hub lists as
+   stopped. The hub's other discrepancies have separate causes:
+
+   - *Never registered by the current daemon (L3).* The four
+     hub sessions with no host and no agent version (=2c827615=,
+     =334c6d28=, =707e8c3d=, =269ade17=) are live on L3.
+     They have been running since 2026-11-02 ~07:00Z. Each one's recording
+     directory holds only =recording.ahr=: no =events.ahr=, no =upstream/=
+     outbox. The daemon log shows each recorder's control link established
+     at launch, and nothing about registering it. So the current daemon
+     (since 2026-11-02 18:54) owes the hub nothing for them, and the
+     registration the hub holds came from an earlier daemon, without the
+     identity. The present logs cannot tell how. Diagnosing it needs the registration and recorder-registration logging
+     being added for this issue.
+   - *A daemon that cannot reach the hub (M2, M3).* The stale =running=
+     entry on each is a short session the daemon started with at 06:06Z.
+     Locally it is =completed= (06:06:42Z), and its outbox holds =acked 4=,
+     unfinalized. The daemon's upstream went offline at 06:06:37-40Z
+     ("stream closed because of a broken pipe") and has not come back:
+     =ah servers status= reads =offline=, 192 failures, last error =tcp
+     connect error: No route to host (os error 65)=. Meanwhile =curl= to the
+     same URL from a shell on the same host answers 200. Filed as
+     issues/2026-11-03-a-macos-daemon-loses-its-hub-with-no-route-to-host-while-the-host-reaches-it.org.
+
+   The earlier guesses in this section were wrong: the no-host entries are
+   not from an older daemon on the hosts with no name on the hub, and
+   the M2 and M3 entries are not from a daemon that stopped.
+
+   Also seen: a steady stream of failed =ah daemon serve= spawns on
+   L2 ("migration 20261030000300 was previously applied but
+   is missing"), several a second. Their binary is older than the database;
+   the likely source is recorders still running the binary they were
+   launched with.
+
+* Spec
+
+  specs/Auto-Daemonization.md § Foreground reconnection (daemon restart):
+  after the daemon restarts, the recorder reconnects, and the new daemon
+  "adopts the session by reading SQLite + the partial =events.ahr= and
+  resumes event aggregation. No agent state is lost."
+
+* Reproduced in an isolated lab, 2026-11-03
+
+  Fleet pin 7521d7f30 and agents 2abe08905 on nixos-ci-bare-003. Every
+  non-hand-over daemon start (a recorder respawning a daemon that was
+  stopped, and a strict launch replacing a daemon whose payload version
+  differed, issue
+  [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]])
+  logged both passes:
+
+  #+begin_example
+  INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=2
+  INFO ah_server::recorder: marked stale non-terminal recording sessions as stopped on daemon startup marked=2
+  #+end_example
+
+  Both agents kept running. Their next turns (=TURN-3=) executed and their
+  timeline events reached the new daemon after a =Status: stopped= moment,
+  while the session list kept reporting =stopped=. A hand-over
+  (=--upgrade-from=) skips both passes (=should_reconcile_stale_recordings_on_startup=)
+  and the sessions stayed =running=.

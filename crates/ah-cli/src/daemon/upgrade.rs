@@ -116,10 +116,22 @@ pub(crate) fn spawn_activation_successor(
     if let Some(runtime_gc_root) = successor.runtime_gc_root {
         cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
     }
+    // The installed-version id names the payload in the activation store's
+    // live references (`AH_RUNTIME_VERSION`, `AH_RUNNER_VERSION`). It is not
+    // the daemon's payload identity: the successor computes that for its own
+    // executable (`own_payload_version`), the value every strict client of
+    // its build compares with, so it must not inherit one either — the
+    // coordinator may run where a parent daemon's stamp is in the
+    // environment.
+    cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION");
+    // `AH_BIN` names the executable the successor identifies itself by and
+    // launches sessions with (`identity_executable`). Inherited, it would be
+    // the coordinator's, which may be another generation (an activation run
+    // from an old shell, or the rollback below, whose coordinator is the new
+    // build), and the Nix wrapper keeps an inherited value.
+    cmd.env("AH_BIN", successor.daemon_bin);
     if let Some(store_name) = successor.runtime_root.file_name().and_then(|name| name.to_str()) {
-        cmd.env("AH_RUNTIME_VERSION", store_name)
-            .env("AH_DAEMON_PAYLOAD_VERSION", store_name)
-            .env("AH_RUNNER_VERSION", store_name);
+        cmd.env("AH_RUNTIME_VERSION", store_name).env("AH_RUNNER_VERSION", store_name);
     }
 
     if let Some(task_manager_sock) = successor.existing.task_manager_sock.as_ref() {

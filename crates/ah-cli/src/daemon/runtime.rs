@@ -2628,6 +2628,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let session_socket_resolver = build_session_socket_resolver();
     // The handler closure below is `move`; keep `upstream` for shutdown.
     let upstream_for_control = upstream.clone();
+    // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
+    // it has no backend. Built once; each connection gets a handle.
+    let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2639,11 +2642,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
                 let upstream = upstream_for_control.clone();
+                let desktop = desktop_service_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
-                        .with_session_capability_minter(session_capability_minter);
+                        .with_session_capability_minter(session_capability_minter)
+                        .with_desktop_service(desktop);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -2871,8 +2876,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: crate::daemon::own_payload_version(),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),

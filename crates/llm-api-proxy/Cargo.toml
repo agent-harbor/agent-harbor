@@ -49,6 +49,13 @@ ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
+# TPWI M29 unit D2: `request_recorder::RequestRecorder::record` appends through
+# `ah_third_party_sinks::request_capture::RequestCaptureSink`, whose
+# payload-bearing surface cannot be constructed without the trusted-local
+# witness. A session under a third-party grant records one metadata-only line
+# per request instead of the body — §"Request-capture defaults"'s
+# "metadata/hashes only".
+ah-third-party-sinks = { workspace = true }
 amp-poc-backend = { workspace = true }
 zeroize = "1.8"
 

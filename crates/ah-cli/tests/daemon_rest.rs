@@ -300,8 +300,18 @@ async fn seed_running_session_row(env: &TestEnv, session_id: &str) -> Result<()>
 }
 
 fn session_list_command(ah_home: &std::path::Path, pid_file: &std::path::Path) -> Command {
+    session_command(ah_home, pid_file, &["--json", "session", "list"])
+}
+
+/// An `ah` invocation that reaches only the test's daemon, through the
+/// `daemon.pid` in its isolated `AH_HOME`.
+fn session_command(
+    ah_home: &std::path::Path,
+    pid_file: &std::path::Path,
+    args: &[&str],
+) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
-    cmd.args(["--json", "session", "list"])
+    cmd.args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", pid_file)
@@ -1041,6 +1051,90 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
     assert!(
         json["items"].as_array().is_some(),
         "session list should return REST JSON from the local daemon: {json}"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
+/// A REST refusal reaches the user as the problem's own words, not the
+/// `Debug` dump of `ProblemDetails`: each session command given an id the
+/// daemon does not hold prints the problem's title, detail and status, and
+/// exits non-zero (specs/CLI/README.md § General Exit Codes: "descriptive
+/// stderr messages"). The commands that add a "session not found" sentence
+/// of their own keep the problem as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
+    std::fs::create_dir_all(&ah_home)?;
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.path().join("daemon.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let handle = tokio::spawn(
+        ServeArgs {
+            pid_file: Some(pid_file.clone()),
+            control_sock: Some(control_sock.clone()),
+            webui_pid_file: Some(webui_pid_file.clone()),
+            ..env.serve_args_with_rest(60)
+        }
+        .run(),
+    );
+
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    let problem = "Session Not Found: Session with ID 'nope' not found (HTTP 404)";
+    let debug_markers = [
+        "ProblemDetails {",
+        "problem_type",
+        "Some(404)",
+        "errors: {}",
+    ];
+    let commands: [&[&str]; 9] = [
+        &["session", "show", "nope"],
+        &["session", "logs", "nope"],
+        &["session", "timeline", "nope"],
+        &["session", "priority", "nope", "high"],
+        &["session", "stop", "nope"],
+        &["session", "prompt", "nope", "hello"],
+        &["session", "pause", "nope"],
+        &["session", "resume", "nope"],
+        &["session", "cancel", "nope"],
+    ];
+    // Every command runs before anything is asserted, so one failing run
+    // shows each command's stderr.
+    let mut failures = Vec::new();
+    for args in commands {
+        let output = session_command(&ah_home, &pid_file, args)
+            .output()
+            .with_context(|| format!("run ah {}", args.join(" ")))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dumped: Vec<&str> =
+            debug_markers.iter().copied().filter(|marker| stderr.contains(marker)).collect();
+        if output.status.success() || !stderr.contains(problem) || !dumped.is_empty() {
+            failures.push(format!(
+                "ah {} (exit {:?}, Debug dump markers {dumped:?}):\n{stderr}",
+                args.join(" "),
+                output.status.code()
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "each command must fail with {problem:?} and no Debug dump:\n{}",
+        failures.join("\n")
     );
 
     handle.abort();

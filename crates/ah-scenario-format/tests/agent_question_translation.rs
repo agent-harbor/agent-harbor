@@ -166,7 +166,7 @@ fn test_unsupported_question_is_invalid_not_substituted() {
     );
 
     // ---- Claude CLI: single + multi choice Supported; ACP build INVALID ----
-    // 2.1.142 is a CAPTURED change point; 2.1.272 is the `claude-code-default`
+    // 2.1.142 is a CAPTURED change point; 2.1.300 is the `claude-code-default`
     // pin, which has no archive of its own and resolves to that change point.
     // Probe both so the Supported claim covers an archived version AND an
     // in-window release that only the change-point rule can reach.
@@ -183,7 +183,7 @@ fn test_unsupported_question_is_invalid_not_substituted() {
         classify(
             &multi,
             QuestionAgent::Claude,
-            Some("2.1.272"),
+            Some("2.1.300"),
             AgentMode::Default
         )
         .is_supported()

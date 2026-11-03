@@ -42,6 +42,18 @@ def test_never_interrupts_the_user():
     assert len(s.take_ready(5, idle())) == 1
 
 
+def test_waits_while_a_turn_end_is_provisional():
+    """Smart Turn veto: the turn ended at a VAD pause but may be re-opened;
+    a note then could land inside the user's turn."""
+    s = NoteScheduler(grace=0.0)
+    s.add("note", 0, 1)
+    provisional = Conditions(user_speaking=False, user_turn_open=False, talker_busy=False, quiet_since=0,
+                             turn_end_provisional=True)
+    assert s.take_ready(5, provisional) == []
+    assert s.blocked_by(5, provisional) == "turn end is provisional"
+    assert len(s.take_ready(5, idle())) == 1
+
+
 def test_never_interrupts_the_talker():
     s = NoteScheduler(grace=0.0)
     s.add("note", 0, 1)

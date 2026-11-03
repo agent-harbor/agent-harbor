@@ -828,11 +828,16 @@ as live.
 
 ### Remote proxy accounts
 
-> 🚧 **Open for the operator (UCP-Q1).** Whether a remote-mode session starts
-> with a credential the agent presents itself, as
-> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows)
-> requires for switching, or with the proxy's substitution described below:
-> [Unified-Capture-Path.md § UCP-Q1](Unified-Capture-Path.md#ucp-q1-what-credential-does-a-remote-mode-session-start-with).
+> 🚧 **Changing (UCP-Q1, UCP-Q4, decided 2026-11-03).** The start-up
+> credential of a remote-mode session is chosen per agent and version by
+> the rules of
+> [ACS-AREQ1](3rd-Party-Agents/Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
+> Claude Code is to start with a real login prepared on the device, and the
+> proxy's substitution described below remains only where a source study or
+> a blessing allows it
+> ([Unified-Capture-Path.md § Decisions](Unified-Capture-Path.md#decisions),
+> [Credential-Substitution-Review.md](3rd-Party-Agents/Credential-Substitution-Review.md)).
+> Until ACS-M2 the substitution runs as described.
 
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The

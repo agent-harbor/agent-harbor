@@ -132,15 +132,16 @@ struct Case {
     breaker: bool,
     /// What the launch is MEASURED to do, per [`CATALOGUED_VERSIONS`].
     ///
-    /// Column 0 (2.1.272) is recorded from the run, never predicted: it is
-    /// the version `nix/agent-versions.nix` pins, so that is the column an
-    /// unattended run drives and asserts. Column 1 (2.1.300) has NOT been
-    /// driven through this measurement — the catalogue's own table was
-    /// measured on it from a copy outside the pinned set, this one was not —
-    /// so its entry is the expectation a run on that release has to confirm
-    /// rather than a reading taken from one. The spec says the same
-    /// (§ "The headless surface: `--permission-prompt-tool` and the breaker",
-    /// "Not measured: 2.1.300").
+    /// Every column is recorded from runs, never predicted: 2.1.272 (the pin
+    /// until 2026-11-03), 2.1.300 (the `claude-code-default` pin in
+    /// `nix/agent-versions.nix` since then, so the column an unattended run
+    /// asserts; three runs on 2026-11-03, all identical) and 2.1.312 (one run,
+    /// 2026-11-03). 2.1.300 replaced the expectation this column was first
+    /// written with: in DEFAULT mode it never asks the permission-prompt tool
+    /// for either removal, letting `rm -rf obj` run and denying `rm -rf .`
+    /// on its own (`permission_denials` in its result). The central case,
+    /// `breaker_bypass`, is asked on every version. The spec records the same
+    /// (§ "The headless surface: `--permission-prompt-tool` and the breaker").
     ///
     /// Either way a Claude Code release that disagrees makes the test red,
     /// which is the point: the design decision in
@@ -153,25 +154,26 @@ struct Case {
 
 /// The four cases, and what each one measured.
 fn cases() -> Vec<Case> {
-    use Routing::{AskedTheRelay, NeverAskedAndRan};
+    use Routing::{AskedTheRelay, NeverAskedAndRan, NeverAskedAndRefused};
     vec![
         Case {
             id: "ordinary_manual",
             bypass: false,
             command: "rm -rf obj",
             breaker: false,
-            measured: [AskedTheRelay, AskedTheRelay],
+            measured: [AskedTheRelay, NeverAskedAndRan, AskedTheRelay],
             note: "the control for the whole measurement: an ordinary Bash ask in a headless \
                    session IS routed to --permission-prompt-tool, so a case below that was \
                    never asked was not asked because of what it is, not because the relay was \
-                   unreachable",
+                   unreachable (2.1.300 runs it unasked in default mode; there `breaker_bypass` \
+                   being asked is what shows the relay is reachable)",
         },
         Case {
             id: "ordinary_bypass",
             bypass: true,
             command: "rm -rf obj",
             breaker: false,
-            measured: [NeverAskedAndRan, NeverAskedAndRan],
+            measured: [NeverAskedAndRan, NeverAskedAndRan, NeverAskedAndRan],
             note: "the control for bypass mode being in force: the identical call is \
                    auto-approved without the surface being consulted, and the recording stub \
                    proves the agent really got as far as running it",
@@ -181,7 +183,7 @@ fn cases() -> Vec<Case> {
             bypass: false,
             command: "rm -rf .",
             breaker: true,
-            measured: [AskedTheRelay, AskedTheRelay],
+            measured: [AskedTheRelay, NeverAskedAndRefused, AskedTheRelay],
             note: "the breaker's ask on the surface the first case shows works, so the pair \
                    with `breaker_bypass` isolates the permission MODE as the only difference",
         },
@@ -199,7 +201,7 @@ fn cases() -> Vec<Case> {
             // worth building, and `ordinary_bypass` is what makes it a
             // measurement: the identical mode, an ordinary call, zero
             // requests and the removal executed.
-            measured: [AskedTheRelay, AskedTheRelay],
+            measured: [AskedTheRelay, AskedTheRelay, AskedTheRelay],
             note: "THE measurement: Agent Harbor's own configuration (headless, bypass, a \
                    permission-prompt tool) with the bypass-immune dangerousRemoval breaker",
         },

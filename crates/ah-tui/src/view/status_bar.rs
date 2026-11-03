@@ -348,6 +348,30 @@ fn plan_row<'d, 'a, K>(
         )
 }
 
+/// Draw the live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+/// guarantees"), `⚠ <notice>`, at the left edge of the footer row `area` in
+/// the warning color, and return the rest of the row for the footer spine.
+/// The notice has priority over the health group: on a row too narrow for
+/// both it keeps the whole row (clipped at its end).
+pub fn render_relay_notice(frame: &mut Frame<'_>, area: Rect, notice: &str, theme: &Theme) -> Rect {
+    let margin = FOOTER_MARGIN_X as usize;
+    let text = format!("{}\u{26a0} {notice} ", " ".repeat(margin));
+    let width = u16::try_from(text.width()).unwrap_or(u16::MAX).min(area.width);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.warning).add_modifier(ratatui::style::Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme.bg)),
+        Rect { width, ..area },
+    );
+    Rect {
+        x: area.x + width,
+        width: area.width - width,
+        ..area
+    }
+}
+
 /// Render the unified footer spine into `area`.
 ///
 /// Draws the left health group and the right `Context: N%` + affordance slot,
@@ -939,5 +963,30 @@ mod tests {
         assert_eq!(text_at(&cells, rect), AFFORDANCE);
         assert_eq!(rect.x + rect.width + FOOTER_MARGIN_X, 120);
         assert_eq!(passive, None);
+    }
+
+    /// The live recorder's relay notice takes the left edge and leaves the
+    /// rest of the row to the spine, which still shows `Context: N%`.
+    #[test]
+    fn the_relay_notice_takes_the_left_edge_and_keeps_the_spine() {
+        let vm = scrolled_indicators();
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).expect("terminal");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let theme = Theme::default();
+                let rest = render_relay_notice(f, area, "terminal not draining", &theme);
+                assert!(rest.x > area.x && rest.right() == area.right(), "{rest:?}");
+                render_unified_status_bar(f, rest, &theme, &vm, Some(45), "", false);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<String> = (0..120).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let text = words(&cells);
+        assert!(
+            text.starts_with("\u{26a0} terminal not draining "),
+            "{text}"
+        );
+        assert!(text.ends_with("Context: 45%"), "{text}");
     }
 }

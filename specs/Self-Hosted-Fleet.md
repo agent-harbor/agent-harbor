@@ -123,6 +123,12 @@ and listener binding, and an API key read from a file.
 - `--server-token-key <P>` holds the token-signing key. Bootstrap tokens are
   signed with a key derived from it; on an API-key server without
   `AH_JWT_SECRET`, so are the sessions of the §3.1 exchange.
+  A hub started with neither `AH_JWT_SECRET` nor `--server-token-key` has no
+  session signing key. The §3.1 exchange then answers with the error code
+  `session_signing_unavailable` (HTTP 503) for every caller, device keys
+  included. A
+  deployment that serves API-key sessions therefore passes the flag; the NixOS
+  fleet-hub module is the place to set it declaratively.
 - An executor learns that its hub went away in one of two ways, and then
   reconnects with its existing SVID:
   - On SIGTERM or SIGINT the hub closes every fleet connection with a QUIC
@@ -672,6 +678,111 @@ API-key OSS hub accepts only an `Authorization` header, and the login page is
 platform-only. An OSS sign-in exchanges the API key for a session cookie (with
 CSRF), honoured by the tenant middleware in single-user mode; the terminal
 WebSocket and event stream then authenticate through the cookie.
+
+**Sign-in methods of the OSS single-user hub (PWL).** The hub's WebUI offers
+three sign-in methods. They all end in the same cookie session with CSRF; the
+session carries no more authority than the one the API key already grants.
+
+- **API key (kept).** The §3.9 exchange above. A deployment with
+  `auth_mode = "api_key"` keeps working unchanged, and the API key stays the
+  break-glass credential: the operator can always sign in with it, even after a
+  password or passkey is lost.
+- **Password.** One operator password for the single-user hub, set with
+  `ah server set-password` (or on first sign-in, once). The hub stores only a
+  memory-hard hash (Argon2id, per-password random salt, parameters recorded with
+  the hash so they can be raised later). The plaintext is never written to disk,
+  logged, or echoed, and the hash is not reversible into a usable credential.
+  Failed attempts are rate-limited per client address with a growing delay.
+- **Passkey (WebAuthn).** Registration and assertion use the hub's origin as the
+  relying party. The hub stores each credential's public key, credential id and
+  signature counter; it never stores a private key or a secret that a passkey
+  could be replayed with. A counter that goes backwards disables that credential
+  and is reported to the operator.
+
+**Secure-context constraint.** A browser runs WebAuthn only in a secure context:
+HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP on the home LAN,
+so a passkey cannot be registered or used there. Passkey sign-in therefore
+requires the WebUI to be reached over HTTPS (a TLS terminator in front of the hub,
+or a certificate the browser trusts) with the relying-party identifier set to that
+host name. Until such an origin exists, the password and the API key are the only
+methods, and the WebUI says so instead of offering a passkey it cannot use.
+
+**Scope.** The methods above sign a browser in to the hub. They do not unlock the
+credential vault (Platform-Login-and-Credential-Sync.md), and they are not the
+platform's user identity (Platform-Commercial.md). Nothing in this section puts a
+password or passkey into an executor, a daemon or the sync protocol.
+
+**Open questions.**
+
+- **OQ-PWL1 (operator):** the TLS origin for the hub's WebUI for passkeys (a
+  reverse proxy with a trusted certificate, or the hub's own TLS). Without one,
+  passkeys stay unavailable on the home LAN.
+- **OQ-PWL2 (operator):** whether a password is required alongside a passkey, or
+  either one alone signs in.
+
+### 3.10 Server address resolution and fallback
+
+A `[servers.<name>]` entry names one hub by one URL, so a hub reached over
+mDNS (`<host>.local`) or a single address has no way to fall back when that
+address is unreachable. This section gives an entry an ordered list of
+addresses for the same hub.
+
+**Names.** A fleet host is named by its static `<host>.home.arpa` name
+(RFC 8375; the home-LAN zone is generated from the infrastructure inventory).
+`<host>.local` is not used as a primary name.
+
+**Entry shape.** `url` stays the primary address. `fallback_urls` is an optional
+ordered list of further addresses, tried after it. Both are read from the same
+`[servers.<name>]` table.
+
+**Validation at load.** Every address of an entry must share its `url`'s
+scheme, port and path. A difference is a configuration error. Mixed `http` and
+`https` would let a device's hub key be sent in plain text to another host name,
+so mixing is refused by default; a per-entry opt-in would be needed, and no opt-in
+is specified here. The addresses of one entry are one hub under several names.
+
+**Identity.** An entry's identity is the set of origins of its addresses. A
+request made through the entry is confined to that set, not to a single URL.
+The UI and logs show the catalog name, never an address.
+
+**Order and attempts.** Addresses are tried in order: `url`, then each
+`fallback_urls` entry. One attempt is bounded by the smaller of the caller's
+remaining deadline and a per-address cap (default 1000 ms). The deadline is the
+binding limit; the cap only shortens a single attempt. Only transport failures
+(connection refused, connect timeout, TLS failure) move to the next address.
+Any HTTP response is returned to the caller as is, with one exception:
+`421 Misdirected Request` may move to the next address, because the hub's proxy
+may route by host name. A `401` or `403` is a refusal, never an outage, and is
+never retried through another address.
+
+**Typed outcome.** Exhausting the deadline and every address refusing are two
+different errors. A caller maps them to different fallback reasons, so the
+resolver returns `DeadlineExhausted` and `AllAddressesRefused` as distinct
+values.
+
+**Stickiness and re-probe.** The first address that answers is used for later
+requests. When it fails at the transport level, the order restarts at `url`.
+While a fallback is in use, `url` is re-probed once the re-probe interval has
+passed (default 60 s, [OQ-SF1](#oq-sf1)): the next request tries `url` first. If
+`url` answers, it is used again. If not, the fallback keeps serving and the
+failed probe is not counted as a failure of the entry.
+
+**Streams.** The deadline covers connection establishment only, up to the first
+response headers of a stream. Once the stream is open, the resolver never closes
+it because the budget ran out; liveness is decided by the consumer's own silence
+rule. A reconnect starts the address order again under a fresh deadline.
+
+**Per-host policy.** Only `m1-mini` is configured to use a NetBird address for the
+proxy and the home hub, because it travels off the home network. Its entry lists
+`<host>.home.arpa` first and the NetBird address second. Every other host lists
+`<host>.home.arpa` and its LAN address only, and carries no NetBird address.
+
+**Open questions.**
+
+- <a id="oq-sf1"></a>**OQ-SF1 (operator):** the re-probe interval, default 60 s.
+  Proposed on 2026-11-03 for the operator to confirm.
+- **OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
+  budget of the account-limits reader.
 
 ## 4. Platform split
 

@@ -1,0 +1,58 @@
+#+TITLE: A macOS daemon loses its hub with "No route to host" for hours while the host itself reaches the hub, so its ended sessions stay running there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: fleet pin b693fde (agent-harbor 7521d7f304), two macOS hosts
+  :area: crates/ah-server/src/server_pool.rs (upstream connection and reconnect), the macOS daemon's launch context
+  :END:
+
+* Observed
+
+  On two macOS fleet hosts the daemon (started 2026-11-03 06:06Z by the pin
+  rollout) joined the hub and went online:
+
+  #+begin_example
+  06:06:09.160Z INFO ah_server::server_pool: upstream server joined the connection pool server=<hub> url=http://<hub>.local:39030
+  06:06:09.182Z INFO ah_server::server_pool: upstream server online server=<hub> protocol=HTTP/2 stream=true
+  06:06:37.072Z WARN ah_server::server_pool: upstream server offline server=<hub> failure=StreamEnded error=response body failed: error reading a body from connection: stream closed because of a broken pipe
+  #+end_example
+
+  It has been offline since. At ~07:30Z =ah servers status= on both hosts
+  read:
+
+  #+begin_example
+  NAME   URL                        STATE    PROTOCOL  FAILURES  LAST ERROR
+  <hub>  http://<hub>.local:39030   offline  HTTP/2    192       connection failed: client error (Connect): tcp connect error: No route to host (os error 65)
+  #+end_example
+
+  At the same moment =curl http://<hub>.local:39030/api/v1/healthz= from a
+  shell on the same hosts answered =200=. The daemon log has no line between
+  the =offline= at 06:06:37Z and the time of reading. Its reconnect attempts
+  are not logged above DEBUG, so the log does not show the failures piling
+  up.
+
+  Consequence: the session each daemon started with at 06:06Z completed
+  locally at 06:06:42Z (outbox =acked 4=, unfinalized), but its end never
+  reached the hub. The hub lists it =running= with no agent behind it.
+
+* Expected
+
+  specs/Auto-Daemonization.md AD-AREQ2 and AD-AREQ3: a session's
+  registration and events reach the server once the connection is back, and
+  "a disconnect is ordinary". The connection should come back while the
+  host can reach the server, and a long outage should be visible in the
+  daemon's log above DEBUG.
+
+* Not yet known
+
+  - Why connects from the daemon get =EHOSTUNREACH= while a shell's =curl=
+    does not. One candidate is the macOS local network privacy permission,
+    which applies per process and launch context and answers a refused
+    process with "No route to host". Another is a stale route or socket
+    state in the long-lived process. Neither has been checked. Checking
+    needs no restart: compare =nettop= or =lsof -i= for the daemon, and test
+    a connect from a process started the same way as the daemon.
+  - Whether the first connection succeeded only because it was made before
+    a permission or route change.

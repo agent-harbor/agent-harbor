@@ -11,6 +11,7 @@
 
 pub mod adaptive_stream;
 pub mod client;
+pub mod desktop_input;
 pub mod direct_upstream;
 pub mod fleet_tasks;
 pub mod lifecycle;

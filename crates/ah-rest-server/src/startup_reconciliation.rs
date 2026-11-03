@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Start-up reconciliation of the session rows a previous server left
 //! `running` although their sessions had ended.
 //!
