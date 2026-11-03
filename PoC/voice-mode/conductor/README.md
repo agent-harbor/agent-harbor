@@ -19,18 +19,19 @@ mic ─► Silero VAD + Smart Turn v3 ─┬─► talker (Realtime WS) ──�
 
 ## As built
 
-| File              | What it does                                                                                                                                                                        |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `conductor.py`    | CLI, the `Conductor` (state, fan-out, barge-in, brain loop, note delivery), file-mode driver, summary                                                                               |
-| `turns.py`        | Silero VAD + Smart Turn v3 (the ONNX models bundled in `pipecat-ai`, driven directly, CPU), pre-roll                                                                                |
-| `talkers.py`      | `RealtimeTalker` (our Realtime subset, and OpenAI's GA dialect), `GeminiTalker` (Gemini Live), one normalized event stream                                                          |
-| `stt.py`          | `POST /v1/audio/transcriptions` client, or MLX Whisper in-process                                                                                                                   |
-| `brain_client.py` | The brain protocol (below)                                                                                                                                                          |
-| `scheduler.py`    | When a note may be spoken (pure logic)                                                                                                                                              |
-| `audio_io.py`     | PortAudio mic/speaker (`sounddevice`), a droppable playback buffer, file-mode clock, stereo recorder                                                                                |
-| `timeline.py`     | The live timeline                                                                                                                                                                   |
-| `fake_talker.py`  | A Realtime-subset server with canned replies (`say -o` audio), honours text injection, cancel and truncate; `--dialect ga` speaks OpenAI's event names                              |
-| `tests/`          | Protocol handling (both dialects against the fake, Gemini against a mock exchange), note scheduling, conductor flow, brain prompts/parsing; live cloud tests (skipped without keys) |
+| File              | What it does                                                                                                                                                                                                                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `conductor.py`    | CLI, the `Conductor` (state, fan-out, barge-in, brain loop, note delivery), file-mode driver, summary                                                                                                                                                                                                           |
+| `turns.py`        | Silero VAD + Smart Turn v3 (the ONNX models bundled in `pipecat-ai`, driven directly, CPU), pre-roll                                                                                                                                                                                                            |
+| `talkers.py`      | `RealtimeTalker` (our Realtime subset, and OpenAI's GA dialect), `GeminiTalker` (Gemini Live), one normalized event stream                                                                                                                                                                                      |
+| `stt.py`          | `POST /v1/audio/transcriptions` client, or MLX Whisper in-process                                                                                                                                                                                                                                               |
+| `brain_client.py` | The brain protocol (below)                                                                                                                                                                                                                                                                                      |
+| `transcripts.py`  | When a partial transcript is stable, and how the final one differs from it ("Early partials")                                                                                                                                                                                                                   |
+| `scheduler.py`    | When a note may be spoken (pure logic)                                                                                                                                                                                                                                                                          |
+| `audio_io.py`     | PortAudio mic/speaker (`sounddevice`), a droppable playback buffer, file-mode clock, stereo recorder                                                                                                                                                                                                            |
+| `timeline.py`     | The live timeline                                                                                                                                                                                                                                                                                               |
+| `fake_talker.py`  | A Realtime-subset server with canned replies (`say -o` audio), honours text injection, cancel and truncate; `--dialect ga` speaks OpenAI's event names                                                                                                                                                          |
+| `tests/`          | Protocol handling (both dialects against the fake, Gemini against a mock exchange), note scheduling, conductor flow, brain prompts/parsing, early partials against the real brain process (`test_brain_amend.py`, a scripted ACP agent), the brain's latency breakdown; live cloud tests (skipped without keys) |
 
 Per user turn:
 
@@ -75,15 +76,34 @@ unchanged:
 
 ```
 POST http://127.0.0.1:8787/v1/brain/events
-{"name": "Harbor",
+{"id": "4711-2", "name": "Harbor", "stream": true,
+ "amends": "4711-1", "change": "differs",            (optional, see "Early partials")
  "events": [{"type": "conversation_start"},
             {"type": "user", "text": "Which repositories are in this workspace?"},
+            {"type": "user", "text": "…", "partial": true},                       (--brain-early)
+            {"type": "user", "text": "…", "corrects": "<partial>", "change": "extends" | "differs"},
             {"type": "talker", "text": "Let me check that for you."},
             {"type": "talker", "text": "Once upon a", "interrupted": true},
             {"type": "talker_interrupted", "heard": "…"},
-            {"type": "note", "text": "…", "status": "spoken" | "interrupted"}]}
-→ {"note": "The workspace holds about a dozen checkouts, …" | null, "raw": "NOTE: …", "elapsed": 10.5}
+            {"type": "note", "text": "…", "status": "spoken" | "interrupted" | "withdrawn"}]}
+→ application/x-ndjson, one event per line as it happens:
+  {"event": "accepted", "id", "t", "amends"?: {"id": "4711-1", "state": "running" | "completed" | …}}
+  {"event": "working",  "id", "t", "tool", "kind"?, "status": "started" | "completed" | "failed"}
+  {"event": "note",     "id", "t", "note": "The workspace holds about a dozen checkouts, …"}
+  {"event": "done",     "id", "t", "status": "completed" | "superseded" | "cancelled" | "failed",
+                        "note", "raw": "NOTE: …", "elapsed": 10.5, "stop_reason", "superseded_by"}
+
+POST http://127.0.0.1:8787/v1/brain/cancel {"id": "4711-1"}
+→ {"id": "4711-1", "state": "cancelled" | "completed" | "superseded" | "unknown", "cancelled": true | false}
+
+GET http://127.0.0.1:8787/v1/brain/trace[?id=4711-1]   (each request's events, ACP trace, latency breakdown)
 ```
+
+Without `"stream": true` the reply is the final event's fields in one JSON
+object (`{"id", "status", "note", "raw", "elapsed"}`), as before. `"note"`
+is the **first useful event**: it carries a finding the talker can speak.
+`accepted` is an acknowledgement and `working` is progress; neither is a
+finding.
 
 Chosen over reusing `/v1/chat/completions` because the brain needs a
 different role than "the voice" and a structured "note or nothing" answer.
@@ -92,10 +112,52 @@ partner of a talker that cannot see the workspace; it gets the user's words
 (from STT) and what the talker said; if there is real work it does it and
 replies `NOTE: <one or two spoken sentences, ≤ ~40 words>`, otherwise
 exactly `NOTHING`; it must not repeat what the talker or its earlier notes
-said. Each request is one synchronous `session/prompt`; the conductor runs
-it in the background, so it never blocks the talker. `conversation_start`
-tells the agent that a new conversation began (the agent session outlives
-conductor runs and would otherwise skip questions it already answered).
+said. Each request is one `session/prompt` on the one agent session, so
+requests normally run one at a time; the conductor runs them in the
+background, so they never block the talker. `conversation_start` tells the
+agent that a new conversation began (the agent session outlives conductor
+runs and would otherwise skip questions it already answered).
+
+An `amends` request does not queue behind the one it names. The brain marks
+that request superseded at once: if it is still waiting, it never runs; if
+it is running, the brain sends `session/cancel` for its turn (only if that
+turn is the one in flight), its stream ends with `status: "superseded"` and
+no note, and the amending prompt tells the agent its work on the partial was
+stopped (with `"change": "extends"`: reuse what it found; `"differs"`: drop
+it). If it had already finished, nothing is cancelled and `accepted` says
+`"state": "completed"`; its answer is the conductor's to discard.
+`/v1/brain/cancel` does the same for a request without a successor.
+
+## Early partials (`--brain-early`)
+
+With `--stt-partials S`, the conductor re-transcribes the turn's audio every S
+seconds while the user speaks. The rules are in `transcripts.py`:
+
+- **Stable** (prefix stability): a partial is sent to the brain at once
+  when it and the one before it (`--brain-early-agree`, 2) only grew: each
+  begins with every word of the one before, after normalizing (lower case,
+  punctuation, apostrophes and filler words such as "um" dropped), and it
+  has at least `--brain-early-words` (3) words. "Which branch is the plant"
+  then "Which branch is the platform" is a revision, not growth. On m4 Smart
+  Turn ends a short question 0.26 s after the end of speech, before another
+  partial could repeat the last one, so the earlier rule (two partials in a
+  row equal) never fired there; prefix stability fires on the partial that
+  covers the end of speech, but also on a fragment while the user is still
+  speaking.
+- **Differs**: the final transcript is compared with the partial the brain
+  got. `same` (equal after normalizing, or once spaces are removed: "plat
+  form") confirms it: the early request stands and its answer is used.
+  `extends` (the partial's words are a strict prefix of the final's: the
+  user went on) amends the early request. `differs` (anything else: a word
+  changed or was dropped) cancels it and restarts on the final words. Both
+  go to the brain at once as an `amends` request with the final words
+  (`corrects`, `change`), instead of waiting for the early request.
+- **No stale answer.** A note from an early request is held until the final
+  transcript confirms the partial (or the final transcription fails or is
+  empty, when the partial stands). When the final differs, a held note is
+  withdrawn (the brain is told, `status: "withdrawn"`), and a note that
+  arrives later from the superseded request is dropped. So only answers to
+  the words the user said are spoken.
 
 ## Running
 
@@ -216,7 +278,8 @@ only the VAD's.
 | `playback_start`, `audible_playback`                     | the reply starts playing; its first audible sample plays                     |
 | `stt_request`, `stt_result`                              | final transcription request and result                                       |
 | `stt_partial_first`, `stt_partial_matched_final`         | first partial; first partial equal to the final transcript after normalizing |
-| `brain_sent`, `brain_first_event`, `brain_done`          | brain request (the brain answers in one piece, so first event ≈ done)        |
+| `brain_sent`, `brain_first_event`, `brain_done`          | the last brain request: sent, response headers (≈ `accepted`), `done` event  |
+| `brain_first_note`                                       | the first `note` event of a request that was not superseded                  |
 | `brain_early_sent`, `brain_early_done`                   | `--brain-early`: the request carrying the stable partial                     |
 | `note_injected`, `note_spoken`, `note_audible`           | note inserted; its playback starts; its first audible sample                 |
 | `barge_in_stop`                                          | playback dropped because the user spoke over the talker                      |
@@ -233,13 +296,12 @@ break the conductor.
 In file mode the timeline's second column is the true end of speech, and a
 `true end of speech (file mode)` line marks it.
 
-`--brain-early`: a partial is "stable" when two partials in a row agree.
-It goes to the brain at once as `{"type": "user", "partial": true}`,
-without waiting for the end of the turn or the talker's reply. If the final
-transcript matches it, nothing more is sent; otherwise the final goes as
-`{"type": "user", "corrects": "<partial>"}` with the next request. The
-brain is one synchronous agent session, so a correction waits until the
-early request finishes; see ../latency/README.md.
+`brain_requests` lists every brain request: its `id`, `early`, `amends`
+and `change`, when it was sent, its streamed events (`stream`, with arrival
+times), `first_note`, `status`, `note`, and for an early request whether it
+was `superseded`, `confirmed`, its `held_note` / `withdrawn` note, or a
+`dropped_note`. The rules are in "Early partials" above; the bench that
+measures them is `../latency/brain_bench.py`.
 
 ## Measured (2026-10-20, M1 Pro under heavy load from other sessions, load average 20–30)
 
@@ -282,8 +344,9 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   cancellation: use headphones or `--half-duplex`.
 - The brain is one agent session: one conductor per brain, and after
   `/v1/brain/events` has primed it as the thinker, restart it before using
-  it from the other prototypes' `/v1/chat/completions`. A user correction
-  made while the brain works reaches it only with the next request.
+  it from the other prototypes' `/v1/chat/completions`. A correction of an
+  early partial supersedes the request in flight (above); any other user
+  turn made while the brain works reaches it with the next request.
 - Notes are relayed by the talker in its own words; nothing checks that it
   kept the facts. The fake talker's `say` synthesis can itself be slower
   than real time on a loaded Mac (its "ran dry" lines).

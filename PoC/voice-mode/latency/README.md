@@ -22,6 +22,8 @@ generated with `say -o` + `afconvert` and fed in real time, 20 ms frames.
 ./run.sh --preset context --dry-run               # the conductor command lines only
 ./run.sh pytest                                   # the bench's tests (tests/)
 python3 check_results.py results/<stem>.json      # check an export: every case × repeat, load, breakdown
+./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
+python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
 ```
 
 Exit status: 0 when every case has an accepted run, 2 when another bench
@@ -402,6 +404,70 @@ it did not show a consistent gain here: the Mac-side turn detection noise
 (0.3–1.4 s, load 100–300) and OOM fallout in the same runs are larger than
 the 0.25 s it saves. Rerun on an idle conductor host.
 
+## Brain: first useful event (VMP-M5)
+
+`brain_bench.py` (`./run.sh brain`) measures the time from the true end of
+speech to the brain's **first useful event**: the first `note` event, of a
+brain request that was not superseded, that carries the answer (for "Which
+branch is the platform repo on?" the branch in `platform/.git/HEAD`, read
+when the run starts; for "Which repositories are in this workspace?" at
+least three of them). Acknowledgements (`accepted`), progress (`working`)
+and notes without the answer ("I couldn't check …") are not useful; a run
+whose brain never answers is kept, with no useful event, and counted in
+"answered". Each run is a fresh brain (`../brain/run.sh --responder none
+--trace`, read-only, `~/ah/dev`; its start includes the warm-up turn, so the
+measured turn is a warm session's first question) and one file-mode
+conversation against the gpu talker and STT, partials every 0.5 s. Variants:
+
+| Variant       | What                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------------- |
+| `late`        | the final transcript goes to the brain once the talker's reply is done (or after 2 s)         |
+| `early`       | `--brain-early`: the stable partial goes at once (`../conductor/README.md`, "Early partials") |
+| `early-facts` | early, and the brain started with `--prefetch-facts` (the repositories and their branches)    |
+
+Every run records both hosts' load and is accepted only inside
+`guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
+into model, tool, hook and other time from timestamps (`../brain/README.md`,
+"Latency breakdown"). `check_brain_results.py` re-checks every run, the
+recomputed measurements and the summary. The conductor host's load limit may
+be raised to 0.5 × its CPUs (8.0 on m4) for one results file only, by a
+load control recorded in it: a few runs at load 4–8 against reference runs
+under 4, with the criterion fixed before the runs (per metric — first note,
+request sent, the brain's "other" time — the loaded median within the
+reference IQR of the reference median, and an exact two-sided Mann-Whitney
+p ≥ 0.05); the checker recomputes it from the control's raw values.
+
+**Not measured yet (2026-11-03): m4 was never idle.** Its 1-minute load
+average stayed at 17–62 (02:25–03:12) from other sessions' builds and Spotlight, so no run
+could be accepted, and no reference runs under 4 could be taken for a load
+control. What the six pilot turns (m4 load 25–35, so diagnostic only,
+not results) showed, from their timestamps:
+
+- Early partials fire: the stable partial (prefix rule) reached the brain
+  0.03–0.06 s after the end of speech, against 2.2–2.6 s for the late
+  request, which waits for the talker's "let me check".
+- The brain's time is the model's and its tools'. In a 10.1 s turn, three
+  model requests took 9.9 s (time to first token 0.85–0.98 s each, 78–285
+  output tokens; 0.85–1.14 s over all pilot requests), hooks 0.13 s, the rest 0.15 s. In a 57.3 s turn that
+  answered correctly, six model requests took 16.7 s and three `Glob` calls
+  over `~/ah` (the workspace's parent, many checkouts) 40.1 s: each timed
+  out at 20 s. Prompt sent → first `session/update`: 0.93–1.12 s; ACP's own
+  round trips (permission answers) under 1 ms.
+- Read-only, the brain was offered the shell, tried it once or twice per turn, was
+  refused and answered "I couldn't check" in all five such turns; it is no
+  longer offered the shell (`../brain/README.md`).
+
+Ways to cut it, with the estimate and how it was made:
+
+| Cut                                                          | Expected gain                                                                     | Estimated from                                                                          |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Early partials (built)                                       | ~2.2 s off the first useful event                                                 | request sent at +0.03–0.06 s against +2.2–2.6 s (pilots)                                |
+| Pre-fetched workspace facts (prototyped: `--prefetch-facts`) | all tool time and all but one model request: ~7–57 s → ~2–4 s                     | one request with no tool calls costs 1.7–4.3 s (pilot request durations)                |
+| Keep the brain's searches inside its workspace               | the `Glob` timeouts: 20 s each, 40 s in one turn                                  | `tool_result` durations of the 57 s pilot                                               |
+| A faster model for the thinker                               | about half the generation time (~1 s per request)                                 | 11–23 ms per output token at 47–380 tokens per request; not measured with another model |
+| Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
+| No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
+
 ## Next
 
 1. Done on m4 (above): on an idle conductor host the talker is the wait.
@@ -413,11 +479,10 @@ the 0.25 s it saves. Rerun on an idle conductor host.
 3. Move Smart Turn off the conductor's event loop (thread/process) or run it
    at the VAD pause on a faster host; consider ending the turn on the VAD
    alone and letting Smart Turn only veto.
-4. Feed the brain from partials by default (a usable transcript exists ~1 s
-   before the final), and give the brain what early mode needs: a
-   cancellable `/v1/brain/events` (a correction or "confirmed" event that
-   cancels or amends the in-flight prompt instead of queueing behind it), and
-   a fast first stage (a quick LLM that decides "work or nothing" in < 1 s
-   before the agent runs).
+4. Done in VMP-M5 (above): the brain gets the stable partial at once, and
+   `/v1/brain/events` amends or cancels the request in flight when the final
+   transcript differs. Still open: the measurement on an idle m4, and a fast
+   first stage (a quick LLM that decides "work or nothing" in < 1 s before
+   the agent runs).
 5. Put screen context in mid-session items while the user is silent, not in
    the instructions.

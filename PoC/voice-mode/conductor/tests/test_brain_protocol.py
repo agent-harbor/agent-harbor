@@ -13,7 +13,9 @@ Doubles, and why each is justified:
   scripted reply. The real session is exercised by running brain/run.sh with
   the conductor (conductor/README.md).
 - make_brain() builds a Brain without __init__, which would start the agent
-  process; it sets only the fields think() reads.
+  process; it sets only the fields think() reads. The full stack (a real
+  AcpAgent over stdio to a scripted ACP agent, the HTTP protocol and the
+  conductor) is exercised in test_brain_amend.py.
 """
 
 import sys
@@ -37,13 +39,24 @@ def test_parse_note():
 
 
 class FakeAgent:
+    """Answers every prompt at once with `reply` (a finished brain.Turn)."""
+
     def __init__(self, reply):
         self.reply = reply
         self.prompts = []
 
-    def turn(self, text):
+    def open_turn(self, text):
         self.prompts.append(text)
-        yield self.reply
+        turn = brain.Turn(text)
+        turn.note("prompt_sent")
+        turn.chunks.put(self.reply)
+        turn.chunks.put(None)
+        turn.note("prompt_result", stop_reason="end_turn")
+        turn.ended.set()
+        return turn
+
+    def cancel_turn(self, turn):
+        return False
 
 
 def make_brain(reply):
@@ -51,6 +64,7 @@ def make_brain(reply):
     import threading
 
     b.agent, b.responder, b.lock, b.thinker_primed = FakeAgent(reply), None, threading.Lock(), False
+    b.req_lock, b.requests, b.facts, b.telemetry, b.cwd = threading.Lock(), {}, False, None, "."
     return b
 
 

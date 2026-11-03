@@ -15,8 +15,8 @@ Normally started through ./run.sh.
 import argparse
 import asyncio
 import json
+import itertools
 import os
-import re
 import resource
 import sys
 import time
@@ -30,6 +30,7 @@ from audio_io import (FRAME, FRAME_BYTES, IN_RATE, OUT_RATE, ClockOutput, Player
 from brain_client import BrainClient
 from scheduler import Conditions, NoteScheduler
 from timeline import Timeline, short
+from transcripts import SAME, change as transcript_change, normalize, stable
 
 STARTED = time.time()
 CACHE = Path(os.environ.get("CONDUCTOR_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/conductor"))
@@ -45,11 +46,6 @@ NOTE_TEMPLATE = "[from the agent] {note}\n(Tell the user this now, briefly and i
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")
 CONTEXT_UPDATE = "[screen update] What is on the user's screen now:\n{text}"
-
-
-def normalize(text):
-    """Transcript text for comparison: lower case, letters and digits only."""
-    return " ".join(re.sub(r"[^a-z0-9' ]+", " ", (text or "").lower()).replace("'", "").split())
 
 
 def parse_args(argv=None):
@@ -88,8 +84,13 @@ def parse_args(argv=None):
                    help="after STT, wait up to this long for the talker's reply text before asking the "
                         "brain, so it knows what the talker said (default %(default)s)")
     g.add_argument("--brain-early", action="store_true",
-                   help="with --stt-partials: send a stable partial transcript (two in a row agree) to the brain "
-                        "at once, then confirm it with the final transcript or send the correction")
+                   help="with --stt-partials: send a stable partial transcript to the brain at once; the final "
+                        "transcript then confirms it, or amends or cancels the request in flight (transcripts.py)")
+    g.add_argument("--brain-early-agree", type=int, default=2, metavar="N",
+                   help="--brain-early: a partial is stable when it and the N-1 before it only grew (each begins "
+                        "with every word of the one before; transcripts.py) (default %(default)s)")
+    g.add_argument("--brain-early-words", type=int, default=3, metavar="N",
+                   help="--brain-early: a stable partial has at least N words (default %(default)s)")
     g.add_argument("--context-file", metavar="PATH",
                    help="text appended to the talker's instructions as what is on the user's screen")
     g.add_argument("--context-update", metavar="PATH",
@@ -175,8 +176,9 @@ class Conductor:
         # brain
         self.brain_events = [{"type": "conversation_start", "turn": 0}]
         self.brain_trigger = asyncio.Event()
-        self.brain_busy = False
+        self.brain_inflight = 0  # requests sent, not yet done (an amend runs beside the request it replaces)
         self.brain_pending_user = False
+        self.brain_ids = itertools.count(1)
         self.stt_running = 0
         self.closed = False
         # latency report
@@ -189,6 +191,8 @@ class Conductor:
         self.brain_requests = []
         self.brain_now = False  # an early (partial) user event: ask the brain without waiting
         self.early = {}  # turn -> partial text sent to the brain early
+        self.early_req = {}  # turn -> the brain request that carried it
+        self.tasks = set()  # background tasks (amends), kept referenced until done
         self.partial_task = None
         self.context_updates = []
         self.feed_lag = 0.0  # file mode: how far feeding fell behind real time, at most
@@ -203,6 +207,10 @@ class Conductor:
         return event
 
     # -- state ------------------------------------------------------------
+    @property
+    def brain_busy(self):
+        return self.brain_inflight > 0
+
     @property
     def talker_busy(self):
         return bool(self.requests or self.deferred) or self.active is not None or self.player.playing
@@ -360,6 +368,9 @@ class Conductor:
             text = await self.stt.transcribe(pcm)
         except Exception as e:
             self.tl.event(f"STT failed: {e}")
+            if self.early.get(n) is not None:
+                # No final words to compare: the partial the brain got stands.
+                self._confirm_early(n, time.time(), "the final transcription failed")
             return
         finally:
             self.stt_running -= 1
@@ -375,23 +386,75 @@ class Conductor:
                 t["partial_match"] = partial["done"]
                 self.mark("stt_partial_matched_final", partial["done"], n, audio_secs=partial["audio_secs"])
                 break
-        if not text or self.brain is None:
+        if self.brain is None:
             return
         early = self.early.get(n)
-        if early is not None and normalize(early) == final:
-            t["early_confirmed"] = now
-            self.mark("brain_early_confirmed", now, n)
-            self.tl.event("final transcript confirms what the brain got early")
-            self.brain_trigger.set()  # the talker's reply text still goes with the next request
+        if not text:
+            if early is not None:
+                self._confirm_early(n, now, "the final transcript is empty")
             return
-        event = {"type": "user", "turn": n, "text": text}
         if early is not None:
-            event["corrects"] = early
-            self.mark("brain_early_corrected", now, n, early=early)
-            self.tl.event(f"final transcript corrects what the brain got early ({early!r})")
-        self._brain_event(event)
+            how = transcript_change(early, text)
+            if how == SAME:
+                self._confirm_early(n, now, "final transcript confirms what the brain got early")
+                return
+            req = self.early_req.get(n)
+            self.mark("brain_early_corrected", now, n, early=early, change=how)
+            if req is not None:
+                self._amend(n, req, text, early, how, now)
+                return
+            # The partial has not gone out yet: send the final words instead.
+            self.brain_events = [e for e in self.brain_events if not (e.get("partial") and e.get("turn") == n)]
+            del self.early[n]
+            self.brain_now = False  # the final words wait for the talker's reply, as without --brain-early
+            self.tl.event(f"final transcript replaces the partial the brain had not been sent ({early!r})")
+        self._brain_event({"type": "user", "turn": n, "text": text})
         self.brain_pending_user = True
         self.brain_trigger.set()
+
+    # -- early partials: confirm, amend or cancel ------------------------------
+    def _confirm_early(self, n, now, why):
+        """The final transcript is the partial the brain got (README.md "Early
+        partials"): its answer stands, so a note it already sent is released."""
+        t = self.turns[n]
+        t["early_confirmed"] = now
+        self.mark("brain_early_confirmed", now, n)
+        self.tl.event(why)
+        req = self.early_req.get(n)
+        if req is not None:
+            req["confirmed"] = now
+            held = req.pop("held_note", None)
+            if held:
+                self.tl.event("the early note is confirmed: it may be spoken")
+                self._schedule_note(held, n)
+        self.brain_trigger.set()  # the talker's reply text still goes with the next request
+
+    def _amend(self, n, req, text, early, how, now):
+        """The final transcript differs from the partial the brain is working
+        on (or has answered): supersede that request instead of queueing
+        behind it. "extends" amends it (the brain may reuse its work),
+        "differs" cancels it and restarts on the final words; either way the
+        brain stops its turn if it is still running, and the old answer is
+        never spoken (it is held until confirmed, and dropped here)."""
+        req["superseded"] = now
+        events = []
+        held = req.pop("held_note", None)
+        if held:
+            req["withdrawn"] = held
+            self.mark("brain_note_withdrawn", now, n, request=req["id"], note=held)
+            self.tl.event(f"early note withdrawn, never spoken: {short(held, 120)!r}")
+            events.append({"type": "note", "turn": n, "text": held, "status": "withdrawn"})
+        events.append({"type": "user", "turn": n, "text": text, "corrects": early, "change": how})
+        action = "amends" if how == "extends" else "cancels and restarts"
+        self.tl.event(f"final transcript {how} the partial ({early!r}): {action} the early brain request")
+        task = asyncio.create_task(self._ask(events, amends=req["id"], change=how))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def _schedule_note(self, note, n):
+        self.scheduler.add(note, time.time(), n)
+        self.turns[n]["note"] = note
+        self.turns[n]["note_at"] = time.time()
 
     # -- streaming STT partials ------------------------------------------------
     def _maybe_partial(self):
@@ -420,9 +483,9 @@ class Conductor:
         partial.update(done=now, text=text, secs=now - started, after_turn_end="turn_end" in t)
         self.mark("stt_partial", now, n, secs=now - started, audio_secs=partial["audio_secs"], text=text)
         self.tl.event(f"STT partial ({partial['audio_secs']:.1f}s of audio, {now - started:.2f}s): {text!r}", now)
-        done = [p for p in t["partials"] if p.get("done")]
+        done = [p["text"] for p in t["partials"] if p.get("done")]
         if (self.args.brain_early and self.brain is not None and n not in self.early and "stt" not in t
-                and len(done) >= 2 and normalize(done[-2]["text"]) == normalize(text) and normalize(text)):
+                and stable(done, self.args.brain_early_agree, self.args.brain_early_words)):
             self.early[n] = text
             t["early_sent"] = now
             self.mark("brain_early_partial", now, n, text=text)
@@ -678,56 +741,91 @@ class Conductor:
             self.brain_trigger.clear()
             if not any(e["type"] == "user" for e in self.brain_events):
                 continue  # already sent with the previous request
-            order = {"conversation_start": -1, "user": 0, "talker": 1, "talker_interrupted": 2, "note": 3}
-            events = sorted(self.brain_events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
+            events = self.brain_events
             self.brain_events = []
             self.brain_pending_user = False
             self.brain_now = False
-            said = sum(e["type"] == "talker" for e in events)
-            users = [e["text"] for e in events if e["type"] == "user"]
-            user_turns = [e["turn"] for e in events if e["type"] == "user"]
-            early = any(e.get("partial") for e in events)
-            self.tl.event(f"brain asked{' early' if early else ''}: {short(' / '.join(users), 100)!r}"
-                          f"{' + what the talker said' if said else ''}")
-            self.brain_busy = True
-            started = time.time()
-            request = {"sent": started, "turns": user_turns, "early": early,
-                       "events": [{k: v for k, v in e.items() if k != "turn"} for e in events]}
-            self.brain_requests.append(request)
-            for tn in user_turns:
-                self.turns[tn].setdefault("brain_sent", started)
-            self.mark("brain_sent", started, user_turns[-1] if user_turns else None, turns=user_turns, early=early)
+            await self._ask(events, early=any(e.get("partial") for e in events))
 
-            def first(t):
-                request["first"] = t
-                self.mark("brain_first_event", t, user_turns[-1] if user_turns else None)
+    async def _ask(self, events, early=False, amends=None, change=None):
+        """One brain request (README.md "The brain protocol"): send, record its
+        streamed events, then schedule, hold or drop its note."""
+        order = {"conversation_start": -1, "note": -0.5, "user": 0, "talker": 1, "talker_interrupted": 2}
+        events = sorted(events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
+        said = sum(e["type"] == "talker" for e in events)
+        users = [e["text"] for e in events if e["type"] == "user"]
+        user_turns = [e["turn"] for e in events if e["type"] == "user"]
+        n = user_turns[-1] if user_turns else self.turn_no
+        what = " early" if early else (f" ({change}: supersedes {amends})" if amends else "")
+        self.tl.event(f"brain asked{what}: {short(' / '.join(users), 100)!r}"
+                      f"{' + what the talker said' if said else ''}")
+        self.brain_inflight += 1
+        started = time.time()
+        rid = f"{os.getpid()}-{next(self.brain_ids)}"
+        request = {"id": rid, "sent": started, "turns": user_turns, "early": early, "amends": amends,
+                   "change": change, "events": [{k: v for k, v in e.items() if k != "turn"} for e in events],
+                   "stream": []}
+        self.brain_requests.append(request)
+        if early:
+            self.early_req[n] = request
+        for tn in user_turns:
+            self.turns[tn].setdefault("brain_sent", started)
+        self.mark("brain_sent", started, n, turns=user_turns, early=early, request=rid, amends=amends)
 
-            try:
-                body = await self.brain.send(events, on_first=first)
-            except Exception as e:
-                self.tl.event(f"brain failed: {e}")
-                body = {}
-            finally:
-                self.brain_busy = False
-            elapsed = time.time() - started
-            request["done"] = time.time()
-            request["note"] = body.get("note")
-            request["server_elapsed"] = body.get("elapsed")
-            self.mark("brain_done", request["done"], user_turns[-1] if user_turns else None,
-                      secs=elapsed, note=body.get("note"))
-            for e in events:
-                if e["type"] == "user":
-                    self.turns[e["turn"]]["brain_done"] = time.time()
-            note = (body.get("note") or "").strip()
-            n = user_turns[-1]
+        def first(t):
+            request["first"] = t
+            self.mark("brain_first_event", t, n, request=rid)
+
+        def on_event(event, t):
+            request["stream"].append({"event": event.get("event"), "t": t, "server_t": event.get("t"),
+                                      **{k: event[k] for k in ("tool", "kind", "status", "note", "amends")
+                                         if k in event}})
+            if event.get("event") == "note" and event.get("note") and "first_note" not in request:
+                # The first event that carries a finding (not an acknowledgement or progress);
+                # whether it answers the question is the bench's to judge (latency/brain_bench.py).
+                request["first_note"] = t
+                self.mark("brain_first_note", t, n, request=rid)
+            elif event.get("event") == "accepted" and event.get("amends"):
+                request["amended_state"] = event["amends"].get("state")
+
+        try:
+            body = await self.brain.send(events, on_first=first, on_event=on_event, request_id=rid,
+                                         amends=amends, change=change)
+        except Exception as e:
+            self.tl.event(f"brain failed: {e}")
+            body = {}
+        finally:
+            self.brain_inflight -= 1
+        elapsed = time.time() - started
+        request["done"] = time.time()
+        request["status"] = body.get("status")
+        request["note"] = body.get("note")
+        request["server_elapsed"] = body.get("elapsed")
+        self.mark("brain_done", request["done"], n, secs=elapsed, note=body.get("note"), request=rid,
+                  status=body.get("status"))
+        for tn in user_turns:
+            self.turns[tn]["brain_done"] = time.time()
+        note = (body.get("note") or "").strip()
+        if request.get("superseded"):
             if note:
-                self.scheduler.add(note, time.time(), n)
-                self.turns[n]["note"] = note
-                self.turns[n]["note_at"] = time.time()
-                self.tl.event(f"brain note after {elapsed:.1f}s: {short(note, 240)!r}")
-            elif body:
-                self.tl.event(f"brain: nothing to add ({elapsed:.1f}s)")
-            await self.maybe_deliver()
+                # It finished before the brain saw the amend: its answer is to the misheard partial.
+                request["dropped_note"] = note
+                self.mark("brain_note_dropped", time.time(), n, request=rid, note=note)
+                self.tl.event(f"brain answered the superseded request; dropped, never spoken: {short(note, 120)!r}")
+                self._brain_event({"type": "note", "turn": n, "text": note, "status": "withdrawn"})
+            else:
+                self.tl.event(f"brain stopped the superseded request ({body.get('status') or 'failed'}, "
+                              f"{elapsed:.1f}s)")
+        elif note and early and "confirmed" not in request:
+            request["held_note"] = note
+            self.tl.event(f"brain note after {elapsed:.1f}s, held until the final transcript confirms the "
+                          f"partial: {short(note, 240)!r}")
+        elif note:
+            self._schedule_note(note, n)
+            self.tl.event(f"brain note after {elapsed:.1f}s: {short(note, 240)!r}")
+        elif body:
+            self.tl.event(f"brain: nothing to add ({elapsed:.1f}s)")
+        await self.maybe_deliver()
 
     async def maybe_deliver(self):
         if not self.scheduler.pending:
@@ -882,6 +980,11 @@ class Conductor:
                         "brain_done": req.get("done")})
         if early is not None:
             out.update({"brain_early_sent": early["sent"], "brain_early_done": early.get("done")})
+        # The first finding for these turns: a note event of a request that was not superseded.
+        notes = [r["first_note"] for r in self.brain_requests
+                 if set(r["turns"]) & set(turns) and r.get("first_note") and not r.get("superseded")]
+        if notes:
+            out["brain_first_note"] = min(notes)
         note = next((r for r in self.responses.values() if r["kind"] == "note" and r["turn"] in turns), None)
         if note is not None:
             out.update({"note_injected": note.get("injected"), "note_spoken": note.get("play_start"),
@@ -909,7 +1012,10 @@ class Conductor:
                 "smart_turn_p": ts[-1].get("smart_turn_p") if ts else None,
                 "reply_text": (self._reply_of(turns[-1:]) or self._reply_of(turns) or {}).get("text"),
                 "note": next((t["note"] for t in ts if t.get("note")), None),
-                "early": {"text": self.early.get(turns[-1]), "confirmed": "early_confirmed" in ts[-1]}
+                "early": {"text": self.early.get(turns[-1]), "confirmed": "early_confirmed" in ts[-1],
+                          "superseded": bool((self.early_req.get(turns[-1]) or {}).get("superseded")),
+                          "change": next((e.get("change") for e in self.log if e["stage"] == "brain_early_corrected"
+                                          and e.get("turn") == turns[-1]), None)}
                 if turns and turns[-1] in self.early else None,
                 "absolute": stages,
                 "from_true_end": rel(stages, true_eos),

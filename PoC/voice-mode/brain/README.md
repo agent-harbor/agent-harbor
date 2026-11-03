@@ -12,6 +12,8 @@ CLI logins (your subscription); no API keys.
 ./run.sh --agent codex      # or gemini, opencode, goose
 ./run.sh --model haiku      # Claude model override (ANTHROPIC_MODEL)
 ./run.sh --allow-all        # let it edit files and run commands
+./run.sh --trace            # also receive Claude Code's telemetry: GET /v1/brain/trace breaks each turn down
+./run.sh --prefetch-facts   # tell the thinker the repositories and their branches at each conversation start
 ./run.sh --responder gpu-server-001   # live responder: llama.cpp local-default on gpu-server-001
 ./run.sh ttft gpu-server-001          # time to first token of a responder (ttft.py)
 ```
@@ -44,9 +46,20 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   `LlmVoiceCallResponder` (the Rust call core).
 - `POST /brain/events`: the talker + brain prototype's conductor
   (`../conductor/`). Takes what the user said and what the talker said,
-  returns `{"note": "..." | null}`; the first call primes the session as the
-  silent thinking partner (so restart the brain before using it from the
-  other prototypes again). See `../conductor/README.md`.
+  returns `{"note": "..." | null}`; with `"stream": true` it streams the
+  request's events as NDJSON instead (`accepted`, `working`, `note`,
+  `done`). A request with `"amends": <id>` supersedes request `<id>`: if
+  that one is still running its turn is cancelled and it ends `superseded`
+  with no note. The first call primes the session as the silent thinking
+  partner (so restart the brain before using it from the other prototypes
+  again). The protocol is in `../conductor/README.md` ("The brain
+  protocol").
+- `POST /brain/cancel {"id"}`: stop a `/brain/events` request that has not
+  finished; `{"id", "state", "cancelled"}` (a finished one keeps its state,
+  e.g. `completed`, and `cancelled` is false).
+- `GET /brain/trace[?id=]`: per request, its events, its turn's ACP trace
+  (every `session/update`, permission request and cancel, timestamped) and
+  the latency breakdown (`telemetry.py`; below).
 
 Behaviour:
 
@@ -60,7 +73,33 @@ Behaviour:
   this is barge-in.
 - Tool permissions: reading, searching and fetching are allowed; edits and
   commands are refused unless `--allow-all`, so a misheard sentence cannot
-  change your files.
+  change your files. Claude Code is not even offered the shell or the
+  editing tools (`DENIED_TOOLS`, passed as the session's `disallowedTools`):
+  offered the shell, it kept trying commands that were then refused, and in
+  the first five turns of 2026-11-03 it answered "I couldn't check" every
+  time instead of reading the files it was allowed to read.
+
+## Latency breakdown (`--trace`)
+
+With `--trace` the brain starts an OTLP/HTTP log receiver on a free local
+port and starts Claude Code with its OpenTelemetry log export pointed at it
+(`telemetry.claude_code_env`; Claude Code's monitoring docs,
+<https://docs.claude.com/en/docs/claude-code/monitoring-usage>). Nothing
+leaves the host, and only an allowlist of attributes is kept
+(`telemetry.KEEP`: no account identity). Per turn, `telemetry.breakdown()`
+splits the wall time from `session/prompt` to its result into:
+
+- model: the union of Claude Code's model requests (`api_request`:
+  `duration_ms`, `ttft_ms`, tokens, `query_source`);
+- tools: tool execution outside model time (an ACP `tool_call` is announced
+  while the model is still writing the call; `tool_result` has each tool's
+  own `duration_ms`);
+- hooks: the user's Claude Code hooks (`hook_execution_complete`);
+- other: the rest (prompt assembly, the adapter, ACP plumbing).
+
+It also reports the time to the first `session/update` and to the first
+reply text, the number of updates and permission round trips. The
+measurements are in `../latency/README.md` ("Brain: first useful event").
 
 ## Measured (M1 Pro, Claude Code default model, warm session)
 

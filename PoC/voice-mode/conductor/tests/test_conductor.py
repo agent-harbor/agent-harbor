@@ -80,13 +80,13 @@ class GatedBrain(FakeBrainClient):
         self.asked = [asyncio.Event() for _ in replies]
         self.release = [asyncio.Event() for _ in replies]
 
-    async def send(self, events, on_first=None):
+    async def send(self, events, **kw):
         i = len(self.requests)
         if i < len(self.asked):
             self.asked[i].set()
             if self.gated[i]:
                 await self.release[i].wait()
-        return await super().send(events, on_first=on_first)
+        return await super().send(events, **kw)
 
 
 async def until(predicate, what, timeout=30.0):
