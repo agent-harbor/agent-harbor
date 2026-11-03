@@ -1,7 +1,8 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """The results export (bench.export) and its checker (../check_results.py),
-the VMP-M2 verification.
+the VMP-M2 verification, and its comparison mode (--baseline), the VMP-M3
+one: a rerun on the trimmed talker against the VMP-M2 baseline.
 
 Doubles, and why each is justified:
 - The run reports are synthetic (`run_report`): a complete export takes 200
@@ -272,3 +273,160 @@ def test_a_resume_rejects_an_accepted_run_that_no_longer_counts(tmp_path, capsys
     assert json.loads(earlier.read_text()) == {"earlier": True}
     assert bench.last_attempt(out, name) == 2
     assert "no longer counts" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# the comparison (--baseline): VMP-M3 against VMP-M2
+# --------------------------------------------------------------------------
+
+M3_STAMP = "20261102-m4-m3"
+EIGHT_K = sorted(check_results.EXCLUDABLE)
+WHY = "the 8000-token cases run out of GPU memory before any audio"
+# The trimmed talker: its first audible audio comes earlier and is audible
+# sooner after it arrives (0.08 s of leading silence instead of 0.30 s).
+M3_STAGES = dict(STAGES, talker_first_audible_audio=1.05, audible_playback=1.13)
+M3_HEALTH = {"status": "ok", "model": "minicpm-o-4.5", "clients": 0, "started": "2026-11-02T20:59:32Z",
+             "sources": {"server.py": "272e0607f967", "onset.py": "6f1693215755", "minicpm.py": "38ccebbb903e"},
+             "settings": {"flow_steps": 5, "tts_chunk": 1, "first_chunk": 14, "wav_chunk": 12,
+                          "trim": {"rms": 100.0, "window": 0.01, "lookback": 0.06, "max_trim": 2.0}}}
+
+
+def m3_export(tmp_path, stages=M3_STAGES, silence=None, skip=(), why=WHY):
+    """A synthetic VMP-M3 export through the real bench.export: every case but
+    the 8000-token ones, on the trimmed talker. `silence`: per-case leading
+    silence overriding `stages`; `skip`: more cases to leave out."""
+    out = tmp_path / "m3-cache"
+    (out / "runs").mkdir(parents=True)
+    left_out = set(EIGHT_K) | set(skip)
+    for preset, variant, utt in check_results.required_groups(left_out):
+        cfg = dict(bench.BASE, **bench.PRESETS[preset]["variants"][variant])
+        key = check_results.group_name(preset, variant, utt)
+        st = dict(stages)
+        if silence and key in silence:
+            st["audible_playback"] = st["talker_first_audible_audio"] + silence[key]
+        for k in range(1, 6):
+            name, report = run_report(preset, variant, utt, k, cfg)
+            name = name.replace(STAMP, M3_STAMP)
+            report["bench"]["name"] = name
+            report["bench"]["talker_health_before"] = M3_HEALTH
+            report["utterances"][0]["from_true_end"] = {s: round(v + k * 0.01, 4) for s, v in st.items()}
+            report["utterances"][0]["talker_timing"].append({"timing": "leading_silence_trimmed", "secs": 0.21})
+            (out / "runs" / f"{name}.json").write_text(json.dumps(report))
+    excluded = [tuple(c.split("/")) for c in sorted(left_out)]
+    excluded = [(p, "" if v == "base" else v, u) for p, v, u in excluded]
+    md, js = bench.export(out, M3_STAMP, tmp_path / "results" / "m4-gpu-m3", guard.IdleThreshold(), excluded, why)
+    return js
+
+
+@pytest.fixture
+def compared(export, tmp_path):
+    """(new export, baseline export, README, talker README), all complete."""
+    old, readme = export
+    new = m3_export(tmp_path)
+    readme.write_text(readme.read_text() + f"\nVMP-M3: [results/{new.with_suffix('.md').name}]"
+                      f"(results/{new.with_suffix('.md').name})\n\n| true end → VAD pause |\n")
+    talker_readme = tmp_path / "talker-README.md"
+    talker_readme.write_text(f"[{new.with_suffix('.md').name}](../latency/results/{new.with_suffix('.md').name})\n")
+    return new, old, readme, talker_readme
+
+
+def compare(new, old, readme, talker_readme):
+    return check_results.main([str(new), "--baseline", str(old), "--readme", str(readme),
+                               "--talker-readme", str(talker_readme)])
+
+
+def test_a_comparison_passes_and_reports_each_case(compared, capsys):
+    new, old, readme, talker_readme = compared
+    assert compare(new, old, readme, talker_readme) == 0
+    out = capsys.readouterr().out
+    assert "ok: 180 accepted runs (36 cases × 5, 4 left out: " + WHY in out
+    assert "compared with m4-gpu.json: 36 cases, leading silence shorter in every one" in out
+    # per case: leading silence, response.created → first audible, end → audible, before → after
+    row = next(ln for ln in out.splitlines() if ln.startswith("baseline/base/question "))
+    assert "0.30 → 0.08 (-0.22)" in row and "0.73 → 0.58 (-0.15)" in row and "1.53 → 1.16 (-0.37)" in row
+    md = new.with_suffix(".md").read_text()
+    assert "Cases left out of this session (4)" in md and "settings {" in md and "started 2026-11-02T20:59:32Z" in md
+
+
+def _silence_not_shorter(tmp_path):
+    return m3_export(tmp_path, silence={"vad/vad0.4-smart/smalltalk": 0.30})
+
+
+def _too_small_a_gain(tmp_path):
+    return m3_export(tmp_path, stages=dict(M3_STAGES, audible_playback=1.05 + 0.25))
+
+
+def _a_case_left_out_that_may_not_be(tmp_path):
+    return m3_export(tmp_path, skip=["vad/vad0.2-smart/question"])
+
+
+def _left_out_without_a_reason(tmp_path):
+    return m3_export(tmp_path, why=None)
+
+
+@pytest.mark.parametrize("make, expected", [
+    (_silence_not_shorter, "vad/vad0.4-smart/smalltalk: leading silence 0.30 s is not shorter than the baseline's"),
+    (_too_small_a_gain, "median leading silence dropped by 0.05 s, less than 0.1 s"),
+    (_a_case_left_out_that_may_not_be, "vad/vad0.2-smart/question: may not be left out"),
+    (_left_out_without_a_reason, "the export leaves cases out without recording why"),
+])
+def test_a_comparison_that_does_not_show_the_change_fails(compared, tmp_path, capsys, make, expected):
+    _, old, readme, talker_readme = compared
+    new = make(tmp_path / "other")
+    readme.write_text(readme.read_text() + f"\n[{new.with_suffix('.md').name}]\n| true end → VAD pause |\n")
+    talker_readme.write_text(talker_readme.read_text() + f"\n{new.with_suffix('.md').name}\n")
+    assert compare(new, old, readme, talker_readme) == 1
+    assert expected in capsys.readouterr().out
+
+
+def _no_deploy(doc):
+    del doc["runs"][4]["talker_health_before"]["started"]
+
+
+def _untrimmed_talker(doc):
+    doc["runs"][6]["talker_health_before"] = dict(M3_HEALTH, settings=dict(M3_HEALTH["settings"],
+                                                                           trim={"rms": 0.0}))
+
+
+def _no_trim_timing(doc):
+    del doc["runs"][8]["talker_timing"]["leading_silence_trimmed"]
+
+
+def _dropped_m3_run(doc):
+    doc["runs"] = [r for r in doc["runs"] if r["name"] != f"{M3_STAMP}-partials-p0.5-long-r2"]
+
+
+def _idle_threshold_broken(doc):
+    doc["runs"][10]["load_after"]["loadavg"][0] = 5.0
+
+
+@pytest.mark.parametrize("mutation, expected", [
+    (_no_deploy, "the talker deploy is not recorded"),
+    (_untrimmed_talker, "ran on a talker without the leading-silence trim"),
+    (_no_trim_timing, "the talker reported no leading_silence_trimmed timing"),
+    (_dropped_m3_run, "partials/p0.5/long repeat 2: no run"),
+    (_idle_threshold_broken, "conductor host load after 5.00 > 4.00"),
+])
+def test_a_mutated_comparison_export_fails(compared, capsys, mutation, expected):
+    new, old, readme, talker_readme = compared
+    mutate(new, mutation)
+    assert compare(new, old, readme, talker_readme) == 1
+    assert expected in capsys.readouterr().out
+
+
+def test_a_comparison_needs_a_valid_baseline_and_both_readmes(compared, capsys):
+    new, old, readme, talker_readme = compared
+    mutate(old, _loaded)
+    assert compare(new, old, readme, talker_readme) == 1
+    assert "FAIL baseline: " in capsys.readouterr().out
+    mutate(old, lambda d: d["runs"][7]["load_before"]["loadavg"].__setitem__(0, 2.0))
+    assert compare(new, old, readme, talker_readme) == 0
+    capsys.readouterr()
+    talker_readme.write_text("no link\n")
+    assert compare(new, old, readme, talker_readme) == 1
+    assert "talker-README.md: does not link m4-gpu-m3.md" in capsys.readouterr().out
+
+
+def test_only_a_comparison_may_leave_cases_out(compared):
+    new, _, readme, _ = compared
+    assert any("only a comparison (--baseline) may leave cases out" in p for p in check_results.check(new, 5, readme))

@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libsndfi
 COPY gpu/requirements.txt /tmp/requirements.txt
 RUN pip install -r /tmp/requirements.txt
 WORKDIR /app
-COPY server.py minicpm.py /app/
+COPY server.py onset.py minicpm.py /app/
 EXPOSE 8770
 ENTRYPOINT ["python", "server.py", "--host", "0.0.0.0", "--port", "8770"]
 CMD ["--backend", "minicpm"]

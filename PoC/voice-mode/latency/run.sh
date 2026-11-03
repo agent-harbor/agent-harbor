@@ -8,6 +8,7 @@
 #   ./run.sh --preset all --repeat 3 --brain none
 #   ./run.sh --summarize            rewrite summary.md from the saved runs
 #   ./run.sh pytest [-k ...]        the bench's own tests (tests/: overlap guard, results check)
+#   ./run.sh first-audio --label L  first-audio sweep of the deployed talker (first_audio.py)
 # Uses the conductor's environment: ../flake.nix (../dev-shell.sh), and the
 # conductor's venv (~/.cache/agent-harbor/voice-poc/conductor/venv).
 # Results: ~/.cache/agent-harbor/voice-poc/latency/results/ (--out DIR).
@@ -22,5 +23,9 @@ if [[ "${1:-}" == pytest ]]; then
   shift
   cd "$HERE"
   exec "$CACHE/venv/bin/python" -m pytest -c "$HERE/tests/pytest.ini" "$HERE/tests" "$@"
+fi
+if [[ "${1:-}" == first-audio ]]; then
+  shift
+  exec "$CACHE/venv/bin/python" "$HERE/first_audio.py" "$@"
 fi
 exec "$CACHE/venv/bin/python" "$HERE/bench.py" "$@"

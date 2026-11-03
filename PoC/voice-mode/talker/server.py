@@ -21,6 +21,12 @@ in the session object, `x.talker.clients` events whenever another client
 connects or leaves, and `GET /health` (plain HTTP on the same port, no
 WebSocket). A latency measurement is only valid while it is the one client,
 because the model serves the connections one job at a time.
+
+Replies start at their first sound: the leading silence the model generates
+is dropped before it is sent (onset.py; `--trim-rms 0` disables it), and an
+`x.talker.timing` `leading_silence_trimmed` event says how much. GET /health
+also reports the settings the talker runs with and when it started, so a
+measurement can say which deploy it used.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import argparse
 import asyncio
 import base64
 import concurrent.futures
+import hashlib
 import http
 import json
 import logging
@@ -45,6 +52,8 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+from onset import LeadingSilenceTrimmer, TrimSettings
+
 log = logging.getLogger("talker")
 SAMPLE_RATE = 24000
 # Incremental prefill waits for this much audio past a chunk's end (the
@@ -54,6 +63,27 @@ STREAM_MARGIN = 240
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
+
+
+def trim_settings(args) -> TrimSettings:
+    """The leading-silence trim from the command line (an argparse namespace
+    without the options, as the tests pass, gets the defaults)."""
+    d = TrimSettings()
+    return TrimSettings(rms=getattr(args, "trim_rms", d.rms), lookback=getattr(args, "trim_lookback", d.lookback),
+                        max_trim=getattr(args, "trim_max", d.max_trim))
+
+
+def source_digest() -> dict:
+    """sha256 (first 12 hex digits) of this server's Python sources: with the
+    start time, it identifies a deploy."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    for name in ("server.py", "onset.py", "minicpm.py", "lfm_mlx.py"):  # the container has the first three
+        path = os.path.join(here, name)
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                out[name] = hashlib.sha256(f.read()).hexdigest()[:12]
+    return out
 
 
 def load_backend(args):
@@ -158,6 +188,13 @@ class Talker:
         self.backend = self.pool.submit(load_backend, args).result()
         global MODEL_NAME
         MODEL_NAME = self.backend.name
+        self.trim = trim_settings(args)
+        self.started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.sources = source_digest()
+        # Read once, here: GET /health must not touch the model. Looked up on
+        # the class, as a backend without settings() is a plain object.
+        settings = getattr(type(self.backend), "settings", None)
+        self.backend_settings = settings(self.backend) if settings else {}
         self.owner: Session | None = None
         self.last_used = time.monotonic()
         self.parked: dict[str, tuple[Session, object]] = {}
@@ -167,8 +204,11 @@ class Talker:
         self.connections: set[Connection] = set()
 
     def health(self) -> dict:
-        """What GET /health reports: the backend and how many clients are connected."""
-        return {"status": "ok", "model": self.backend.name, "clients": len(self.connections)}
+        """What GET /health reports: the backend, how many clients are
+        connected, and the deploy (start time, sources, settings)."""
+        return {"status": "ok", "model": self.backend.name, "clients": len(self.connections),
+                "started": self.started, "sources": self.sources,
+                "settings": dict(self.backend_settings, trim=self.trim.as_dict())}
 
     async def client_count_changed(self, changed: Connection) -> None:
         """Tell every other open connection how many clients there are now."""
@@ -378,10 +418,14 @@ class Talker:
         self._flush_deferred(session)
 
     def generate(self, session: Session, cancel: threading.Event, emit) -> tuple[str, bool]:
-        """Run one reply, calling emit(kind, value) per chunk."""
+        """Run one reply, calling emit(kind, value) per chunk. Audio goes
+        through the leading-silence trimmer: a chunk that is still silence is
+        held back (not emitted), and the first chunk with sound is emitted at
+        once, from just before its onset."""
         text = ""
         emitted = False
         for attempt in (0, 1):
+            trim = LeadingSilenceTrimmer(self.trim, SAMPLE_RATE)  # a retry starts the reply again
             try:
                 self._sync(session)
                 if session.model_utt is not None:
@@ -397,14 +441,26 @@ class Talker:
                         break
                     if kind == "text":
                         text += value
+                    elif kind == "audio":
+                        value = trim.feed(value)
+                        if not len(value):
+                            continue  # still the reply's leading silence
                     emit(kind, value)
                     emitted = True
+                if not cancel.is_set():
+                    tail = trim.finish()
+                    if len(tail):
+                        emit("audio", tail)
                 break
             except Exception as e:
                 session.dirty = True
                 if attempt or emitted or not self._recover_oom(session, e):
                     raise
         cancelled = cancel.is_set()
+        if self.trim.enabled:
+            session.outbox.append(timing("leading_silence_trimmed", trim.trimmed_secs,
+                                         onset_secs=None if trim.onset_at is None else trim.onset_at / SAMPLE_RATE,
+                                         sound=trim.started))
         session.items.append(Item(new_id("item"), "assistant", "text", text=text))
         return text, cancelled
 
@@ -804,6 +860,14 @@ def main() -> None:
     ap.add_argument("--prefill", default=os.environ.get("TALKER_PREFILL", "incremental"), choices=PREFILL_MODES,
                     help="default for session.x_prefill: prefill user audio while it arrives (incremental) "
                          "or all at input_audio_buffer.commit (commit)")
+    d = TrimSettings()
+    ap.add_argument("--trim-rms", type=float, default=float(os.environ.get("TALKER_TRIM_RMS", d.rms)),
+                    help="leading-silence trim: int16 RMS of a 10 ms frame that counts as sound "
+                         "(default %(default)s, -50 dBFS; 0 disables the trim; onset.py)")
+    ap.add_argument("--trim-lookback", type=float, default=float(os.environ.get("TALKER_TRIM_LOOKBACK", d.lookback)),
+                    help="seconds kept before the first frame with sound (default %(default)s)")
+    ap.add_argument("--trim-max", type=float, default=float(os.environ.get("TALKER_TRIM_MAX", d.max_trim)),
+                    help="never trim more than this many seconds (default %(default)s)")
     ap.add_argument("--host", default=os.environ.get("TALKER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("TALKER_PORT", "8770")))
     args = ap.parse_args()

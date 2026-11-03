@@ -1,6 +1,6 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
-<!-- cspell:ignore resampler logits minicpm -->
+<!-- cspell:ignore resampler logits minicpm vocoder dBFS stepaudio preroll Zofia -->
 
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
@@ -58,13 +58,25 @@ question. It exits 1 when
 a check fails. Against `../conductor/fake_talker.py --hear none` (canned
 replies) five of the checks fail, as they should.
 
-Settings (environment): `TALKER_FLOW_STEPS` (MiniCPM token2wav flow steps,
-default 5), `TALKER_TTS_FP16` (default 0: fp16 breaks MiniCPM's prompt-cache
-setup), `TALKER_PROFILE=1` (per-reply time split), `TALKER_NICE` (default -20
-in the container), `TALKER_TURN_HINT` (LFM, see below; empty disables it),
-`TALKER_KEEP_WARM` (seconds, LFM, 0 disables it), `TALKER_PREFILL`
-(`incremental` or `commit`: the default of `session.x_prefill`, also
-`--prefill`).
+Settings (environment; `gpu/deploy.sh` passes each one through when set, and
+`GET /health` reports what the talker runs with):
+
+- MiniCPM generation ("First audio" below): `TALKER_FLOW_STEPS` (token2wav
+  flow-matching steps, default 5), `TALKER_TTS_CHUNK` (audio tokens the TTS
+  hands to the token2wav loop at a time, default 1; the model's own is 25),
+  `TALKER_FIRST_CHUNK` and `TALKER_WAV_CHUNK` (speech tokens in the first and
+  in every later audio chunk, defaults 14 and 12, 40 ms each; the model's own
+  is 25 for both), `TALKER_TTS_FP16` (default 0: fp16 breaks MiniCPM's
+  prompt-cache setup), `TALKER_PROFILE=1` (per-reply time split, and the split
+  up to the first chunk).
+- Leading-silence trim ("Leading silence" below), every backend:
+  `TALKER_TRIM_RMS` (default 100, int16 RMS; 0 disables the trim),
+  `TALKER_TRIM_LOOKBACK` (default 0.06 s), `TALKER_TRIM_MAX` (default 2 s),
+  also `--trim-rms`, `--trim-lookback`, `--trim-max`.
+- `TALKER_NICE` (default -20 in the container), `TALKER_TURN_HINT` (LFM, see
+  below; empty disables it), `TALKER_KEEP_WARM` (seconds, LFM, 0 disables
+  it), `TALKER_PREFILL` (`incremental` or `commit`: the default of
+  `session.x_prefill`, also `--prefill`).
 
 ## Protocol notes
 
@@ -158,6 +170,7 @@ Durations only (seconds, server clock): the conductor runs on another host.
 | `rollback`                  | undoing a partly prefilled user turn                         | `item_id`                                                                                                 |
 | `oom_recovery`              | GPU out of memory: parked model states dropped (`secs` 0)    | `dropped`                                                                                                 |
 | `cancel_received`           | `response.create` → the server handled `response.cancel`     | `response_id`                                                                                             |
+| `leading_silence_trimmed`   | seconds of leading silence dropped from the reply (onset.py) | `onset_secs` (where the first sound was, into the model's audio), `sound` (false: the reply was silent)   |
 
 `cancel_received` is written in order with the reply's deltas: the server
 sends no delta of that reply after it, and every delta the client received
@@ -180,7 +193,11 @@ know whether it had the talker to itself:
   whenever another client connects or leaves.
 - `GET /health` on the same port (plain HTTP, answered before any WebSocket
   handshake, so it opens no session and does not touch the model) returns
-  `{"status": "ok", "model": "minicpm-o-4.5", "clients": N}`.
+  `{"status": "ok", "model": "minicpm-o-4.5", "clients": N, "started": …,
+"sources": {…}, "settings": {…}}`: besides the client count, the deploy
+  (when the server started, the sha256 of its sources, first 12 digits) and
+  the settings it runs with, so a measurement records which deploy it used
+  (the latency bench keeps it with every run).
 
 The conductor records the most clients it saw (`meta.talker_clients_max` in
 its report), and the latency bench rejects a run that was not alone
@@ -276,6 +293,140 @@ of it.
   whole time, and one prefill took 90 s. Functionally both modes work, and
   for LFM they are the same by design (see above).
 
+## Leading silence (VMP-M3, 2026-11-02)
+
+Every MiniCPM-o reply started with about 0.3 s of silence: 30 replies on
+gpu-server-002 had 0.26–0.56 s (median 0.32 s) before their first 20 ms
+window above RMS 300, the conductor's "audible". It is made in two places.
+The token2wav vocoder pads the first chunk with 160 ms of digital zeros
+(`stepaudio2/token2wav.py`, `Token2wav.stream`). `streaming_generate` puts
+three silence tokens (40 ms each) before the speech tokens, and they come
+out as a noise floor. Speech then starts at 0.26–0.31 s.
+
+The server now drops it before sending (`onset.py`, `LeadingSilenceTrimmer`,
+applied in `Talker.generate` to every backend). It is an energy onset
+detector: a 10 ms window moves over the reply in 2.5 ms steps, and the first
+window whose RMS reaches 100 (−50 dBFS) is the onset. The reply is sent from
+60 ms before it. A chunk that is still silent is held back, keeping only
+those 60 ms. The chunk with the first sound is sent as soon as the model
+yields it: at a chunk's end the windows shrink, down to 2.5 ms, so sound in
+its last milliseconds is found in that chunk. After 2 s without a sound
+(`TALKER_TRIM_MAX`) trimming stops, so a reply spoken too quietly loses at
+most that. A reply that never makes a sound sends no audio. The talker
+reports what it dropped in an `x.talker.timing` `leading_silence_trimmed`
+event.
+
+The parameters, measured on 30 real replies (`../latency/first_audio.py`,
+the untrimmed VMP-M2 deploy):
+
+- in the silence tokens' stretch (0.16–0.26 s) the 10 ms RMS peaked at 21–84,
+  so 100 is above the floor. Every onset reached 100 at 0.26–0.31 s.
+- soft onsets ramp up slowly. The "s" of "Sure" stays between 100 and 300 for
+  about 0.1 s. In macOS `say` speech the "h" of "hello" and the fricatives
+  of "fine" and "thanks" take 10–40 ms from their first sample to reach 100.
+  The 60 ms lookback keeps that ramp with room to spare.
+- trimming the 30 replies offline dropped 0.20–0.25 s (median 0.215) and left
+  0.06–0.34 s (median 0.08) before the first window above 300, the soft
+  start of the first sound. voice-stt heard the reply's own first word
+  (its side-channel text) in all 50 replies tried after trimming (30 at 5 flow
+  steps, 20 at 3), against 49 of 50 untrimmed (it missed one "Hello"), and in
+  all 50 again with 0.3 s of zeros put back in front: no speech was dropped.
+  In live replies on the chosen deploy the first sound starts 0.0625–0.0675 s
+  into the first audio delta, in every reply (`preroll` in the sweep below).
+  In a few replies of other settings it starts as early as 0.02 s: a brief
+  sound inside the 60 ms kept before the onset, too short to lift a 10 ms
+  window to 100 (the first 10 ms window at 100 was still at 0.057–0.059 s).
+
+Tests (`../latency/tests/test_talker_trim.py`, fixtures in
+`../latency/tests/fixtures/`: the first 0.5 s of two real replies and four
+`say` words): the leading silence of real replies is trimmed, and only
+silence is dropped. "hello", "sure", "fine" and "thanks" spliced after a
+real silence prefix keep every sample, and a careless detector (threshold
+300, no lookback) clips each of them. A silent chunk is held, not sent,
+and a silent reply sends nothing. The chunk with the first sound is sent
+when the model yields it, wherever the sound starts in it. Through the real
+server, the first audio delta is on the wire while the model is still busy
+with the next chunk.
+
+## First audio (VMP-M3, 2026-11-02)
+
+Where the time from `response.create` to the first audio goes, with the model's
+own settings (`TALKER_PROFILE=1`, CUDA-synchronised, 20 replies):
+
+- the LLM generates its first text chunk, 11 tokens: 0.29–0.32 s (0.19 s when
+  the reply is shorter than a chunk);
+- the TTS generates 25 audio tokens, about 10 ms each: 0.24–0.27 s;
+- token2wav (flow matching, 5 steps, and the HiFT vocoder) turns them into the
+  first 1 s chunk: 0.07–0.09 s.
+
+`streaming_generate` sends nothing until it has a whole 1 s chunk. Its
+token2wav loop makes chunks of 25 speech tokens (`CHUNK_SIZE`, a constant
+in the model's code), and the TTS hands it tokens in batches of
+`audio_token_chunk_size` (25). The backend now sets both: the TTS chunk is
+a parameter, and the chunk sizes are set by recompiling
+`streaming_generate` from its own source with that constant routed through
+`TALKER_FIRST_CHUNK` / `TALKER_WAV_CHUNK` (`minicpm.chunked_generate`; it
+refuses to start if the source no longer matches).
+
+The sweep, one deploy per setting, 20 or 30 replies each with the same
+prompts (`../latency/first_audio.py`; every result, with its deploy, its
+settings and the load of both hosts, in
+[`../latency/results/2026-11-02-gpu-server-002-first-audio-sweep.json`](../latency/results/2026-11-02-gpu-server-002-first-audio-sweep.json)).
+The first five rows ran while m4's load average was 27–42, and the next
+three at 5.7–9.3; the client received the first delta 4–20 ms after the talker
+sent it at every load, so m4's load did not move these numbers.
+Medians in seconds from `response.create`. "First audible" is the first 20 ms
+window above RMS 300. "2nd chunk late" is the worst arrival of the second
+chunk after the first had played (positive: a stall). WER is voice-stt's
+transcript of the reply audio against the talker's own text:
+
+| flow steps | TTS chunk | first / later chunk (tokens) | trim | first audio | first audible | leading silence | stalls (s) | 2nd chunk late (max) | WER mean |
+| ---------- | --------- | ---------------------------- | ---- | ----------- | ------------- | --------------- | ---------- | -------------------- | -------- |
+| 5          | 25        | 25 / 25 (model)              | off  | 0.66        | 1.01          | 0.32            | 0          | −0.32                | 0.011    |
+| 5          | 25        | 25 / 25                      | on   | 0.67        | 0.76          | 0.08            | 0          | −0.15                | 0.008    |
+| 3          | 25        | 25 / 25                      | on   | 0.65        | 0.74          | 0.08            | 1 (0.03)   | +0.03                | 0.035    |
+| 3          | 25        | 25 / 25                      | off  | 0.65        | 1.00          | 0.37            | 0          | −0.39                | 0.010    |
+| 10         | 25        | 25 / 25                      | on   | 0.72        | 0.85          | 0.18            | 0          | −0.21                | 0.006    |
+| 5          | 10        | 25 / 25                      | on   | 0.65        | 0.74          | 0.08            | 0          | −0.04                | 0.037    |
+| 5          | 1         | 25 / 25                      | on   | 0.66        | 0.76          | 0.06            | 0          | −0.02                | 0.001    |
+| 5          | 25        | 12 / 25                      | on   | 0.67        | 0.82          | 0.08            | 18 (2.98)  | +0.45                | 0.048    |
+| 5          | 1         | 12 / 25                      | on   | 0.53        | 0.61          | 0.09            | 18 (1.83)  | +0.23                | 0.006    |
+| 5          | 1         | 16 / 25                      | on   | 0.48        | 0.63          | 0.11            | 4 (0.18)   | +0.06                | 0.000    |
+| 5          | 1         | 8 / 12                       | on   | 0.50        | 0.60          | 0.08            | 20 (2.07)  | +0.17                | 0.019    |
+| 5          | 1         | 8 / 8                        | on   | 0.49        | 0.59          | 0.10            | 19 (1.33)  | +0.13                | 0.029    |
+| 5          | 1         | 12 / 12                      | on   | 0.53        | 0.62          | 0.11            | 0          | −0.06                | 0.006    |
+| 5          | 1         | 12 / 12 (30 replies)         | on   | 0.53        | 0.64          | 0.09            | 1 (0.13)   | +0.13                | 0.000    |
+| 5          | 1         | 14 / 12 (30 replies)         | on   | 0.56        | 0.65          | 0.08            | 0          | −0.07                | 0.017    |
+| **5**      | **1**     | **14 / 12** (30, final)      | on   | **0.50**    | **0.61**      | **0.08**        | **0**      | **−0.07**            | 0.000    |
+
+- **The leading-silence trim is the biggest gain**: first audible 1.01 → 0.76 s
+  at the same settings, a quarter of a second off every reply.
+- **Flow steps** only change token2wav's 0.07 s. 3 steps saved 0.02 s and
+  garbled more words ("Sure" heard as "Err", "Sofia" as "Zofia"), 10 cost
+  0.05 s. 5 stays.
+- **The TTS chunk alone** changes nothing: the token2wav loop still waits for
+  25 tokens. **A shorter first chunk alone** changes nothing either, because
+  the TTS still hands over 25 tokens at once, and it stalls. Together (TTS
+  chunk 1) a first chunk of 12–16 tokens saves 0.1–0.15 s of TTS time.
+- **The later chunks must be short too.** After the trim a 12-token first
+  chunk holds about 0.27 s of audio. A 25-token second chunk needs about
+  0.33 s to make, so it arrives after the first has played, and nearly every
+  reply stalls. With 12-token later chunks it arrives in time. 8-token first
+  chunks are too short whatever follows.
+- **Chosen: TTS chunk 1, first chunk 14, later chunks 12, flow steps 5.** A
+  12-token first chunk was 0.02 s faster but stalled once in 30 replies (its
+  second chunk 0.13 s late). With 14 the second chunk came at least 0.07 s
+  early in all 60 replies. The two 30-reply runs of the chosen setting
+  differ by 0.06 s (0.56 and 0.50): treat differences below that as noise.
+  The first audible audio is 0.61–0.65 s after `response.create`, against
+  1.01 s before VMP-M3, with WER unchanged (0.00–0.02). In the end-to-end
+  scenario (`./run.sh test`, 3 runs) every check passed, with no stalls and no
+  audio after a cancel.
+- **What remains** is the LLM's first text chunk (0.3 s, 11 tokens:
+  `generate_chunk_size`, another constant in the model's code). It is the
+  next lever. It also changes how the TTS is conditioned, so it needs its own
+  quality check and is not changed here.
+
 ## Known limits
 
 - **gpu speed depends on the host's CPU load.** At load average 50+ the reply
@@ -294,5 +445,6 @@ of it.
 - MiniCPM-o has no mid-conversation system turn: inserted `system` text goes
   into the user turn as "(System note: …)". Its voice is the bundled English
   reference (`--voice-ref` changes it).
-- MiniCPM's first chunk is about 1 s of audio, so time to first audio can't
-  drop much below about 0.55–0.6 s after the commit (measured above).
+- MiniCPM's first text chunk (11 LLM tokens, about 0.3 s) comes before any
+  audio, so time to first audio can't drop much below about 0.45–0.5 s after
+  `response.create` with the current settings ("First audio" above).

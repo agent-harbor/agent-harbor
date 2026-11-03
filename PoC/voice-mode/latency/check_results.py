@@ -2,9 +2,12 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """Check a latency bench results export (bench.py --export) for completeness
-and validity: the VMP-M2 verification (latency_bench_idle_baseline_m4).
+and validity: the VMP-M2 verification (latency_bench_idle_baseline_m4), and
+with --baseline the VMP-M3 one (latency_bench_talker_first_audio_improvement).
 
     python3 check_results.py results/2026-11-02-m4-gpu-server-002.json [--repeat 5] [--readme README.md]
+    python3 check_results.py results/2026-11-02-m4-gpu-server-002-m3.json \
+        --baseline results/2026-11-02-m4-gpu-server-002.json
 
 It fails (exit 1, one line per problem) unless:
 - the JSON has every gpu preset × variant × utterance of bench.PRESETS
@@ -25,6 +28,23 @@ It fails (exit 1, one line per problem) unless:
 - the markdown next to the JSON has the validity section, the breakdown
   table with a row per group and a section per preset, and the README links
   it and carries the breakdown.
+
+With --baseline OLD.json (a comparison: the VMP-M3 talker against the
+VMP-M2 baseline) the export must also pass everything above, except that it
+may leave out cases on purpose: only those in EXCLUDABLE, and only with the
+reason recorded in the export. And:
+- every accepted run records the talker deploy it ran on (GET /health
+  before the run: start time, sources, settings), and that deploy trimmed
+  leading silence; every run's talker reported how much it trimmed
+  (x.talker.timing `leading_silence_trimmed`);
+- the baseline itself passes the checks above (complete, idle);
+- per case, the leading silence of the first audible reply (the breakdown's
+  "received → audible in playback") is shorter than the baseline's, and
+  over the cases its median is at least MIN_SILENCE_GAIN shorter;
+- the README (and --talker-readme) link the new export.
+It prints, per case, the leading silence, the talker's response.created →
+first audible audio and the end of speech → first audible reply, before
+and after.
 
 Standard library only (bench.py and guard.py are imported for the matrix and
 the threshold; neither needs the conductor's venv at import time).
@@ -47,14 +67,33 @@ import bench  # noqa: E402
 import guard  # noqa: E402
 
 
-def required_groups() -> list[tuple[str, str, str]]:
-    """(preset, variant, utterance) of every preset that runs on the gpu path."""
+# Cases a comparison export may leave out, and why it may. The 8000-token
+# context cases never reach a first audio (CUDA out of memory: 20 of their 20
+# VMP-M2 runs had a reply fail, 1 answered), so no change to how the talker
+# starts speaking can show in them, and their OOM leaves the talker
+# recovering during later runs (15 VMP-M2 runs were rerun for it).
+EXCLUDABLE = {
+    "context/ctx8000/question": "8000-token context: CUDA out of memory before any audio",
+    "context-update/upd8000/question": "8000-token context: CUDA out of memory before any audio",
+    "incremental-context/commit-ctx8000/question": "8000-token context: CUDA out of memory before any audio",
+    "incremental-context/incremental-ctx8000/question": "8000-token context: CUDA out of memory before any audio",
+}
+# The comparison's steps (bench.CHAIN labels).
+SILENCE_STEP = "received → audible in playback"
+FIRST_AUDIBLE_STEP = "response.created → first audible audio received"
+MIN_SILENCE_GAIN = 0.1  # seconds: the median leading silence over the cases must drop by at least this much
+
+
+def required_groups(excluded: set[str] | None = None) -> list[tuple[str, str, str]]:
+    """(preset, variant, utterance) of every preset that runs on the gpu path,
+    without the `excluded` group names."""
     out = []
     for preset, p in bench.PRESETS.items():
         for variant, over in p["variants"].items():
             if dict(bench.BASE, **over)["path"] != "gpu":
                 continue
-            out += [(preset, variant, utt) for utt in p["utts"]]
+            out += [(preset, variant, utt) for utt in p["utts"]
+                    if group_name(preset, variant, utt) not in (excluded or set())]
     return out
 
 
@@ -76,7 +115,7 @@ def _has_load(snap, server: bool) -> bool:
     return ok
 
 
-def check_runs(doc: dict, repeat: int) -> list[str]:
+def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None) -> list[str]:
     problems = []
     if doc.get("schema") != bench.RESULTS_SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {bench.RESULTS_SCHEMA!r}")
@@ -88,7 +127,7 @@ def check_runs(doc: dict, repeat: int) -> list[str]:
     for r in runs:
         key = (r.get("preset"), r.get("variant"), r.get("utt"), r.get("repeat"))
         seen.setdefault(key, []).append(r)
-    for preset, variant, utt in required_groups():
+    for preset, variant, utt in required_groups(excluded):
         for k in range(1, repeat + 1):
             got = seen.get((preset, variant, utt, k), [])
             name = f"{group_name(preset, variant, utt)} repeat {k}"
@@ -96,7 +135,7 @@ def check_runs(doc: dict, repeat: int) -> list[str]:
                 problems.append(f"{name}: no run")
             elif len(got) > 1:
                 problems.append(f"{name}: {len(got)} runs, expected one")
-    required = {(p, v, u) for p, v, u in required_groups()}
+    required = {(p, v, u) for p, v, u in required_groups(excluded)}
     for r in runs:
         name = r.get("name", "?")
         if (r.get("preset"), r.get("variant"), r.get("utt")) not in required:
@@ -134,14 +173,14 @@ def recovery_understated(r: dict) -> list[str]:
             for k, n in seen.items() if isinstance(rec.get(k), int) and rec[k] < n]
 
 
-def check_breakdown(doc: dict) -> list[str]:
+def check_breakdown(doc: dict, excluded: set[str] | None = None) -> list[str]:
     problems = []
     chain = [label for label, _, _ in bench.CHAIN]
     if doc.get("chain") != chain:
         problems.append("chain labels differ from bench.CHAIN")
     breakdown = doc.get("breakdown") or {}
     runs = doc.get("runs") or []
-    for preset, variant, utt in required_groups():
+    for preset, variant, utt in required_groups(excluded):
         key = group_name(preset, variant, utt)
         rs = [r for r in runs if (r.get("preset"), r.get("variant"), r.get("utt")) == (preset, variant, utt)]
         bd = breakdown.get(key)
@@ -167,7 +206,7 @@ def check_breakdown(doc: dict) -> list[str]:
     return problems
 
 
-def check_markdown(doc: dict, md: Path, readme: Path) -> list[str]:
+def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None = None) -> list[str]:
     problems = []
     if not md.exists():
         return [f"{md}: missing"]
@@ -181,7 +220,7 @@ def check_markdown(doc: dict, md: Path, readme: Path) -> list[str]:
     for key in (doc.get("breakdown") or {}):
         if key not in first_cells:
             problems.append(f"{md.name}: no breakdown row for {key}")
-    for preset in sorted({p for p, _, _ in required_groups()}):
+    for preset in sorted({p for p, _, _ in required_groups(excluded)}):
         if f"### {preset}\n" not in text:
             problems.append(f"{md.name}: no section for preset {preset}")
     if not readme.exists():
@@ -196,12 +235,92 @@ def check_markdown(doc: dict, md: Path, readme: Path) -> list[str]:
     return problems
 
 
-def check(path: Path, repeat: int, readme: Path) -> list[str]:
+def load(path: Path) -> tuple[dict | None, list[str]]:
     try:
-        doc = json.loads(path.read_text())
+        return json.loads(path.read_text()), []
     except (OSError, json.JSONDecodeError) as e:
-        return [f"{path}: {e}"]
-    return check_runs(doc, repeat) + check_breakdown(doc) + check_markdown(doc, path.with_suffix(".md"), readme)
+        return None, [f"{path}: {e}"]
+
+
+def exclusions(doc: dict, allow: bool) -> tuple[set[str], list[str]]:
+    """The cases the export left out on purpose (its "excluded" record), and
+    the problems with them: only a comparison may leave any out, only those
+    in EXCLUDABLE, and only with a reason."""
+    rec = doc.get("excluded")
+    if not rec:
+        return set(), []
+    cases = set(rec.get("cases") or [])
+    if not allow:
+        return cases, [f"the export leaves out {sorted(cases)}; only a comparison (--baseline) may leave cases out"]
+    problems = [f"{c}: may not be left out (EXCLUDABLE: {sorted(EXCLUDABLE)})" for c in sorted(cases - set(EXCLUDABLE))]
+    if not (rec.get("why") or "").strip():
+        problems.append("the export leaves cases out without recording why")
+    return cases, problems
+
+
+def check(path: Path, repeat: int, readme: Path, comparison: bool = False) -> list[str]:
+    doc, problems = load(path)
+    if doc is None:
+        return problems
+    excluded, problems = exclusions(doc, comparison)
+    return (problems + check_runs(doc, repeat, excluded) + check_breakdown(doc, excluded)
+            + check_markdown(doc, path.with_suffix(".md"), readme, excluded))
+
+
+def check_deploys(doc: dict) -> list[str]:
+    """Every accepted run says which talker deploy it ran on, that deploy
+    trimmed leading silence, and the talker reported its trim in the run."""
+    problems = []
+    for r in doc.get("runs") or []:
+        name = r.get("name", "?")
+        health = r.get("talker_health_before") or {}
+        if bench.talker_deploy(health) is None:
+            problems.append(f"{name}: the talker deploy is not recorded (no start time/settings in its /health)")
+            continue
+        trim = ((health.get("settings") or {}).get("trim") or {})
+        if not (isinstance(trim.get("rms"), (int, float)) and trim["rms"] > 0):
+            problems.append(f"{name}: ran on a talker without the leading-silence trim ({trim})")
+        if not (r.get("talker_timing") or {}).get("leading_silence_trimmed") and not r.get("talker_failed"):
+            problems.append(f"{name}: the talker reported no leading_silence_trimmed timing")
+    return problems
+
+
+def comparison(new: dict, old: dict) -> tuple[list[dict], list[str]]:
+    """Per case in both exports: leading silence, first audible audio and end
+    → audible, old and new. Returns the rows and the problems (a case whose
+    leading silence did not get shorter, or too small a median gain)."""
+    rows, problems = [], []
+    nb, ob = new.get("breakdown") or {}, old.get("breakdown") or {}
+    for key in sorted(set(nb) & set(ob)):
+        n, o = nb[key], ob[key]
+        row = {"case": key, "n": n.get("n_audible"), "n_old": o.get("n_audible")}
+        for label, field in ((SILENCE_STEP, "silence"), (FIRST_AUDIBLE_STEP, "first_audible")):
+            row[field] = ((n.get("steps") or {}).get(label), (o.get("steps") or {}).get(label))
+        row["end_to_audible"] = (n.get("end_to_audible_median"), o.get("end_to_audible_median"))
+        rows.append(row)
+        new_s, old_s = row["silence"]
+        if isinstance(new_s, (int, float)) and isinstance(old_s, (int, float)) and new_s >= old_s:
+            problems.append(f"{key}: leading silence {new_s:.2f} s is not shorter than the baseline's {old_s:.2f} s")
+    both = [r["silence"] for r in rows if all(isinstance(x, (int, float)) for x in r["silence"])]
+    if not both:
+        problems.append("no case has a leading silence in both exports")
+    else:
+        gain = statistics.median(o for _, o in both) - statistics.median(n for n, _ in both)
+        if gain < MIN_SILENCE_GAIN:
+            problems.append(f"median leading silence dropped by {gain:.2f} s, less than {MIN_SILENCE_GAIN} s")
+    return rows, problems
+
+
+def print_comparison(rows: list[dict]) -> None:
+    def cell(pair):
+        new, old = pair
+        if not all(isinstance(x, (int, float)) for x in pair):
+            return f"{bench.fmt(old)} → {bench.fmt(new)}"
+        return f"{old:.2f} → {new:.2f} ({new - old:+.2f})"
+
+    print(f"{'case':52s} {'leading silence':22s} {'response.created → first audible':34s} end → audible (median s)")
+    for r in rows:
+        print(f"{r['case']:52s} {cell(r['silence']):22s} {cell(r['first_audible']):34s} {cell(r['end_to_audible'])}")
 
 
 def main(argv=None) -> int:
@@ -209,17 +328,38 @@ def main(argv=None) -> int:
     ap.add_argument("results", type=Path, help="the export's .json (its .md is next to it)")
     ap.add_argument("--repeat", type=int, default=5, help="repeats required per case (default %(default)s)")
     ap.add_argument("--readme", type=Path, default=HERE / "README.md")
+    ap.add_argument("--baseline", type=Path, help="compare with this earlier export (VMP-M3 against VMP-M2)")
+    ap.add_argument("--talker-readme", type=Path, default=HERE.parent / "talker" / "README.md",
+                    help="with --baseline: this README must link the export too")
     args = ap.parse_args(argv)
-    problems = check(args.results, args.repeat, args.readme)
+    problems = check(args.results, args.repeat, args.readme, comparison=args.baseline is not None)
+    rows = []
+    if args.baseline is not None:
+        old_problems = check(args.baseline, args.repeat, args.readme)
+        problems += [f"baseline: {p}" for p in old_problems]
+        new, _ = load(args.results)
+        old, _ = load(args.baseline)
+        if new is not None and old is not None:
+            problems += check_deploys(new)
+            rows, more = comparison(new, old)
+            problems += more
+        if not args.talker_readme.exists() or args.results.with_suffix(".md").name not in args.talker_readme.read_text():
+            problems.append(f"{args.talker_readme.name}: does not link {args.results.with_suffix('.md').name}")
+    if rows:
+        print_comparison(rows)
     for p in problems:
         print(f"FAIL {p}")
     if problems:
         print(f"{len(problems)} problem(s) in {args.results}")
         return 1
     doc = json.loads(args.results.read_text())
-    print(f"ok: {len(doc['runs'])} accepted runs ({len(required_groups())} cases × {args.repeat}), "
+    excluded = set((doc.get("excluded") or {}).get("cases") or [])
+    print(f"ok: {len(doc['runs'])} accepted runs ({len(required_groups(excluded))} cases × {args.repeat}"
+          f"{f', {len(excluded)} left out: ' + (doc['excluded'].get('why') or '') if excluded else ''}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, breakdown for "
           f"{len(doc['breakdown'])} cases, {args.results.with_suffix('.md').name} and {args.readme.name} complete")
+    if rows:
+        print(f"compared with {args.baseline.name}: {len(rows)} cases, leading silence shorter in every one")
     return 0
 
 

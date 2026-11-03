@@ -408,8 +408,8 @@ the 0.25 s it saves. Rerun on an idle conductor host.
    Keep contexts ≤ 2000 tokens until the talker survives 8000
    (`oom_recovery`), and run the 8000-token cases on their own so their OOM
    does not reach the other runs.
-2. Trim the reply's leading silence in the talker (0.25–0.45 s of every
-   reply) or start playback at the first audible sample.
+2. Done in VMP-M3 (below): the talker trims its replies' leading silence and
+   starts speaking sooner (shorter first audio chunks).
 3. Move Smart Turn off the conductor's event loop (thread/process) or run it
    at the VAD pause on a faster host; consider ending the turn on the VAD
    alone and letting Smart Turn only veto.

@@ -13,7 +13,10 @@
 #
 # Environment: TALKER_HOST (ssh host, default gpu-server-002), TALKER_PORT
 # (default 8770), TALKER_GPU (default 0), and the model settings
-# TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_NICE, TALKER_PREFILL.
+# TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_TTS_CHUNK=N,
+# TALKER_FIRST_CHUNK=N, TALKER_WAV_CHUNK=N, TALKER_TRIM_RMS / TALKER_TRIM_LOOKBACK / TALKER_TRIM_MAX
+# (leading-silence trim), TALKER_NICE, TALKER_PREFILL (../README.md). The
+# deployed settings and start time are in GET /health.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 host="${TALKER_HOST:-gpu-server-002}"
@@ -24,7 +27,8 @@ image=voice-talker:latest
 remote_dir='~/voice-poc/talker-src'
 # Model settings passed through to the container when set (see minicpm.py).
 envs=""
-for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TORCH_THREADS TALKER_PREFILL; do
+for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TTS_CHUNK TALKER_FIRST_CHUNK TALKER_WAV_CHUNK TALKER_TORCH_THREADS \
+  TALKER_PREFILL TALKER_TRIM_RMS TALKER_TRIM_LOOKBACK TALKER_TRIM_MAX; do
   [[ -n "${!v:-}" ]] && envs+=" -e $v=${!v}"
 done
 
@@ -47,7 +51,7 @@ deploy) ;;
 esac
 
 ssh "$host" "mkdir -p $remote_dir/gpu ~/voice-poc/hf"
-scp -q "$here/server.py" "$here/minicpm.py" "$host:$remote_dir/"
+scp -q "$here/server.py" "$here/onset.py" "$here/minicpm.py" "$host:$remote_dir/"
 scp -q "$here/gpu/Dockerfile" "$here/gpu/requirements.txt" "$host:$remote_dir/gpu/"
 ssh "$host" "cd $remote_dir && docker build -q -f gpu/Dockerfile -t $image . && \
   (docker rm -f $name >/dev/null 2>&1 || true) && \

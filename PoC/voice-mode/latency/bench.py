@@ -628,10 +628,21 @@ def _range(values, digits=2):
     return f"{statistics.median(values):.{digits}f} ({min(values):.{digits}f}–{max(values):.{digits}f})"
 
 
-def export(out, stamp, stem, threshold):
+def talker_deploy(health):
+    """The talker deploy a run used, from its GET /health before the run
+    (start time, sources, settings), as a short stable key; None when the
+    talker did not say (a talker older than VMP-M3)."""
+    if not isinstance(health, dict) or "started" not in health:
+        return None
+    return json.dumps({k: health.get(k) for k in ("started", "sources", "settings")}, sort_keys=True)
+
+
+def export(out, stamp, stem, threshold, excluded=None, why=None):
     """Write <stem>.json (every accepted and rejected run of `stamp`, compact,
     plus the per-stage breakdown) and <stem>.md (load and validity, then the
-    summary tables) for latency/results/. check_results.py validates both."""
+    summary tables) for latency/results/. check_results.py validates both.
+    `excluded`: the (preset, variant, utterance) cases left out of the
+    session on purpose, with `why`; recorded in both files."""
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     accepted = [r for r in load_reports(out) if counted(r, stamp)]
@@ -663,6 +674,8 @@ def export(out, stamp, stem, threshold):
         "conductor_host": (first.get("load_before") or {}).get("host"),
         "talker_host": (first.get("server_before") or {}).get("host"),
         "threshold": threshold.as_dict(), "chain": [label for label, _, _ in CHAIN],
+        "excluded": {"cases": ["/".join(k or "base" for k in c) for c in excluded or []], "why": why}
+        if excluded else None,
         "runs": [compact_run(r) for r in accepted], "rejected": [compact_run(r) for r in rejected],
         "breakdown": breakdown,
     }
@@ -700,6 +713,21 @@ def export(out, stamp, stem, threshold):
     if reasons:
         lines += ["Rejections by reason (a rejected attempt can have several):", ""]
         lines += [f"- {k}: {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])] + [""]
+    if excluded:
+        lines += [f"Cases left out of this session ({len(excluded)}): "
+                  + ", ".join("/".join(k or "base" for k in c) for c in excluded) + f". Why: {why}", ""]
+    deploys = {}
+    for r in accepted:
+        deploys.setdefault(talker_deploy(r["bench"].get("talker_health_before")), []).append(r)
+    lines += ["Talker deploys the accepted runs used (GET /health before each run):", ""]
+    for key, rs in deploys.items():
+        if key is None:
+            lines.append(f"- not reported (a talker older than VMP-M3): {len(rs)} runs")
+            continue
+        d = json.loads(key)
+        lines.append(f"- started {d['started']}, sources {d['sources']}, settings {json.dumps(d['settings'])}: "
+                     f"{len(rs)} runs")
+    lines += [""]
     lines += ["Load of the accepted runs, median (range):", "",
               "| preset | runs | conductor load before | after | memory pressure | memory free % | talker host load before | after | GPU 0 / 1 util before % | talker clients | feed lag s |",
               "|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -748,6 +776,9 @@ def main():
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--utts", help="only these utterances (comma-separated)")
     ap.add_argument("--variants", help="only these variants (comma-separated)")
+    ap.add_argument("--exclude-variants", help="leave these variants out (comma-separated); the export records "
+                                               "them with --exclude-why")
+    ap.add_argument("--exclude-why", help="why --exclude-variants leaves them out (recorded in the export)")
     ap.add_argument("--brain", default="http://127.0.0.1:8787", help="brain URL for presets that use it, or none")
     ap.add_argument("--gpu-talker", default=GPU_TALKER)
     ap.add_argument("--local-talker", default=LOCAL_TALKER)
@@ -757,6 +788,9 @@ def main():
     ap.add_argument("--idle-wait", type=float, default=900,
                     help="seconds to wait for idle hosts before a run; then the bench stops with exit 3 "
                          "(resume with --stamp). Default %(default)s")
+    ap.add_argument("--load-fraction", type=float,
+                    help="conductor host: the most 1-min load average a run may start and end at, as a fraction of "
+                         "its logical CPUs (default guard.IdleThreshold's); recorded with every run and the export")
     ap.add_argument("--attempts", type=int, default=4, help="runs of each case until one is accepted "
                                                             "(default %(default)s)")
     ap.add_argument("--talker-ssh", help="ssh host of the gpu talker, for its load (default: the talker URL's host)")
@@ -787,7 +821,8 @@ def main():
         if args.export:
             if not args.stamp:
                 raise SystemExit("--summarize --export needs --stamp")
-            print("exported", *export(args.out, args.stamp, args.export, guard.IdleThreshold()))
+            print("exported", *export(args.out, args.stamp, args.export, threshold_of(args),
+                                      excluded_cases(args, names_of(args)), args.exclude_why))
         return 0
     if args.dry_run:
         return dry_run(args, names_of(args))
@@ -802,6 +837,28 @@ def main():
         lock.release()
 
 
+def threshold_of(args):
+    """guard.IdleThreshold, with --load-fraction when given."""
+    if getattr(args, "load_fraction", None) is None:
+        return guard.IdleThreshold()
+    return guard.IdleThreshold(load_fraction=args.load_fraction)
+
+
+def wanted(args, variant):
+    """--variants keeps only the named variants, --exclude-variants drops the named ones."""
+    if args.variants and variant not in args.variants.split(","):
+        return False
+    return not (args.exclude_variants and variant in args.exclude_variants.split(","))
+
+
+def excluded_cases(args, names):
+    """(preset, variant, utterance) of every case --exclude-variants leaves out."""
+    if not args.exclude_variants:
+        return []
+    drop = set(args.exclude_variants.split(","))
+    return [(n, v, u) for n in names for v in PRESETS[n]["variants"] if v in drop for u in PRESETS[n]["utts"]]
+
+
 def names_of(args):
     names = list(PRESETS) if args.preset == "all" else args.preset.split(",")
     for n in names:
@@ -814,7 +871,7 @@ def dry_run(args, names):
     for name in names:
         p = PRESETS[name]
         for variant, over in p["variants"].items():
-            if args.variants and variant not in args.variants.split(","):
+            if not wanted(args, variant):
                 continue
             cfg = dict(BASE, **over)
             for utt in p["utts"]:
@@ -849,7 +906,7 @@ def bench(args, names):
     for name in names:
         p = PRESETS[name]
         for variant, over in p["variants"].items():
-            if args.variants and variant not in args.variants.split(","):
+            if not wanted(args, variant):
                 continue
             cfg = dict(BASE, **over)
             s = support.get(cfg["path"], {})
@@ -867,7 +924,7 @@ def bench(args, names):
 
     stamp = args.stamp or time.strftime("%Y%m%d-%H%M%S")
     args.stamp_used = stamp
-    threshold = guard.IdleThreshold()
+    threshold = threshold_of(args)
     total = len(plan) * args.repeat
     i = 0
     blocked = None
@@ -896,7 +953,7 @@ def bench(args, names):
             break
     print(summarize(args.out, stamp=stamp))
     if args.export:
-        md, js = export(args.out, stamp, args.export, threshold)
+        md, js = export(args.out, stamp, args.export, threshold, excluded_cases(args, names), args.exclude_why)
         print(f"exported {md} and {js}")
     if blocked:
         print(f"BLOCKED: {blocked}. Resume with --stamp {stamp}.", flush=True)

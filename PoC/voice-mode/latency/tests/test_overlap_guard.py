@@ -143,7 +143,12 @@ async def clients_are(url, n):
 
 async def test_the_talker_reports_its_clients_and_an_overlapped_run_is_rejected(talker):
     threshold = guard.IdleThreshold()
-    assert await health(talker) == {"status": "ok", "model": "stub", "clients": 0}
+    h = await health(talker)
+    assert {k: h[k] for k in ("status", "model", "clients")} == {"status": "ok", "model": "stub", "clients": 0}
+    # ... and which deploy it is, read without touching the model (the stub raises if it is used):
+    # its start time, its sources and the settings it runs with (a stub backend has none of its own).
+    assert h["started"].endswith("Z") and set(h["sources"]) >= {"server.py", "onset.py"}
+    assert h["settings"] == {"trim": talker_server.TrimSettings().as_dict()}
 
     conductor = RealtimeTalker(talker, instructions="bench")
     await conductor.connect()

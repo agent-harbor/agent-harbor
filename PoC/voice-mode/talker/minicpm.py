@@ -5,16 +5,21 @@ talker backend, on CUDA through its own Hugging Face remote code.
 
 Uses the model's half-duplex streaming API: `streaming_prefill` appends each
 item to one persistent KV cache (the session), `streaming_generate` yields
-(1 s waveform chunk, text spoken in it) pairs. Breaking out of the generator
+(waveform chunk, text spoken in it) pairs: 1 s chunks in the model's own
+setting, 0.56 s and then 0.48 s ones with this backend's defaults
+(chunked_generate). Breaking out of the generator
 is a valid barge-in: the next user prefill closes the cut-off turn with
 `<|tts_eos|><|im_end|>` itself.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
+import textwrap
 import time
+import types
 import uuid
 from typing import Callable, Iterator
 
@@ -30,6 +35,66 @@ class _Cancelled(Exception):
 
 VOICE_PREFIX = "Clone the voice in the provided audio prompt."
 STYLE = "Please chat with the user in a highly human-like and oral style. "
+
+
+# Audio tokens per second of speech (the s3tokenizer runs at 25 Hz), and the
+# number of tokens in every token2wav chunk of streaming_generate (its
+# hard-coded CHUNK_SIZE): MiniCPM's own reply comes in 1 s chunks.
+TOKENS_PER_SEC = 25
+MODEL_CHUNK = 25
+# The defaults, chosen by the first-audio sweep of 2026-11-02 (README.md,
+# "First audio"). The TTS hands its tokens over one at a time, so the
+# token2wav loop can start a chunk as soon as it has enough of them. A first
+# chunk of 14 tokens (0.56 s) brings the first audio about 0.12 s earlier
+# than 25; the later chunks must be short too (12), or the second one
+# arrives after the trimmed first one has played and playback stalls. 12
+# tokens first was 0.02 s faster but stalled once in 30 replies (the second
+# chunk came at most 0.13 s late); with 14 it came at least 0.07 s early.
+# Flow steps stay at 5: 3 saved 0.02 s and garbled more words, 10 cost 0.05 s.
+DEFAULT_FLOW_STEPS = 5
+DEFAULT_TTS_CHUNK = 1
+DEFAULT_FIRST_CHUNK = 14
+DEFAULT_WAV_CHUNK = 12
+
+
+def env_int(name: str, default: int, low: int, high: int) -> int:
+    """An integer setting from the environment, checked against its range."""
+    raw = os.environ.get(name, "")
+    value = int(raw) if raw.strip() else default
+    if not low <= value <= high:
+        raise ValueError(f"{name}={value} is outside {low}..{high}")
+    return value
+
+
+def chunked_generate(model, first_chunk: int, wav_chunk: int):
+    """`model.streaming_generate` with a first token2wav chunk of
+    `first_chunk` speech tokens and later chunks of `wav_chunk`, instead of
+    the model's MODEL_CHUNK (25 tokens, 1 s) for every chunk.
+
+    The chunk size is a local constant inside the remote code's
+    streaming_generate (modeling_minicpmo.py, snapshot d59117d: the
+    token2wav loop's `CHUNK_SIZE = 25`), not a parameter, so the method is
+    recompiled from its own source with the three uses of CHUNK_SIZE in that
+    loop routed through `_talker_chunk(chunk_idx, CHUNK_SIZE)`. Each edit must
+    match exactly once, or this raises instead of running a half-patched
+    model (a different model revision)."""
+    fn = type(model).streaming_generate
+    src = textwrap.dedent(inspect.getsource(fn))
+    edits = [
+        ("if len(buffer) >= CHUNK_SIZE + pre_lookahead:",
+         "if len(buffer) >= _talker_chunk(chunk_idx, CHUNK_SIZE) + pre_lookahead:"),
+        ("buffer[: CHUNK_SIZE + pre_lookahead],", "buffer[: _talker_chunk(chunk_idx, CHUNK_SIZE) + pre_lookahead],"),
+        ("buffer = buffer[CHUNK_SIZE:]", "buffer = buffer[_talker_chunk(chunk_idx, CHUNK_SIZE):]"),
+    ]
+    for old, new in edits:
+        if src.count(old) != 1:
+            raise RuntimeError(f"cannot set the first chunk: {old!r} occurs {src.count(old)} times in "
+                               "streaming_generate (not the model revision this was written for)")
+        src = src.replace(old, new)
+    ns = dict(inspect.unwrap(fn).__globals__)
+    ns["_talker_chunk"] = lambda idx, _model_size: first_chunk if idx == 0 else wav_chunk
+    exec(compile(src, f"<streaming_generate, chunks {first_chunk}/{wav_chunk} tokens>", "exec"), ns)  # noqa: S102
+    return types.MethodType(ns["streaming_generate"], model)
 
 
 class MiniCpmTalker:
@@ -63,11 +128,23 @@ class MiniCpmTalker:
         # Token2wav (flow matching + HiFT vocoder) settings: fp16 and fewer
         # flow steps trade a little audio quality for decoding speed. fp16 breaks
         # MiniCPM's own prompt-cache setup (Float vs Half in flow.setup_cache).
-        model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "0") == "1",
-                       n_timesteps=int(os.environ.get("TALKER_FLOW_STEPS", "5")))
+        # TALKER_FLOW_STEPS: flow-matching steps per token2wav chunk (the
+        # model's default is 10). TALKER_TTS_CHUNK: audio tokens the TTS
+        # hands to the token2wav loop at a time (streaming_generate's
+        # audio_token_chunk_size). TALKER_FIRST_CHUNK, TALKER_WAV_CHUNK: speech
+        # tokens in the first and in every later token2wav chunk
+        # (chunked_generate). README.md, "First audio".
+        self.flow_steps = env_int("TALKER_FLOW_STEPS", DEFAULT_FLOW_STEPS, 1, 50)
+        self.tts_chunk = env_int("TALKER_TTS_CHUNK", DEFAULT_TTS_CHUNK, 1, 100)
+        self.first_chunk = env_int("TALKER_FIRST_CHUNK", DEFAULT_FIRST_CHUNK, 1, 100)
+        self.wav_chunk = env_int("TALKER_WAV_CHUNK", DEFAULT_WAV_CHUNK, 1, 100)
+        model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "0") == "1", n_timesteps=self.flow_steps)
         self.model = model
-        # Barge-in: the generator only yields once per second of audio, so a
-        # cancel is checked before every LLM and TTS forward step instead.
+        self._streaming_generate = (model.streaming_generate if self.first_chunk == self.wav_chunk == MODEL_CHUNK
+                                    else chunked_generate(model, self.first_chunk, self.wav_chunk))
+        # Barge-in: the generator only yields once per audio chunk (0.48 s by
+        # default after the first, 1 s in the model's own setting), so a cancel is checked
+        # before every LLM and TTS forward step instead.
         self._cancelled: Callable[[], bool] = lambda: False
 
         def check(_module, _args):
@@ -247,9 +324,10 @@ class MiniCpmTalker:
         self._cancelled = cancelled
         if self.profile:
             self.profile.reset()
-        it = self.model.streaming_generate(
+        it = self._streaming_generate(
             session_id=self.session_id,
             generate_audio=True,
+            audio_token_chunk_size=self.tts_chunk,
             use_tts_template=True,
             enable_thinking=False,
             do_sample=True,
@@ -275,6 +353,12 @@ class MiniCpmTalker:
             if self.profile:
                 self.profile.report()
 
+    def settings(self) -> dict:
+        """The generation settings this backend runs with (GET /health)."""
+        return {"flow_steps": self.flow_steps, "tts_chunk": self.tts_chunk, "first_chunk": self.first_chunk,
+                "first_chunk_secs": self.first_chunk / TOKENS_PER_SEC, "wav_chunk": self.wav_chunk,
+                "tts_fp16": os.environ.get("TALKER_TTS_FP16", "0") == "1"}
+
     def warmup(self) -> None:
         t0 = time.monotonic()
         self.reset("Answer in one short sentence.")
@@ -285,13 +369,16 @@ class MiniCpmTalker:
 
 
 class _Profile:
-    """TALKER_PROFILE=1: where a reply's time goes (CUDA-synchronized)."""
+    """TALKER_PROFILE=1: where a reply's time goes (CUDA-synchronized), in
+    total and up to the end of the first token2wav call (the first audio
+    chunk): LLM text chunks, TTS audio-token steps, token2wav."""
 
     def __init__(self, model):
         import importlib
 
         self.t: dict[str, float] = {}
         self.n: dict[str, int] = {}
+        self.first: dict[str, tuple[float, int]] | None = None
         utils = importlib.import_module(type(model).__module__.rsplit(".", 1)[0] + ".utils")
         self._wrap(utils.ChunkPrefillChunkGenerate, "chunk_generate", "llm")
         self._wrap_gen(utils.TTSStreamingGenerator, "generate_with_buffer", "tts")
@@ -334,10 +421,15 @@ class _Profile:
     def add(self, label, dt):
         self.t[label] = self.t.get(label, 0.0) + dt
         self.n[label] = self.n.get(label, 0) + 1
+        if label == "token2wav" and self.first is None:
+            self.first = {k: (v, self.n[k]) for k, v in self.t.items()}
 
     def reset(self):
         self.t.clear()
         self.n.clear()
+        self.first = None
 
     def report(self):
         log.info("profile: %s", ", ".join(f"{k} {v:.2f}s/{self.n[k]}" for k, v in self.t.items()))
+        if self.first:
+            log.info("profile, first chunk: %s", ", ".join(f"{k} {v:.3f}s/{n}" for k, (v, n) in self.first.items()))
