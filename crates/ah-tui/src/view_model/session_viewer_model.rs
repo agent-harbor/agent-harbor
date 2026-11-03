@@ -421,13 +421,20 @@ pub struct SessionViewerViewModel {
     /// This represents an absolute line position in the complete terminal output history,
     /// using the same coordinate system as snapshot positioning (LineIndex).
     ///
-    /// When lines scroll out of memory, scroll_offset may need adjustment to stay within
-    /// the currently available content range, but the LineIndex type ensures type safety
-    /// and clear reasoning about absolute positioning.
+    /// Every line position the viewer computes (this offset, the display
+    /// structure's spans, the scroll indicator, the click-to-open line map) is
+    /// in this absolute numbering; only `TerminalState` converts to in-memory
+    /// indices when it reads a line. Once the recorder's scrollback passes its
+    /// cap, lines drop off the top: the count of lines held stops growing while
+    /// absolute indices keep advancing (`specs/ah-agent-record.md` §7.7).
     ///
-    /// Valid range: LineIndex(0) <= scroll_offset <= LineIndex(max(0, total_rows_in_memory - viewport_height))
-    /// When scroll_offset = LineIndex(0), the oldest available line is at the top of the viewport.
-    /// When scroll_offset = LineIndex(total_rows_in_memory - viewport_height), the newest lines are visible.
+    /// Valid range: `first_held_line() <= scroll_offset <= first_held_line() +
+    /// max(0, lines_in_memory - viewport_height)`, where [`Self::first_held_line`] is the
+    /// absolute index of the oldest line still in memory (0 until the cap is
+    /// reached). At the lower bound the oldest held line is at the top of the
+    /// viewport; at the upper bound the newest lines are visible. Callers may
+    /// store a value below the lower bound (e.g. `LineIndex(0)` for "the top");
+    /// [`Self::get_display_structure`] clamps it.
     pub scroll_offset: LineIndex,
     pub auto_follow: bool,
     /// True when `auto_follow` was disabled specifically by tmux wheel scrolling
@@ -1359,7 +1366,7 @@ impl SessionViewerViewModel {
             }
             KeyboardOperation::MoveToBeginningOfDocument => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
-                self.scroll_offset = LineIndex(0);
+                self.scroll_offset = LineIndex(self.first_held_line());
                 self.auto_follow = false;
                 self.auto_follow_suspended_by_wheel = false;
                 return vec![];
@@ -1688,8 +1695,12 @@ impl SessionViewerViewModel {
             target_line.saturating_sub(available_height_for_content / 2)
         };
 
-        self.scroll_offset =
-            LineIndex(target_scroll.min(self.total_rows().saturating_sub(viewport_height)));
+        // A moment older than the oldest held line lands on the oldest held line.
+        self.scroll_offset = LineIndex(
+            target_scroll
+                .min(self.total_rows().saturating_sub(viewport_height))
+                .max(self.first_held_line()),
+        );
         self.auto_follow = false;
         self.auto_follow_suspended_by_wheel = false;
     }
@@ -1765,12 +1776,23 @@ impl SessionViewerViewModel {
         self.snapshot_footprint.total_nominal_bytes
     }
 
-    /// Actual number of terminal content lines in memory (unpadded).
+    /// Number of terminal content lines the session has output (unpadded),
+    /// including any that have dropped off the top of the scrollback: one past
+    /// the absolute index of the newest line.
     ///
     /// Unlike [`total_rows`](Self::total_rows), this does not pad up to the
     /// terminal height, so it reflects whether the content is really scrollable.
+    /// It keeps counting once the scrollback passes its cap, which is what the
+    /// scroll indicator's `N/N` shows (`specs/ah-agent-record.md` §6, §7.7).
     fn content_lines(&self) -> usize {
-        self.recording_terminal_state.borrow().total_output_lines_in_memory()
+        self.recording_terminal_state.borrow().total_output_lines()
+    }
+
+    /// The absolute index of the oldest line still held in memory: the number
+    /// of lines that have dropped off the top of the scrollback (0 until the
+    /// scrollback cap is reached). No viewport may start above it.
+    pub fn first_held_line(&self) -> usize {
+        self.recording_terminal_state.borrow().first_line_index_in_memory().as_usize()
     }
 
     /// The 1-based number of the last content line currently visible.
@@ -1954,26 +1976,40 @@ impl SessionViewerViewModel {
         self.search_state = None;
     }
 
-    /// Current number of terminal rows in scrollback
+    /// One past the absolute index of the newest terminal row, in the same
+    /// numbering as [`Self::scroll_offset`]: the rows held in memory (padded up
+    /// to the terminal height) after the rows that have dropped off the top.
     pub fn total_rows(&self) -> usize {
-        let lines_in_memory = self.recording_terminal_state.borrow().total_output_lines_in_memory();
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
         // For empty terminals, we conceptually have terminal_height worth of empty lines
-        lines_in_memory.max(self.terminal_rows as usize)
+        first_held + state.total_output_lines_in_memory().max(self.terminal_rows as usize)
     }
 
-    /// Clamp `scroll_offset` to the valid range `[0, max_scroll]`.
+    /// The valid range of the absolute scroll offset for a `viewport`-tall
+    /// window: from the oldest held line to the newest full window, which
+    /// collapses to the oldest held line when the content fits on one screen.
+    fn scroll_bounds(&self, viewport: usize) -> (usize, usize) {
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
+        let max_scroll = first_held + state.total_output_lines_in_memory().saturating_sub(viewport);
+        (first_held, max_scroll)
+    }
+
+    /// Clamp `scroll_offset` to the valid range `[first_held_line, max_scroll]`.
     ///
-    /// The maximum scroll position is `total_content_lines - viewport_height`,
-    /// clamped to zero when content fits within a single screen. This helper
-    /// is called after every scroll-up operation and from `get_display_structure`
-    /// to repair stale offsets caused by content shrinking (e.g. Codex full-screen
-    /// redraws that reduce frame scrollback).
+    /// The maximum scroll position is the newest full window
+    /// (`first_held_line + lines_in_memory - viewport_height`), and the
+    /// minimum is the oldest line still held. This helper is called after
+    /// every scroll-up operation and from `get_display_structure` to repair
+    /// stale offsets caused by content shrinking (e.g. Codex full-screen
+    /// redraws that reduce frame scrollback) or by lines dropping off the top
+    /// of a full scrollback.
     fn clamp_scroll_offset(&mut self) {
-        let viewport = self.display_rows() as usize;
-        let content = self.recording_terminal_state.borrow().total_output_lines_in_memory();
-        let max_scroll = content.saturating_sub(viewport);
-        if self.scroll_offset.as_usize() > max_scroll {
-            self.scroll_offset = LineIndex(max_scroll);
+        let (min_scroll, max_scroll) = self.scroll_bounds(self.display_rows() as usize);
+        let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
+        if clamped != self.scroll_offset.as_usize() {
+            self.scroll_offset = LineIndex(clamped);
         }
     }
 
@@ -2015,28 +2051,36 @@ impl SessionViewerViewModel {
     /// When task_entry is visible but not in the visible range, before_task_entry and after_task_entry are empty.
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
         let recording_state = self.recording_terminal_state.borrow();
         let total_lines_in_memory = recording_state.total_output_lines_in_memory();
 
+        // Every line position below is absolute (`LineIndex`), the numbering
+        // the view reads lines back in: the held lines start at `min_scroll`,
+        // the number of lines that have dropped off the top of the scrollback.
+        // Picking the window from the in-memory count instead froze the viewer
+        // once the scrollback passed its cap, because that count stops growing
+        // (`specs/ah-agent-record.md` §7.7).
+        //
         // Total lines for display: use the actual content size, padded to fill
         // the viewport when content is shorter than one screen. Never inflate
         // beyond content bounds — the old formula
         //   (scroll_offset + viewport_height).max(total_lines_in_memory)
         // created phantom lines that caused overscroll.
-        let total_lines = total_lines_in_memory.max(viewport_height);
+        let total_lines = min_scroll + total_lines_in_memory.max(viewport_height);
 
         // Compute effective scroll offset, clamped to valid content bounds.
         // Also repair the stored scroll_offset when it has become stale due to
         // content shrinking (e.g. Codex full-screen redraws that reduce frame
-        // scrollback). Without this, subsequent scroll operations would start
-        // from the stale position and the viewport would appear frozen.
-        let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
+        // scrollback) or lines dropping off the top. Without this, subsequent
+        // scroll operations would start from the stale position and the
+        // viewport would appear frozen.
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
         } else {
-            let clamped = self.scroll_offset.as_usize().min(max_scroll);
+            let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
             if clamped != self.scroll_offset.as_usize() {
                 self.scroll_offset = LineIndex(clamped);
             }

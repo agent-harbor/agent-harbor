@@ -2508,6 +2508,17 @@ impl TerminalState {
         total_in_memory + dropped_off_scrollback_lines
     }
 
+    /// The absolute [`LineIndex`] of the oldest line still held in memory,
+    /// i.e. the absolute index of `InMemoryLineIndex(0)`.
+    ///
+    /// It is the number of lines that have dropped off the top of the
+    /// scrollback: 0 until the scrollback reaches its cap, then advancing by
+    /// one with every new line. The held lines are the absolute range
+    /// `first_line_index_in_memory() .. total_output_lines()`.
+    pub fn first_line_index_in_memory(&self) -> LineIndex {
+        LineIndex(self.parser.screen().dropped_off_scrollback_lines())
+    }
+
     /// Get the current scrollback position (offset for display)
     pub fn get_current_scrollback(&self) -> usize {
         self.parser.screen().scrollback()
@@ -5324,6 +5335,71 @@ mod tests {
         assert!(
             start_idx.as_usize() >= dropped_lines,
             "Visible lines should account for dropped lines"
+        );
+    }
+
+    /// Once the scrollback passes its cap, the in-memory line count stops
+    /// growing while the absolute numbering keeps counting: an absolute
+    /// `LineIndex` is the in-memory index plus the lines that dropped off the
+    /// top. The session viewer works in the absolute numbering
+    /// (issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org).
+    #[test]
+    fn test_absolute_line_index_is_in_memory_index_plus_dropped_lines_past_the_cap() {
+        let _log = TestLog::new("absolute_line_index_past_the_cap");
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            state.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        state.process_data(b"MARKER\r\n$ ");
+
+        // 32 lines output (30 numbered, the marker, the prompt); 10 of
+        // scrollback plus 5 screen rows held; the other 17 dropped.
+        let in_memory = state.total_output_lines_in_memory();
+        let dropped = state.parser.screen().dropped_off_scrollback_lines();
+        assert_eq!(in_memory, 15, "scrollback cap plus screen rows");
+        assert_eq!(dropped, 17, "lines that fell off the top");
+        assert_eq!(state.total_output_lines(), in_memory + dropped);
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+
+        // The oldest held line is absolute `dropped`, the newest is
+        // absolute `in_memory + dropped - 1`; anything older is gone.
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(dropped)),
+            Some(InMemoryLineIndex(0))
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped)).as_deref(),
+            Some("line 18")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped - 2)).as_deref(),
+            Some("MARKER")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped - 1)),
+            None
+        );
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(in_memory + dropped)),
+            None
+        );
+
+        // The visible screen and recorded moments use the same numbering.
+        assert_eq!(
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            LineIndex(in_memory + dropped - 5)
+        );
+        let moment = state.record_snapshot(crate::AhrSnapshot::new(1));
+        assert_eq!(moment.line, LineIndex(in_memory + dropped - 1));
+
+        // One more line: the count held stays put, the absolute numbering
+        // advances.
+        state.process_data(b"\r\nNEXT\r\n$ ");
+        assert_eq!(state.total_output_lines_in_memory(), in_memory);
+        assert_eq!(state.total_output_lines(), in_memory + dropped + 2);
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped)).as_deref(),
+            Some("NEXT")
         );
     }
 
