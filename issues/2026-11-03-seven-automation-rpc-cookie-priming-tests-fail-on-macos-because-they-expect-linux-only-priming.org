@@ -1,0 +1,73 @@
+#+TITLE: Seven automation-rpc cookie-priming unit tests fail on macOS: they expect no priming off Linux, but plaintext cookies are primed on every platform
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor e9a3f3637 (clean worktree) and the same tests unchanged on agents @ 920d89043; m4, macOS, Node 24.14.1 from the dev shell
+  :area: electron-app/src/main/__tests__/automation-rpc.test.ts (expectLinuxCookiePriming), electron-app/src/main/automation-rpc.ts (primeLinuxChromiumCookiesIntoSession)
+  :END:
+
+* Observed
+
+  =just electron-test-unit= on m4 fails exactly these seven tests, on a clean
+  checkout of e9a3f3637 as well as with unrelated changes on top:
+
+  #+begin_example
+  ✘ automation-rpc.test.ts:1443 startSession keeps the Chromium root and primes cookies when the real-browser cookie store lives in root Network/Cookies
+  ✘ automation-rpc.test.ts:1504 startSession primes Linux Chromium cookies into the Electron session jar
+  ✘ automation-rpc.test.ts:1565 startSession skips malformed encrypted Linux cookies instead of aborting session startup
+  ✘ automation-rpc.test.ts:1609 startSession skips expired Linux cookies instead of reviving stale login state
+  ✘ automation-rpc.test.ts:1657 startSession skips Linux cookies with invalid host keys
+  ✘ automation-rpc.test.ts:1701 startSession skips oversized Chromium cookie databases instead of loading them into memory
+  ✘ automation-rpc.test.ts:1742 startSession skips Chromium cookies with oversized values
+  #+end_example
+
+  Each fails in =expectLinuxCookiePriming=, whose non-Linux branch expects
+  no =cookies.set= and no =flushStore=:
+
+  #+begin_example
+  Error: expect(received).toEqual(expected)
+  - Array []
+  + Array [ Object { "domain": ".chatgpt.com", "name": "__Secure-next-auth.session-token", "value": "secret-session-token", … } ]
+  > 648 |     expect(state.sessions[0].cookieSetCalls).toEqual([]);
+
+  Error: expect(received).toBe(expected)
+  Expected: 0
+  Received: 1
+  > 649 |     expect(state.sessions[0].cookieFlushCount).toBe(0);
+  #+end_example
+
+  =primeLinuxChromiumCookiesIntoSession= has no platform guard: only
+  =decryptLinuxBasicChromiumCookieValue= returns =null= off Linux. A row with a
+  plaintext =value= (the fixtures' rows) is therefore set and the store
+  flushed on macOS too, and the store is always flushed. The tests and the
+  code disagree about whether priming is Linux-only.
+
+  Several milestones already mention these failures in passing as
+  "pre-existing" (e.g. 2026-10-21-Account-Limits-Dashboard, where two of them
+  were seen), but no issue records them, so every Electron change on macOS
+  re-verifies and re-reports them.
+
+* Expected
+
+  Not specified. Proposed: specs/Interactive-Login-Requests.md (§ the profile
+  carry) names =primeLinuxChromiumCookiesIntoSession= as the Linux carry
+  primitive and is silent on other platforms. Decide whether the carry
+  primes plaintext rows on macOS and Windows, state it there, and make the
+  tests and the function agree (either a platform guard in the function, or
+  =expectLinuxCookiePriming= expecting the plaintext rows everywhere). The
+  unit project should pass on the platforms it runs on.
+
+* Evidence
+
+  On m4: a =git worktree= of e9a3f3637 with the main checkout's
+  =node_modules= linked in, then
+  =node ../node_modules/playwright/cli.js test --project=unit src/main/__tests__/automation-rpc.test.ts=
+  with the dev shell's Node 24.14.1: =7 failed, 152 passed=, the same seven.
+  The full =just electron-test-unit= on bg-packaging (BPP-M3 review): the
+  same seven are its only failures.
+
+* Related
+
+  specs/Interactive-Login-Requests.md; specs/Agent-Browsers/Agent-Browser-Profiles.md.
