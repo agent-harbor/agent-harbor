@@ -527,6 +527,25 @@ explicit:
 - The live recorder's watchdog state as a `relay` object in
   `ah session show --json`.
 
+### D16. Sessions that ended before a server joined
+
+Since `cb956baf6a` a server added to the catalog is sent every session that
+is still live when it joins (`upstream_session_owed_late`). A session that
+had already ended is not sent, and the daemon reports it once per session and
+server as `upstream_session_not_owed`. Auto-Daemonization.md AD-AREQ1 and
+AD-AREQ5 say nothing about a server added after a session ended.
+
+- (a) Do not send ended sessions. Their absence shows as `not_owed` (and
+  `not_owed_reason`) in `GetUpstreamSessions`. **Recommended**: adding a
+  server should not replay the host's history into it without being asked.
+- (b) Send every ended session the daemon still tracks, as for a live one.
+- (c) Send ended sessions only when the operator asks (for example
+  `ah servers add --backfill`). This is a new CLI flag, so it would amend
+  Auto-Daemonization.md.
+
+If (a) is chosen, `upstream_session_not_owed` drops from WARN to INFO,
+because it then reports intended behaviour.
+
 ## 8. Landed before approval
 
 Logging that [Logging-Guidelines.md](Logging-Guidelines.md) already required
