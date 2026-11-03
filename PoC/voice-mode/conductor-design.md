@@ -65,7 +65,9 @@ What is on the user's screen reaches each part in the form it can use
   identifiers), at most 2000 tokens, as a mid-session `system` item. It is
   given only while the user is silent and the talker idle: never in the
   middle of a reply, and not during the user's turn, where the talker would
-  prefill it after the user's audio, on the reply's path. A reading that
+  prefill it after the user's audio, on the reply's path. A turn end that
+  Smart Turn may still retract (veto) is part of the user's turn here, as
+  for brain notes, since the verdict may re-open it. A reading that
   says what the last one said is not sent again.
 - **Brain**: the whole reading (every identifier and the visible text) as a
   `screen` event with its next request; not again while the screen says the

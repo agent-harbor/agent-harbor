@@ -1067,11 +1067,17 @@ class Conductor:
         silent and the talker idle (conductor-design.md "Screen context"):
         never in the middle of a reply, and not during the user's turn, where
         the talker would prefill it after the user's audio, on the reply's
-        path (../latency/README.md "Screen context size"). Until then it
-        waits, and a newer reading replaces it. The brain and STT get the
-        reading at once."""
+        path (../latency/README.md "Screen context size"). A turn end that
+        Smart Turn may still retract (veto mode) counts as the user's turn,
+        as it does for brain notes (scheduler.NoteScheduler.blocked_by): the
+        verdict may re-open the turn, and the item would then sit inside it.
+        Until then it waits, and a newer reading replaces it. The brain and
+        STT get the reading at once."""
         rec = self.screen_pending
-        if rec is None or self.talker_busy or self.detector.speaking or self.detector.turn_open:
+        if rec is None:
+            return
+        c = self.conditions()  # the same view of "silent and idle" the note scheduler gets
+        if c.talker_busy or c.user_speaking or c.user_turn_open or c.turn_end_provisional:
             return
         self.screen_pending = None
         rec["sent"] = time.time()

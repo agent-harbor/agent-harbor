@@ -227,8 +227,18 @@ agent that a new conversation began (the agent session outlives conductor
 runs and would otherwise skip questions it already answered).
 
 An `amends` request does not queue behind the one it names. The brain marks
-that request superseded at once: if it is still waiting, it never runs; if
-it is running, the brain sends `session/cancel` for its turn (only if that
+that request superseded at once: if it is still waiting, it never runs, and
+the context it carried (everything but the partial words the amend
+corrects: screen readings, what the talker said, note fates) goes to the
+agent with the amending request instead, ahead of its own events, so it is
+delivered exactly once (`carried_events` in the brain's trace). That
+includes what the waiting request had itself carried over from one it
+amended, so a chain of amends delivers each event once. If the waiting
+request had itself stopped a running turn, the agent was never told so, and
+the amending prompt tells it instead (once, `stopped` in the trace): reuse
+the work only if both amends were `"extends"`, otherwise drop it. If
+it is running, nothing is carried from it (its prompt has already reached
+the agent); the brain sends `session/cancel` for its turn (only if that
 turn is the one in flight), its stream ends with `status: "superseded"` and
 no note, and the amending prompt tells the agent its work on the partial was
 stopped (with `"change": "extends"`: reuse what it found; `"differs"`: drop
@@ -323,7 +333,10 @@ request, before that turn's user event, and only the newest one. The talker
 gets the item only while the user is silent and the talker idle (no reply
 requested, generating or playing): not mid-reply, and not during the user's
 turn (the talker would prefill it after the user's audio, on the reply's
-path). It waits until then, and a newer reading replaces it. A reading
+path). With `--smart-turn veto`, a turn end Smart Turn may still retract
+counts as the user's turn, as it does for brain notes: the verdict may
+re-open the turn, and the item would then sit inside it. It waits until
+then, and a newer reading replaces it. A reading
 whose item equals the last one queued is not sent again (`unchanged`), nor
 is a reading whose content (everything but the trigger) equals the last one
 the brain was given.

@@ -23,6 +23,10 @@ Doubles, and why each is justified:
   faster streaming; it needs no GPU or network.
 - RecordingSTT returns a scripted transcript and records the audio it got;
   transcription quality is not under test.
+- FakeSources (test_screen_context.py) replaces the screen sources in the
+  screen-update test: the real ones need the Screen Recording permission and
+  read whatever is on the screen, and the test needs a known focus change at a
+  chosen moment (its header has the full justification).
 """
 
 import asyncio
@@ -40,6 +44,8 @@ from conductor import Conductor, parse_args
 from talkers import RealtimeTalker
 from test_realtime import Server
 from timeline import Timeline
+from screen import Window
+from test_screen_context import FakeSources
 from turns import PROVISIONAL, TurnDetector
 
 CANNED = "Let me check that for you, it will only take a moment."
@@ -121,8 +127,9 @@ def frame_for(n, speech):
 
 
 async def converse(mode, speech, frames, model, at_frame=None, speed=20.0, first_audio_delay=0.0,
-                   fallback=3.0):
-    """Feed `frames` real-time frames (speech inside `speech`), then silence until settled."""
+                   fallback=3.0, screen_sources=None, extra_args=()):
+    """Feed `frames` real-time frames (speech inside `speech`), then silence until settled.
+    With `screen_sources`, screen context is on (--screen mac) and reads from them."""
     at_frame = at_frame or {}
     async with Server("subset", canned=CANNED) as server:
         server.args.speed = speed
@@ -130,10 +137,12 @@ async def converse(mode, speech, frames, model, at_frame=None, speed=20.0, first
         talker = RealtimeTalker(server.url, instructions="x")
         await talker.connect()
         tl = Timeline(out=io.StringIO())
-        args = parse_args(["--input-wav", "x.wav", "--smart-turn", mode, "--note-grace", "0.3"])
+        screen = ["--screen", "mac"] if screen_sources is not None else []
+        args = parse_args(["--input-wav", "x.wav", "--smart-turn", mode, "--note-grace", "0.3", *screen,
+                           *extra_args])
         detector = TurnDetector(mode=mode, vad=ScriptedVAD(speech), model=model, fallback_secs=fallback)
         stt = RecordingSTT("Which repositories are here?")
-        c = Conductor(args, talker, stt, None, tl, detector)
+        c = Conductor(args, talker, stt, None, tl, detector, screen_sources=screen_sources)
         clock = ClockOutput(c.player)
         clock.start()
         tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
@@ -475,3 +484,47 @@ async def test_veto_then_silence_ends_the_turn_by_the_fallback():
     first, second = replies(c)
     assert c.player.played.get(first["id"], 0) == 0 and second.get("play_start")
     assert len(c.stt_audio) == 1
+
+
+async def test_veto_a_stalled_verdict_holds_a_screen_update_until_the_end_stands():
+    """As for a brain note: Smart Turn stalls after a provisional end, the
+    provisional reply plays out and the talker goes idle, and the screen
+    changes (a focus change). The user is silent and the talker idle by the
+    VAD's and the talker's account, but the verdict may still re-open the
+    turn, so the talker's screen item must wait (conductor-design.md "Screen
+    context"); once the end is confirmed it is sent, the newest reading only."""
+    model = HeldModel([0.9])
+    src = FakeSources()
+    terminal = Window(app="iTerm2", title="zsh — voice-campaign", window_id=7, pid=8)
+    seen = {}
+
+    async def stall(c):
+        await until(lambda: replies(c) and replies(c)[0].get("done") and not c.talker_busy,
+                    "the provisional reply played out and the talker is idle")
+        assert c.detector.provisional is not None, "vacuity: the verdict is still outstanding"
+        src.win, src.lines = terminal, ["$ git status", "On branch voice-campaign"]
+        for _ in range(4):  # the watcher's polls; the debounce is 0 here
+            await c.screen.check_focus()
+            await c.screen.wait_idle()
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.5)  # the ticker tries to deliver every 0.1 s meanwhile
+        # Vacuity: by the checks that held before, the moment would do.
+        seen["silent_and_idle"] = not (c.talker_busy or c.detector.speaking or c.detector.turn_open)
+        seen["still_provisional"] = c.detector.provisional is not None
+        seen["sent_while_provisional"] = [r["trigger"] for r in c.screen_items if "sent" in r]
+        seen["pending"] = c.screen_pending and c.screen_pending["trigger"]
+        model.release[0].set()
+        await until(lambda: c.turns[1].get("turn_confirmed"), "the end was confirmed")
+
+    c, lines = await converse("veto", [(5, 30)], 60, model, at_frame={40: stall}, screen_sources=src,
+                              extra_args=["--screen-debounce", "0"])
+    assert seen["sent_while_provisional"] == [], "a screen update reached the talker during a provisional turn end"
+    assert seen == {"silent_and_idle": True, "still_provisional": True, "sent_while_provisional": [],
+                    "pending": "focus_change"}, seen
+    t = c.turns[1]
+    assert t["turn_confirmed_how"] == "smart turn"
+    sent = [r for r in c.screen_items if "sent" in r]
+    assert [r["trigger"] for r in sent] == ["focus_change"]  # the speech-start reading was replaced
+    assert sent[0]["sent"] > t["turn_confirmed"]
+    said = [i for i in c.server_items if i[0] == "text" and i[1] == "system" and i[2].startswith("[screen update]")]
+    assert len(said) == 1 and "app: iTerm2" in said[0][2]
