@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-03
   :observed_in: fleet pin 7521d7f30 (ah 0.6.16) and agents 2abe08905, nixos-ci-bare-003
   :area: crates/ah-proc-contain/src/command_supervisor.rs (subreaper retirement), crates/ah-server/src/client.rs (daemon spawn), crates/ah-cli/src/agent_launchers.rs (the supervised agent tree)
@@ -49,3 +49,16 @@
   escape any session's containment (spawn through the per-user service
   manager or a launcher outside the agent tree), or the supervisor must not
   retire it.
+
+* Resolution
+
+  Fixed by db9363922 (Live-Upgrades LU-M2, OD-6). The first recorder of a session
+  tree advertises its IPC socket, pid and daemon PID file
+  (=AH_DAEMON_SPAWN_SOCKET=, =_OWNER_PID=, =_PID_FILE=); a daemon spawn
+  anywhere below it, for that daemon, asks the recorder (=EnsureDaemon=),
+  which is outside the supervised tree, to start it
+  (=crates/ah-server/src/daemon_spawn_route.rs=). Today's foreground
+  launches host their recorder in the pane process, so they are covered
+  too. Test: =daemon_spawned_in_an_agent_tree_outlives_the_session=
+  (=crates/ah-cli/tests/daemon_live_upgrade_m2.rs=), which fails with the
+  route disabled.
