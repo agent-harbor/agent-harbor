@@ -1289,15 +1289,18 @@ A "Current session" line it reads is a 5-hour window, which counts as present ev
 5-hour window (below). Its absence says nothing, because a screen that did not render the line
 and a parser that did not find it look the same.
 
-The headers carry no signal either. `anthropic-ratelimit-unified-5h-*` produces a 5-hour window,
-which is present evidence like any other. Their absence is a partial reading.
+The headers carry no signal either. `anthropic-ratelimit-unified-5h-*` produces a 5-hour window.
+With no marker it is present evidence like any other 5-hour window. Against an `absent` verdict
+it is weaker evidence than the two signals, and it flips the verdict back only when it says the
+window is limited (step 3 below). Their absence is a partial reading.
 
 ##### The served state, its precedence and its flips
 
-`ah_account_limits::five_hour_limit_state(api, page, newest_five_hour_window)` derives the state
+`ah_account_limits::five_hour_limit_state(api, page, five_hour_window)` derives the state
 when the server reads the rows. The state is never stored. Its inputs are the latest `api`
-marker, the latest `page` marker, and the `observed_at_ms` of the account's account-wide
-`rolling_5h` row (the newest 5-hour reading from any source and device):
+marker, the latest `page` marker, and the account's account-wide `rolling_5h` row (the newest
+5-hour reading from any source and device: its `observed_at_ms`, whether it was read from
+response headers, and whether its status is `limited`; `FiveHourReading`):
 
 1. **The deciding marker.** (a) is preferred, because it is the provider's own data. With only one
    marker, that one decides. With both, the `api` marker decides unless the `page` marker is
@@ -1306,11 +1309,32 @@ marker, the latest `page` marker, and the `observed_at_ms` of the account's acco
    it says **absent** and the `api` marker said present, the signals **disagree**.
 2. **Disagreement is conservative.** The state is `unknown` with reason `signals_disagree`. That is
    never absent: the 5-hour window, when there is one, is shown and read as before.
-3. **Absent, and flipping back.** A deciding `absent` holds only while no 5-hour window was observed
-   after it. A `rolling_5h` reading observed strictly after the deciding marker, from any source
-   (a header, a body, a page meter, an agent's screen), flips the state back to `present`. A
-   newer `present` marker does the same, since it decides by step 1. So the state flips back on
-   any new evidence of a 5-hour limit, and a temporary cap that returns is shown at once.
+3. **Absent, and flipping back.** A deciding `absent` holds only while no 5-hour window that can
+   flip it was observed after it. A `rolling_5h` reading observed strictly after the deciding
+   marker flips the state back to `present` when it comes from a body, a page meter or an
+   agent's screen. A reading from response headers (`is_header_reading`: source `proxy_header`,
+   the proxy and the quota probe, or a `source_detail` naming a header family, the
+   `ah credentials verify` probe) flips it back only when its status is `limited`: the provider
+   refused requests on the 5-hour window, so a 5-hour limit exists. A newer `present` marker
+   flips it back too, since it decides by step 1. So the state flips back on any new evidence
+   of a 5-hour limit except an unlimited header reading.
+
+   **Why headers cannot flip it alone (decision, Open Question 25).** Whether the unified 5-hour
+   headers keep coming on a verified account's responses is not known. If they do, and could
+   flip the verdict, every response through the proxy would flip the state back to present and
+   the next usage-API reading would flip it to absent again: the 5h cell would alternate
+   between a bar and "No 5h cap" with the account's traffic, and the order would move the
+   account between two scores. A header reading is the weaker source: it describes one
+   response's rate-limit bookkeeping, while the usage API and the page are the provider's own
+   statement of the account's limits. So the dashboard keeps the verdict of the stronger source
+   until that source says otherwise, or until a header reports the window refusing requests.
+
+   The failure mode this accepts: an account that regains a 5-hour limit, read only through the
+   proxy's headers, is shown as having none until the next usage-API or page reading (each
+   collection, or Claude Code's own `/api/oauth/usage` call through the proxy), or until the
+   window refuses requests. The headers keep recording the superseded 5-hour row meanwhile, so
+   nothing is lost when the state flips back.
+
 4. **What flips it to absent.** Only a deciding `absent` marker newer than every 5-hour window of
    the account. A later reading with no 5-hour window flips nothing. That covers a header-only
    response, a partial body, and a page that drew no meters.
@@ -5995,8 +6019,12 @@ status` keeps its table and badges as the credential-centric view;
       `severity`, `is_active` or `percent`. Add a member no fixture shows (an entitlement, a
       verification flag or a tier).
     - Do the `anthropic-ratelimit-unified-5h-*` headers still come on a verified account's
-      responses? If they do, every response flips the state back to present (step 3 of the
-      derivation), and the header rule must change.
+      responses, and with which values? Decided for now (step 3 of the derivation): a header
+      reading flips an `absent` verdict back only when it says the 5-hour window is limited, so
+      headers that keep coming cannot make the state oscillate. The accepted cost is that a
+      returning 5-hour limit read only through headers shows from the next usage-API or page
+      reading. If the capture shows the headers stop for a verified account, a header reading
+      could be allowed to flip the verdict again.
     - Does the claude.ai Settings > Usage page draw any element in place of the "Current session"
       bar, and does the in-page JSON route answer for every profile (so the DOM signal is
       rarely used)?

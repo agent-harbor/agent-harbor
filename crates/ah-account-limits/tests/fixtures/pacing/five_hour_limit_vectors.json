@@ -744,6 +744,71 @@
         "reason": null,
         "decided_by": "usage_page"
       }
+    },
+    {
+      "name": "a header 5-hour reading after the usage API's absent verdict does not flip it (Open Question 25)",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "ok",
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "a verification probe's header reading does not flip it either",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "provider_api",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "warning",
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "a header reading that the 5-hour window is limited flips it back",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "limited",
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
+    },
+    {
+      "name": "a header 5-hour reading with no marker is present",
+      "api": null,
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "ok",
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
     }
   ]
 }

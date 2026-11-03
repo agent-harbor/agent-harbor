@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::headers::ObservedAccount;
+use crate::headers::{HeaderFamily, ObservedAccount};
 use crate::model::{
     LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation, WindowStatus,
     WindowValues,
@@ -279,8 +279,58 @@ impl FiveHourLimit {
     }
 }
 
-/// An account's 5-hour limit from its latest `api` and `page` markers and the
-/// `observed_at_ms` of its account-wide `rolling_5h` row (spec § "Accounts
+/// Whether a reading of `source` with `source_detail` was read from a
+/// response's rate-limit headers: the proxy's passive reading and the quota
+/// probe (`proxy_header`), or `ah credentials verify`'s probe, which records
+/// its header windows as `provider_api` with the header family as
+/// `source_detail` (`ah_credentials::account_limits::probe_observations`).
+pub fn is_header_reading(source: LimitSource, source_detail: Option<&str>) -> bool {
+    source == LimitSource::ProxyHeader
+        || source_detail
+            .is_some_and(|detail| HeaderFamily::ALL.iter().any(|family| family.as_str() == detail))
+}
+
+/// The account's account-wide `rolling_5h` row as [`five_hour_limit_state`]
+/// reads it: when it was observed, and how much it can say against an
+/// `absent` verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiveHourReading {
+    /// When the reading was observed (skew-corrected).
+    pub observed_at_ms: i64,
+    /// Read from response headers ([`is_header_reading`]): the
+    /// `anthropic-ratelimit-unified-5h-*` family.
+    pub from_headers: bool,
+    /// The reading's status is `limited`: the provider refused requests on
+    /// the 5-hour window.
+    pub limited: bool,
+}
+
+impl FiveHourReading {
+    /// The reading a stored `rolling_5h` row is.
+    pub fn of_values(values: &WindowValues) -> Self {
+        Self {
+            observed_at_ms: values.observed_at_ms,
+            from_headers: is_header_reading(values.source, values.source_detail.as_deref()),
+            limited: values.status == WindowStatus::Limited,
+        }
+    }
+
+    /// Whether this reading, observed after a deciding `absent` marker,
+    /// flips the state back to present (spec § "Accounts with no 5-hour
+    /// limit", step 3, and Open Question 25): any reading but a header one,
+    /// and a header one only when it says the window is limited. Whether the
+    /// unified 5-hour headers keep coming on a verified account's responses
+    /// is not known; if they do, they would flip an `absent` back on every
+    /// response through the proxy, so a header reading, a weaker source than
+    /// the usage API or the page, cannot do it alone. A refusal on the
+    /// 5-hour window is the exception: a limit that refuses requests exists.
+    pub fn can_flip_absent(&self) -> bool {
+        !self.from_headers || self.limited
+    }
+}
+
+/// An account's 5-hour limit from its latest `api` and `page` markers and its
+/// account-wide `rolling_5h` row ([`FiveHourReading`]) (spec § "Accounts
 /// with no 5-hour limit", "The served state, its precedence and its flips"):
 ///
 /// 1. the deciding marker: the `api` one, unless the `page` one is strictly
@@ -289,14 +339,17 @@ impl FiveHourLimit {
 ///    present `api` one is a disagreement;
 /// 2. a disagreement is `unknown` (`signals_disagree`), never absent;
 /// 3. a deciding absent holds only while no 5-hour window was observed after
-///    it; a later one flips the state back to present;
+///    it that can flip it ([`FiveHourReading::can_flip_absent`]: not a
+///    header reading, unless that says the window is limited); a later one
+///    flips the state back to present;
 /// 4. only that flips it to absent: a reading with no 5-hour window writes no
 ///    marker and changes nothing;
-/// 5. with no marker, present when a 5-hour window exists, else unknown.
+/// 5. with no marker, present when a 5-hour window exists (from any source),
+///    else unknown.
 pub fn five_hour_limit_state(
     api: Option<FiveHourMarker>,
     page: Option<FiveHourMarker>,
-    five_hour_window_observed_at_ms: Option<i64>,
+    five_hour_window: Option<FiveHourReading>,
 ) -> FiveHourLimit {
     let deciding = match (api, page) {
         (None, None) => None,
@@ -327,7 +380,7 @@ pub fn five_hour_limit_state(
         decided_by: Some(FiveHourEvidence::Window),
     };
     match deciding {
-        None => match five_hour_window_observed_at_ms {
+        None => match five_hour_window {
             Some(_) => present_by_window(),
             None => FiveHourLimit {
                 state: FiveHourLimitState::Unknown,
@@ -342,7 +395,9 @@ pub fn five_hour_limit_state(
                 decided_by: Some(FiveHourEvidence::Marker(signal)),
             },
             FiveHourVerdict::Absent => {
-                if five_hour_window_observed_at_ms.is_some_and(|at| at > marker.observed_at_ms) {
+                if five_hour_window.is_some_and(|reading| {
+                    reading.observed_at_ms > marker.observed_at_ms && reading.can_flip_absent()
+                }) {
                     present_by_window()
                 } else {
                     FiveHourLimit {
@@ -437,6 +492,25 @@ mod tests {
 
     use FiveHourVerdict::{Absent, Present};
 
+    /// A 5-hour reading at `at` from a source that is not a header (a body,
+    /// a page meter, an agent's screen).
+    fn reading(at: i64) -> Option<FiveHourReading> {
+        Some(FiveHourReading {
+            observed_at_ms: at,
+            from_headers: false,
+            limited: false,
+        })
+    }
+
+    /// A 5-hour reading at `at` from the unified headers, `limited` or not.
+    fn header(at: i64, limited: bool) -> Option<FiveHourReading> {
+        Some(FiveHourReading {
+            observed_at_ms: at,
+            from_headers: true,
+            limited,
+        })
+    }
+
     #[test]
     fn test_al48_the_marker_scopes_and_labels_round_trip() {
         assert!(is_five_hour_limit_marker(
@@ -477,11 +551,11 @@ mod tests {
         assert_eq!(none.state, FiveHourLimitState::Unknown);
         assert_eq!(none.reason, Some(FiveHourUnknownReason::NoEvidence));
         // A 5-hour window with no marker is present.
-        let window = five_hour_limit_state(None, None, Some(5));
+        let window = five_hour_limit_state(None, None, reading(5));
         assert_eq!(window.state, FiveHourLimitState::Present);
         assert_eq!(window.decided_by, Some(FiveHourEvidence::Window));
         // An absent API marker newer than the window: absent.
-        let absent = five_hour_limit_state(marker(Absent, 10), None, Some(5));
+        let absent = five_hour_limit_state(marker(Absent, 10), None, reading(5));
         assert!(absent.is_absent());
         assert_eq!(
             absent.decided_by,
@@ -490,35 +564,79 @@ mod tests {
         // With no 5-hour window at all.
         assert!(five_hour_limit_state(marker(Absent, 10), None, None).is_absent());
         // The page alone decides when there is no API marker.
-        assert!(five_hour_limit_state(None, marker(Absent, 10), Some(5)).is_absent());
+        assert!(five_hour_limit_state(None, marker(Absent, 10), reading(5)).is_absent());
     }
 
     #[test]
     fn test_al48_a_newer_five_hour_reading_flips_absent_back_to_present() {
-        let flipped = five_hour_limit_state(marker(Absent, 10), None, Some(11));
+        let flipped = five_hour_limit_state(marker(Absent, 10), None, reading(11));
         assert_eq!(flipped.state, FiveHourLimitState::Present);
         assert_eq!(flipped.decided_by, Some(FiveHourEvidence::Window));
         // The same instant is not newer.
-        assert!(five_hour_limit_state(marker(Absent, 10), None, Some(10)).is_absent());
+        assert!(five_hour_limit_state(marker(Absent, 10), None, reading(10)).is_absent());
         // A newer present marker of the same signal (the merge keeps the
         // newest) is present.
         assert_eq!(
-            five_hour_limit_state(marker(Present, 12), None, Some(12)).state,
+            five_hour_limit_state(marker(Present, 12), None, reading(12)).state,
+            FiveHourLimitState::Present
+        );
+    }
+
+    /// Open Question 25: the unified 5-hour headers may keep coming on a
+    /// verified account's responses. A header reading newer than a deciding
+    /// absent verdict does not flip it (else every proxied response would),
+    /// unless it says the 5-hour window is limited; with no marker a header
+    /// reading is present evidence as before.
+    #[test]
+    fn test_al48_a_header_reading_cannot_flip_an_absent_verdict_unless_limited() {
+        for decided in [
+            five_hour_limit_state(marker(Absent, 10), None, header(11, false)),
+            five_hour_limit_state(None, marker(Absent, 10), header(11, false)),
+        ] {
+            assert!(decided.is_absent(), "{decided:?}");
+        }
+        let refused = five_hour_limit_state(marker(Absent, 10), None, header(11, true));
+        assert_eq!(refused.state, FiveHourLimitState::Present);
+        assert_eq!(refused.decided_by, Some(FiveHourEvidence::Window));
+        let unmarked = five_hour_limit_state(None, None, header(11, false));
+        assert_eq!(unmarked.state, FiveHourLimitState::Present);
+        // A newer present marker still decides whatever the headers say.
+        assert_eq!(
+            five_hour_limit_state(marker(Present, 12), None, header(11, false)).state,
             FiveHourLimitState::Present
         );
     }
 
     #[test]
+    fn test_al48_header_readings_are_told_from_the_others_by_source_and_family() {
+        use crate::model::LimitSource as S;
+        assert!(is_header_reading(
+            S::ProxyHeader,
+            Some("anthropic-ratelimit-unified")
+        ));
+        assert!(is_header_reading(S::ProxyHeader, None));
+        // `ah credentials verify`'s probe: `provider_api` with the family.
+        assert!(is_header_reading(
+            S::ProviderApi,
+            Some("anthropic-ratelimit-unified")
+        ));
+        assert!(!is_header_reading(S::ProviderApi, Some("/api/oauth/usage")));
+        assert!(!is_header_reading(S::ProxyBody, Some("/api/oauth/usage")));
+        assert!(!is_header_reading(S::BrowserPage, None));
+        assert!(!is_header_reading(S::AgentOutput, None));
+    }
+
+    #[test]
     fn test_al48_the_api_signal_takes_precedence_and_disagreement_is_unknown() {
         // Page newer, absent, against an older present API: disagree.
-        let disagree = five_hour_limit_state(marker(Present, 10), marker(Absent, 20), Some(10));
+        let disagree = five_hour_limit_state(marker(Present, 10), marker(Absent, 20), reading(10));
         assert_eq!(disagree.state, FiveHourLimitState::Unknown);
         assert_eq!(
             disagree.reason,
             Some(FiveHourUnknownReason::SignalsDisagree)
         );
         // Page older and absent, API newer and present: the API decides.
-        let api_newer = five_hour_limit_state(marker(Present, 20), marker(Absent, 10), Some(20));
+        let api_newer = five_hour_limit_state(marker(Present, 20), marker(Absent, 10), reading(20));
         assert_eq!(api_newer.state, FiveHourLimitState::Present);
         assert_eq!(
             api_newer.decided_by,
@@ -526,7 +644,7 @@ mod tests {
         );
         // Page older and present, API newer and absent: the API decides.
         assert!(
-            five_hour_limit_state(marker(Absent, 20), marker(Present, 10), Some(10)).is_absent()
+            five_hour_limit_state(marker(Absent, 20), marker(Present, 10), reading(10)).is_absent()
         );
         // Page newer and present against an absent API: the bar reappeared.
         let back = five_hour_limit_state(marker(Absent, 10), marker(Present, 20), None);
@@ -536,7 +654,7 @@ mod tests {
             Some(FiveHourEvidence::Marker(FiveHourSignal::UsagePage))
         );
         // Both absent: absent, decided by the newer.
-        let both = five_hour_limit_state(marker(Absent, 10), marker(Absent, 20), Some(5));
+        let both = five_hour_limit_state(marker(Absent, 10), marker(Absent, 20), reading(5));
         assert!(both.is_absent());
         assert_eq!(
             both.decided_by,
@@ -561,16 +679,29 @@ mod tests {
         };
         let vectors = fixture["derivation"].as_array().expect("derivation");
         assert!(
-            vectors.len() >= 9,
+            vectors.len() >= 13,
             "the fixture lost its derivation vectors"
         );
         for vector in vectors {
             let name = vector["name"].as_str().expect("name");
-            let state = five_hour_limit_state(
-                read(&vector["api"]),
-                read(&vector["page"]),
-                vector["five_hour_window_observed_at_ms"].as_i64(),
-            );
+            // The 5-hour row: when, from which source (a body's when the
+            // vector names none) and with which status.
+            let window = vector["five_hour_window_observed_at_ms"].as_i64().map(|at| {
+                let source = vector["five_hour_window_source"]
+                    .as_str()
+                    .map_or(LimitSource::ProviderApi, |source| {
+                        LimitSource::parse(source).expect("a known source")
+                    });
+                FiveHourReading {
+                    observed_at_ms: at,
+                    from_headers: is_header_reading(
+                        source,
+                        vector["five_hour_window_source_detail"].as_str(),
+                    ),
+                    limited: vector["five_hour_window_status"].as_str() == Some("limited"),
+                }
+            });
+            let state = five_hour_limit_state(read(&vector["api"]), read(&vector["page"]), window);
             let expected = &vector["expected"];
             assert_eq!(state.state.as_str(), expected["state"], "{name}: state");
             assert_eq!(

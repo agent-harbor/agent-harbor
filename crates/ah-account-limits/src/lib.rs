@@ -119,9 +119,9 @@ pub use bodies::{
 pub use five_hour_limit::{
     ClaudePlanTier, FIVE_HOUR_LIMIT_API_SCOPE, FIVE_HOUR_LIMIT_PAGE_SCOPE,
     FIVE_HOUR_LIMIT_SCOPE_PREFIX, FiveHourEvidence, FiveHourLimit, FiveHourLimitState,
-    FiveHourMarker, FiveHourSignal, FiveHourUnknownReason, FiveHourVerdict, five_hour_limit_state,
-    five_hour_marker_observation, is_five_hour_limit_marker, is_five_hour_limit_marker_str,
-    verified,
+    FiveHourMarker, FiveHourReading, FiveHourSignal, FiveHourUnknownReason, FiveHourVerdict,
+    five_hour_limit_state, five_hour_marker_observation, is_five_hour_limit_marker,
+    is_five_hour_limit_marker_str, is_header_reading, verified,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,

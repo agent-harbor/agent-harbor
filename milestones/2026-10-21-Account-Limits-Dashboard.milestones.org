@@ -10232,9 +10232,13 @@
         newer page that agrees, or that shows the bar again, decides. A newer
         page without the bar against a present API is =unknown=
         (=signals_disagree=), never absent.
-      - Absent holds only while no 5-hour window was observed after the
-        deciding marker. Any newer 5-hour reading, from any source, flips the
-        state back to present.
+      - Absent holds only while no 5-hour window that can flip it was
+        observed after the deciding marker. A newer 5-hour reading from a
+        body, a page meter or an agent's screen flips the state back to
+        present; a header reading (=proxy_header=, or the verify probe's
+        header family) flips it only when it says the window is limited
+        (review decision, Open Question 25: headers that keep coming on a
+        verified account cannot make the state oscillate).
       - A reading without a 5-hour window writes no marker and changes
         nothing.
     - *Pacing.*
@@ -10327,7 +10331,7 @@
 
     - test_name: test_al48_* (unit), five_hour_limit.rs
       file: crates/ah-account-limits/src/five_hour_limit.rs
-      description: Markers and labels round-trip. Absent needs a marker and is never the default. A newer 5-hour reading flips absent back. The API signal takes precedence, and disagreement is unknown. The shared derivation vectors (9 cases) hold. Plan tiers follow the rename. =verified= is known only from the evidence.
+      description: Markers and labels round-trip. Absent needs a marker and is never the default. A newer 5-hour reading flips absent back; an unlimited header reading does not, a limited one does. The API signal takes precedence, and disagreement is unknown. The shared derivation vectors (13 cases) hold. Plan tiers follow the rename. =verified= is known only from the evidence.
       status: passing
       falsifying_mutation: M1 (a disagreement read as the API's verdict): derivation vectors and precedence red. M2 (no flip back): flip and derivation red.
     - test_name: test_al48_the_shared_vectors_hold_for_accounts_with_no_five_hour_limit, test_al48_an_absent_five_hour_limit_binds_on_the_weekly_window_alone
@@ -10433,7 +10437,7 @@
        - no 5h percentage, bar or ETA;
        - the plan reads Ultra;
        - the default order places it by its weekly pace.
-    5. Check whether =anthropic-ratelimit-unified-5h-*= headers still arrive on step 1's account (Open Question 25). If they do, the state flips back to present on every response, and the header rule must change.
+    5. Check whether =anthropic-ratelimit-unified-5h-*= headers still arrive on step 1's account, and with which values (Open Question 25). Success: =five_hour_limit.state= stays =absent= while traffic flows through the proxy (a header reading flips it only when limited). If the headers stop for a verified account, record it: the header rule could then be relaxed.
     6. Check whether the stored login's =subscriptionType= or =rateLimitTier= changed with the rename. Report the value's shape only.
 
 *** Modules to Study & Entry Points

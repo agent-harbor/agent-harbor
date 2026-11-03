@@ -70,10 +70,10 @@ use std::time::Duration;
 use ah_account_limits::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, ClaudePlanTier,
     CollectorOutcome, CredentialFacts, FiveHourEvidence, FiveHourLimit, FiveHourLimitState,
-    FiveHourMarker, FiveHourSignal, Freshness, LimitProvider, PacingBasis, PacingWindow,
-    SignedInState, WindowKind, WindowStatus, WindowValues, availability, availability_order,
-    five_hour_limit_state, is_five_hour_limit_marker, limit_provider_for, peak_used_percent,
-    signed_in_given_evidence, view_window,
+    FiveHourMarker, FiveHourReading, FiveHourSignal, Freshness, LimitProvider, PacingBasis,
+    PacingWindow, SignedInState, WindowKind, WindowStatus, WindowValues, availability,
+    availability_order, five_hour_limit_state, is_five_hour_limit_marker, limit_provider_for,
+    peak_used_percent, signed_in_given_evidence, view_window,
 };
 use ah_account_limits_hub::{CopyScope, ReadMode, StreamFrame};
 use ah_local_db::{
@@ -554,12 +554,14 @@ impl AccountRows {
 
     /// The account's 5-hour limit (milestone AL48;
     /// `ah_account_limits::five_hour_limit_state` over its latest markers and
-    /// its 5-hour window, served or superseded).
+    /// its 5-hour window, served or superseded, with the window's source: a
+    /// header reading cannot flip an absent verdict back unless it is
+    /// limited).
     fn five_hour_limit(&self) -> FiveHourLimit {
         five_hour_limit_state(
             self.five_hour_marker(FiveHourSignal::UsageApi).map(|(_, marker)| marker),
             self.five_hour_marker(FiveHourSignal::UsagePage).map(|(_, marker)| marker),
-            self.five_hour_window().map(|row| row.values.observed_at_ms),
+            self.five_hour_window().map(|row| FiveHourReading::of_values(&row.values)),
         )
     }
 
