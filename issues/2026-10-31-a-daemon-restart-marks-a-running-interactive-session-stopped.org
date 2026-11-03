@@ -82,28 +82,65 @@
   does not make the session =running= again, locally or on the hub.
 
   Each daemon restart therefore leaves only the sessions launched since then
-  listed =running=. That, together with =--no-record= launches, accounts for
-  the hub's "one per host".
+  listed =running=.
 
-  Not explained by this issue (recorded here because the same comparison
-  found them; the other hosts were not reachable from here):
+** Across the fleet (read-only, every reachable host, 2026-11-03 ~07:30Z)
 
-  - Four hub sessions read =running= with no host, no agent version and no
-    =withheld= list, created 2026-11-02 06:55-07:02Z, one updated at
-    2026-11-03 06:15Z. That is the shape of a registration by a daemon
-    older than 6b292044f5, which sends neither field. Two hosts with 4 and 3 tmux sessions
-    appear under no host name on the hub, so one of them likely runs an
-    older daemon.
-  - Two other hosts each have one hub session reading =running= (created
-    06:06Z, last updated 06:06:3xZ, the agent then =awaiting_input=), while
-    nothing runs there. That is the shape of a session whose origin daemon
-    stopped before it could re-register the end; the hub has no way to
-    expire it.
-  - The same daemon log holds a steady stream of failed =ah daemon serve=
-    spawns ("migration 20261030000300 was previously applied but is
-    missing"), several a second. Their binary is older than the database.
-    The likely source is the recorders still running the binary they were
-    launched with.
+   The daemons of L1, L2, L4, L5 and L6 restarted between 06:04 and
+   06:08Z, when the current pin was rolled out (L3 last restarted on
+   2026-11-02 at 16:54Z). Each restart logged both startup passes,
+   for example "marked stale persisted running sessions as stopped …
+   stopped_sessions=N". Each =ai --ah-lite= session runs as a recorded
+   =ah claude= with a supervised =ah claude --no-record= child. The child
+   is the same session, not one of its own, so the recorded processes are
+   the sessions:
+
+   | Host                | Recorded live | Outbox finalized (stopped on hub) | Running on hub |
+   |---------------------+---------------+-----------------------------------+----------------|
+   | Linux host L1       |             5 |                                 4 |              1 |
+   | Linux host L2       |             9 |      5 (3 more stopped, not final) |              1 |
+   | Linux host L3       |             7 |      1 (4 have no outbox, below)  | 2, +4 no host  |
+   | Linux host L4       |             6 |                                 5 |              1 |
+   | Linux host L5       |             2 |                                 2 |              0 |
+   | Linux host L6       |             3 |                                 3 |              0 |
+   | macOS host M1       |             1 |                                 0 |              1 |
+   | M2, M3, Linux L7    |             0 |                                 - | 1 stale each on M2, M3 |
+
+   The process scan can miss a session (it matches launcher command lines;
+   L1 has one more live session than it found), so the counts are lower
+   bounds. The restarts account for 20 of the live sessions that the hub lists as
+   stopped. The hub's other discrepancies have separate causes:
+
+   - *Never registered by the current daemon (L3).* The four
+     hub sessions with no host and no agent version (=2c827615=,
+     =334c6d28=, =707e8c3d=, =269ade17=) are live on L3.
+     They have been running since 2026-11-02 ~07:00Z. Each one's recording
+     directory holds only =recording.ahr=: no =events.ahr=, no =upstream/=
+     outbox. The daemon log shows each recorder's control link established
+     at launch, and nothing about registering it. So the current daemon
+     (since 2026-11-02 18:54) owes the hub nothing for them, and the
+     registration the hub holds came from an earlier daemon, without the
+     identity. The present logs cannot tell how. Diagnosing it needs the registration and recorder-registration logging
+     being added for this issue.
+   - *A daemon that cannot reach the hub (M2, M3).* The stale =running=
+     entry on each is a short session the daemon started with at 06:06Z.
+     Locally it is =completed= (06:06:42Z), and its outbox holds =acked 4=,
+     unfinalized. The daemon's upstream went offline at 06:06:37-40Z
+     ("stream closed because of a broken pipe") and has not come back:
+     =ah servers status= reads =offline=, 192 failures, last error =tcp
+     connect error: No route to host (os error 65)=. Meanwhile =curl= to the
+     same URL from a shell on the same host answers 200. Filed as
+     issues/2026-11-03-a-macos-daemon-loses-its-hub-with-no-route-to-host-while-the-host-reaches-it.org.
+
+   The earlier guesses in this section were wrong: the no-host entries are
+   not from an older daemon on the hosts with no name on the hub, and
+   the M2 and M3 entries are not from a daemon that stopped.
+
+   Also seen: a steady stream of failed =ah daemon serve= spawns on
+   L2 ("migration 20261030000300 was previously applied but
+   is missing"), several a second. Their binary is older than the database;
+   the likely source is recorders still running the binary they were
+   launched with.
 
 * Spec
 
