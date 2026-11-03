@@ -783,6 +783,18 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   Proposed on 2026-11-03 for the operator to confirm.
 - **OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
   budget of the account-limits reader.
+  Input from account-limits AL49 (2026-11-03): its readers apply the cap to
+  connection establishment only (name resolution, TCP, TLS), which is what
+  the failures that move on above are; an address that accepted the
+  connection has the rest of the caller's deadline to answer. A cap on the
+  whole attempt would fail every request a healthy hub answers more slowly
+  than the cap (a large list, a batch stored before it is acknowledged) at
+  every address, and report a slow hub as unreachable. The cost of the
+  connect-only reading: an address that accepts and then hangs (a forwarder
+  whose hub is gone, a pooled connection whose route died silently) holds
+  one request until the deadline, after which the order restarts at `url`.
+  1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
+  how long a dropped route costs each walk.
 
 ## 4. Platform split
 

@@ -21,7 +21,9 @@
 //! passes: the resolver chooses the address, a transport failure or a `421`
 //! moves on, and when no address answers the walk's typed outcome is
 //! [`TransportError::DeadlineExhausted`] or
-//! [`TransportError::AllAddressesRefused`]. A stream's deadline covers
+//! [`TransportError::AllAddressesRefused`]. The resolver's per-address cap
+//! bounds connecting to an address; an address that accepted the
+//! connection has the rest of the deadline to answer. A stream's deadline covers
 //! connecting up to its response headers; once open, nothing here closes it
 //! for time (the reader's silence rule does), and when its connection breaks
 //! the address is forgotten, so the reconnect starts the order again at
@@ -112,8 +114,9 @@ pub struct RestHubTransport {
 impl RestHubTransport {
     /// How long establishing a connection may take; a hub behind a dropped
     /// route otherwise waits for the operating system's connect timeout. The
-    /// reader bounds the whole request by `hub-timeout` as well, and a
-    /// multi-address entry each attempt by the resolver's cap.
+    /// reader bounds the whole request by `hub-timeout` as well. For an
+    /// entry of several addresses [`HubAddresses::new`] replaces it with the
+    /// resolver's per-address cap.
     pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// A transport over `client` and every address it knows
@@ -121,7 +124,7 @@ impl RestHubTransport {
     pub fn new(client: RestClient) -> Result<Self, RestClientError> {
         Ok(Self::with_addresses(Arc::new(HubAddresses::new(
             Self::prepare(client)?,
-        ))))
+        )?)))
     }
 
     /// `client` with the connect bound this transport needs; a caller that

@@ -191,6 +191,10 @@ enum Mode {
     Hang,
     /// One fixed status, then the connection closes.
     Status(u16),
+    /// The bytes go to the hub and back, but the hub's answer is held back
+    /// this long after the connection was accepted (a hub slow to produce
+    /// its response headers: a large list, a slow link).
+    Slow(Duration),
 }
 
 struct Relay {
@@ -282,6 +286,18 @@ async fn serve(mut socket: tokio::net::TcpStream, mode: Mode, hub: SocketAddr) {
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
             }
         }
+        Mode::Slow(delay) => {
+            if let Ok(upstream) = tokio::net::TcpStream::connect(hub).await {
+                let (mut from_client, mut to_client) = socket.into_split();
+                let (mut from_hub, mut to_hub) = upstream.into_split();
+                let request = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_hub).await;
+                });
+                tokio::time::sleep(delay).await;
+                let _ = tokio::io::copy(&mut from_hub, &mut to_client).await;
+                request.abort();
+            }
+        }
         Mode::Hang => std::future::pending::<()>().await,
         Mode::Status(status) => {
             // Read the request head, then answer.
@@ -356,6 +372,7 @@ fn reader(
         .with_alternate_bases(&addresses[1..])
         .expect("the fallbacks share the url's scheme, port and path");
     let addresses = HubAddresses::new(RestHubTransport::prepare(client).expect("client"))
+        .expect("addresses")
         .with_selector_clock(clock.clock());
     let target = HubTarget {
         name: "hub-a".to_string(),
@@ -468,14 +485,43 @@ async fn e2e_al49_a_refused_primary_is_served_by_the_fallback_as_the_hub() {
     hub.shutdown();
 }
 
-/// The primary accepts and never answers: the per-address cap moves on to
-/// the fallback in time, well inside `hub-timeout`.
+/// An address whose connection is never established: a loopback listener
+/// with an accept queue of one, filled and never accepted, so the kernel
+/// drops every further SYN and a connect waits (a dropped route, a host that
+/// is off the network). Held until dropped.
+struct Blackhole {
+    _listener: tokio::net::TcpListener,
+    _filling: Vec<std::net::TcpStream>,
+}
+
+async fn blackhole(at: SocketAddr) -> Blackhole {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket.bind(at).expect("bind the blackhole");
+    let listener = socket.listen(0).expect("listen");
+    let mut filling = Vec::new();
+    for _ in 0..16 {
+        match std::net::TcpStream::connect_timeout(&at, Duration::from_millis(300)) {
+            Ok(stream) => filling.push(stream),
+            Err(_) => {
+                return Blackhole {
+                    _listener: listener,
+                    _filling: filling,
+                };
+            }
+        }
+    }
+    panic!("the blackhole's accept queue never filled");
+}
+
+/// The primary never completes the connection: the per-address cap bounds
+/// connection establishment, so the walk moves on to the fallback after the
+/// cap, well inside `hub-timeout`.
 #[tokio::test]
-async fn e2e_al49_a_hanging_primary_moves_on_within_the_cap() {
+async fn e2e_al49_a_primary_that_never_connects_moves_on_within_the_cap() {
     let hub = start_hub().await;
     let device = device().await;
-    let (mut primary, mut fallback) = relays(&hub).await;
-    primary.set(Mode::Hang).await;
+    let (primary, mut fallback) = relays(&hub).await;
+    let _hole = blackhole(primary.at).await;
     fallback.set(Mode::Forward).await;
     let reader = reader(
         &[primary.url(), fallback.url()],
@@ -493,9 +539,60 @@ async fn e2e_al49_a_hanging_primary_moves_on_within_the_cap() {
     let cap = ah_config_types::server::DEFAULT_ADDRESS_ATTEMPT_CAP;
     assert!(
         waited >= cap && waited < cap + Duration::from_millis(1000),
-        "the hung primary cost {waited:?}"
+        "the unreachable primary cost {waited:?}"
     );
-    assert_eq!(primary.accepted(), 1, "the primary was tried first");
+    assert!(fallback.accepted() >= 1);
+    hub.shutdown();
+}
+
+/// A hub slower than the per-address cap to send its response headers
+/// (1.5 s against the 1 s cap) on a multi-address entry: the address that
+/// accepted the connection owns the rest of `hub-timeout`. The read, the
+/// one-account read and the stream are the hub's, from `url`; there is no
+/// outage, and the fallback is never contacted (with the fallback down, a
+/// failover would have been an outage).
+#[tokio::test]
+async fn e2e_al49_a_hub_slower_than_the_cap_is_not_an_outage_or_a_failover() {
+    let hub = start_hub().await;
+    let device = device().await;
+    let (mut primary, mut fallback) = relays(&hub).await;
+    let slow = Duration::from_millis(1500);
+    primary.set(Mode::Slow(slow)).await;
+    let reader = reader(
+        &[primary.url(), fallback.url()],
+        Duration::from_secs(3),
+        &device,
+        &SkewedClock::default(),
+    );
+    // The fallback is down: moving on would end the read in an outage.
+    let started = Instant::now();
+    let list = reader
+        .list(&AccountLimitsQuery::default(), ReadMode::Hub)
+        .await
+        .expect("the hub's list");
+    assert!(started.elapsed() >= slow, "{:?}", started.elapsed());
+    assert_hub(&list, &[&primary, &fallback]);
+    assert!(reader.outage().is_none());
+
+    // The fallback up, and a stream on a new client (its own connection,
+    // so its headers are held back too): still no failover.
+    fallback.set(Mode::Forward).await;
+    let streaming = self::reader(
+        &[primary.url(), fallback.url()],
+        Duration::from_secs(3),
+        &device,
+        &SkewedClock::default(),
+    );
+    let started = Instant::now();
+    let mut events = streaming.events(AccountLimitsQuery::default(), ReadMode::Hub);
+    match next_frame(&mut events, Duration::from_secs(10)).await {
+        StreamFrame::Snapshot(snapshot) => assert_hub(&snapshot, &[&primary, &fallback]),
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() >= slow, "{:?}", started.elapsed());
+    assert!(streaming.outage().is_none());
+    assert_eq!(fallback.accepted(), 0, "a slow answer is not a failover");
+    assert!(primary.accepted() >= 2, "{}", primary.accepted());
     hub.shutdown();
 }
 
@@ -585,9 +682,11 @@ async fn e2e_al49_every_address_down_is_all_addresses_unreachable() {
     hub.shutdown();
 }
 
-/// Every address hangs: the deadline runs out first, which is its own
-/// reason. A single hung address keeps its AL40 reason and its whole
-/// deadline (the cap does not apply to it).
+/// The primary accepts and never answers: it owns the whole deadline (the
+/// cap bounds connecting only), the deadline runs out, which is its own
+/// reason, and the fallback is never contacted (all addresses name one hub,
+/// which accepted the request). A single hung address keeps its AL40 reason
+/// and its whole deadline.
 #[tokio::test]
 async fn e2e_al49_slow_addresses_exhaust_the_deadline() {
     let hub = start_hub().await;
@@ -617,7 +716,7 @@ async fn e2e_al49_slow_addresses_exhaust_the_deadline() {
         waited >= timeout && waited < timeout + Duration::from_millis(1000),
         "{waited:?}"
     );
-    assert_eq!((primary.accepted(), fallback.accepted()), (1, 1));
+    assert_eq!((primary.accepted(), fallback.accepted()), (1, 0));
 
     let reader_one = reader(&[primary.url()], timeout, &device, &SkewedClock::default());
     let started = Instant::now();
@@ -757,5 +856,65 @@ async fn e2e_al49_the_reprobe_returns_to_url_when_it_recovers() {
     let list = reader.list(&query, ReadMode::Hub).await.expect("through url");
     assert_hub(&list, &[&primary, &fallback]);
     assert_eq!(fallback.accepted(), 0, "url is used again");
+    hub.shutdown();
+}
+
+/// The sticky fallback accepts the connection and then hangs, while `url`
+/// has recovered. The read runs into its deadline (`all_addresses_timeout`),
+/// and that attempt's address is reported as failed: the outage's probe
+/// walks from `url`, which answers, and the outage ends without the hung
+/// fallback being asked again. (Were the hung address left sticky, every
+/// probe would ask it first and the outage would never end.)
+#[tokio::test]
+async fn e2e_al49_a_deadline_at_the_sticky_fallback_sends_the_next_walk_to_url() {
+    let hub = start_hub().await;
+    let device = device().await;
+    let (mut primary, mut fallback) = relays(&hub).await;
+    fallback.set(Mode::Forward).await;
+    let reader = reader(
+        &[primary.url(), fallback.url()],
+        Duration::from_secs(1),
+        &device,
+        &SkewedClock::default(),
+    );
+    let query = AccountLimitsQuery::default();
+    let list = reader.list(&query, ReadMode::Hub).await.expect("through the fallback");
+    assert_hub(&list, &[&primary, &fallback]);
+
+    // `url` recovers; the fallback's open connection dies, and from now on
+    // it accepts and never answers. The client notices the closed pooled
+    // connection before the next read.
+    primary.set(Mode::Forward).await;
+    fallback.set(Mode::Hang).await;
+    fallback.kill_connections();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fallback.reset_count();
+    primary.reset_count();
+    let list = reader.list(&query, ReadMode::Hub).await.expect("the local copy");
+    assert_fallback(
+        &list,
+        view_reason::ALL_ADDRESSES_TIMEOUT,
+        &[&primary, &fallback],
+    );
+    assert_eq!(
+        (primary.accepted(), fallback.accepted()),
+        (0, 1),
+        "the sticky fallback was asked"
+    );
+
+    // The outage's probe (1 s after the failure) walks from `url`.
+    let until = Instant::now() + Duration::from_secs(10);
+    while reader.outage().is_some() {
+        assert!(Instant::now() < until, "the outage never ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let list = reader.list(&query, ReadMode::Hub).await.expect("through url");
+    assert_hub(&list, &[&primary, &fallback]);
+    assert!(primary.accepted() >= 1, "url answered");
+    assert_eq!(
+        fallback.accepted(),
+        1,
+        "the hung fallback was not asked again"
+    );
     hub.shutdown();
 }

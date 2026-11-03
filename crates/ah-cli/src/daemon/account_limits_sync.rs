@@ -256,7 +256,7 @@ impl TargetResolver {
         let addresses = access
             .rest_client(ah_rest_client::AuthConfig::default())
             .and_then(|client| Ok(ah_account_limits_hub::RestHubTransport::prepare(client)?))
-            .map(|client| Arc::new(ah_account_limits_hub::HubAddresses::new(client)));
+            .and_then(|client| Ok(Arc::new(ah_account_limits_hub::HubAddresses::new(client)?)));
         let addresses = match addresses {
             Ok(addresses) => addresses,
             Err(error) => {
@@ -425,9 +425,12 @@ fn sequence_conflict(status: reqwest::StatusCode, body: &str) -> Option<i64> {
 }
 
 /// One request of the worker, at the first address of the entry that
-/// answers within [`REQUEST_TIMEOUT`] (module docs). An attempt covers
-/// connecting up to the response headers, as the reader's do; the answer is
-/// then read and decoded within what is left of the bound. A transport
+/// answers within [`REQUEST_TIMEOUT`] (module docs). Connecting to an
+/// address is bounded by the resolver's per-address cap; an address that
+/// accepted the connection has the rest of the bound to answer, as the
+/// reader's do (a batch the hub stores before it acknowledges may take
+/// longer than the cap), and the answer is read and decoded within what is
+/// left of it. A transport
 /// failure, or a `421`, moves a multi-address entry on to its next address;
 /// any other answer is the hub's, a refusal included. No address answering
 /// is `unreachable`, as one unreachable address was before AL49.
@@ -554,25 +557,19 @@ mod tests {
         (dir, path)
     }
 
-    /// Milestone AL49: the worker's pushes and pulls walk the catalog entry's
-    /// addresses. Against a real hub (`RestHarness`, named per-client keys)
-    /// reachable only through the entry's fallback (its `url`, a loopback
-    /// address on the hub's port, refuses the connection), a batch is
-    /// acknowledged and the pull returns the pushed window. No mock: the
-    /// refused primary is a loopback address nothing listens on.
-    #[tokio::test]
-    #[serial_test::parallel(env)]
-    async fn al49_the_sync_worker_pushes_and_pulls_through_the_fallback_address() {
+    const AL49_KEY: &str = "al49-invented-sync-key-8d2b";
+    const AL49_DEVICE: &str = "a49f0000000000000000000000000003";
+
+    /// A real hub (`RestHarness`, named per-client keys) for the AL49 tests.
+    async fn al49_hub() -> ah_rest_server::test_harness::rest_harness::RestHarness {
         use ah_rest_server::test_harness::rest_harness::RestHarness;
         use ah_rest_server::test_harness::test_controller::TestTaskController;
-        const KEY: &str = "al49-invented-sync-key-8d2b";
-        const DEVICE: &str = "a49f0000000000000000000000000003";
         let config = ah_rest_server::ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("bind address"),
             named_api_keys: Some(
                 ah_rest_server::auth::NamedApiKeys::new([(
                     "workstation-a".to_string(),
-                    KEY.to_string(),
+                    AL49_KEY.to_string(),
                 )])
                 .expect("named keys"),
             ),
@@ -583,30 +580,39 @@ mod tests {
             },
             ..Default::default()
         };
-        let hub = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
-        let port = hub.rest_url.rsplit(':').next().expect("a port").trim_end_matches('/');
-        let primary = format!("http://127.0.0.2:{port}");
+        RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await
+    }
+
+    /// The worker's transport over an entry of `url` and `fallbacks`.
+    fn al49_transport(url: &str, fallbacks: &[String]) -> RestSyncTransport {
         let client = ah_rest_client::RestClient::from_url(
-            &primary,
-            ah_rest_client::AuthConfig::with_api_key(KEY),
+            url,
+            ah_rest_client::AuthConfig::with_api_key(AL49_KEY),
         )
         .expect("client")
-        .with_alternate_bases(std::slice::from_ref(&hub.rest_url))
-        .expect("the fallback shares the url's scheme, port and path");
-        let transport = RestSyncTransport {
-            addresses: Arc::new(ah_account_limits_hub::HubAddresses::new(
-                ah_account_limits_hub::RestHubTransport::prepare(client).expect("client"),
-            )),
-        };
+        .with_alternate_bases(fallbacks)
+        .expect("the fallbacks share the url's scheme, port and path");
+        RestSyncTransport {
+            addresses: Arc::new(
+                ah_account_limits_hub::HubAddresses::new(
+                    ah_account_limits_hub::RestHubTransport::prepare(client).expect("client"),
+                )
+                .expect("addresses"),
+            ),
+        }
+    }
+
+    /// One invented reading of `account`, as the worker pushes it.
+    fn al49_batch(account: &str) -> AccountLimitObservationsBatch {
         let now = chrono::Utc::now().timestamp_millis();
-        let batch = AccountLimitObservationsBatch {
+        AccountLimitObservationsBatch {
             sent_at_ms: now,
             observations: vec![ah_rest_api_contract::AccountLimitObservationUpload {
                 observation_id: ah_account_limits::ObservationId::generate(now)
                     .as_str()
                     .to_string(),
                 local_seq: 1,
-                account_id: "claude:al49-pushed".to_string(),
+                account_id: account.to_string(),
                 agent: "claude".to_string(),
                 limit_provider: "anthropic".to_string(),
                 window_kind: "rolling_5h".to_string(),
@@ -628,24 +634,111 @@ mod tests {
             facts: Vec::new(),
             roster: None,
             device_status: None,
-        };
+        }
+    }
+
+    /// Push `account`'s reading through `transport` and pull it back.
+    async fn al49_push_and_pull(transport: &RestSyncTransport, account: &str) {
         let ack = transport
-            .post_batch(DEVICE, &batch)
+            .post_batch(AL49_DEVICE, &al49_batch(account))
             .await
-            .unwrap_or_else(|error| panic!("pushed through the fallback: {error:?}"));
+            .unwrap_or_else(|error| panic!("pushed: {error:?}"));
         assert_eq!(ack.acked_through_seq, 1, "{ack:?}");
-        let pulled = transport
-            .pull(None)
-            .await
-            .unwrap_or_else(|error| panic!("pulled through the fallback: {error:?}"));
+        let pulled = transport.pull(None).await.unwrap_or_else(|error| panic!("pulled: {error:?}"));
         assert!(
             pulled
                 .windows
                 .iter()
-                .any(|window| window.account_id == "claude:al49-pushed"
-                    && window.device_id == DEVICE),
+                .any(|window| window.account_id == account && window.device_id == AL49_DEVICE),
             "{pulled:?}"
         );
+    }
+
+    /// Milestone AL49: the worker's pushes and pulls walk the catalog entry's
+    /// addresses. Against a real hub reachable only through the entry's
+    /// fallback (its `url`, a loopback address on the hub's port, refuses the
+    /// connection), a batch is acknowledged and the pull returns the pushed
+    /// window. No mock: the refused primary is a loopback address nothing
+    /// listens on.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn al49_the_sync_worker_pushes_and_pulls_through_the_fallback_address() {
+        let hub = al49_hub().await;
+        let port = hub.rest_url.rsplit(':').next().expect("a port").trim_end_matches('/');
+        let transport = al49_transport(
+            &format!("http://127.0.0.2:{port}"),
+            std::slice::from_ref(&hub.rest_url),
+        );
+        al49_push_and_pull(&transport, "claude:al49-pushed").await;
+        hub.shutdown();
+    }
+
+    /// Milestone AL49: a hub that takes longer than the per-address cap
+    /// (1 s) to answer a push or a pull, here 1.5 s, on a multi-address
+    /// entry. The address accepted the connection, so it owns the rest of
+    /// the worker's 30 s bound: the batch is acknowledged and the pull
+    /// answers, from `url`, though the entry's fallback is down (moving on
+    /// would have been `unreachable`).
+    ///
+    /// Mock: `url` is a loopback relay in front of the real hub that holds
+    /// the hub's answer back 1.5 s after accepting each connection; a real
+    /// hub cannot be made slow on demand (external determinism).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn al49_a_hub_slower_than_the_cap_is_not_unreachable_for_the_sync_worker() {
+        let hub = al49_hub().await;
+        let hub_at: std::net::SocketAddr = hub
+            .rest_url
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .expect("the hub's socket address");
+        // One port free on both loopback addresses: the relay listens on
+        // `127.0.0.2`, nothing on `127.0.0.3`.
+        let relay = (0..50)
+            .find_map(|_| {
+                let relay = std::net::TcpListener::bind(("127.0.0.2", 0)).ok()?;
+                let port = relay.local_addr().ok()?.port();
+                std::net::TcpListener::bind(("127.0.0.3", port)).ok()?;
+                Some(relay)
+            })
+            .expect("a port free on both loopback addresses");
+        let port = relay.local_addr().expect("its address").port();
+        relay.set_nonblocking(true).expect("non-blocking");
+        let relay = tokio::net::TcpListener::from_std(relay).expect("the relay");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let relaying = tokio::spawn(async move {
+            while let Ok((socket, _)) = relay.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let Ok(upstream) = tokio::net::TcpStream::connect(hub_at).await else {
+                        return;
+                    };
+                    let (mut from_client, mut to_client) = socket.into_split();
+                    let (mut from_hub, mut to_hub) = upstream.into_split();
+                    let request = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_client, &mut to_hub).await;
+                    });
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let _ = tokio::io::copy(&mut from_hub, &mut to_client).await;
+                    request.abort();
+                });
+            }
+        });
+        let transport = al49_transport(
+            &format!("http://127.0.0.2:{port}"),
+            &[format!("http://127.0.0.3:{port}")],
+        );
+        let started = Instant::now();
+        al49_push_and_pull(&transport, "claude:al49-slow").await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        relaying.abort();
         hub.shutdown();
     }
 

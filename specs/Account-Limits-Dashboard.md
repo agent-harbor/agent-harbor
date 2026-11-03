@@ -4264,17 +4264,25 @@ left a choice open, it was made so:
   later one's observation stands.
 - **The reader's deadline drives the resolver.** Each read computes one
   deadline, `hub-timeout` (default 3 s) from its start, and passes it to the
-  transport. The resolver walks the addresses under it: each attempt is bounded
-  by the smaller of the remaining deadline and the resolver's per-address cap,
-  and an attempt covers connecting up to the response headers. The answer's
-  body is due by the same deadline. The reader's own bound is 250 ms past the
+  transport. The resolver walks the addresses under it. Its per-address cap
+  bounds **connection establishment** at one address (name resolution, TCP,
+  TLS: the client's connect timeout), the smaller of the cap and the remaining
+  deadline. Once an address has accepted the connection and the request is
+  sent, that attempt owns the rest of the deadline: every address names the
+  same hub, so a hub slow to answer (a large list, a slow link) is the hub
+  being slow, and moving on would turn a slow answer into a failover or an
+  outage. §3.10 lists connection refused, connect timeout and TLS failure as
+  the failures that move on, and the cap is applied to exactly those. The
+  answer's body is due by the same deadline. The reader's own bound is 250 ms past the
   deadline and only catches a transport that does not keep it. The cap and the
   re-probe interval are the resolver's defaults; no account-limits code sets
   them, so the operator's answers to OQ-SF1 and OQ-SF2 change `ah-config-types`
   alone.
 - **What moves on.** A transport failure (connection refused, connect
-  timeout, TLS), an attempt that runs out of its time, and a `421` move on to
-  the next address. Every other status is the hub's answer and is mapped as
+  timeout, TLS, a connection broken before the answer) and a `421` move on to
+  the next address. An attempt that runs into the deadline ends the walk
+  (`all_addresses_timeout`), and its address is reported to the resolver as
+  failed, so the next walk, the outage's probe included, starts at `url`. Every other status is the hub's answer and is mapped as
   in [As implemented (AL40)](#as-implemented-al40): a `401` or `403` is
   `refused`, a `5xx` `unavailable`, and none of them is retried at another
   address.
@@ -4335,9 +4343,11 @@ left a choice open, it was made so:
   the line says to check its `[servers.<name>]` entry. The client checks the
   addresses again when it is built.
 - **The AL16 sync worker.** Its pushes and pulls target the same hub, so they
-  walk the same addresses under each request's 30 s bound: an attempt is
-  bounded by the cap up to the response headers, the body is read within what
-  is left, and a transport failure or a `421` moves on. A refusal (`401`,
+  walk the same addresses under each request's 30 s bound: connecting is
+  bounded by the cap, an address that accepted the connection has the rest of
+  the 30 s to answer (a batch the hub stores before it acknowledges may take
+  longer than the cap), the body is read within what is left, and a transport
+  failure or a `421` moves on. A refusal (`401`,
   `403`, a device-identity `409`) is the hub's answer. No address answering is
   `unreachable` in `sync_status`, the AL16 vocabulary, unchanged. A batch is
   idempotent on the hub (a replay of a `local_seq` is a no-op), so a batch
@@ -4346,12 +4356,18 @@ left a choice open, it was made so:
   streams, the silence rule, `fallback-max-age` and the reader's outage
   backoff.
 - **Known limits.**
-  - A per-address cap shorter than the hub's answer time moves every request
-    on. That includes a batch push that takes longer than the cap to be
-    acknowledged at every address, which the worker then sees as
-    `unreachable`. A single-address entry is exempt: the cap exists to move
-    on, and there is nowhere to move to, so its attempt has the whole
-    deadline, as before AL49. This bears on OQ-SF2.
+  - The cap bounds connecting only (decided in the AL49 review, 2026-11-03).
+    An address that accepts the connection and then never answers (a
+    forwarder in front of a hub that is gone, a pooled keep-alive connection
+    whose route died silently, as when a laptop leaves the network) holds the
+    read until `hub-timeout` runs out: that read is `all_addresses_timeout`,
+    and the next walk starts at `url`, so the outage's first probe (1 s later)
+    reaches the other addresses. A cap on the whole attempt would move on
+    sooner in that case, but it fails every request a healthy hub answers
+    more slowly than the cap, on every address, which turns a slow hub into an
+    outage and a slow batch acknowledgement into `unreachable`. This is input
+    for OQ-SF2. A single-address entry keeps the connect bound it had before
+    AL49 (5 s, within the deadline).
   - A stored `ah login` session is renewed at the server it was issued by,
     the entry's `url`. While `url` is down, an expired session cannot be
     renewed and the reader reports `refused`. The catalog entry's API key,

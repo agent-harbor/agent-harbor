@@ -15,23 +15,44 @@
 //! alone chooses the address within a run:
 //!
 //! * a run is bounded by the caller's deadline (the reader's `hub-timeout`,
-//!   the sync worker's request bound); each attempt by the smaller of the
-//!   remaining deadline and the selector's per-address cap, both taken from
-//!   the resolver's configuration (its defaults, OQ-SF1 and OQ-SF2 of
-//!   Self-Hosted-Fleet §3.10), so the operator's decisions need no change
-//!   here;
-//! * an attempt covers connecting up to the response headers. A transport
-//!   failure, an attempt that runs out of its time, or a `421` moves on;
-//!   any other answer (a `401` included) ends the run as the answer;
+//!   the sync worker's request bound). The selector's per-address cap
+//!   bounds **connection establishment** at one address (name resolution,
+//!   TCP, TLS: the client's connect timeout, [`RestClient::with_connect_timeout`]),
+//!   never the wait for an answer. Once an address has accepted the
+//!   connection and the request is sent, that attempt owns the rest of the
+//!   deadline: every address names the same hub, so a hub slow to answer (a
+//!   large list, a batch it stores before it acknowledges, a slow link) is
+//!   the hub being slow, and moving on would only ask it again, or turn a
+//!   slow answer into an outage. Self-Hosted-Fleet §3.10 lists the failures
+//!   that move on as transport failures (connection refused, connect
+//!   timeout, TLS failure), and the cap is applied to exactly those;
+//! * a transport failure (connection refused, connect timeout, TLS, a
+//!   connection broken before the answer) or a `421` moves on; any other
+//!   answer (a `401` included) ends the run as the answer. An attempt that
+//!   runs into the deadline ends the run with
+//!   [`AddressFailure::DeadlineExhausted`], and its address is reported to
+//!   the selector as failed, so the next run starts again at `url`;
 //! * the run ends with the address that answered (sticky for later runs,
 //!   with the selector's re-probe of `url`), or with the resolver's typed
 //!   [`AddressFailure`]: [`AddressFailure::DeadlineExhausted`] or
 //!   [`AddressFailure::AllAddressesRefused`].
 //!
-//! An entry of one address walks the same way, but the per-address cap does
-//! not apply to it (there is no next address to move on to, so its attempt
-//! has the whole deadline, as before AL49), and its caller keeps its own
-//! failure vocabulary ([`HubAddresses::is_multi`]).
+//! The cap and the re-probe interval are the resolver's defaults
+//! ([`DEFAULT_ADDRESS_ATTEMPT_CAP`], [`DEFAULT_REPROBE_INTERVAL`] in
+//! `ah-config-types`, OQ-SF1 and OQ-SF2 of Self-Hosted-Fleet §3.10), so the
+//! operator's decisions need no change here.
+//!
+//! **Trade-off of the connect-only cap.** An address that accepts the
+//! connection and then never answers (a forwarder in front of a hub that is
+//! gone, a pooled keep-alive connection whose route silently died) holds the
+//! run until the deadline: the read reports `all_addresses_timeout` and the
+//! next run, the reader's outage probe included, starts again at `url`. A
+//! cap on the whole attempt would move on sooner in that case, at the price
+//! of failing every request a healthy hub answers more slowly than the cap.
+//!
+//! An entry of one address walks the same way; there is no next address to
+//! move on to, so its connect bound stays the caller's (as before AL49), and
+//! its caller keeps its own failure vocabulary ([`HubAddresses::is_multi`]).
 //!
 //! **Concurrency.** A run awaits network attempts, and the resolver's
 //! [`AddressSelector::begin`] borrows the selector for the whole run, so a
@@ -45,9 +66,13 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use ah_config_types::server::{AddressFailure, AddressSelector, ServerAuthMode, ServerEntry};
+#[cfg(doc)]
+use ah_config_types::server::DEFAULT_REPROBE_INTERVAL;
+use ah_config_types::server::{
+    AddressFailure, AddressSelector, DEFAULT_ADDRESS_ATTEMPT_CAP, ServerAuthMode, ServerEntry,
+};
 use ah_rest_client::RestClient;
 
 /// The clock the selector's stickiness and re-probe are read on. A test
@@ -98,9 +123,16 @@ impl std::fmt::Debug for HubAddresses {
 impl HubAddresses {
     /// The addresses of `client` ([`RestClient::addresses`]: its base URL,
     /// then the alternates it validated), walked with the resolver's
-    /// defaults.
-    pub fn new(client: RestClient) -> Self {
+    /// defaults. For an entry of several addresses the client's connect
+    /// timeout becomes the resolver's per-address cap (module docs); it fails
+    /// only when the HTTP client cannot be rebuilt.
+    pub fn new(client: RestClient) -> Result<Self, ah_rest_client::RestClientError> {
         let addresses = client.addresses();
+        let client = if addresses.len() > 1 {
+            client.with_connect_timeout(DEFAULT_ADDRESS_ATTEMPT_CAP)?
+        } else {
+            client
+        };
         // The resolver is built from an entry; only its addresses matter to
         // the selector.
         let entry = ServerEntry {
@@ -112,17 +144,16 @@ impl HubAddresses {
             user_id: None,
             enabled: true,
         };
-        let mut selector = AddressSelector::new(&entry);
-        if addresses.len() == 1 {
-            // Nothing to move on to: the attempt has the whole deadline.
-            selector = selector.with_attempt_cap(Duration::MAX);
-        }
-        Self {
+        // The selector's attempt timeout is not applied to the whole
+        // attempt: the cap bounds connecting (above), and an attempt runs to
+        // the deadline (`walk`).
+        let selector = AddressSelector::new(&entry);
+        Ok(Self {
             client,
             addresses,
             selector: Mutex::new(selector),
             clock: Arc::new(Instant::now),
-        }
+        })
     }
 
     /// Read the selector's stickiness and re-probe on `clock` (a test's).
@@ -147,9 +178,10 @@ impl HubAddresses {
     }
 
     /// Walk the addresses under `deadline` (module docs): `attempt` is given
-    /// each address in the resolver's order and is bounded by the resolver's
-    /// timeout for it. Returns the position of the address that answered
-    /// (`0` is `url`) with the answer.
+    /// each address in the resolver's order. Its connection is bounded by the
+    /// per-address cap (the client's connect timeout), the attempt as a whole
+    /// by `deadline`. Returns the position of the address that answered (`0`
+    /// is `url`) with the answer.
     pub async fn walk<T, E, F, Fut>(
         &self,
         deadline: Instant,
@@ -163,25 +195,44 @@ impl HubAddresses {
         let outcome = {
             let mut run = selector.begin(deadline, (self.clock)());
             loop {
-                let (index, address, timeout) = match run.next(Instant::now()) {
+                // The resolver's attempt timeout (the smaller of the
+                // remaining deadline and the cap) is honoured by its parts:
+                // the cap by the connect timeout, the remaining deadline here.
+                let (index, address, _) = match run.next(Instant::now()) {
                     Ok(next) => next,
                     Err(failure) => {
                         tracing::debug!(?failure, "account limits: no address of the hub answered");
                         break Err(WalkError::Exhausted(failure));
                     }
                 };
-                match tokio::time::timeout(timeout, attempt(address)).await {
+                let bounded = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    attempt(address),
+                );
+                match bounded.await {
                     Ok(Attempt::Answered(answer)) => {
                         run.answered(index, (self.clock)());
                         break Ok((index, answer));
                     }
                     Ok(Attempt::Stopped(error)) => break Err(WalkError::Stopped(error)),
-                    Ok(Attempt::Refused) | Err(_) => {
+                    Ok(Attempt::Refused) => {
                         tracing::debug!(
                             address = index,
                             "account limits: an address of the hub did not answer; trying the next"
                         );
                         run.refused(index);
+                    }
+                    Err(_) => {
+                        // The deadline ran out during this attempt. Its
+                        // address is reported as failed, so the next run
+                        // starts again at `url` rather than at an address
+                        // that held a request this long.
+                        tracing::debug!(
+                            address = index,
+                            "account limits: the deadline ran out at an address of the hub"
+                        );
+                        run.refused(index);
+                        break Err(WalkError::Exhausted(AddressFailure::DeadlineExhausted));
                     }
                 }
             }
