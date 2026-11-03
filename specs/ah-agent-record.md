@@ -126,6 +126,8 @@ Replay Pipeline:
 
 4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
 
+   The native view keeps the text attributes the agent draws with as well as its colors: bold (SGR 1), dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7) reach the viewer's terminal on the cells the agent set them on, and nowhere else. Dim matters in particular: Claude Code draws its empty-prompt placeholder (`Try "..."`) and its post-turn suggestion dim, and without the attribute they cannot be told from text the user typed. The recorder's vt100 parser does not track blink (SGR 5), hidden (SGR 8) or strikethrough (SGR 9), so those are not reproduced. The viewer's own dimming of the lines after a selected moment's branch point (§6.0.1) is applied on top of the agent's attributes.
+
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.

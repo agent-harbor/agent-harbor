@@ -6219,6 +6219,44 @@ mod tests {
         );
     }
 
+    /// The formatted line the session viewer renders from carries the agent's
+    /// dim (SGR 2) and its end, both for a line on the screen and for one kept
+    /// in frame scrollback
+    /// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+    #[test]
+    fn test_formatted_line_keeps_dim() {
+        let _log = TestLog::new("formatted_line_keeps_dim");
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        state.process_data(b"\x1b[H> \x1b[2mTry \"refactor\"\x1b[0m typed\r\n");
+
+        let has_dim_then_reset = |formatted: &[u8]| {
+            let s = String::from_utf8_lossy(formatted);
+            let dim = s.find("\x1b[2mTry");
+            // vt100 ends attributes with a bare `ESC[m` (SGR 0) or SGR 22.
+            let reset = s.find("typed").map(|typed| &s[..typed]).and_then(|head| {
+                ["\x1b[m", "\x1b[0m", "\x1b[22m"].iter().filter_map(|sgr| head.rfind(sgr)).max()
+            });
+            matches!((dim, reset), (Some(d), Some(r)) if r > d)
+        };
+
+        let on_screen = state.line_content_by_line_index_formatted(LineIndex(0)).unwrap();
+        assert!(
+            has_dim_then_reset(&on_screen),
+            "screen line: {:?}",
+            String::from_utf8_lossy(&on_screen).replace('\x1b', "^[")
+        );
+
+        // A new frame moves the line into frame scrollback.
+        state.process_data(b"\x1b[HNew frame\r\n");
+        let scrolled = state.line_content_formatted(InMemoryLineIndex(0));
+        assert!(
+            has_dim_then_reset(&scrolled),
+            "frame scrollback line: {:?}",
+            String::from_utf8_lossy(&scrolled).replace('\x1b', "^[")
+        );
+    }
+
     /// `contains_tui_frame_boundary` should detect ESC[H, ESC[1;1H, and ESC[?2026h.
     #[test]
     fn test_contains_tui_frame_boundary() {

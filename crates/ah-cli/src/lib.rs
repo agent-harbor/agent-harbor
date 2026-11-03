@@ -545,7 +545,10 @@ pub enum Commands {
     Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
-    /// Session management commands (export, import, resume, migrate)
+    /// Start, list, inspect, drive and control agent sessions
+    ///
+    /// `specs/CLI/session.md` ("Sessions and Interactive Control") is the
+    /// reference for every subcommand.
     ///
     /// To move a session to another agent (for example an AntiGravity `agy`
     /// conversation to Claude Code), use `ah session migrate`; the guide

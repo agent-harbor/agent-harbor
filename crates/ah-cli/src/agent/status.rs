@@ -586,6 +586,10 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.detail)
                 );
             }
+            SessionEvent::SessionAwaitingInputKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
+            }
             SessionEvent::InvestigationVerdict(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 let verdict = String::from_utf8_lossy(&e.verdict);

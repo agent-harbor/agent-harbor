@@ -29,7 +29,7 @@ use ah_config_types::server::{ServerAuthMode, ServerEntry};
 use ah_rest_server::tray_metrics::MultiServerAggregator;
 use ah_server::server_pool::{
     BackoffPolicy, CatalogOnlyResolver, ConnectionState, FailureKind, PoolEvent,
-    ServerConnectionPool, ServerPoolConfig,
+    ServerConnectionPool, ServerConnectionStatus, ServerPoolConfig, parse_valid_catalog,
 };
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
@@ -583,9 +583,11 @@ async fn test_server_connection_pool_reconnects_with_backoff() {
     assert_eq!(offline.state, ConnectionState::Offline);
     assert!(offline.consecutive_failures >= 4, "{offline:?}");
     assert!(offline.next_retry_ms.is_some(), "{offline:?}");
+    // The one address refuses: with no fallback, every address has refused
+    // (Self-Hosted-Fleet.md §3.10, "Typed outcome").
     assert!(matches!(
         offline.last_failure,
-        Some(FailureKind::Unreachable | FailureKind::Protocol)
+        Some(FailureKind::AllAddressesRefused | FailureKind::Protocol)
     ));
     assert!(
         pool.client("hub").is_none(),
@@ -1049,4 +1051,369 @@ async fn server_connection_pool_closes_the_connection_when_a_server_leaves() {
     log.note("every exit path closed the connection");
     upstream.stop().await;
     assert!(!log.contents().contains(API_KEY));
+}
+
+// ---------------------------------------------------------------------------
+// Address fallback (Self-Hosted-Fleet.md §3.10)
+// ---------------------------------------------------------------------------
+//
+// Mocks: none. Every address is a real loopback socket. A refusing address is a
+// port with no listener, so the kernel refuses the connection. A stalled address
+// is a real listener that accepts TCP and never answers, which only the attempt
+// cap or the connect deadline can end. The upstreams are the same real servers
+// the tests above use.
+
+/// A loopback address with no listener behind it: a connection is refused.
+fn refusing_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+    addr
+}
+
+/// A loopback listener that accepts connections and never answers them. The
+/// accepted sockets are held open so the peer stalls rather than resets.
+fn stalled_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+/// Poll the pool's status of `hub` until `ready` accepts it; panics after
+/// `timeout`.
+async fn wait_for_status(
+    pool: &ServerConnectionPool,
+    timeout: Duration,
+    what: &str,
+    ready: impl Fn(&ServerConnectionStatus) -> bool,
+) -> ServerConnectionStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = pool.status_of("hub").filter(|status| ready(status)) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {what}: {:?}",
+            pool.status_of("hub")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn with_fallbacks(mut entry: ServerEntry, fallbacks: &[String]) -> ServerEntry {
+    entry.fallback_urls = fallbacks.to_vec();
+    entry
+}
+
+/// A dead primary (connection refused) and a live fallback: the pool connects
+/// through the fallback, serves requests through it, and stays on it, without
+/// reconnecting, while the primary is not re-probed yet.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_connects_through_a_fallback_when_the_primary_refuses() {
+    let log = TestLog::new("fallback-connect");
+    let fallback = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let primary = format!("http://{}", refusing_addr());
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy::default()),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog(
+        "hub",
+        with_fallbacks(entry(&primary, API_KEY), &[fallback.url()]),
+    ));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online through the fallback",
+        presence("hub", true),
+    )
+    .await;
+
+    let status = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(status.state, ConnectionState::Online, "{status:?}");
+    assert_eq!(status.address_index, 1, "{status:?}");
+    assert_eq!(status.connects, 1);
+    assert_eq!(fallback.accepted(), 1, "the stream opened on the fallback");
+    assert_eq!(echo(&pool, 0).await["n"], 0, "requests succeed through it");
+
+    // Several probe intervals later the fallback still serves, on the same
+    // connection: the re-probe interval (60 s by default) has not passed.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let status = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(status.address_index, 1, "{status:?}");
+    assert_eq!(status.connects, 1, "no reconnect happened");
+    assert_eq!(fallback.accepted(), 1, "the pooled connection was reused");
+    assert!(status.probe_rtt_ms.is_some(), "{status:?}");
+
+    pool.shutdown();
+    fallback.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
+
+/// A proxy in front of `target` that accepts connections at once but holds
+/// every byte the target sends back for `first_bytes_after`. The primary is
+/// reachable and connected, and only its response headers are slow.
+fn slow_answering_url(target: SocketAddr, first_bytes_after: Duration) -> String {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    std_listener.set_nonblocking(true).expect("non-blocking");
+    let url = format!("http://{}", std_listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.split();
+                let (mut upstream_read, mut upstream_write) = upstream.split();
+                let to_upstream = tokio::io::copy(&mut client_read, &mut upstream_write);
+                let to_client = async {
+                    tokio::time::sleep(first_bytes_after).await;
+                    tokio::io::copy(&mut upstream_read, &mut client_write).await
+                };
+                let _ = tokio::join!(to_upstream, to_client);
+            });
+        }
+    });
+    url
+}
+
+/// The per-address cap bounds connection establishment only. A primary that
+/// accepts the connection and answers its headers after 600 ms, longer than the
+/// 200 ms cap and shorter than the 3 s deadline, is still the server's answer:
+/// the pool connects there and does not fail over to the healthy fallback.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_waits_for_a_connected_primary_within_the_deadline() {
+    let log = TestLog::new("fallback-slow-headers");
+    let primary = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let slow_primary = slow_answering_url(primary.addr, Duration::from_millis(600));
+    let fallback = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let pool = ServerConnectionPool::new(
+        ServerPoolConfig {
+            address_attempt_cap: Duration::from_millis(200),
+            connect_deadline: Duration::from_secs(3),
+            ..test_config(BackoffPolicy::default())
+        },
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog(
+        "hub",
+        with_fallbacks(entry(&slow_primary, API_KEY), &[fallback.url()]),
+    ));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online through the slow primary",
+        presence("hub", true),
+    )
+    .await;
+
+    let status = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(status.state, ConnectionState::Online, "{status:?}");
+    assert_eq!(status.address_index, 0, "{status:?}");
+    assert_eq!(status.last_failure, None, "{status:?}");
+    assert!(primary.counters.streams.load(Ordering::SeqCst) >= 1);
+    assert_eq!(fallback.accepted(), 0, "the fallback was never contacted");
+
+    pool.shutdown();
+    primary.stop().await;
+    fallback.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
+
+/// While the fallback serves, the primary is re-probed once the re-probe
+/// interval has passed. When the primary answers again, the pool reconnects
+/// there. The server stays online throughout: no presence change is published
+/// and no new connect is counted.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_returns_to_the_primary_once_its_reprobe_answers() {
+    let log = TestLog::new("fallback-reprobe");
+    let primary_addr = refusing_addr();
+    let fallback = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let pool = ServerConnectionPool::new(
+        ServerPoolConfig {
+            reprobe_interval: Duration::from_millis(300),
+            ..test_config(BackoffPolicy::default())
+        },
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog(
+        "hub",
+        with_fallbacks(
+            entry(&format!("http://{primary_addr}"), API_KEY),
+            &[fallback.url()],
+        ),
+    ));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online through the fallback",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(pool.status_of("hub").expect("pooled").address_index, 1);
+
+    // The primary comes back on its own address; the next re-probe finds it.
+    let primary = Upstream::start(primary_addr, Protocols::Auto).await;
+    let status = wait_for_status(
+        &pool,
+        Duration::from_secs(10),
+        "the connection to return to the primary",
+        |status| status.address_index == 0,
+    )
+    .await;
+    assert_eq!(status.state, ConnectionState::Online, "{status:?}");
+    assert_eq!(status.connects, 1, "a switch is not a new connect");
+    assert!(primary.counters.streams.load(Ordering::SeqCst) >= 1);
+
+    let mut went_offline = false;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, PoolEvent::Presence { online: false, .. }) {
+            went_offline = true;
+        }
+    }
+    assert!(!went_offline, "the server stayed online through the switch");
+
+    // Once back on the primary it stays there, while the fallback is idle.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(pool.status_of("hub").expect("pooled").address_index, 0);
+
+    pool.shutdown();
+    primary.stop().await;
+    fallback.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
+
+/// A `401` from the primary is the server's answer: the pool reports it as a
+/// rejected credential and does not present the credential to the fallback.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_does_not_retry_a_refused_credential_through_a_fallback() {
+    let log = TestLog::new("fallback-refusal");
+    let wrong_key = "wrong-entry-key-5d2e";
+    let primary = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let fallback = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(400),
+            jitter: 0.2,
+        }),
+        Arc::new(CatalogOnlyResolver),
+    );
+    pool.reconcile(&catalog(
+        "hub",
+        with_fallbacks(entry(&primary.url(), wrong_key), &[fallback.url()]),
+    ));
+    let status = wait_for_status(
+        &pool,
+        Duration::from_secs(10),
+        "the primary to refuse the credential",
+        |status| status.last_failure == Some(FailureKind::Rejected),
+    )
+    .await;
+    // Several retries later, the fallback has still never been contacted.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(status.state, ConnectionState::Offline, "{status:?}");
+    assert_eq!(fallback.accepted(), 0, "the fallback was never contacted");
+    assert_eq!(fallback.counters.streams.load(Ordering::SeqCst), 0);
+    assert_eq!(primary.counters.streams.load(Ordering::SeqCst), 0);
+    let rendered = serde_json::to_string(&pool.status()).expect("status serializes");
+    assert!(!rendered.contains(wrong_key), "{rendered}");
+    assert!(!log.contents().contains(wrong_key));
+
+    pool.shutdown();
+    primary.stop().await;
+    fallback.stop().await;
+}
+
+/// Every address refusing before the deadline is `AllAddressesRefused`.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_reports_every_address_refusing_as_such() {
+    let _log = TestLog::new("fallback-all-refused");
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy::default()),
+        Arc::new(CatalogOnlyResolver),
+    );
+    pool.reconcile(&catalog(
+        "hub",
+        with_fallbacks(
+            entry(&format!("http://{}", refusing_addr()), API_KEY),
+            &[format!("http://{}", refusing_addr())],
+        ),
+    ));
+    let status = wait_for_status(
+        &pool,
+        Duration::from_secs(10),
+        "every address to refuse",
+        |status| status.last_failure == Some(FailureKind::AllAddressesRefused),
+    )
+    .await;
+    assert_eq!(status.state, ConnectionState::Offline, "{status:?}");
+    pool.shutdown();
+}
+
+/// A stalled address (it accepts the TCP connection and never answers) with a
+/// connect deadline: the wait for response headers is bounded by the deadline,
+/// which runs out, and the outcome is `DeadlineExhausted`, not
+/// `AllAddressesRefused`. The connection itself was made, so this is not a
+/// connect failure.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_reports_an_exhausted_deadline_as_such() {
+    let _log = TestLog::new("fallback-deadline");
+    let pool = ServerConnectionPool::new(
+        ServerPoolConfig {
+            connect_deadline: Duration::from_millis(500),
+            ..test_config(BackoffPolicy::default())
+        },
+        Arc::new(CatalogOnlyResolver),
+    );
+    pool.reconcile(&catalog("hub", entry(&stalled_url(), API_KEY)));
+    let status = wait_for_status(
+        &pool,
+        Duration::from_secs(10),
+        "the deadline to run out",
+        |status| status.last_failure == Some(FailureKind::DeadlineExhausted),
+    )
+    .await;
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("connect deadline")),
+        "{status:?}"
+    );
+    pool.shutdown();
+}
+
+/// A fallback with another scheme is refused when the catalog loads, so the
+/// entry is skipped and never connects. A fallback that shares the scheme,
+/// port and path loads.
+#[test]
+fn a_mixed_scheme_fallback_is_refused_at_load() {
+    let body = "\
+[servers.mixed]
+url = \"http://127.0.0.1:39001\"
+fallback_urls = [\"https://127.0.0.1:39002\"]
+auth_mode = \"header\"
+
+[servers.same]
+url = \"http://127.0.0.1:39003\"
+fallback_urls = [\"http://127.0.0.2:39003\"]
+auth_mode = \"header\"
+";
+    let catalog = parse_valid_catalog(body).expect("the document parses");
+    assert_eq!(catalog.keys().collect::<Vec<_>>(), vec!["same"]);
 }

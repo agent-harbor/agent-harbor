@@ -1135,7 +1135,15 @@ pub enum DaemonSpawn {
 pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>> {
     let mut stream = match spawn {
         DaemonSpawn::IfAbsent => {
-            let opts = crate::rest_cli::strict_local_daemon_ensure_options()
+            // The observer recipe: a live daemon is poked as it is, whatever
+            // build it runs, and one is spawned (with the same recipe every
+            // on-demand client uses) only when none answers. The strict recipe
+            // would replace a daemon of another build, which ends the sessions
+            // it runs (Auto-Daemonization.md § "Graceful shutdown"); `ah
+            // login` and `ah server remote-tasks` only have to signal it
+            // (§ "Automatic fleet enrollment", step 2), and the reconcile they
+            // ask for reads the shared login store.
+            let opts = crate::rest_cli::observer_local_daemon_ensure_options()
                 .context("resolve the local daemon's control socket")?;
             ah_server::client::ensure_daemon_running(opts)
                 .await

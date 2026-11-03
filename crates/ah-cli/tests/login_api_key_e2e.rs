@@ -376,3 +376,136 @@ async fn test_login_self_enrolls_executor_on_single_user_server() -> Result<()> 
     }
     Ok(())
 }
+
+/// `ah login` signals the daemon that is running; it never replaces it
+/// (Auto-Daemonization.md § "Automatic fleet enrollment", step 2; CLI/login.md,
+/// "What logging in gets you"; issue
+/// `2026-11-03-ah-login-replaces-a-running-daemon-of-another-build-and-ends-its-sessions`).
+///
+/// A daemon of another build is the ordinary case when a host's `ah` moves to a
+/// new pin, or the daemon runs from an app bundle while the login runs from a
+/// Nix profile. Replacing it would end the sessions it runs. The test makes
+/// "another build" without a second binary: the daemon's identity is the path
+/// and file metadata of its executable (`AH_BIN`), so starting it through a
+/// second copy of the harness shim gives it an identity the next login's
+/// strict check would not accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_login_reuses_a_running_daemon_of_another_build() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "test_login_reuses_a_running_daemon_of_another_build")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+
+    let mut platform = start_platform_authenticated(&root, &mut log).await?;
+    let api_key = platform
+        .api_key
+        .clone()
+        .context("the authenticated platform must carry an API key")?;
+    let user = UserHost::new(&root)?;
+    let _daemon_stop = DaemonStop(&user);
+    add_catalog_entry(&user, SERVER_NAME, &platform.rest_base, &api_key, &mut log)?;
+
+    // A second executable identity for the same build: a copy of the shim at
+    // another path.
+    let other_build = root.join("ah-shim-other-build");
+    std::fs::copy(&user.shim, &other_build).context("copy the ah shim")?;
+
+    // --- The first login starts the daemon under the other identity -------
+    let first = user
+        .command()
+        .env("AH_BIN", &other_build)
+        .args(["login", "--server", SERVER_NAME, "--json"])
+        .output()
+        .context("run the first ah login")?;
+    log.record(format!(
+        "$ AH_BIN=<other build> ah login\nstatus={:?}\n--- stderr ---\n{}\n",
+        first.status.code(),
+        String::from_utf8_lossy(&first.stderr)
+    ));
+    assert!(
+        first.status.success(),
+        "the first ah login must succeed; {}",
+        log.context()
+    );
+    wait_for_pid_file(&user.pid_file, READY_TIMEOUT, false).await.with_context(|| {
+        format!(
+            "the first `ah login` must spawn the daemon; {}",
+            log.context()
+        )
+    })?;
+    let running = user.daemon_pid().context("the daemon must be running after the first login")?;
+    let identity = |log: &TestLog| -> Result<String> {
+        let raw = std::fs::read_to_string(&user.pid_file).context("read the PID file")?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse the PID file; {}", log.context()))?;
+        Ok(parsed["version"].as_str().unwrap_or_default().to_string())
+    };
+    let started_as = identity(&log)?;
+    assert!(
+        started_as.contains("ah-shim-other-build"),
+        "the daemon must carry the other identity: {started_as}; {}",
+        log.context()
+    );
+
+    // --- A login from this build signals that daemon ----------------------
+    let second = user.run_ah(&["login", "--server", SERVER_NAME, "--json"], &mut log)?;
+    assert!(
+        second.status.success(),
+        "the second ah login must succeed; {}",
+        log.context()
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !stderr.contains("terminating and respawning daemon"),
+        "ah login must not replace the running daemon; {}",
+        log.context()
+    );
+    assert_eq!(
+        user.daemon_pid(),
+        Some(running),
+        "the daemon that was running must still be the one serving; {}",
+        log.context()
+    );
+    assert_eq!(
+        identity(&log)?,
+        started_as,
+        "the PID file must still name the daemon that was running; {}",
+        log.context()
+    );
+
+    // The poke reached that daemon: `--json` carries the daemon's reconcile
+    // summary only when the `ReconcileFleet` request was answered (a failed
+    // poke leaves the login successful, with a warning and no `fleet`).
+    let second_json = login_json(&second, &log)?;
+    assert!(
+        second_json["fleet"].is_object(),
+        "the second login must carry the running daemon's reconcile summary: {second_json}; {}",
+        log.context()
+    );
+
+    // The enrollment is in place without a restart.
+    let has_auto = wait_until(ENROLL_TIMEOUT, || {
+        user.registry()
+            .enrollments
+            .iter()
+            .any(|row| row.source == EnrollmentSource::Auto)
+    })
+    .await;
+    assert!(
+        has_auto,
+        "the running daemon must hold the `auto` row; {}",
+        log.context()
+    );
+    assert_eq!(
+        user.daemon_pid(),
+        Some(running),
+        "still the same daemon; {}",
+        log.context()
+    );
+
+    if let Some(mut child) = platform.server.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok(())
+}

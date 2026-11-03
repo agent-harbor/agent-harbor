@@ -172,6 +172,29 @@ for backwards compatibility). Note that
 requests, executes commands in the sandbox, and emits abstract events about
 command execution.
 
+### Wire compatibility of the SSZ union
+
+`SessionEvent` crosses process boundaries as an SSZ union, and live upgrades
+mix builds (Live-Upgrades.md, LU-AREQ7). These rules keep an older peer
+decoding the stream while a newer one is in use:
+
+1. **Selectors are frozen.** A variant's union index never changes. New
+   variants are appended after the last one.
+2. **Layouts are frozen once shipped.** A shipped variant's struct keeps its
+   SSZ layout. A change that needs a new field adds a new variant instead.
+3. **Refinements come after what old peers know.** When a new variant refines
+   an event (for example `SessionAwaitingInputKind` refines the park it follows),
+   the producer emits the event the older peers understand first, then the
+   refinement. A peer that predates the refinement drops only that event.
+4. **Golden bytes pin the rules.** Each rule that matters has a test with the
+   shipped bytes as a fixed vector (`awaiting_input_kind_lu_m5.rs`,
+   `legacy_awaiting_input_bytes_still_decode_and_are_unchanged`).
+
+_Operator decision requested (LU-M5, 2026-11-03):_ rule 3's "a peer drops the
+refinement and keeps the stream" is the assumed behaviour of the decoders in
+`ah-core` and the REST SSE reader. It is not yet verified against every reader.
+Confirm it, or choose the versioned handshake instead.
+
 ### Event Flow for Terminal Commands
 
 1. Agent sends `terminal/create` via ACP protocol

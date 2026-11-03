@@ -5337,10 +5337,28 @@ pub struct SessionAwaitingInputEvent {
     pub request: Vec<u8>,
     /// Unix timestamp.
     pub timestamp: u64,
-    /// What the wait is for (LU-M5). Readers decide on this field, never on
-    /// `request`, which is a producer's label. `Unknown` for events written
-    /// before the field existed.
-    #[serde(default)]
+}
+
+/// What a session's wait is for (LU-M5), carried by
+/// [`SessionEvent::SessionAwaitingInputKind`]. Its SSZ layout is the
+/// appended union variant's; [`SessionAwaitingInputEvent`] keeps the layout it
+/// had before LU-M5, so a peer that predates the kind decodes every park.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAwaitingInputKindEvent {
+    /// The request the wait opened. Matches the `request` of the
+    /// [`SessionAwaitingInputEvent`] it refines. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+    /// Readers decide on this field, never on `request`, which is a
+    /// producer's label.
     pub kind: AwaitingInputKind,
 }
 
@@ -6138,6 +6156,12 @@ pub enum SessionEvent {
     /// "Investigation of silent sessions"). Appended after every earlier
     /// variant so their SSZ union indices are unchanged.
     InvestigationVerdict(SessionInvestigationVerdictEvent),
+    /// The kind of the wait that the preceding `SessionAwaitingInput` opened
+    /// (LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so
+    /// every earlier SSZ union index is unchanged. Producers emit it after the
+    /// `SessionAwaitingInput` it refines, so a peer that does not know it still
+    /// sees the park.
+    SessionAwaitingInputKind(SessionAwaitingInputKindEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6254,6 +6278,7 @@ impl SessionEvent {
             SessionEvent::LlmTrafficCapReached(event) => event.timestamp,
             SessionEvent::ProxySilence(event) => event.timestamp,
             SessionEvent::InvestigationVerdict(event) => event.timestamp,
+            SessionEvent::SessionAwaitingInputKind(event) => event.timestamp,
         }
     }
 
@@ -6875,21 +6900,40 @@ impl SessionEvent {
     /// Create a `SessionAwaitingInput` lifecycle event, carrying the opening
     /// `request` (e.g. a feedback-request id) that the session parked on.
     pub fn session_awaiting_input(request: impl Into<String>, timestamp: u64) -> Self {
-        Self::session_awaiting_input_of(request, AwaitingInputKind::Unknown, timestamp)
+        Self::SessionAwaitingInput(SessionAwaitingInputEvent {
+            request: request.into().into_bytes(),
+            timestamp,
+        })
     }
 
-    /// Create a `SessionAwaitingInput` event that names what the wait is for
-    /// ([`AwaitingInputKind`], LU-M5).
-    pub fn session_awaiting_input_of(
+    /// Create the `SessionAwaitingInputKind` event that names what the wait
+    /// opened under `request` is for (LU-M5). Emit it right after the matching
+    /// [`SessionEvent::session_awaiting_input`].
+    pub fn session_awaiting_input_kind(
         request: impl Into<String>,
         kind: AwaitingInputKind,
         timestamp: u64,
     ) -> Self {
-        Self::SessionAwaitingInput(SessionAwaitingInputEvent {
+        Self::SessionAwaitingInputKind(SessionAwaitingInputKindEvent {
             request: request.into().into_bytes(),
             timestamp,
             kind,
         })
+    }
+
+    /// The events a park of `kind` emits, in order: the legacy
+    /// `SessionAwaitingInput` every peer understands, then the kind that refines
+    /// it (LU-M5). Producers emit both, in this order.
+    pub fn awaiting_input_pair(
+        request: impl Into<String>,
+        kind: AwaitingInputKind,
+        timestamp: u64,
+    ) -> Vec<Self> {
+        let request = request.into();
+        vec![
+            Self::session_awaiting_input(request.clone(), timestamp),
+            Self::session_awaiting_input_kind(request, kind, timestamp),
+        ]
     }
 
     /// Create a `SessionResumed` lifecycle event, carrying the `deliverer` of

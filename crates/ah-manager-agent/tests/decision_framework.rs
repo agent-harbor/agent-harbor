@@ -172,7 +172,6 @@ async fn test_manager_surfaces_awaiting_and_turn_end() {
     let awaiting = SessionAwaitingInputEvent {
         request: b"fr-100".to_vec(),
         timestamp: 42,
-        kind: Default::default(),
     };
     let parked = DecisionPoint::from_awaiting_input(
         &awaiting,

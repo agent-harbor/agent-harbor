@@ -2669,6 +2669,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::InvestigationVerdict(_) => {
                             "InvestigationVerdict".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
+                            "SessionAwaitingInputKind".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4196,6 +4199,7 @@ fn convert_api_session_event(
         // AHR reader and the notification channel carry, not a timeline item.
         | ApiSessionEvent::ProxySilence(_)
         // Its verdict (HD-AREQ3) travels the same way.
+        | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::InvestigationVerdict(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.

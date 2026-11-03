@@ -1,0 +1,115 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The draft capture of a safe checkpoint (Live-Upgrades.md § Safe checkpoint,
+//! OD-4): the half-typed input line is read from the screen, kept in a private
+//! file outside the capture, and typed back after the resume.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::record::Draft;
+
+/// Marks a paste the agent collapsed into a placeholder. The text behind it is
+/// not on the screen, so the draft cannot be restored whole (OD-4).
+const COLLAPSED_PASTE: &str = "[Pasted text";
+
+/// The bracketed-paste markers. A terminal that wraps input in them tells the
+/// agent it is one paste, so a newline inside it does not submit the line.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Reads the draft from the input line of `screen`: the last line that starts
+/// with the declaration's `idle_prompt`. An empty line after the prompt is an
+/// empty draft; a collapsed paste, or no prompt at all, is not readable.
+pub fn read_screen_draft(screen: &[&str], idle_prompt: &str) -> Draft {
+    let Some(line) = screen.iter().rev().find(|line| line.starts_with(idle_prompt)) else {
+        return Draft::Unreadable;
+    };
+    let text = line[idle_prompt.len()..].trim_end();
+    if text.is_empty() {
+        Draft::Empty
+    } else if text.contains(COLLAPSED_PASTE) {
+        Draft::Unreadable
+    } else {
+        Draft::Text(text.to_string())
+    }
+}
+
+/// The bytes that type `text` back as one paste, without submitting it. An
+/// embedded end marker is removed, so the text cannot close the paste early.
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    let body = text.replace("\x1b[201~", "");
+    let mut bytes = Vec::with_capacity(PASTE_START.len() + body.len() + PASTE_END.len());
+    bytes.extend_from_slice(PASTE_START);
+    bytes.extend_from_slice(body.as_bytes());
+    bytes.extend_from_slice(PASTE_END);
+    bytes
+}
+
+/// The private store of drafts, one file per session in a directory the
+/// session owns. A draft is the person's own text, so it is never part of the
+/// uploaded capture or the resume summary.
+#[derive(Clone, Debug)]
+pub struct DraftStore {
+    dir: PathBuf,
+}
+
+impl DraftStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Writes `text` as the draft of `session` and returns the file's path. The
+    /// file is 0600 on Unix.
+    pub fn write(&self, session: &str, text: &str) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.path(session)?;
+        write_private(&path, text.as_bytes())?;
+        Ok(path)
+    }
+
+    /// The draft of `session`.
+    pub fn read(&self, session: &str) -> io::Result<String> {
+        std::fs::read_to_string(self.path(session)?)
+    }
+
+    /// Deletes the draft of `session` after a successful restore.
+    pub fn remove(&self, session: &str) -> io::Result<()> {
+        std::fs::remove_file(self.path(session)?)
+    }
+
+    /// The file a session's draft lives in. The session id names the file, so
+    /// it must be a plain token that cannot leave the directory.
+    fn path(&self, session: &str) -> io::Result<PathBuf> {
+        let plain = !session.is_empty()
+            && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !plain {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a session id that names a draft must be a plain token",
+            ));
+        }
+        Ok(self.dir.join(format!("{session}.draft")))
+    }
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // The mode applies only when the file is created: set it on an existing one too.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    std::fs::write(path, bytes)
+}
