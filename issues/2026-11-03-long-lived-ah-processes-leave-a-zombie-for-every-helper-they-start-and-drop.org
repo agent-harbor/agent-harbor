@@ -1,0 +1,56 @@
+#+TITLE: Long-lived =ah= processes leave a zombie for every helper they start and drop: the viewer's dashboard switch, VM cleanup watchdogs, remote-view hosts
+
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-03)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ f6963b06c9 (code reading; two confirmed by running them)
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs, crates/ah-cli/src/agent/vm_session_launcher.rs, crates/ah-cli/src/use_cmd/desktop (session_remote_view.rs, remote_view_registry.rs)
+  :END:
+
+* Observed
+
+  Found while fixing the daemon case
+  (issues/2026-11-03-an-ah-launcher-never-reaps-the-daemons-it-spawns.org).
+  Each of these spawns a =std::process::Child= and drops it without waiting,
+  so the child stays a zombie of a long-lived process until that process
+  exits:
+
+  1. Session viewer: =switch_to_dashboard_window=
+     (=session_viewer_model.rs=, about lines 170-182) runs
+     =sh -c <tmux switch>= with =.spawn()= and discards the handle. Its caller
+     is the FocusDashboard key, so every press inside tmux leaves one =sh=
+     zombie for the life of the viewer (confirmed). The =_sync= variant uses
+     =.status()= and is fine.
+  2. Daemon VM sessions: =spawn_vm_cleanup_watchdog_command=
+     (=vm_session_launcher.rs=, about lines 645-657) keeps only =child.id()=.
+     The Tart and cloud-init launchers run in the daemon, and the watchdog
+     exits once teardown writes its cancel file, so every daemon-launched VM
+     session leaves one =ah vm cleanup-watchdog= zombie in the daemon
+     (confirmed). =spawn_temporary_vm_cleanup_watchdog= in
+     =crates/ah-cli/src/agent/start.rs= does the same in the shorter-lived
+     =ah agent start=.
+  3. Desktop remote view: the RustDesk and wayvnc/noVNC providers keep their
+     children and their own =stop()= reaps them, but =start_surface=
+     (=session_remote_view.rs=) drops the provider after registering it, and
+     teardown goes through =terminate_pids= (=remote_view_registry.rs=), which
+     signals SIGTERM then SIGKILL and never waits. Started from the desktop MCP
+     server (=RemoteViewStart=), every stopped or crashed host stays a zombie of
+     that server (code reading).
+
+* Expected
+
+  specs/Auto-Daemonization.md ("Reaping the spawned daemon", added with the
+  daemon fix) states the rule for the daemon: a process reaps what it spawns,
+  and once a handle is dropped nothing else may wait on that pid. The same
+  holds for every helper a long-lived =ah= process starts. Not yet stated for
+  them; proposed: one shared "reap on drop" spawn helper (the daemon fix's
+  =DetachedChild=, moved where ah-tui and ah-cli can use it), and the rule
+  written into the spec once for all of them.
+
+* Suggested direction
+
+  Move these spawns onto the shared helper (or keep the handle and wait at
+  teardown, as the providers' =stop()= already does). Tests per case, like the
+  daemon fix's: spawn through the code path, drop or tear down, and assert the
+  pids are no longer children of the process.
