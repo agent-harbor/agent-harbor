@@ -187,6 +187,34 @@ impl PeerProcess {
         }
     }
 
+    /// The effective user id of this process. A peer whose reported uid is
+    /// not this one is another user's, whatever the socket's mode says.
+    pub fn effective_uid() -> u32 {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid cannot fail.
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(unix))]
+        {
+            // No Unix uid exists here; `uid()` is `None` for every peer on
+            // these platforms, so no peer can match this value.
+            u32::MAX
+        }
+    }
+
+    /// The user id the kernel reports for the peer, when it reports one.
+    ///
+    /// GA7's desktop authorization refuses a peer whose uid is not this
+    /// process's own, and a peer with no uid at all.
+    pub fn uid(&self) -> Option<u32> {
+        match &self.inner {
+            Inner::Unknown => None,
+            #[cfg(unix)]
+            Inner::Unix { uid, .. } => Some(*uid),
+        }
+    }
+
     /// The peer's process id in this process's PID namespace, when known.
     pub fn pid(&self) -> Option<i32> {
         match &self.inner {
