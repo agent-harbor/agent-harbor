@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 is on agents; two operator steps remain: approve the specs/Packaging.md change in BPP-M0's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. Then BPP-M1 (DMG path) on m4. BPP-M2a is landed; home-pc: finish integration checks and land the reviewed BPP-M2b runtime prerequisite, then resume BPP-M2 qualification.
-  :last_updated: 2026-11-02
-  :current_milestone: BPP-M0
-  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update.
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a and BPP-M2b are landed; home-pc: BPP-M2d's Playwright archive prerequisite is landed; finish and land BPP-M2c's approved release-selector prerequisite, then resume BPP-M2 artifact qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :last_updated: 2026-11-03
+  :current_milestone: BPP-M3
+  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
   :status: active
   :END:
 
@@ -40,7 +40,7 @@
   Executors:
   | Host    | Milestones, in order                    | Why                                              |
   |---------+-----------------------------------------+--------------------------------------------------|
-  | m3      | BPP-M0 (Nix builds)                     | aarch64-darwin Nix builds; m4's disk is too full |
+  | m3      | BPP-M0 (Nix builds), BPP-M1 (DMG build) | aarch64-darwin builds; m4's disk is too full     |
   | m4      | BPP-M0 (checks, launch), BPP-M1, BPP-M3 | bundle checks, signing, GUI launch               |
   | home-pc | BPP-M2                                  | x86_64-linux packaging (Nix, AppImage)           |
 
@@ -145,20 +145,81 @@
 
 ** BPP-M1: The DMG path ships it
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: BPP-M0
    :complexity: small
    :requires: macos
    :END:
 
 *** Deliverables
-    - [ ] A local DMG build (=just= recipe used by release.yml) contains the LoginItems bundle with its entitlements after the rcodesign re-sign step.
-    - [ ] A check in the release workflow fails the build when the bundle or its entitlements are missing.
+    - [x] A local DMG build (=just= recipe used by release.yml) contains the LoginItems bundle with its entitlements after the rcodesign re-sign step.
+      Built on m3 in =~/ah/bg-packaging-m0-commit= with =just build-macos-electron-app 0.0.0-dev= (release.yml's "Build Electron App" step, with its env: =CSC_IDENTITY_AUTO_DISCOVERY=false=, =SKIP_CODESIGN=1=). release.yml's "Sign App Bundle", "Create DMG" and the two new check steps then ran verbatim, extracted from the workflow file, with a self-signed Developer ID-profile test certificate (see Implementation Details). The first build had the bundle, with its entitlements after the re-sign, but its =ah-background= could not load. That is fixed (=Justfile=, =scripts/lib/macos-binary-utils.sh=), and the evidence is from the rebuild.
+    - [x] A check in the release workflow fails the build when the bundle or its entitlements are missing.
+      =scripts/check-macos-background-process.py=, run by the new release.yml steps "Check Background Process bundle (app)" (right after "Sign App Bundle") and "Check Background Process bundle (DMG)" (right after "Create DMG"). It checks: the bundle exists; its Info.plist bundle id and executable name; =ah-background= is present and executable and links only system libraries; the signed audio-input entitlement; and =codesign --verify --deep --strict= on the bundle and on the app. Tests: =just test-check-macos-background-process=, which the prek hook =verify-macos-background-process-check= also runs.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: macOS App Bundle Structure; What Goes in the DMG vs. What's Separate; Signing Order; CI (Production); Entitlements
+      summary: The documented Electron app layout now includes Contents/Library/LoginItems/Agent Harbor Background Process.app. The bundle is signed with its own audio-input entitlement (new table), as its own step of the inside-out signing order. The CI section now says that the single rcodesign re-sign gives each nested bundle its entitlements through a scoped --entitlements-xml-file. It also says that scripts/check-macos-background-process.py fails the release workflow, after the re-sign and again on the DMG, unless the bundle, its bundle id and executable, its system-only linkage, its entitlement and codesign --deep --strict all pass. It also states that the macOS CLI recipes build ah-background in a cargo invocation of its own, so that it does not link ONNX Runtime, and that staging deletes the dev shell's /nix/store LC_RPATH from binaries that load nothing through @rpath.
+      commits: 33d9155c5
+      approval: pending
 
 *** Verification
-    - test_name: release_dmg_background_process_bundle_check
-      description: Release workflow step fails when the DMG lacks the Background Process bundle or its entitlements
-      status: pending
+    - test_name: just test-check-macos-background-process
+      file: Justfile
+      description: 24 tests on real ad-hoc-signed fixture bundles and DMGs. They cover scripts/check-macos-background-process.py: a good app and a good DMG pass, and each of these fails with a message naming the defect: missing bundle, missing or non-executable binary, wrong bundle id, unreadable Info.plist, missing app, no entitlements, other entitlements only, audio-input false, unsigned bundle, a file added after signing, an @rpath/libonnxruntime dependency, a /nix/store LC_RPATH, and a DMG without the bundle. One test runs stage-darwin-cli-binaries.sh on compiled binaries and checks that it drops the dev shell's /nix/store rpath from ah-background but not from ah. Three tests check that release.yml runs the check right after "Sign App Bundle" and right after "Create DMG".
+      status: passing 2026-11-02 on m4 (/usr/bin/python3 3.9: 24 run, 0 skipped) and on m3 in the dev shell (python 3.13: 24 run, 0 skipped); re-run by the reviewer on both hosts with the same results
+      vacuity_guard: The good-layout tests assert, by name in the output, each check that passed (bundle, bundle id, executable, system-only linkage, audio-input, both codesign verifications), so a check that silently stops running fails them.
+      negative_control: Each failing fixture differs from the passing one in one property only. test_layout_failure_skips_signature_checks shows that a layout defect is reported without unrelated signature noise.
+      falsifying_mutation: Each mutation was made in a scratch copy, and each failed the tests named: emptying REQUIRED_ENTITLEMENTS failed 5 tests; skipping the bundle id comparison failed test_wrong_bundle_id_fails; dropping the executable-mode check failed test_non_executable_binary_fails; skipping codesign --verify failed 2 tests; treating every library as a system library failed test_onnxruntime_dependency_fails; ignoring /nix/store rpaths failed test_nix_store_rpath_fails; and removing drop_unused_nix_store_rpaths from fix-macos-nix-refs.sh failed test_staging_drops_unused_store_rpath_only.
+      allowed_mocks: None. codesign, hdiutil, otool, install_name_tool and cc are Apple's real tools. The fixture executables are copies of /usr/bin/true or two-line C programs in place of the real binaries, which the check never runs; the test file header explains why.
+
+    - test_name: just build-macos-electron-app 0.0.0-dev
+      file: Justfile
+      description: release.yml's "Build Electron App" step, with its environment (CSC_IDENTITY_AUTO_DISCOVERY=false, SKIP_CODESIGN=1, no provisioning profiles), builds the unsigned arm64 Agent Harbor.app with Contents/Library/LoginItems/Agent Harbor Background Process.app.
+      status: passing 2026-11-02 on m3 (~/ah/bg-packaging-m0-commit at 2055a1326 plus the BPP-M1 diff, CARGO_TARGET_DIR=~/work/bpp-m0/target; BUILD_EXIT=0; the staged ah-background links only /usr/lib and /System libraries and has no LC_RPATH; the reviewer's re-run of just build-cli-darwin-arm64 with the final diff found both cargo builds fresh and staged the same result, see Implementation Details)
+
+    - test_name: python3 scripts/check-macos-background-process.py AgentHarbor-0.0.0-dev-arm64.dmg
+      description: The release check, which release.yml's two new steps run as nix develop -c python3 ..., on the re-signed app and on the signed DMG that release.yml's own "Sign App Bundle" and "Create DMG" steps made from that build with a self-signed test certificate.
+      status: passing 2026-11-02 on m3 (app and DMG: bundle present, CFBundleIdentifier com.agentharbor.AgentHarbor.BackgroundProcess, ah-background present and executable and linking only system libraries, entitlement com.apple.security.device.audio-input, codesign --verify --deep --strict on the bundle and on the app; DMG sha256 4847ac6055305f017340261fd054a9fc0536182cb8c87d063e264734e1b44c29, 402875333 bytes; re-run by the reviewer on m3 with the final script against the same app and DMG: exit 0, and on the negative-control copy: exit 1 with the missing-entitlement error. The reviewer also checked the nested bundle directly: otool -L lists only /usr/lib and /System/Library paths, there is no LC_RPATH, codesign shows flags=0x10000(runtime) and the audio-input entitlement, and ah-background --help exits 0)
+      negative_control: The same check exits 1 in three cases. On the unsigned app before the re-sign, there are no entitlements and no valid signature. On the first build's app, ah-background links @rpath/libonnxruntime.1.24.4.dylib with an LC_RPATH into /nix/store. On a copy of the second build, re-signed by the same step with the Background Process --entitlements-xml-file line removed, it reports "signature lacks entitlement com.apple.security.device.audio-input (signed entitlements: none)".
+
+    - test_name: python3 -m unittest scripts/test_assemble_macos_app.py
+      description: The Nix macOS app assembly and dylib-closure script tests. They share scripts/lib/macos-binary-utils.sh with the staging change.
+      status: passing 2026-11-02 on m4 (26 run, 1 skipped: test_cdhash_matches_rcodesign, because rcodesign is not on PATH) and on m3 in the dev shell. bash scripts/test-macos-binary-utils.sh also passes on both hosts. Re-run by the reviewer on both hosts with the same results (m3: 26 run, 0 skipped).
+
+    - test_name: prek run --files .github/workflows/release.yml .pre-commit-config.yaml Justfile specs/Packaging.md scripts/check-macos-background-process.py scripts/test_check_macos_background_process.py scripts/stage-darwin-cli-binaries.sh scripts/fix-macos-nix-refs.sh scripts/lib/macos-binary-utils.sh milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: The repository's hooks over every changed and new file, including milestone-lint and the new verify-macos-background-process-check.
+      status: passing 2026-11-02 on m3 in the dev shell (all 32 hooks that match these files, milestone-lint included; the first run failed milestone-lint only on this entry's placeholder status, rerun after it was filled) and on m4 with SKIP=milestone-lint (milestone-lint compiles ah, which m4 does not build); the reviewer's BPP-M1 commits were made on m3 in ~/ah/bg-packaging-m0-commit with every hook running (no SKIP, no --no-verify)
+
+*** Implementation Details
+    - Where things ran: m3, in =~/ah/bg-packaging-m0-commit=, ran both electron builds, the re-sign, the DMG and the checks on them. That is the full workspace cut for BPP-M0, at =2055a1326= (= =origin/agents=) with the m4 diff applied, built with =CARGO_TARGET_DIR=~/work/bpp-m0/target=. Scripts and logs are in =m3:~/work/bpp-m0/m1/= (=release-steps.log=, =negctl-check.log=, =check-first-build.log=), and the build logs are =m3:~/work/bpp-m0/m1-build.log= and =m1-build2.log=. m4, which holds the working copy and is the source of truth, ran only the script tests and the prek hooks that do not compile; milestone-lint ran on m3. Nothing was built into m4's store or target directories.
+    - How the release steps were reproduced: =m3:~/work/bpp-m0/m1/m1-sign.sh= extracts each step's =run:= block from =.github/workflows/release.yml= and runs it with =bash --noprofile --norc -eo pipefail=, as Actions does, with =RUNNER_TEMP= holding =codesign/cert-and-key.pem= and with =GITHUB_ENV= carried between steps. The certificate is self-signed: =rcodesign generate-self-signed-certificate --profile developer-id-application --team-id BPPM1TEST1 --person-name "BPP-M1 Test Signer" --pem-unified-file .../cert-and-key.pem=. rcodesign 0.29 refuses =--for-notarization= with a certificate Apple did not issue. So, in the extracted text only, that one flag is replaced by what its help says it implies: =--code-signature-flags runtime= for the app and, scoped, for the Background Process bundle and the FSKit extension. (The flag also requires a timestamp server, which rcodesign uses by default.) The rest of the step is the workflow's own text, including the three =--entitlements-xml-file= flags. The nested bundle came out with =flags=0x10000(runtime)=, the audio-input entitlement, authority =Developer ID Application: BPP-M1 Test Signer (BPPM1TEST1)= and a timestamp from timestamp.apple.com.
+    - 834cb1666 works as intended. electron-builder.yml's =extraResources= entry and afterPack.cjs put the bundle at =Contents/Library/LoginItems=, and the scoped =--entitlements-xml-file= is what gives it its entitlement. Re-signing without that line leaves the nested bundle signed with no entitlements at all, and the check reports it: =SKIP_CODESIGN=1= means afterPack.cjs never signed the bundle, and rcodesign does not keep a nested bundle's existing entitlements anyway.
+    - Defect found and fixed: in the first build, =ah-background= linked =@rpath/libonnxruntime.1.24.4.dylib= with an =LC_RPATH= into =/nix/store/...-onnxruntime-1.24.4/lib=. In the DMG it would fail to load on any Mac without that store path. It also fails on m3, under the hardened runtime (=dyld: ... mapping process and mapped file (non-platform) have different Team IDs=).
+      - Cause: Cargo unifies the features of every package selected in one build. ah-cli enables ah-semantic-index (fastembed, ort) through ah-server -> ah-rest-server, crates that ah-background also uses. =cargo tree -p ah-background -p ah-cli -i ort-sys= shows the path; with =-p ah-background= alone there is no ort. The Nix-built app builds ah-background alone, which is why BPP-M0 saw only system libraries.
+      - Fix 1: the four =build-cli-darwin-*= recipes build =ah-background= in a cargo invocation of its own.
+      - Fix 2: on macOS the dev shell's =RUSTFLAGS= bake an onnxruntime =LC_RPATH= into every binary (=nix/devshell.nix=). =fix-macos-nix-refs.sh=, which the staging script runs on every staged binary, now calls the new =drop_unused_nix_store_rpaths=. It deletes =/nix/store= rpaths from a binary that loads nothing through =@rpath= and re-signs it ad hoc. =ah= keeps its rpath, which afterPack.cjs replaces with the bundled closure.
+      - Result: the second build's =ah-background= links only =/usr/lib= and =/System= libraries and has no =LC_RPATH=, and =ah-background --help= runs from the mounted DMG (exit 0).
+    - The release check also checks linkage, because that defect passed every other check: the bundle, the bundle id, the entitlement and codesign were all fine. It prefers Apple's tools in =/usr/bin=, because it runs inside =nix develop=, whose =PATH= puts cctools first. A layout failure skips the tool-based checks, so the report names the cause. A target ending in =.dmg= is attached read-only at a private mount point (=-nobrowse -noautoopen=) and is always detached afterwards.
+    - The milestone's pending pointer =release_dmg_background_process_bundle_check= is replaced by =just test-check-macos-background-process= (a Justfile pointer). The tests are Python unittest, and no pointer form resolves a Python test name. The description the old pointer carried is now the release check entry above.
+    - Not done, and not claimed: notarization, stapling and Gatekeeper, which need Apple's certificate and notary credentials; a run of release.yml on the real runner; and an x64 build. =build-cli-darwin-x64= got the same recipe change but was not built.
+    - Related finding for BPP-M2, recorded as [[file:../issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org][issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org]]: =build-cli-windows-x64/arm64= also build =ah-background= in one cargo invocation with =ah-cli --features ah-cli/voice=. The reviewer's =cargo tree= for that invocation shows =ort= (through =ah-voice= and =ah-server -> ah-rest-server -> ah-semantic-index=) and =whisper-rs= (through =ah-voice=) reaching =ah-background=; for =-p ah-background= alone neither does. No Windows binary was built to confirm it. It is referenced here rather than in BPP-M2, which its own agent is editing on home-pc.
+    - Review (2026-11-02, m4 and m3): the m3 build tree's ten changed and new files are byte-identical to m4's. They were last copied to m3 at 21:50, after the 21:36 rebuild, so the reviewer re-ran =just build-cli-darwin-arm64= there with the same =CARGO_TARGET_DIR=: both cargo invocations were already fresh (nothing recompiled), and staging with the current scripts left =ah-background=, =ah-fs-snapshots-daemon= and =llm-api-proxy= with no =LC_RPATH= and only system libraries, =ah= with its one onnxruntime rpath, and =ah-background='s load commands identical to the shipped bundle's. =just build-ai-agents-darwin= (the other =fix-macos-nix-refs.sh= caller in the build) also passed; =codex= and =codex-acp= came out with no =/nix/store= load command or =LC_RPATH= and verify (=claude-code-acp= is a shell script, which the fix skips). Two falsifying mutations were repeated in a scratch copy with the claimed results: dropping the =drop_unused_nix_store_rpaths= call fails =test_staging_drops_unused_store_rpath_only=, and an empty =REQUIRED_ENTITLEMENTS= fails 5 tests. =drop_unused_nix_store_rpaths= extends the existing cleanup rather than working around a defect: the dev shell bakes the onnxruntime rpath on purpose, so that raw dev builds of =ah= load on Nix hosts (=nix/devshell.nix=), and =bundle_onnxruntime_closure= and afterPack.cjs already delete it from the binaries that do use =@rpath=. Before this change =ah-fs-snapshots-daemon= and =llm-api-proxy= also shipped with it.
+
+*** Outstanding Tasks
+    - [ ] Operator: approve the specs/Packaging.md entry under Spec Changes (=approval: pending=).
+    - [ ] Confirm the two new release.yml steps on the next release (or dry run) of the macOS job, with the real Developer ID certificate and =--for-notarization=.
+
+*** Key Source Files
+    - scripts/check-macos-background-process.py - The release check, for an app or a DMG: bundle, bundle id and executable, linkage, audio-input entitlement, codesign --deep --strict.
+    - scripts/test_check_macos_background_process.py - Its tests, the staging test and the release.yml step-order tests.
+    - .github/workflows/release.yml - The steps "Check Background Process bundle (app)" and "Check Background Process bundle (DMG)".
+    - Justfile - The =build-cli-darwin-*= recipes build ah-background on its own; the new =test-check-macos-background-process= recipe.
+    - scripts/lib/macos-binary-utils.sh - =drop_unused_nix_store_rpaths=.
+    - scripts/fix-macos-nix-refs.sh - Calls =drop_unused_nix_store_rpaths= for every binary it is given.
+    - scripts/stage-darwin-cli-binaries.sh - Its error hint shows the split cargo build.
+    - .pre-commit-config.yaml - The hook =verify-macos-background-process-check=.
 
 ** BPP-M2a: Restore Linux musl custody-message portability
    :PROPERTIES:
@@ -308,10 +369,180 @@
     - nix/package-sets/tools.nix - xwininfo for the real viewable-window assertion.
     - Justfile - Explicit regression entry point for an existing production binary.
 
+** BPP-M2c: Keep the Electron Linux x64 portable CLI on the release channel
+   :PROPERTIES:
+   :status: completed
+   :depends_on: BPP-M2a
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Add the release variants needed for the three portable CLI outputs consumed by build-electron-linux-x64, preserving the existing dev variants.
+    - [x] Select those release outputs when the authorized release build selects the release Background Process, so every bundled channel-bearing binary agrees.
+    - [x] Add a channel-integrity regression covering the actual Nix variants and recipe selection, including dirty-tree refusal and unchanged dev selection.
+
+*** Verification
+    - test_name: just test-electron-linux-release-channels
+      file: tests/electron_linux_release_channels.py
+      description: Execute the real portable CLI selector through Just and its Nix wrapper in a genuinely committed snapshot, inspect all three release/dev Cargo derivation closures, and reject old selection, unwritten override, dirty/revisionless sources and hostile platform inputs.
+      status: passing (home-pc, 2026-11-03; all 8 cases passed)
+      vacuity_guard: The selector must evaluate all three expected outputs; Cargo metadata identifies channel-bearing packages and the real recursive derivation closure must contain at least one such build. Every release build must set release with no checkout revision; default and explicit dev select identical derivations.
+      falsifying_mutation: Selecting the old dev outputs makes every release-closure assertion fail; restoring the old unwritten input override makes the clean release recipe fail its committed-source guard.
+      allowed_mocks: None. Git snapshots, the platform checkout/gitlink, Just expansion, selector, authenticated wrapper, Nix evaluation and Cargo dependency/derivation graphs are real. This is evaluation evidence; it does not claim release binaries were built or executed.
+    - test_name: just test-nix-flake-output-contract
+      file: Justfile
+      description: Preserve the existing complete sealed platform-source shim, hostile-input and executable installer-output regressions; update its digest only for the reviewed release branch.
+      status: passing (home-pc, 2026-11-03)
+
+*** Implementation Details
+    - This is a narrow prerequisite from already approved work in
+      [[file:2026-10-24-Local-State-Isolation.milestones.org][Local-State-Isolation milestones]],
+      Introduction decision 2 and DBISO-M1's release-Linux-output deliverable
+      (operator approval, 2026-10-26). Its scope is the Electron x64 payload;
+      Docker and non-Electron distribution pipelines remain in DBISO-M1,
+      which this prerequisite does not complete.
+    - The existing x64 Electron recipe swaps in =ah-portable=,
+      =ah-fs-snapshots-daemon-portable= and =llm-api-proxy-portable=. Their Nix
+      builds use =devChannelEnv=, which a workflow's =AH_BUILD_CHANNEL=release=
+      cannot override. Pairing those with the new correctly selected release
+      helper would mix state channels, contrary to
+      [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]].
+    - This release-only prerequisite is isolated, reviewed and landed before BPP-M2
+      closes; the helper is not changed to dev to mask the existing gap.
+    - Each new portable release output wraps the existing musl Cargo build
+      with the shared =withReleaseChannel= constructor. The existing dev
+      outputs retain their definitions. The x64 installer invokes the shared
+      portable staging recipe before generated Electron build metadata changes
+      the working tree. Its selector uses =-release= for all three binaries
+      only when =AH_BUILD_CHANNEL=release=; the M2 helper stage consumes that
+      same build-channel selection. The native release aggregate is unchanged.
+    - A clean =f0d2fe99f5= checkout exposed the real input-boundary failure:
+      the Just shell's unwritten platform override removes Nix's =self.rev=,
+      causing the existing release guard to refuse the source. The same
+      authenticated =fetchTree= already places the exact locked platform NAR
+      in the store. Keeping the canonical lock after that authentication
+      permits offline release evaluation without changing the lock or inventing
+      a revision. Baseline evidence is retained in
+      =/tmp/bpp-m2c-platform-identity-baseline.log=.
+    - The wrapper's release branch retains every gitlink, checkout-cleanliness,
+      revision, NAR and modification-time check, then uses the original input
+      with =--no-update-lock-file=. Its dev branch is unchanged. Dirty sources
+      and sources without Git revision metadata still fail the original Nix
+      release guard. No release-channel guard is relaxed, and no =self.rev=
+      value is synthesized. The sealed shim digest changes alongside the real
+      recipe/closure regression; all existing hostile-source assertions remain.
+    - =--print-derivations= runs the production selector and Nix evaluation
+      without compiling or replacing CLI files. The normal mode builds the
+      same selected attributes and checks every required executable before
+      copying any of them. Full release installer execution is not claimed
+      by this prerequisite; final Linux artifact qualification stays in M2.
+    - Tests use an independent =git init= snapshot containing current source
+      and the exact platform gitlink/checkout. Only disposable fixture commits
+      use an empty hooks directory, so bad-lock fixtures reach the real Nix
+      guard; product hooks are unchanged. There are no source, tool, compiler
+      or channel stand-ins and no desktop, browser or audio device is opened.
+    - All eight cases passed, including explicitly empty/invalid channel
+      values, in =/tmp/bpp-m2c-channel-tests-complete.log=; individual evidence
+      is retained under
+      =.result/test-logs/electron-linux-release-channels-p7bwfcxn/=. The existing
+      sealed-source/installer contract passed in
+      =/tmp/bpp-m2c-existing-nix-contract.log=. Release evidence is real Nix
+      evaluation and closure inspection, not unrun compilation or execution.
+
+*** Key Source Files
+    - nix/packages.nix - Matching portable release outputs through the existing release-channel constructor.
+    - scripts/stage-electron-linux-portable-cli.sh - Shared x64 portable CLI selector and staging.
+    - scripts/nix-override-shim.sh - Authenticated canonical locked inputs for release invocations.
+    - scripts/nix-env.sh - Documentation of the release input-identity behavior.
+    - tests/electron_linux_release_channels.py - Real recipe, Nix closure and source-refusal regression.
+    - tests/nix_flake_output_contract.py - Reviewed sealed shim digest with existing hostile-source coverage.
+    - Justfile - Installer staging integration and focused regression entry point.
+
+** BPP-M2d: Include Playwright's runtime dependency in the Electron archive
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The shared Electron archive rules include the already-declared playwright-core dependency and unpack its runtime assets alongside Playwright.
+    - [x] A self-contained regression uses real production packaging rules and dependencies, verifies ASAR headers and unpacked bytes, and successfully imports both extracted and unpacked Playwright outside the workspace.
+    - [x] Removing core inclusion or unpacking is rejected by independent archive/import negative controls, without launching a browser or accessing audio hardware.
+
+*** Verification
+    - test_name: just test-electron-playwright-package
+      file: tests/electron_playwright_package_test.cjs
+      description: Real electron-builder directory packaging from production files/asarUnpack rules and the actual workspace dependency graph; inspect core payload/header/integrity and import Playwright through real Node ESM from disposable paths outside the repository.
+      status: passing (home-pc, 2026-11-03; all 3 cases passed)
+      vacuity_guard: Imports resolve core inside the actual extracted or unpacked payload; NODE_PATH and NODE_OPTIONS are removed. Core files must be marked unpacked in the ASAR header and their on-disk SHA-256 must equal the archive integrity metadata.
+      falsifying_mutation: Removing core's inclusion produces a real ERR_MODULE_NOT_FOUND import failure; removing both applicable Playwright unpack rules leaves packed core entries and breaks import from the unpacked payload even when the fully extracted payload still imports.
+      allowed_mocks: No modules, dependencies, packagers, matchers, archive readers or loaders are mocked. Only archive main metadata is redirected to the existing Playwright entry point, avoiding unrelated GUI compilation. Native resource copying and signing belong to the separate full-installer gate.
+
+*** Implementation Details
+    - This blocking prerequisite was discovered by launching the actual
+      intermediate x64 AppImage on home-pc's isolated Sway/Waybar/private-D-Bus
+      desktop. Electron failed before GUI and resident startup with
+      =ERR_MODULE_NOT_FOUND: Cannot find package 'playwright-core'=. It directly
+      blocks the existing [[file:../specs/Agent-Harbor-GUI.md][GUI specification]]'s
+      Native OS Integration requirement that the GUI start the resident helper.
+    - The image's SHA-256 was
+      =6d4190ff2456f1fafca3ac9a830bd137f0d173701a1d119289ebb9ca69b0fce0=.
+      Its real ASAR contained 143 Playwright entries and no core entries;
+      packaged Playwright 1.59.1 declared core 1.59.1. An independent extraction
+      outside the repository reproduced the same real Node ESM import failure.
+      Logs: =.result/test-logs/appimage-background-kg7jqc3e/=,
+      =/tmp/bpp-appimage-playwright-dependencies.log= and
+      =/tmp/bpp-appimage-playwright-import-before.log=. The desktop evidence
+      confirms zero surviving test processes. That intermediate image was not
+      a fully qualified deliverable and is not described as one here.
+    - The existing shared file whitelist excluded node_modules and re-included
+      Playwright alone. The correction includes core and gives it the same
+      unpack treatment as Playwright. No dependency version, macOS-specific
+      bundle/signing rule, browser behavior or feature is changed.
+    - The independent test packages the actual installed workspace dependency
+      graph through electron-builder 25.1.8. It uses an explicit temporary
+      archive-stage configuration containing the production file/unpack rules,
+      so native CLI resources and signing are outside this focused test.
+      The final AppImage GUI/resident acceptance remains in BPP-M2.
+    - The production case packages 510 core entries and successfully imports
+      both the extracted archive and its real unpacked payload. It follows
+      electron-builder's actual nested dependency layout; every regular core
+      file must carry the unpacked ASAR header flag and match the on-disk hash.
+      Removing inclusion yields no core entries and a real missing-module
+      error. Removing both applicable unpack rules leaves packed core files
+      and fails the unpacked import, while the full extraction still imports.
+      Both patterns are removed in that control because the collector nests
+      core beneath Playwright, whose parent unpack rule also applies.
+    - The final regression was also run against the original YAML from
+      =b4634d9142= and failed with the same absent-core import error before the
+      corrected rules were restored. Before-fix evidence:
+      =/tmp/bpp-m2d-final-test-original-rules.log= and
+      =.result/test-logs/electron-playwright-package-5wZQYt/production.log=.
+      All three corrected cases pass in =/tmp/bpp-m2d-package-passing.log= and
+      =.result/test-logs/electron-playwright-package-cXErxW/=. All archive work
+      occurs in disposable temporary directories; retained logs are unique
+      per case. No browser, desktop, audio device or microphone is opened.
+    - Independent review (home-pc, 2026-11-03) repeated all three cases with
+      the same archive counts, successful contained imports and failing
+      negative controls. Logs: =/tmp/bpp-m2d-review-package.log= and
+      =.result/test-logs/electron-playwright-package-QUZJ82/=. Every applicable
+      changed-file hook passed without bypasses, and the current CLI passed
+      =lint --check-tests --check-paths= and =milestone check= for this plan
+      (=/tmp/bpp-m2d-review-hooks.log=,
+      =/tmp/bpp-m2d-review-milestone.log=).
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Shared Playwright dependency inclusion and unpacking.
+    - tests/electron_playwright_package_test.cjs - Real dependency archive and ESM import regression with negative controls.
+    - Justfile - Reproducible focused archive test entry point.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
-   :status: in_progress
-   :depends_on: BPP-M2a, BPP-M2b
+   :status: partially_completed
+   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d
    :complexity: medium
    :requires: linux
    :END:
@@ -375,17 +606,51 @@
 
 ** BPP-M3: A missing Background Process is visible
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: BPP-M0
    :complexity: small
    :END:
 
+   Blocked on operator approval. The spec text is proposed (deliverable 1). Implementation (deliverable 2) may not start until the operator approves the Spec Changes entry below and settles its Open question. =blocked= keeps the milestone out of =ah implement='s default selection until then.
+
 *** Deliverables
-    - [ ] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+    - [x] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+      Proposed in § "Background Process Problems (proposed)", marked "☐ Proposed, awaiting operator approval". It is committed as a proposal only (Spec Changes below); nothing is implemented. The section covers:
+      - current behavior: B1–B10, each fact with its source;
+      - scope: packaged builds only, with the layout for each platform;
+      - detection: =missing=, =failed-to-start=, =exited=, a 10 s startup window, and no restart, matching today's code;
+      - a persisted record;
+      - the notification, once for each pair of app version and state, with its exact text;
+      - the diagnostics entry and its fields;
+      - interaction with the login registration;
+      - the tests;
+      - one Decision Needed.
     - [ ] Implement it once approved, with a test that removes the binary from a packaged layout.
+
+*** Spec Changes
+    - spec: specs/Agent-Harbor-GUI.md
+      sections: Background Process Problems (proposed)
+      summary: Proposes, without implementing, what a packaged GUI does when ah-background is missing, fails to start (spawn error, or non-zero/signal exit within 10 s) or exits later: one notification for each pair of app version and state, with exact text, that never blocks startup; a diagnostics entry (state, expected path, exit code or signal, duration, timestamp, consecutive failures, version, log path, last 20 output lines) from a persisted record that a healthy start clears; output captured to userData/logs/ah-background.log; no GUI restart; exit 0 ("already running" or tray Quit) is healthy; and a main-process test against a fake packaged layout plus a packaged-build check on m4. It asks the operator whether the entry is an interim Help-menu dialog now or a Health page row only.
+      commits: 26221fb28
+      approval: pending
 
 *** Verification
     - test_name: gui_reports_missing_background_process
-      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry
+      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry. As proposed (Agent-Harbor-GUI.md § Background Process Problems, Tests), this has two parts. First, a main-process test (electron-app/src/main/__tests__/background-process-problems.test.ts) against fake macOS and resources/cli layouts, spawning real scripts. Second, a packaged-build check on m4 (scripts/check-gui-reports-missing-background-process.sh) that deletes the binary from a copy of the app and asserts the record file and the "[notifications] Notification shown" log line.
       status: pending
 
+*** Implementation Details
+    - No code has changed. These findings from reading the code shaped the proposal:
+      - =background-process.ts= has no restart logic and no =exit= listener, and spawns with =stdio: 'ignore'=, so the exit status and the output have to be newly captured.
+      - =ah-background= exits 0 when another instance holds its lock, and also on tray Quit. So exit 0 cannot count as a failure, and the GUI's spawn is a cheap probe of whether an instance started at login is running.
+      - Release builds use =panic = "abort"=, so a crash shows up as a signal on Unix.
+      - The GUI has no setting for the Background Process. The onboarding "autostart" is =daemon.autostart=.
+      - The only diagnostics surface is the proposed Health page (GUI plan M9, planned, behind GA8).
+      - The electron-builder builds flip the hardened fuses, which turn off the Node inspector, so Playwright cannot drive them. The Nix-built macOS app does not flip them (=scripts/assemble-macos-app.py=). The required test is therefore a main-process test against a fake layout, plus a script that runs the real packaged app.
+    - The docstring of =getBackgroundProcessBinaryPath= still names =Agent Harbor Launcher.app=. The code uses =Agent Harbor Background Process.app=. Fix it with the implementation.
+
+*** Outstanding Tasks
+    - [ ] Operator: review the committed proposal and approve it or ask for changes (=approval: pending=).
+    - [ ] Operator: decide the Open question (interim Help-menu dialog now, or the Health page only).
+    - [ ] After approval: implement deliverable 2 and the two tests, then set =:status:= to =in_progress=.
+    - [ ] Linux: until BPP-M2 ships the binary, every Linux packaged build will report =missing=. Land the implementation after BPP-M2, or accept that report.

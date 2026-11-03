@@ -369,8 +369,8 @@ pub enum LiveMouseOutcome {
     Activity(AgentSessionMsg),
     /// Agent Harbor took the event (status row, palette, Activity view).
     Consumed,
-    /// A native-view event outside the agent's terminal and the status row
-    /// (the snapshot gutter), for the recorder's own handling.
+    /// A native-view event outside the agent's terminal and the status row,
+    /// or one the agent does not track; the recorder ignores it.
     Native,
 }
 
@@ -2201,7 +2201,7 @@ impl SwitchableSession {
     /// status row are Agent Harbor's (the switch affordance, the leader
     /// caption, the inbox buttons); events over the agent's terminal are the
     /// agent's when it tracks the mouse, re-encoded in its encoding at
-    /// agent-relative coordinates; anything else (the snapshot gutter) is
+    /// agent-relative coordinates; anything else is
     /// [`LiveMouseOutcome::Native`].
     pub fn handle_live_mouse<S: TerminalModeSwitch>(
         &mut self,

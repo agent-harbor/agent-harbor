@@ -50,9 +50,9 @@
 //! Each agent implementation (e.g., [`ClaudeCodeOutputMatcher`]) provides patterns tailored
 //! to that agent's terminal output format.
 //!
-//! The matchers are used by the SessionViewer to determine optimal placement of snapshot
-//! indicators in the gutter, creating a clear visual association between snapshots and
-//! the tool executions that triggered them.
+//! The matchers are used by the SessionViewer to determine the line a snapshot (a moment)
+//! belongs to, so the branch point it marks lines up with the tool execution that
+//! triggered it.
 //!
 //! # Agent Message Detection
 //!

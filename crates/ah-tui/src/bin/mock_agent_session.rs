@@ -140,10 +140,6 @@ async fn main() -> anyhow::Result<()> {
             terminal_cols: 120,
             terminal_rows: 40,
             scrollback: 1_000_000,
-            gutter: ah_tui::view_model::session_viewer_model::GutterConfig {
-                position: ah_tui::view_model::session_viewer_model::GutterPosition::None,
-                show_line_numbers: false,
-            },
             is_replay_mode: true,
         },
         task_manager: ah_tui_multiplexer::create_session_viewer_task_manager()

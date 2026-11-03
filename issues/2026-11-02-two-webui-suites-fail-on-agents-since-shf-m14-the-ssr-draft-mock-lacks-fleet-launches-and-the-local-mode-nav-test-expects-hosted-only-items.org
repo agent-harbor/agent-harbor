@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-11-02
   :observed_in: agent-harbor @ bfbb39a9283 (origin/agents), Linux, the repo's direnv environment (vitest from =webui/app=), while reviewing Account-Limits-Dashboard AL46
-  :area: webui/app/src/test/ssr-rendering.test.tsx, webui/app/src/routes/__tests__/local-mode-shell.test.tsx, webui/app/src/components/task-feed/FleetLaunchNotices.tsx, webui/app/src/lib/nav-registry.ts
+  :area: webui/app/src/test/ssr-rendering.test.tsx, webui/app/src/routes/__tests__/local-mode-shell.test.tsx, webui/e2e-tests/tests/platform-nav-items.spec.ts, webui/app/src/components/task-feed/FleetLaunchNotices.tsx, webui/app/src/lib/nav-registry.ts
   :END:
 
   Seven tests of the WebUI app's vitest suite fail on =agents=. Neither suite
@@ -79,3 +79,33 @@
 
   7 of 9 fail at =bfbb39a9283= and at =cb9e9b274d9=; 9 of 9 pass at
   =cb9e9b274d9^=.
+
+* Addendum (2026-11-02): the Playwright twin of the local-mode test is stale the same way
+
+  Found while reviewing Account-Limits-Dashboard AL47, at =d5bc2ea6334=
+  (=origin/agents= then; the spec is unchanged at =bac890fe177=). The
+  Playwright spec =webui/e2e-tests/tests/platform-nav-items.spec.ts=,
+  =e2e_local_mode_no_platform_nav > portal sidebar hides platform items in
+  local mode=, answers =/api/v1/platform/capabilities= with =mode: 'local'=,
+  opens =/portal= and expects the sidebar to show "Dashboard" and "Usage",
+  the two links M14 made =hostedOnly=. It fails on the first of them, on
+  every attempt (the first run and both retries):
+
+  #+begin_example
+  ❌ portal sidebar hides platform items in local mode
+     💥 Error: Error: expect(locator).toBeVisible() failed
+  #+end_example
+
+  The hosted half of the same file, =e2e_platform_nav_items_visible=, passes.
+  Its expected fix is the one above for =local-mode-shell.test.tsx=: assert
+  the four hosted-only items hidden and Credentials, Account limits and
+  Documentation shown in local mode (the per-page table in
+  =specs/WebUI-PRD.md= § "Portal Navigation from the Home Screen" lists the
+  local set). It does not run in the vitest suite, so the counts above do not
+  include it.
+
+  Reproduction, in the agent-harbor dev shell on Linux:
+
+  #+begin_example
+  just webui-test tests/platform-nav-items.spec.ts
+  #+end_example

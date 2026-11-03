@@ -18,7 +18,7 @@ use ah_tui::view::HitTestRegistry;
 use ah_tui::view::session_viewer::render_session_viewer;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, LiveStatusRow, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
+    LiveStatusRow, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
     SessionViewerViewModel,
 };
 use ratatui::Terminal;
@@ -62,7 +62,6 @@ fn make_view_model_sized(width: u16, height: u16) -> SessionViewerViewModel {
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,

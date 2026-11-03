@@ -43,6 +43,9 @@
 //!   The mouse tests attach a tmux client from a pseudo-terminal of their
 //!   own and type an SGR wheel event into it, which tmux handles as a real
 //!   one (`mouse on`).
+//! * `recorder_gives_the_agent_the_whole_pane`: the agent's terminal gets
+//!   every column of the pane and every row but the status bar's, at the
+//!   start and after a resize, and nothing is drawn beside its output.
 //! * `headless_mirror_leaves_no_alternate_screen_banner_in_the_pane`: with
 //!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
 //!   a stand-in's leave from the alternate screen redraws the main screen
@@ -668,6 +671,96 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
 
     tmux.keys(&[LEADER, "F10"]);
     tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent that reports the size of its terminal (`stty size`: rows,
+/// then columns) when it starts and on every SIGWINCH, under a line that
+/// starts with a marker, and runs until it is ended.
+const SIZE_AGENT: &str = r#"#!/usr/bin/env bash
+report() { printf 'AGENT-SIZE %s\r\n' "$(stty size)"; }
+trap report WINCH
+printf 'COLUMN-ZERO-PROBE\r\n'
+report
+while true; do sleep 0.2; done
+"#;
+
+/// The `AGENT-SIZE <rows> <cols>` reports on `screen`, in order.
+fn agent_size_reports(screen: &str) -> Vec<String> {
+    screen
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("AGENT-SIZE "))
+        .map(|size| size.trim().to_owned())
+        .collect()
+}
+
+/// The live viewer gives the agent's terminal the whole pane: every column,
+/// and every row but the status bar's, at the start and after the pane is
+/// resized. Nothing is drawn beside the agent's output, so its lines start at
+/// the pane's first column. The snapshot-indicator gutter that took two
+/// columns (and four more of padding nothing drew) is retired
+/// (`issues/2026-10-31-the-session-viewer-reserves-a-gutter-column-for-retired-snapshot-indicators.org`,
+/// `specs/ah-agent-record.md` §3 and §6). Fails before that change: the
+/// agent's PTY was 134 columns wide in a 140-column pane, its lines started
+/// at the third column, and a resize gave it the status bar's row too.
+#[test]
+fn recorder_gives_the_agent_the_whole_pane() {
+    let name = "recorder_gives_the_agent_the_whole_pane";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("size-agent");
+    std::fs::write(&agent, SIZE_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[("AH_CLAUDE_BINARY", agent.display().to_string())],
+    );
+    // A 140x40 pane (`TmuxServer::start`).
+    let tmux = TmuxServer::start(world.root.path(), "size", &script);
+    let screen = tmux.wait_for(&mut log, "the stand-in reported its size", |screen| {
+        !agent_size_reports(screen).is_empty() || screen.contains("AH-EXITED")
+    });
+    assert_eq!(
+        agent_size_reports(&screen),
+        ["39 140"],
+        "the agent's PTY is the pane's width, and its height but the status bar's row; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.lines().any(|line| line.starts_with("COLUMN-ZERO-PROBE")),
+        "the agent's output starts at the pane's first column, with no column beside it; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+
+    let status = tmux
+        .command()
+        .args(["resize-window", "-t", "t", "-x", "120", "-y", "30"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success(), "tmux resize-window");
+    let screen = tmux.wait_for(&mut log, "the stand-in reported its new size", |screen| {
+        agent_size_reports(screen).len() >= 2 || screen.contains("AH-EXITED")
+    });
+    assert_eq!(
+        agent_size_reports(&screen).last().map(String::as_str),
+        Some("29 120"),
+        "a resized pane resizes the agent's PTY to the same area: its width, and its \
+         height but the status bar's row; screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
         screen.contains("AH-EXITED")
     });
 }

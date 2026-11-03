@@ -4,9 +4,10 @@
  *
  * The top bar's "Account limits" entry (Account-Limits-Dashboard AL46): the
  * tasks view's Navbar links to /portal/account-limits, and following the link
- * shows that route. The entry comes from the nav registry's
- * `getHomePortalNavItems` (the "Portal" group), under the default local
- * capabilities the app has without a platform server.
+ * shows that route. The entry is the nav registry's pinned portal link
+ * (`getHomePinnedPortalNavItems`, in the "Portal" group beside the AL47
+ * "Portal pages" menu), under the default local capabilities the app has
+ * without a platform server.
  *
  * Unlike `Navbar.test.tsx`, which replaces the router, this file renders the
  * real Navbar inside the real `MemoryRouter`, so the click is routed as in

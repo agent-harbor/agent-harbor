@@ -12,7 +12,8 @@ import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { ExecutorSummary } from './ExecutorSummary';
 import { usePlatform } from '../../contexts/PlatformContext';
-import { getHomePortalNavItems } from '../../lib/nav-registry';
+import { getHomePinnedPortalNavItems, getHomePortalNavSections } from '../../lib/nav-registry';
+import { PortalMenu } from './PortalMenu';
 
 /** Default workspace shown when no workspace data is loaded yet. */
 const defaultWorkspace: Workspace = {
@@ -46,7 +47,8 @@ export const Navbar = (props: NavbarProps) => {
 
   const isActive = (path: string) => location.pathname === path;
   const { capabilities } = usePlatform();
-  const homePortalItems = () => getHomePortalNavItems(capabilities());
+  const homePinnedItems = () => getHomePinnedPortalNavItems(capabilities());
+  const homePortalSections = () => getHomePortalNavSections(capabilities());
 
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;
@@ -54,7 +56,10 @@ export const Navbar = (props: NavbarProps) => {
     workspaces().length > 1 || Boolean(props.onCreateWorkspace) || !current().isDefault;
 
   return (
-    <header class="border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
+    // `relative z-30`: the backdrop blur makes the header a stacking context,
+    // and without a z-index the page content after it paints over its
+    // dropdowns (the Portal pages menu, the workspace switcher).
+    <header class="relative z-30 border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
       <div class="flex flex-wrap items-center gap-2">
         <div class="flex min-w-0 items-center gap-3">
           <img
@@ -123,15 +128,19 @@ export const Navbar = (props: NavbarProps) => {
             nav destination.
           */}
           {/*
-            Portal pages reachable from the tasks view (Account-Limits-Dashboard
-            AL46: Account limits). The list is data, `getHomePortalNavItems` in
-            the nav registry, which names and gates each page as the portal's
-            own side navigation does; a page is added there, not here. The
-            label hides on narrow screens like its neighbours', so each link
+            Portal pages reachable from the tasks view, the app's home screen
+            (specs/WebUI-PRD.md § "Portal navigation from the home screen";
+            Account-Limits-Dashboard AL46, AL47). The "Portal" menu lists every
+            portal page the portal's own side navigation shows for this
+            deployment; "Account limits" is also pinned as a direct link
+            (AL46). Both lists are data from the nav registry
+            (`getHomePortalNavSections`, `getHomePinnedPortalNavItems`), derived
+            from the sidebar's entries; a page is added there, not here. Labels
+            hide on narrow screens like their neighbors', so every control
             carries its name.
           */}
           <div class="flex items-center gap-1" role="group" aria-label="Portal">
-            <For each={homePortalItems()}>
+            <For each={homePinnedItems()}>
               {item => (
                 <A
                   href={item.href}
@@ -170,6 +179,9 @@ export const Navbar = (props: NavbarProps) => {
                 </A>
               )}
             </For>
+            <Show when={homePortalSections().length > 0}>
+              <PortalMenu sections={homePortalSections()} isActive={isActive} />
+            </Show>
           </div>
           <A
             href="/analytics"

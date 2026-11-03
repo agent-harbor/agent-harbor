@@ -12,8 +12,8 @@ use crate::view::draft_card::render_draft_card;
 use crate::view::{HitTestRegistry, Theme};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SearchState, SessionViewerFocusState, SessionViewerMode,
-    SessionViewerMouseAction, SessionViewerViewModel, TerminalOutputSpan,
+    SearchState, SessionViewerFocusState, SessionViewerMode, SessionViewerMouseAction,
+    SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
@@ -361,20 +361,20 @@ fn render_instruction_entry(
     frame.set_cursor_position((cursor_x, cursor_y));
 }
 
-/// Helper function to render a span of terminal lines with optional snapshot suppression
-/// Renders all lines within the given TerminalOutputSpan, handling both gutter and terminal content
-/// If suppress_snapshot_line is provided, the snapshot indicator will be suppressed for that line
-/// If focus_element is Terminal, positions the cursor on the line where the terminal cursor is located
-#[allow(clippy::too_many_arguments)] // High-arity kept: rendering needs parallel data slices & context objects; future refactor may introduce a struct param.
-fn render_terminal_lines_span_with_snapshot_suppression(
+/// Render a span of terminal lines, one per row, starting at `start_row` of
+/// `terminal_area`, and return the row after the last one drawn.
+///
+/// The line at `selected_snapshot_line` (the moment the user navigated to) is
+/// replaced by the branch indicator, and the lines after it are dimmed. When
+/// `focus_element` is the terminal, the cursor is placed on the line that
+/// holds the agent's cursor.
+#[allow(clippy::too_many_arguments)] // Rendering needs the frame, geometry, state and focus together.
+fn render_terminal_lines_span(
     frame: &mut Frame<'_>,
     span: &TerminalOutputSpan,
     terminal_area: Rect,
-    gutter_area: Option<Rect>,
     start_row: u16,
-    gutter_config: &GutterConfig,
     recording_state: &TerminalState,
-    suppress_snapshot_line: Option<LineIndex>,
     focus_element: SessionViewerFocusState,
     selected_snapshot_line: Option<LineIndex>,
     theme: &Theme,
@@ -402,14 +402,6 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             height: 1,
         };
 
-        // Calculate gutter chunk for this line
-        let gutter_chunk = gutter_area.map(|area| Rect {
-            x: area.x,
-            y: area.y + current_row,
-            width: area.width,
-            height: 1,
-        });
-
         // Determine if this line is at or after the selected snapshot (branch point)
         let is_selected_snapshot_line = selected_snapshot_line
             .map(|line_idx| line_idx == LineIndex(current_line_idx))
@@ -417,24 +409,6 @@ fn render_terminal_lines_span_with_snapshot_suppression(
         let is_after_branch_point = selected_snapshot_line
             .map(|line_idx| LineIndex(current_line_idx) > line_idx)
             .unwrap_or(false);
-
-        // Render gutter entry
-        if let Some(gutter_chunk) = gutter_chunk {
-            let suppress_snapshot = suppress_snapshot_line
-                .map(|line_idx| line_idx == LineIndex(current_line_idx))
-                .unwrap_or(false);
-
-            render_gutter_item_for_line_with_suppression(
-                frame,
-                gutter_chunk,
-                LineIndex(current_line_idx),
-                gutter_config,
-                recording_state,
-                suppress_snapshot,
-                is_selected_snapshot_line,
-                theme,
-            );
-        }
 
         // Render branch indicator line at the selected snapshot position
         if is_selected_snapshot_line {
@@ -513,14 +487,15 @@ fn render_terminal_content(
 
     let recorded_cols = view_model.display_cols();
     let recorded_rows = view_model.display_rows();
-    let gutter_width = view_model.gutter_config.width();
 
+    // A review of a recording whose terminal does not fill this area keeps the
+    // recorded grid inside a frame (§6 "Terminal viewport preservation"); a
+    // terminal that fills it is drawn edge to edge, with nothing beside it.
     let show_frame = matches!(view_model.session_mode, SessionViewerMode::SessionReview)
-        && (recorded_cols != area.width.saturating_sub(2 + gutter_width as u16)
-            || recorded_rows != area.height.saturating_sub(2));
+        && (recorded_cols != area.width || recorded_rows != area.height);
 
     // Apply frame around entire terminal area if needed
-    let content_area = if show_frame {
+    let terminal_area = if show_frame {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!("Terminal ({}x{})", recorded_cols, recorded_rows));
@@ -534,46 +509,9 @@ fn render_terminal_content(
     // Get display structure from view model (includes scrolling logic)
     let display_structure = view_model.get_display_structure();
 
-    // A terminal narrower than the gutter (a just-opened pty can report 0x0)
-    // gets a clipped gutter and an empty terminal area, not an underflow panic.
-    let gutter_width = (gutter_width as u16).min(content_area.width);
-    let (gutter_area, terminal_area) = match view_model.gutter_config.position {
-        GutterPosition::Left => {
-            let gutter_rect = Rect {
-                x: content_area.x,
-                y: content_area.y,
-                width: gutter_width,
-                height: content_area.height,
-            };
-            let terminal_rect = Rect {
-                x: content_area.x + gutter_width,
-                y: content_area.y,
-                width: content_area.width - gutter_width,
-                height: content_area.height,
-            };
-            (Some(gutter_rect), terminal_rect)
-        }
-        GutterPosition::Right => {
-            let terminal_rect = Rect {
-                x: content_area.x,
-                y: content_area.y,
-                width: content_area.width - gutter_width,
-                height: content_area.height,
-            };
-            let gutter_rect = Rect {
-                x: content_area.x + content_area.width - gutter_width,
-                y: content_area.y,
-                width: gutter_width,
-                height: content_area.height,
-            };
-            (Some(gutter_rect), terminal_rect)
-        }
-        GutterPosition::None => (None, content_area),
-    };
-
-    // Snap snapshot indicators to tool-marker boundaries so the `▶` gutter
-    // symbol appears on a clean blank line rather than mid-output. This is
-    // idempotent and skips work when already computed.
+    // Snap each snapshot's line to its tool-marker boundary, so the branch
+    // indicator of a selected moment lands on a clean line rather than
+    // mid-output. This is idempotent and skips work when already computed.
     view_model.recording_terminal_state.borrow_mut().compute_indicator_lines();
 
     // Render content starting from row 0.
@@ -591,15 +529,12 @@ fn render_terminal_content(
         .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
 
     // Render before_task_entry lines
-    current_row = render_terminal_lines_span_with_snapshot_suppression(
+    current_row = render_terminal_lines_span(
         frame,
         &display_structure.before_task_entry,
         terminal_area,
-        gutter_area,
         current_row,
-        &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
-        None, // No snapshot suppression for before_task_entry
         actual_focus,
         selected_snapshot_line,
         theme,
@@ -617,31 +552,6 @@ fn render_terminal_content(
             height: task_entry_height,
         };
 
-        // Calculate gutter chunk for task entry
-        let gutter_chunk = gutter_area.map(|area| Rect {
-            x: area.x,
-            y: area.y + current_row,
-            width: area.width,
-            height: task_entry_height,
-        });
-
-        // Render gutter entry for task entry
-        if let Some(gutter_chunk) = gutter_chunk {
-            // Get the line index for the task entry if it's positioned at a snapshot
-            let task_entry_line_idx = view_model
-                .current_snapshot_index
-                .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
-
-            render_gutter_item_for_task_entry(
-                frame,
-                gutter_chunk,
-                &view_model.gutter_config,
-                &view_model.recording_terminal_state.borrow(),
-                task_entry_line_idx,
-                theme,
-            );
-        }
-
         // Render task entry
         frame.render_widget(Clear, terminal_chunk);
         render_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
@@ -650,20 +560,12 @@ fn render_terminal_content(
     }
 
     // Render after_task_entry lines
-    // Suppress snapshot indicator on the first line after task entry since it's shown on the task entry itself
-    let suppress_snapshot_line = view_model
-        .current_snapshot_index
-        .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
-
-    let _ = render_terminal_lines_span_with_snapshot_suppression(
+    let _ = render_terminal_lines_span(
         frame,
         &display_structure.after_task_entry,
         terminal_area,
-        gutter_area,
         current_row,
-        &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
-        suppress_snapshot_line,
         actual_focus,
         selected_snapshot_line,
         theme,
@@ -750,66 +652,6 @@ fn register_link_overlay(
     }
 }
 
-/// Render gutter content for a terminal line with optional snapshot suppression
-///
-/// The gutter displays snapshot indicators for each terminal line. We query the terminal
-/// state by absolute line number to determine if a gutter indicator (like snapshot marker)
-/// should be displayed at a particular line. This ensures snapshot positioning remains consistent
-/// and meaningful regardless of scrolling.
-#[allow(clippy::too_many_arguments)]
-fn render_gutter_item_for_line_with_suppression(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    line_idx: LineIndex,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
-    suppress_snapshot: bool,
-    is_selected_snapshot: bool,
-    theme: &Theme,
-) {
-    let has_snapshot = recording_state.has_snapshot_at_line(line_idx) && !suppress_snapshot;
-
-    // If this is the selected snapshot line, use the warning background for the entire gutter
-    if is_selected_snapshot {
-        let mut spans = Vec::new();
-        let snapshot_char = if has_snapshot { "▶" } else { " " };
-        spans.push(Span::styled(
-            snapshot_char,
-            Style::default().fg(theme.surface).bg(theme.warning),
-        ));
-        spans.push(Span::styled(" ", Style::default().bg(theme.warning)));
-
-        let line = Line::from(spans);
-        let gutter_widget = Paragraph::new(line)
-            .style(Style::default().bg(theme.warning))
-            .wrap(Wrap { trim: false });
-
-        frame.render_widget(gutter_widget, area);
-        return;
-    }
-
-    let mut spans = Vec::new();
-
-    // Left space or snapshot indicator
-    let snapshot_char = if has_snapshot { "▶" } else { " " };
-    let style = if has_snapshot {
-        Style::default().fg(theme.warning)
-    } else {
-        Style::default()
-    };
-    spans.push(Span::styled(snapshot_char, style));
-
-    // Right space
-    spans.push(Span::raw(" "));
-
-    let line = Line::from(spans);
-    let gutter_widget = Paragraph::new(line)
-        .style(Style::default().bg(theme.surface))
-        .wrap(Wrap { trim: false });
-
-    frame.render_widget(gutter_widget, area);
-}
-
 /// Render the branch indicator line at the active snapshot position.
 ///
 /// This renders a full-width highlighted line with the message
@@ -831,67 +673,6 @@ fn render_branch_indicator_line(frame: &mut Frame<'_>, area: Rect, theme: &Theme
         .alignment(Alignment::Center);
 
     frame.render_widget(widget, area);
-}
-
-/// Render gutter content for a terminal line
-///
-/// The gutter displays snapshot indicators for each terminal line. We query the terminal
-/// state by absolute line number to determine if a gutter indicator (like snapshot marker)
-/// should be displayed at a particular line. This ensures snapshot positioning remains consistent
-/// and meaningful regardless of scrolling.
-#[allow(dead_code)] // Simple wrapper retained for potential gutter customization without suppression flag.
-fn render_gutter_item_for_line(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    line_idx: LineIndex,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
-    theme: &Theme,
-) {
-    render_gutter_item_for_line_with_suppression(
-        frame,
-        area,
-        line_idx,
-        _gutter_config,
-        recording_state,
-        false,
-        false,
-        theme,
-    );
-}
-
-/// Render gutter content for the task entry
-fn render_gutter_item_for_task_entry(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    _gutter_config: &GutterConfig,
-    recording_state: &TerminalState,
-    task_entry_line_idx: Option<LineIndex>,
-    theme: &Theme,
-) {
-    let has_snapshot = task_entry_line_idx
-        .map(|line_idx| recording_state.has_snapshot_at_line(line_idx))
-        .unwrap_or(false);
-    let mut spans = Vec::new();
-
-    // Left space or snapshot indicator
-    let snapshot_char = if has_snapshot { "▶" } else { " " };
-    let style = if has_snapshot {
-        Style::default().fg(theme.warning)
-    } else {
-        Style::default()
-    };
-    spans.push(Span::styled(snapshot_char, style));
-
-    // Right space
-    spans.push(Span::raw(" "));
-
-    let line = Line::from(spans);
-    let gutter_widget = Paragraph::new(line)
-        .style(Style::default().bg(theme.surface))
-        .wrap(Wrap { trim: false });
-
-    frame.render_widget(gutter_widget, area);
 }
 
 fn render_search_overlay(frame: &mut Frame<'_>, search: &SearchState, theme: &Theme) {

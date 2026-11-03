@@ -127,6 +127,10 @@ a simple, task-focused design with two main areas:
     the viewer holds the authorized role (see
     [Platform-Analytics.md](../platform/specs/Platform-Analytics.md) §Per-User Prompt
     Feed).
+  - **Portal** (top-bar navigation, Account-Limits-Dashboard AL46, AL47): a
+    **Portal pages** menu that reaches every portal page this deployment
+    offers, and the pinned **Account limits** link beside it. See
+    [Portal navigation from the home screen](#portal-navigation-from-the-home-screen).
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
     - **Local version**: Hamburger/settings icon (single user, no teams)
@@ -1076,6 +1080,120 @@ allowing users to see and change the active workspace context.
 3. Validation: name must be 2-50 characters, no leading/trailing whitespace
 4. On submit, workspace is created and becomes the active workspace
 5. User is redirected to configure repositories for the new workspace
+
+#### Portal Navigation from the Home Screen
+
+> Status: ⚠ implemented (Account-Limits-Dashboard AL47, 2026-11-02); the live
+> check on the operator's app is pending. **Remit:** this is app-wide
+> navigation, done in the account-limits campaign at the operator's request of
+> 2026-11-02 ("the account-limits page AND the rest of the PORTAL pages are NOT
+> discoverable from the app HOME screen"). Ownership may move to the WebUI
+> shell's owner; the rules below hold whoever owns them.
+
+The tasks view (`/`) is the app's home screen, in the browser (a WebUI
+served by `ah webui`, a daemon or a hub) and in the desktop app
+([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
+**must** reach every portal page (`/portal/*`) that the current deployment
+offers, without a detour through another page.
+
+**What is listed (the gating rule).** The home screen lists a portal page
+exactly when the portal's own side navigation would show it, under the same
+deployment mode and capability set:
+
+- hosted-only pages (`hostedOnly`, Self-Hosted-Fleet M14) appear only when
+  `capabilities.mode` is `hosted`;
+- a page or section gated on a capability (`requires`, `requiresAny`)
+  appears only when that capability is true;
+- everything else appears in every mode.
+
+So the home screen never shows a link the sidebar hides (a dead link, or an
+upgrade stub reached by surprise), and never hides one the sidebar shows. This
+section follows the gating decisions of the campaigns that own the pages; it
+changes none of them.
+
+| Page           | Path                      | Shown when                           |
+| -------------- | ------------------------- | ------------------------------------ |
+| Dashboard      | `/portal`                 | hosted                               |
+| API Keys       | `/portal/api-keys`        | hosted                               |
+| Credentials    | `/portal/credentials`     | always                               |
+| Account limits | `/portal/account-limits`  | always                               |
+| Usage          | `/portal/usage`           | hosted                               |
+| Documentation  | `/portal/docs`            | always                               |
+| Support        | `/portal/support`         | hosted                               |
+| Billing        | `/portal/billing`         | `billing`                            |
+| Team           | `/portal/team`            | `teams`                              |
+| Teams          | `/portal/team-management` | `teams`                              |
+| Settings       | `/portal/settings`        | `teams`                              |
+| Org & People   | `/portal/org-config`      | `teams` and `orgAccess`              |
+| Executors      | `/portal/executors`       | `byoExecutors` or `managedExecutors` |
+| Subscription   | `/portal/subscription`    | `billing`                            |
+| Marketplace    | `/portal/marketplace`     | `billing`                            |
+
+The table is descriptive; the registry below is normative. In local mode
+(the open-source daemon and the desktop app over it) the list is Credentials,
+Account limits and Documentation.
+
+**One source of truth.** The portal sidebar and the home screen are built
+from one registry, the portal sections of
+[`nav-registry.ts`](../webui/app/src/lib/nav-registry.ts): name, icon, path,
+section and gates are declared once. The home screen's list is _derived_
+from it (`getHomePortalNavSections`: the sidebar's filtered sections minus
+an exclusion list), never listed by hand, so a page added to the portal
+navigation reaches the home screen with no further change. The exclusion list
+(`HOME_PORTAL_EXCLUDED_HREFS`) is empty: no portal page is unsuitable for the
+home screen. Adding an entry requires a reason recorded here.
+
+A test enforces this
+([`portal-nav-completeness.test.ts`](../webui/app/src/lib/__tests__/portal-nav-completeness.test.ts)):
+it reads the route files under `webui/app/src/routes/portal/`, maps each to
+the path the router serves, and fails when a portal route is neither in the
+registry nor in the exclusion list, when a registry entry or exclusion names
+no route, or when, with every capability on, the home list differs from the
+routes not excluded. A second test checks every combination of mode and
+portal capability (96 sets) for equality between the home list and the
+sidebar.
+
+**Presentation.** The top bar's "Portal" group (`role="group"`, beside
+Analytics and Settings) holds:
+
+- the pinned **Account limits** link (AL46), one click from home, gated like
+  every other entry;
+- a **Portal pages** menu button. Up to fifteen entries do not fit a top bar
+  as links, so they live in a dropdown panel under the button, in the
+  sidebar's order and sections: the untitled core section first, then each
+  titled section (Organization, Compute, Billing) under its title. The
+  button shows a menu icon, the label "Portal" (hidden below the `md`
+  breakpoint like its neighbors' labels) and a chevron; its accessible name
+  is "Portal pages" at every width. With no portal page to list, the button
+  is not rendered.
+- The panel is right-aligned under the button, at most 16rem wide and never
+  wider than the viewport minus a gutter, and at most 70% of the viewport
+  high, scrolling inside itself; on a phone-width screen it stays within the
+  screen.
+
+**Keyboard and assistive technology.** The menu follows the WAI-ARIA
+[disclosure navigation](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/examples/disclosure-navigation/)
+pattern, so the entries remain links (open in a new tab, announced as links),
+with the arrow keys of a
+[menu button](https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/):
+
+- the button carries `aria-expanded` and `aria-controls` (the panel's id);
+- Enter or Space toggles the panel; ArrowDown or ArrowUp on the button opens
+  it and focuses the first or last entry;
+- inside the panel ArrowDown and ArrowUp move between entries, wrapping, and
+  Home and End go to the first and last; Tab moves through them in order;
+- Escape closes the panel and returns focus to the button;
+- focus leaving the menu, a pointer press outside it, following an entry, or
+  any other change of route (browser Back, a redirect) closes it;
+- each section's list is labelled by its title (the core list as "Portal");
+  the current page's entry carries `aria-current="page"`; the focused entry
+  is highlighted (`focus-visible`), and the button has the top bar's focus
+  ring.
+
+**Where it runs.** The menu is part of the WebUI, so it is the same in a
+browser on `ah webui`, on a daemon or a hub, and in the desktop app, which
+loads that WebUI; the capability set is the one the serving
+`/api/v1/platform/capabilities` reports.
 
 #### Global Controls
 

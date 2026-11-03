@@ -22,7 +22,7 @@ use ah_tui::Msg;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{
-    DisplayItem, GutterConfig, SessionViewerFocusState, SessionViewerMode, SessionViewerMsg,
+    DisplayItem, SessionViewerFocusState, SessionViewerMode, SessionViewerMsg,
     SessionViewerViewModel,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -167,7 +167,6 @@ fn create_test_view_model(
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         terminal_width,
         terminal_height,
         autocomplete_deps,
@@ -892,7 +891,6 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
         terminal_cols: 80,
         terminal_rows: 24,
         scrollback: 1000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
 
@@ -1455,7 +1453,6 @@ fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
         terminal_cols: 80,
         terminal_rows: 24,
         scrollback: 1000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
 
@@ -1656,12 +1653,10 @@ fn manually_drop_terminal_does_not_panic() {
 /// Helper: call the real auto-follow logic used by the event loop.
 fn call_autofollow(view_model: &mut SessionViewerViewModel) {
     use ah_tui::ViewerConfig;
-    use ah_tui::view_model::session_viewer_model::GutterConfig;
     let config = ViewerConfig {
         terminal_cols: view_model.terminal_cols,
         terminal_rows: view_model.terminal_rows,
         scrollback: 100_000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
     ah_tui::viewer::update_row_metadata_with_autofollow(view_model, &config);
