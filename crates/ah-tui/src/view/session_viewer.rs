@@ -719,6 +719,13 @@ fn render_status_bar(
         return;
     }
 
+    // The live recorder's relay notice, while its relay is degraded, takes
+    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+    let mut area = area;
+    if let Some(notice) = view_model.relay_notice.as_deref() {
+        area = crate::view::status_bar::render_relay_notice(frame, area, notice, theme);
+    }
+
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
     // switch segment docked at the right of the status bar (left of the live
     // recorder's segments). Native sessions never carry a passive ACP label, so

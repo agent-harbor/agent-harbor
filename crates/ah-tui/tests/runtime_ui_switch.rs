@@ -50,7 +50,7 @@ use ah_recorder::{InMemoryLineIndex, TerminalState};
 use ah_tui::settings::Settings;
 use ah_tui::switchable::{
     ActiveUi, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession, TerminalModeSwitch,
-    TerminalModes, initial_active_ui, reconfigure_terminal,
+    TerminalModes, WriterModeSwitch, initial_active_ui, reconfigure_terminal,
 };
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
@@ -365,6 +365,34 @@ fn test_runtime_switch_is_idempotent_and_terminal_safe() {
 // ---------------------------------------------------------------------------
 // test_runtime_switch_preserves_both_models_hydrated
 // ---------------------------------------------------------------------------
+
+/// The live recorder's switch (`WriterModeSwitch`) writes the mode changes to
+/// the writer it is given — the live relay's queued terminal output — rather
+/// than to stdout, so they stay in order with the frames and never wait for a
+/// terminal that stops draining (`specs/ah-agent-record.md` § "Relay
+/// guarantees").
+#[test]
+fn writer_mode_switch_writes_the_mode_changes_to_its_writer() {
+    let native = TerminalModes::from_config(&native_config());
+    let activity = TerminalModes::from_config(&activity_config());
+    let mut output = Vec::new();
+    let mut current = native;
+    reconfigure_terminal(&mut WriterModeSwitch(&mut output), &mut current, &activity).unwrap();
+    assert_eq!(current, activity);
+    let written = String::from_utf8(output).expect("escape sequences");
+    assert!(
+        written.contains("\x1b[?1049l"),
+        "leaves the alternate screen: {written:?}"
+    );
+    assert!(
+        written.contains("\x1b[?1000l"),
+        "releases the mouse: {written:?}"
+    );
+    assert!(
+        !written.contains("2004"),
+        "bracketed paste is unchanged: {written:?}"
+    );
+}
 
 #[test]
 fn test_runtime_switch_preserves_both_models_hydrated() {

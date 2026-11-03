@@ -134,6 +134,50 @@ Replay Pipeline:
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
 
+### 4.1 Relay guarantees
+
+The live recorder relays between two parties that can each stop reading: the
+agent (it is busy, or waits on something else, and leaves its terminal input
+unread) and the outer terminal (a stalled terminal client, or a multiplexer
+on a loaded host, stops draining the recorder's output). Neither may stop the
+relay in the other direction, and nothing either side was given is dropped:
+
+- **Input is never dropped.** Every byte written to the agent's PTY (typed
+  keys, pastes, forwarded signals such as Ctrl-C, injected input, terminal
+  query replies) is accepted into one ordered queue and delivered as soon as
+  the PTY has room; the recorder never discards a write the PTY refused. The
+  queue holds up to 1 MiB. A write that would exceed that is refused whole
+  (never split) and counted, and the footer says so (below); this takes
+  minutes of typing, or a paste of that size, into an agent that reads
+  nothing.
+- **Output and recording never wait for the terminal.** The agent's output is
+  read, written to the AHR and fed to the TerminalState whether or not the
+  outer terminal drains what the viewer draws, and keys keep being forwarded
+  meanwhile. The viewer's frames are handed to a writer of their own; while a
+  frame is still being written, newer frames are skipped and the next one is
+  drawn once the terminal has drained, so the screen catches up with
+  everything that happened. The runtime UI switch's terminal mode changes go
+  through the same writer, in order with the frames. When the recorder
+  exits, it gives the terminal up to 2 s to take what is still queued and
+  then drops the rest, so nothing is painted after the terminal is restored.
+- **The PTY reader waits for readiness.** It waits on the PTY for output
+  (polling with a short timeout so it also notices the agent exiting), and
+  never sleeps while output is waiting to be read.
+
+While the relay is degraded the live viewer's footer says so, at its left
+edge in the warning color, in both the native view and the Agent Activity
+view. Each indication appears once its condition has lasted 1 s and clears
+as soon as it ends:
+
+| Footer text                                   | Shown while                                                                                                                                                                                                                                                                               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent not reading input (N held)`            | input has waited for the agent's PTY for 1 s without the PTY accepting any of it; `N` is how much (`512 B`, `12.5 KiB`)                                                                                                                                                                   |
+| `agent not reading input (N held, M refused)` | as above, after the queue was full and refused `M`; shown from the first refusal until the queue drains                                                                                                                                                                                   |
+| `terminal not draining`                       | a frame has waited for the outer terminal for 1 s without the terminal accepting any of it. It is drawn behind the frame the terminal is stuck on, so the terminal shows it as soon as it drains anything                                                                                 |
+| `relay stalled Ns`                            | the recorder's event loop has missed its heartbeat (it beats at least every 250 ms) for 2 s or more. The loop cannot draw while it is stalled, so a watchdog paints this over the start of the footer row once a second; the next frame after the loop recovers repaints the whole screen |
+
+When both queues are held up the two notices are joined with `·`.
+
 ---
 
 ## 5. Outputs
