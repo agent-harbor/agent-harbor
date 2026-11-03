@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1830,6 +1830,285 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         "nothing more is owed"
     );
     assert_eq!(ledger.last_status().as_deref(), Some("stopped"));
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// What a stand-in hub that loses a session on finalize was sent.
+#[derive(Default)]
+struct LosingHub {
+    registrations: AtomicUsize,
+    appends: AtomicUsize,
+    /// The last record of the session the hub holds; it drops to 0 when the
+    /// hub loses the session.
+    held: AtomicU64,
+    /// How many of the next finalizes find the session lost (`404`).
+    losses_left: AtomicUsize,
+    /// Finalizes answered `404`.
+    lost_finalizes: AtomicUsize,
+    /// Finalizes accepted, and what the hub held when it accepted the last.
+    finalizes: AtomicUsize,
+    sealed_holding: AtomicU64,
+}
+
+impl LosingHub {
+    fn losing(times: usize) -> Arc<Self> {
+        let hub = Self::default();
+        hub.losses_left.store(times, Ordering::SeqCst);
+        Arc::new(hub)
+    }
+
+    /// Every request the daemon made of the hub for the session.
+    fn requests(&self) -> usize {
+        self.registrations.load(Ordering::SeqCst)
+            + self.appends.load(Ordering::SeqCst)
+            + self.lost_finalizes.load(Ordering::SeqCst)
+            + self.finalizes.load(Ordering::SeqCst)
+    }
+}
+
+/// A stand-in hub that keeps a session's records by their sequence number,
+/// as a hub's high-water mark does, and answers the next
+/// [`LosingHub::losses_left`] finalizes `404`, forgetting what it held, as a
+/// hub whose database was reset does.
+async fn start_losing_hub(hub: Arc<LosingHub>) -> String {
+    let (registrations, appends, finalizes) = (hub.clone(), hub.clone(), hub);
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move || {
+                let hub = registrations.clone();
+                async move {
+                    hub.registrations.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(move |headers: axum::http::HeaderMap| {
+                let hub = appends.clone();
+                async move {
+                    hub.appends.fetch_add(1, Ordering::SeqCst);
+                    let last = headers
+                        .get("x-ah-last-event-seq")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or_default();
+                    let held = hub.held.fetch_max(last, Ordering::SeqCst).max(last);
+                    axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                        acknowledged_seq: held,
+                    })
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/finalize",
+            post(move || {
+                let hub = finalizes.clone();
+                async move {
+                    let lost = hub
+                        .losses_left
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                    if lost {
+                        hub.lost_finalizes.fetch_add(1, Ordering::SeqCst);
+                        hub.held.store(0, Ordering::SeqCst);
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    hub.finalizes.fetch_add(1, Ordering::SeqCst);
+                    hub.sealed_holding.store(hub.held.load(Ordering::SeqCst), Ordering::SeqCst);
+                    axum::Json(ah_rest_api_contract::RecordingFinalizeResponse {
+                        finalized_at: "2026-11-03T06:08:39Z".to_string(),
+                    })
+                    .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// The records of a session that ran and completed, and its outbox for the
+/// hub: an ended session a previous daemon still owed the hub. Returns how
+/// many records it holds.
+fn write_ended_session(recordings: &Path, session_id: &str) -> u64 {
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let started = chrono::Utc::now().timestamp_millis() as u64 - 60_000;
+    let events = [
+        SessionEvent::status(SessionStatus::Running, started),
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "line 0".to_string(),
+            None,
+            started + 1,
+        ),
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "line 1".to_string(),
+            None,
+            started + 2,
+        ),
+        SessionEvent::status(SessionStatus::Completed, started + 3),
+    ];
+    for (i, event) in (0u32..).zip(&events) {
+        registry.write_event(session_id, event, i).unwrap();
+    }
+    registry.finalize_session(session_id);
+    let outbox = outbox_path(recordings, session_id, "hub");
+    std::fs::create_dir_all(outbox.parent().unwrap()).unwrap();
+    std::fs::write(
+        &outbox,
+        serde_json::to_vec(&ah_server::direct_upstream::OutboxState::default()).unwrap(),
+    )
+    .unwrap();
+    events.len() as u64
+}
+
+/// A daemon starting over `recordings` with its upstream to the hub at `url`.
+async fn upstream_to(recordings: &Path, url: &str) -> (DirectUpstream, ServerConnectionPool) {
+    let pool = pool_for(Some(url));
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        recordings.to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RecordedSessions {
+            recordings: recordings.to_path_buf(),
+        }),
+        fast_config(),
+    );
+    (upstream, pool)
+}
+
+/// A hub that lost an ended session by the time it is asked to finalize its
+/// recording (`404`) is sent the session again: registered, every record
+/// appended again, and then finalized, so the hub's copy equals the local one
+/// (AD-AREQ3; issue 2026-11-03-a-finalize-the-server-answers-404-is-retried-forever).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_lost_before_its_finalize_is_sent_again_and_finalized() {
+    let log = TestLog::new("finalize-lost-once");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-lost-at-finalize";
+    let records = write_ended_session(tmp.path(), session_id);
+    let hub = LosingHub::losing(1);
+    let url = start_losing_hub(hub.clone()).await;
+    let (upstream, pool) = upstream_to(tmp.path(), &url).await;
+
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
+        "the recording is finalized after the hub lost it: outbox {:?}, \
+         {} registrations, {} appends, {} lost finalizes, {} finalizes",
+        read_outbox(tmp.path(), session_id, "hub"),
+        hub.registrations.load(Ordering::SeqCst),
+        hub.appends.load(Ordering::SeqCst),
+        hub.lost_finalizes.load(Ordering::SeqCst),
+        hub.finalizes.load(Ordering::SeqCst),
+    );
+    assert_eq!(hub.lost_finalizes.load(Ordering::SeqCst), 1);
+    assert_eq!(hub.finalizes.load(Ordering::SeqCst), 1);
+    // At least: a reconnect of the pool (a probe that times out on a loaded
+    // host) registers the session once more.
+    assert!(
+        hub.registrations.load(Ordering::SeqCst) >= 2,
+        "the session is registered again after the hub lost it"
+    );
+    assert!(
+        hub.appends.load(Ordering::SeqCst) >= 2,
+        "the records are appended again"
+    );
+    assert_eq!(
+        hub.sealed_holding.load(Ordering::SeqCst),
+        records,
+        "the hub holds every record when it seals the recording"
+    );
+    let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
+    assert_eq!(outbox.reregistrations, 1);
+    assert_eq!(outbox.acked, records);
+    assert_eq!(
+        log.lines_with(&["upstream_session_reregistering", session_id]).len(),
+        1,
+        "the re-registration is logged once"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// A hub that loses the session on every finalize is sent it again at most
+/// `max_reregistrations` times, the same bound as an append's `404`; then the
+/// session's upload is given up and nothing more is sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_the_server_keeps_losing_at_finalize_is_given_up_after_the_bound() {
+    let log = TestLog::new("finalize-lost-always");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-always-lost-at-finalize";
+    let records = write_ended_session(tmp.path(), session_id);
+    let hub = LosingHub::losing(usize::MAX);
+    let url = start_losing_hub(hub.clone()).await;
+    let (upstream, pool) = upstream_to(tmp.path(), &url).await;
+
+    let max = DirectUpstreamConfig::default().max_reregistrations as usize;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.abandoned.is_some())
+        })
+        .await,
+        "the upload is given up after the bound: outbox {:?}, \
+         {} registrations, {} appends, {} lost finalizes",
+        read_outbox(tmp.path(), session_id, "hub"),
+        hub.registrations.load(Ordering::SeqCst),
+        hub.appends.load(Ordering::SeqCst),
+        hub.lost_finalizes.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        hub.lost_finalizes.load(Ordering::SeqCst),
+        max + 1,
+        "the first finalize and {max} more"
+    );
+    // At least, as above: a reconnect registers the session once more.
+    assert!(
+        hub.registrations.load(Ordering::SeqCst) > max,
+        "the first registration and {max} more"
+    );
+    assert_eq!(
+        hub.appends.load(Ordering::SeqCst),
+        max + 1,
+        "the records are resent after each loss"
+    );
+    assert_eq!(hub.finalizes.load(Ordering::SeqCst), 0);
+    let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
+    assert!(!outbox.finalized);
+    assert!(outbox.acked <= records);
+    assert_eq!(
+        log.lines_with(&["upstream_session_abandoned", session_id]).len(),
+        1
+    );
+    // Nothing more is sent for it.
+    let requests = hub.requests();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(hub.requests(), requests);
     upstream.shutdown();
     pool.shutdown();
 }

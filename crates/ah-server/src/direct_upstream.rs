@@ -1122,6 +1122,49 @@ fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxStat
     }
 }
 
+/// The server answered an append or a finalize `404`: it lost the session.
+/// Register it again and resend every record (the server's high-water mark
+/// drops any it still has), at most
+/// [`DirectUpstreamConfig::max_reregistrations`] times for the outbox, counted
+/// across both requests; past that, give the upload up.
+///
+/// Each re-registration is logged at INFO: the bound keeps them few.
+fn server_lost_session(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    mut outbox: OutboxState,
+    sent: &mut Sent,
+) -> Pass {
+    outbox.reregistrations += 1;
+    if outbox.reregistrations > inner.config.max_reregistrations {
+        give_up(
+            inner,
+            server,
+            session_id,
+            outbox,
+            "the server kept losing the session".to_string(),
+        );
+        return Pass::Done;
+    }
+    info!(
+        event = "upstream_session_reregistering",
+        session_id = %session_id,
+        server = %server,
+        reregistrations = outbox.reregistrations,
+        "the server does not know the session; registering it again"
+    );
+    // With `acked` back at 0 the next pass reads the recording again:
+    // `pay_session`'s `unchanged` holds only while `acked` covers every
+    // record last read.
+    outbox.acked = 0;
+    if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
+        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+    }
+    sent.registration = None;
+    Pass::Done
+}
+
 /// Pay what `session_id` owes `server`, as far as possible now.
 async fn pay_session(
     inner: &Inner,
@@ -1276,30 +1319,7 @@ async fn pay_session(
                 }
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                // The server lost the session: register it again and resend
-                // everything (its high-water mark drops what it still has).
-                outbox.reregistrations += 1;
-                if outbox.reregistrations > inner.config.max_reregistrations {
-                    give_up(
-                        inner,
-                        server,
-                        session_id,
-                        outbox,
-                        "the server kept losing the session".to_string(),
-                    );
-                    return Pass::Done;
-                }
-                info!(
-                    event = "upstream_session_reregistering",
-                    session_id = %session_id,
-                    server = %server,
-                    reregistrations = outbox.reregistrations,
-                    "the server does not know the session; registering it again"
-                );
-                outbox.acked = 0;
-                let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
-                sent.registration = None;
-                return Pass::Done;
+                return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::CONFLICT) => {
                 // Finalized there already (an earlier daemon finished it).
@@ -1370,28 +1390,10 @@ async fn pay_session(
                 );
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                // Unbounded, unlike the append's re-registration: a server
-                // that keeps losing the session is asked again on every pass
-                // (issues/2026-11-03-a-finalize-the-server-answers-404-is-retried-forever.org),
-                // so this is logged once per streak, not once per pass.
-                if std::mem::replace(&mut sent.upload_failing, true) {
-                    debug!(
-                        event = "upstream_session_reregistering",
-                        session_id = %session_id,
-                        server = %server,
-                        reregistrations = outbox.reregistrations,
-                        "the server still does not know the session it is asked to finalize"
-                    );
-                } else {
-                    info!(
-                        event = "upstream_session_reregistering",
-                        session_id = %session_id,
-                        server = %server,
-                        reregistrations = outbox.reregistrations,
-                        "the server does not know the session it is asked to finalize; registering it again"
-                    );
-                }
-                sent.registration = None;
+                // The server lost the session after acknowledging all of it
+                // (a `404` cannot follow a finalize that succeeded: that one
+                // settled the outbox). It holds none of the recording now.
+                return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if is_refusal(&err) => {
                 give_up(

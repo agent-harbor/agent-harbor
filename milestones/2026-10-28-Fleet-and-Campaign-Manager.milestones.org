@@ -5,7 +5,7 @@
 * Document
   :PROPERTIES:
   :next_steps: FM1 Workspace Index, Org-Mode Manager Journal Linter & Config
-  :last_updated: 2026-10-28
+  :last_updated: 2026-11-03
   :current_milestone: FM1
   :executive_summary: Implements the Two-Tier Fleet & Campaign Manager (@fleet-manager and @<plan-slug>), Three-Part Manager Context (Workspace Index, Manager Behavior Files, Org-mode Manager Journal), fork-based zero-bloat orchestration (--loop smart Fork-from-Main-Manager and Fork-to-Distill), Post-Hoc Review Sidebar, Bandwidth-Aware Self-Adjusting Autonomy, ah session status & rewind, Executive Trajectory Reviews, Fleet Capacity signals, Inbox CLI/SSE cursors and Unified Task-Details Navigation, Observed Session Trees & Multiplexer Capability Tiers, --shared-context-fork Variant Sweeps, Day-1 Starter Packs, and GitHub/Linear issue-tracker intake.
   :END:
@@ -94,7 +94,7 @@ Fleet execution across the home fleet (`m4:management:fm-mgr` shepherding driver
 
 ** FM1: Workspace Index, Standalone `agent-harbor/oq` Org Query/Schema Tool Integration & Config
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM0
    :complexity: medium
    :END:
