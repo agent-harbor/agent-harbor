@@ -89,6 +89,12 @@ pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
     ]);
 
+/// What the status row says after a moment jump lands on the oldest held line
+/// because the moment's own line has dropped off the top of the scrollback
+/// (`specs/ah-agent-record.md` §7.7). A jump never lands there silently.
+pub const DROPPED_MOMENT_NOTICE: &str =
+    "this moment's output is no longer held; showing the oldest line kept";
+
 /// Deep-link navigation intent produced by activating a status-bar indicator.
 ///
 /// The Analytics session view itself is delivered by Session-Analytics M5; this
@@ -521,6 +527,16 @@ pub struct SessionViewerViewModel {
     /// the left of the status row while the relay is degraded. `None` otherwise.
     pub relay_notice: Option<String>,
 
+    /// The dropped-moment notice ([`DROPPED_MOMENT_NOTICE`]) while the last
+    /// moment jump landed on the oldest held line in place of a moment whose
+    /// line has dropped off (`specs/ah-agent-record.md` §7.7). Transient like
+    /// the exit confirmation: the next key clears it on every path a key
+    /// takes (`handle_key_event`, the live recorder's `run_operation`,
+    /// `handle_instruction_key`, closing the overlay, `refocus_on_agent_input`
+    /// before input written to the agent), as does a wheel scroll; the next
+    /// jump sets it again or clears it. `None` otherwise.
+    moment_notice: Option<&'static str>,
+
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
     /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
@@ -696,6 +712,7 @@ impl SessionViewerViewModel {
             switch_affordance_label: String::new(),
             live_status: None,
             relay_notice: None,
+            moment_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),
@@ -996,6 +1013,10 @@ impl SessionViewerViewModel {
     /// Clear the task entry overlay contents without modifying the underlying model
     pub fn clear_task_entry_overlay(&mut self) {
         self.task_entry_visible = false;
+        // The dropped-moment notice belongs to the jump that opened the
+        // overlay; closing it (the recorder's `Esc`, a launched task) is the
+        // next key.
+        self.moment_notice = None;
     }
 
     /// Check if the session is in live recording mode
@@ -1092,6 +1113,10 @@ impl SessionViewerViewModel {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        // The dropped-moment notice lasts until the next key; a key that jumps
+        // to another moment sets it again if that moment has dropped off too.
+        self.moment_notice = None;
+
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
@@ -1342,6 +1367,10 @@ impl SessionViewerViewModel {
     /// (`specs/ah-agent-record.md` §6.0.5). Operations the viewer has no
     /// handling for do nothing.
     pub fn run_operation(&mut self, operation: KeyboardOperation) -> Vec<super::Msg> {
+        // The live recorder runs its leader commands here without
+        // `handle_key_event`; the dropped-moment notice lasts until the next
+        // one, and a moment jump sets it again.
+        self.moment_notice = None;
         match operation {
             KeyboardOperation::MoveToNextSnapshot | KeyboardOperation::MoveToNextLine => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
@@ -1462,6 +1491,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_up(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll up by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
         let total_lines = self.total_rows();
@@ -1496,6 +1526,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_down(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll down by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
 
@@ -1639,10 +1670,15 @@ impl SessionViewerViewModel {
     fn land_on_moment(&mut self, moment: &Snapshot) {
         if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
             self.pending_seek = Some(moment.clone());
+            self.moment_notice = None;
         } else {
             self.scrub_grid = None;
             self.pending_seek = None;
             self.scroll_to_snapshot(moment);
+            // A moment whose line has dropped off the top lands on the oldest
+            // held line (`scroll_to_snapshot` clamps there); say so (§7.7).
+            self.moment_notice =
+                (moment.line.as_usize() < self.first_held_line()).then_some(DROPPED_MOMENT_NOTICE);
         }
     }
 
@@ -1926,6 +1962,13 @@ impl SessionViewerViewModel {
     /// Set error message
     pub fn set_error_message(&mut self, message: Option<String>) {
         self.status_bar.error_message = message;
+    }
+
+    /// The dropped-moment notice the status row shows after a moment jump
+    /// landed on the oldest held line in place of a moment whose line has
+    /// dropped off the scrollback (`specs/ah-agent-record.md` §7.7).
+    pub fn moment_notice(&self) -> Option<&'static str> {
+        self.moment_notice
     }
 
     /// Set status message
@@ -2215,6 +2258,9 @@ impl SessionViewerViewModel {
         if !self.task_entry_visible {
             return false;
         }
+        // A key in the overlay is the next key for the dropped-moment notice;
+        // its moment keys set it again if they land on a dropped moment.
+        self.moment_notice = None;
 
         struct NoOpAutocompleteManager;
         impl AutocompleteManager for NoOpAutocompleteManager {
@@ -2314,6 +2360,9 @@ impl SessionViewerViewModel {
     /// so `total_rows()` may not increase. Without this refocus, the user can type while scrolled
     /// up and never see their own input until they manually return to the bottom.
     pub fn refocus_on_agent_input(&mut self) {
+        // Input written to the agent ends the dropped-moment notice: the user
+        // has moved on, and the window is about to leave the oldest held line.
+        self.moment_notice = None;
         if self.session_mode != SessionViewerMode::LiveRecording {
             return;
         }

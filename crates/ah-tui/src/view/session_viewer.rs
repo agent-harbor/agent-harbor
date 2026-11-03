@@ -835,10 +835,21 @@ fn render_status_bar(
     }
 
     // The live recorder's relay notice, while its relay is degraded, takes
-    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees"), and so
+    // does the dropped-moment notice after a jump landed on the oldest held
+    // line (§7.7). When both are up they are joined with ` · `, as the relay
+    // joins its own two notices.
+    let notices: Vec<&str> = [
+        view_model.relay_notice.as_deref(),
+        view_model.moment_notice(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut area = area;
-    if let Some(notice) = view_model.relay_notice.as_deref() {
-        area = crate::view::status_bar::render_relay_notice(frame, area, notice, theme);
+    if !notices.is_empty() {
+        let notice = notices.join(" \u{b7} ");
+        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme);
     }
 
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable

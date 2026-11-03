@@ -1207,7 +1207,14 @@ converts to in-memory indices when it reads a line's content. The window may
 start no earlier than the oldest held line (`Home` lands there) and ends at the
 newest line. Selecting a moment whose line has dropped off the top lands the
 window on the oldest held line; the inline task entry is not drawn there,
-because the line it would sit on is gone. Reaching the cap therefore only discards the oldest lines: the
+because the line it would sit on is gone. Such a jump never lands silently:
+the status row shows "this moment's output is no longer held; showing the
+oldest line kept" at its left edge, in the warning style of the relay notice
+and after it, separated by a middle dot, when both are up. The notice is
+transient, like the exit confirmation: the next key clears it, wherever
+that key goes (a viewer command, the instruction overlay and its `Esc`, or the
+agent), as does a wheel scroll; the next moment jump shows it again only if
+that moment has dropped off too. Reaching the cap therefore only discards the oldest lines: the
 viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
 
