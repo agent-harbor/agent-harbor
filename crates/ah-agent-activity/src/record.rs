@@ -13,9 +13,16 @@ pub struct ActivityItem {
     /// Where the item was observed (`relay-keeper`, `agent-child`,
     /// `agent-report`, `queued`, ...).
     pub source: String,
-    /// The agent's own name for the item (for example `Monitor`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    /// The id the source gave the item (a tool call, a sub-agent, a process), so a
+    /// later signal can end it. Not part of the capture.
+    #[serde(skip)]
+    pub id: Option<String>,
+    /// The agent's own name for a watcher (for example `Monitor`).
+    #[serde(rename = "agent_kind", skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    /// A schedule's kind (`wakeup`, `cron`).
+    #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
+    pub schedule_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,7 +35,7 @@ pub struct ActivityItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// The text of a queued prompt or a schedule's prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "prompt", skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 

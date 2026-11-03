@@ -5339,6 +5339,30 @@ pub struct SessionAwaitingInputEvent {
     pub timestamp: u64,
 }
 
+/// An activity observation the runner records (LU-M5): its name as the spec
+/// writes it, and its JSON payload.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionActivityObservationEvent {
+    /// The event's name as the spec writes it: `session.restart.capture` or
+    /// `session.activity.discrepancy`. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub name: Vec<u8>,
+    /// The event's payload as a JSON document in UTF-8 text.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub payload: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// What a session's wait is for (LU-M5), carried by
 /// [`SessionEvent::SessionAwaitingInputKind`]. Its SSZ layout is the
 /// appended union variant's; [`SessionAwaitingInputEvent`] keeps the layout it
@@ -6162,6 +6186,11 @@ pub enum SessionEvent {
     /// `SessionAwaitingInput` it refines, so a peer that does not know it still
     /// sees the park.
     SessionAwaitingInputKind(SessionAwaitingInputKindEvent),
+    /// An activity observation the runner records for a restart or a
+    /// discrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and
+    /// § The agent's own report). Appended last, like every LU-M5 variant, so
+    /// an older peer drops it and keeps the stream.
+    SessionActivityObservation(SessionActivityObservationEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6279,6 +6308,7 @@ impl SessionEvent {
             SessionEvent::ProxySilence(event) => event.timestamp,
             SessionEvent::InvestigationVerdict(event) => event.timestamp,
             SessionEvent::SessionAwaitingInputKind(event) => event.timestamp,
+            SessionEvent::SessionActivityObservation(event) => event.timestamp,
         }
     }
 
@@ -6934,6 +6964,20 @@ impl SessionEvent {
             Self::session_awaiting_input(request.clone(), timestamp),
             Self::session_awaiting_input_kind(request, kind, timestamp),
         ]
+    }
+
+    /// An activity observation (LU-M5): `name` is the spec's event name and
+    /// `payload` the JSON document the event carries.
+    pub fn session_activity_observation(
+        name: impl Into<String>,
+        payload: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionActivityObservation(SessionActivityObservationEvent {
+            name: name.into().into_bytes(),
+            payload: payload.into().into_bytes(),
+            timestamp,
+        })
     }
 
     /// Create a `SessionResumed` lifecycle event, carrying the `deliverer` of

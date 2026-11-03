@@ -58,8 +58,18 @@ pub struct CaptureInput {
     pub runner_generation: u64,
     pub agent: AgentIdentity,
     pub sources: CaptureSources,
+    /// What the agent's own report says about its state (`agent_report` of the
+    /// capture). `available` is false when the declaration names no report.
+    pub agent_report: AgentReportCapture,
     /// Discrepancies logged for this session so far.
     pub discrepancies: usize,
+}
+
+/// The agent's own report, as the capture records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentReportCapture {
+    pub available: bool,
+    pub detail: String,
 }
 
 /// A captured value, or the marker for a class no source can observe.
@@ -99,7 +109,8 @@ pub struct RestartCapture {
     pub watchers: Captured<Vec<ActivityItem>>,
     pub schedules: Captured<Vec<ActivityItem>>,
     pub ui: Captured<UiCapture>,
-    pub queued_input: Captured<Vec<ActivityItem>>,
+    pub queued_input: Captured<Vec<String>>,
+    pub agent_report: AgentReportCapture,
     pub discrepancies: usize,
 }
 
@@ -118,7 +129,8 @@ impl RestartCapture {
             watchers: class(&record.watchers, sources.watchers),
             schedules: class(&record.schedules, sources.schedules),
             ui: ui(&record.ui, sources.ui),
-            queued_input: class(&record.queued_input, sources.queued_input),
+            queued_input: queued(&record.queued_input, sources.queued_input),
+            agent_report: input.agent_report.clone(),
             discrepancies: input.discrepancies,
         }
     }
@@ -132,6 +144,16 @@ fn class(field: &Observed, observable: bool) -> Captured<Vec<ActivityItem>> {
         Observed::Known(items) if observable => {
             Captured::Value(items.iter().map(redact_item).collect())
         }
+        _ => Captured::Unobservable,
+    }
+}
+
+/// The queued prompts, as the spec writes them: a list of their redacted texts.
+fn queued(field: &Observed, observable: bool) -> Captured<Vec<String>> {
+    match field {
+        Observed::Known(items) if observable => Captured::Value(
+            items.iter().filter_map(|item| item.text.as_deref().map(redact_text)).collect(),
+        ),
         _ => Captured::Unobservable,
     }
 }
