@@ -3885,7 +3885,7 @@ mod tests {
                 (
                     AgentSoftware::Claude,
                     claude(),
-                    "2.1.312",
+                    "2.1.317",
                     ConfigRoot::ClaudeSecureStorage,
                 ),
                 (AgentSoftware::Grok, grok(), "1.0.70", ConfigRoot::GrokHome),
