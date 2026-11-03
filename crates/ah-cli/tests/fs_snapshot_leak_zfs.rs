@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Regression scenarios for
-//! `issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`,
+//! Regression scenarios for the host-home snapshot leak (milestone HSL1,
+//! `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`),
 //! through the real `ah` binary against the **ZFS test pool** and this
 //! checkout's snapshots daemon.
 //!

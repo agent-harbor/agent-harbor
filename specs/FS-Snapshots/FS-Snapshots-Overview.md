@@ -175,7 +175,7 @@ filled a fleet host: an `ah claude --fs-snapshots disable` launch still
 installed the hook, which auto-detected ZFS and took a retained snapshot of
 the user's whole home dataset after every Bash or Edit call — 6,685 snapshots,
 2.9 TB
-([issue](../../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+([milestone HSL1](../../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org)).
 
 ### What a retained ZFS snapshot may capture
 

@@ -1,0 +1,137 @@
+#+TITLE: Host-Home Snapshot Leak Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: None in this file: HSL1 is delivered. Fleet hosts keep leaking until they run a build that contains 2307a385f0; older ah binaries and dev snapshot daemons built from older worktrees still snapshot.
+  :last_updated: 2026-11-02
+  :current_milestone: HSL1
+  :executive_summary: A launch that did not opt into continuous snapshots — `ai --ah-lite`'s `--fs-snapshots disable` above all — takes no filesystem snapshot from any hook and writes nothing next to the checkout; a retained ZFS snapshot captures only a dataset the session owns; retained snapshots of dead owners are collected without a per-user daemon; tests cannot reach a host dataset.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Continuous snapshotting is opt-in and bounded; a disabled launch takes no snapshot anywhere; no test snapshots a host dataset.
+  :related_specs: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] (§ Continuous snapshots are opt-in, § What a retained ZFS snapshot may capture), [[file:../specs/CLI/direct-launchers.md][CLI/direct-launchers.md]] (§ Host-home launches), [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] (§ Owner death and the leak GC), [[file:../specs/CLI/gc.md][CLI/gc.md]]
+  :END:
+
+  Interim ledger for a fleet-blocking defect. Fleet hosts run Claude sessions
+  through =ai --ah-lite=, which launches
+  =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host=.
+  That launch still installed a =PostToolUse= hook running
+  =ah agent fs snapshot=, which auto-detected ZFS and took a 24 h-leased
+  retained snapshot of the whole dataset under its working directory — the
+  user's =/home= — after every Bash or Edit call. Nothing collected them,
+  because the leak GC ran only in the per-user =ah= daemon that in-place
+  launches never start. On 2026-10-31 one host held 6,685 such snapshots
+  (2.91 TB) and its =/home= was full. The issue that recorded it,
+  =issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org=,
+  is closed with this file and stays in git history, together with its
+  host evidence and the manual cleanup procedure that was run.
+
+  The specs are the authority; this file is the delivery ledger.
+
+* Milestones
+
+** HSL1: A launch that did not opt in takes no snapshot, and retained snapshots are bounded
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Continuous snapshots are opt-in: only an explicit =--fs-snapshots <provider>= or a configured provider turns them on; =auto= does not, =disable= always means off. An opted-out launch installs no per-tool-call snapshot hook for any agent, keeps the turn-boundary activity hooks, and exports =AH_CONTINUOUS_SNAPSHOTS=off=.
+      2307a385f0 (=crates/ah-cli/src/continuous_snapshots.rs=, =AgentStartArgs::continuous_snapshot_provider= in =crates/ah-cli/src/agent/start.rs=, =AgentLaunchConfig::activity_cmd=).
+    - [X] =ah agent fs snapshot= decides before touching a provider whether it was asked for a snapshot, so a snapshot hook left in an old settings file is a no-op under an opted-out launch.
+      2307a385f0 (=snapshot_command_decision=, =AgentHarborFsCommands::snapshot= in =crates/ah-cli/src/agent/fs.rs=).
+    - [X] A retained ZFS snapshot is planned only of a dataset the session owns; a working directory that is only a subdirectory of a dataset is refused client-side, whatever daemon would answer.
+      2307a385f0 (=ZfsProvider::plan_retained_snapshot= in =crates/ah-fs-snapshots/src/zfs.rs=).
+    - [X] Retained snapshots of dead owners past the bounds are collected after each retained-snapshot allocation, without an =ah= daemon; =ah gc zfs-snapshots --apply= destroys through the snapshots daemon and exits non-zero on any error.
+      2307a385f0 (=crates/ah-snapshot-service/src/leak_gc_pass.rs=, =crates/ah-cli/src/gc.rs=).
+    - [X] A process under the test harness is refused any ZFS mutation outside the test pool and any use of the machine-wide snapshots socket, on every platform.
+      2307a385f0 and db7a9cada3 (=crates/ah-domain-types/src/test_harness.rs=).
+    - [X] A provider in the =fs-snapshots= configuration key (or =AH_FS_SNAPSHOTS=) opts a launch in, as the spec says. It did not: every launcher's own =--fs-snapshots auto= default is propagated by clap into the global flag, whose configuration layer then masked the file and the environment. The opt-in selector now skips an =auto= from the flags layer.
+      f302538368 (=opt_in_selector_from_layers= in =crates/ah-cli/src/continuous_snapshots.rs=, called from =crates/ah-cli/src/main.rs=).
+    - [X] Regression coverage for the cases 2307a385f0's own scenarios left out: a disabled launch in a dataset the session owns (where only the opt-in decision, not the subdirectory refusal, can prevent a snapshot); =--fs-snapshots disable= over a configured provider; =fs-snapshots = "disable"= in the configuration file; the recorded launch exactly as =ai --ah-lite= makes it, with its activity hooks reaching the recorder and exiting 0; explicit and configured providers as controls, one snapshot per tool call; =ah agent fs snapshot= as a clean no-op; no OpenCode snapshot plugin in the checkout; no snapshot command for Muse and ACP.
+      f302538368 (=crates/ah-cli/tests/fs_snapshot_leak_zfs.rs=, =crates/ah-cli/src/agent/start_tests.rs=).
+
+*** Verification
+    The ZFS scenarios run against the delegated ZFS test dataset and a snapshots daemon that serves only it; without one they record a tracked skip.
+
+    - test_name: ah_lite_launch_takes_no_snapshot_from_any_hook
+      description: The =ai --ah-lite= launch (unrecorded) in a subdirectory of the test dataset installs no =PostToolUse= hook, tells the agent =off=, keeps the =Stop= hooks, and takes no snapshot, a stale hook included.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+    - test_name: a_launch_without_fs_snapshots_takes_no_continuous_snapshots
+      description: The same launch without =--fs-snapshots= takes none either.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+    - test_name: a_retained_snapshot_of_a_subdirectory_of_a_dataset_is_refused
+      description: An opted-in snapshot of a subdirectory of a dataset is refused, naming the dataset; the dataset's own mount point is snapshotted.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+    - test_name: retained_snapshots_past_the_bounds_are_collected_without_an_ah_daemon
+      description: Expired retained snapshots of dead owners are collected by the next allocating process; no =ah= daemon runs.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+    - test_name: gc_zfs_snapshots_destroys_daemon_created_snapshots_without_root
+      description: As an unprivileged user without sudo, =ah gc zfs-snapshots --apply= destroys daemon-created snapshots through the daemon; a run whose destroys fail exits non-zero.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+    - test_name: fs_snapshots_disable_overrides_a_configured_provider
+      description: In a dataset the session owns, with =fs-snapshots = "zfs"= configured, the =--fs-snapshots disable= launch installs no snapshot hook, says =off=, takes no snapshot (a stale hook included, which exits 0), and its activity hooks run and exit 0.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      vacuity_guard: The bare =ah agent fs snapshot= in the same dataset and configuration must take one retained snapshot first.
+      falsifying_mutation: Handing every launch a snapshot command, or dropping the activity command, in =start.rs= fails it. (=disable= falling through to the configured provider in =launch_continuous_provider= does not: the flag's =disable= is also the configuration's flags-layer value, so nothing configured is left to fall through to. =continuous_snapshots_are_off_unless_a_provider_is_named= catches that one.)
+    - test_name: fs_snapshots_disabled_in_the_configuration_takes_no_snapshot
+      description: =fs-snapshots = "disable"= in the user configuration file, and no flag, takes no snapshot in a dataset the session owns.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      vacuity_guard: =ah agent fs snapshot --fs-snapshots zfs= in the same dataset must take one retained snapshot first.
+      falsifying_mutation: Handing every launch a snapshot command, or dropping the activity command, in =start.rs= fails it.
+    - test_name: an_explicit_or_configured_provider_takes_one_snapshot_per_tool_call
+      description: Control. =--fs-snapshots zfs=, and =fs-snapshots = "zfs"= with no flag, each install one =PostToolUse= hook naming =zfs=, say =on=, and take exactly three retained snapshots for three tool calls.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      falsifying_mutation: Reading the merged =fs-snapshots= value in =main.rs= (the gap above), or dropping the flags-layer =auto= filter, fails the configured half; dropping the activity command fails it too.
+    - test_name: the_recorded_ah_lite_launch_takes_no_snapshot_and_keeps_its_activity_hooks
+      description: The recorded launch exactly as =ai --ah-lite= makes it (no =--no-record=), in a dataset the session owns with a provider configured, takes no snapshot, and its activity hooks reach the session recorder and exit 0. The same recorded launch with =--fs-snapshots zfs= installs the snapshot hook naming =zfs= and says =on=; it runs in a subdirectory (where S4 refuses the snapshots), because after a recorded session snapshotted an owned dataset that dataset stayed busy for minutes and its cleanup leaked it.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      falsifying_mutation: Dropping the activity command in =start.rs= fails it through the activity-hook assertions; handing every launch a snapshot command fails it too.
+    - test_name: the_snapshot_command_is_a_clean_no_op_when_disabled
+      description: With a provider configured, =ah agent fs snapshot= under =--fs-snapshots disable= and under =AH_CONTINUOUS_SNAPSHOTS=off= exits 0, takes nothing, and says why on stderr.
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      vacuity_guard: The bare command in the same dataset and configuration must take one retained snapshot first.
+      falsifying_mutation: Ignoring =AH_CONTINUOUS_SNAPSHOTS= in =snapshot_command_decision= fails it.
+    - test_name: an_opencode_launch_that_did_not_opt_in_writes_no_snapshot_plugin
+      description: An in-place OpenCode launch with =--fs-snapshots disable=, or no flag, writes no =.opencode/plugin/ah-snapshot.ts= into the checkout; with =--fs-snapshots git= it does (control).
+      status: passing
+      file: crates/ah-cli/tests/fs_snapshot_leak_zfs.rs
+      falsifying_mutation: Handing every launch a snapshot command in =start.rs= fails it.
+    - test_name: only_a_named_provider_hands_any_agent_a_snapshot_command
+      description: For Claude, OpenCode, Muse and ACP, =build_agent_config= hands over a snapshot command naming its provider only for =--fs-snapshots zfs= or =git=; never for =disable=, =auto=, no flag, or =--continuous-snapshots off=. The activity command and one =AH_CONTINUOUS_SNAPSHOTS= value are handed over in every case.
+      status: passing
+      file: crates/ah-cli/src/agent/start_tests.rs
+      falsifying_mutation: Handing every launch a snapshot command, or dropping =activity_cmd=, in =start.rs= fails it.
+    - test_name: continuous_snapshots_are_off_unless_a_provider_is_named, the_snapshot_command_needs_an_opt_in_signal, the_flags_layers_auto_does_not_mask_a_configured_provider
+      description: The launch and snapshot-command decisions, and the opt-in selector across configuration layers, as pure functions.
+      status: passing
+      file: crates/ah-cli/src/continuous_snapshots.rs
+    - test_name: the_post_tool_use_snapshot_hook_exists_only_when_snapshots_are_on
+      description: Claude Code's hook settings carry a =PostToolUse= hook only with a snapshot command; the activity hooks without one.
+      status: passing
+      file: crates/ah-agents/src/claude.rs
+    - test_name: a_test_process_cannot_snapshot_a_dataset_outside_the_test_pool, a_test_process_cannot_mutate_through_the_machine_wide_daemon
+      description: A process under the test harness is refused before any request is sent.
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/tests/test_harness_refusal.rs
+    - test_name: the_machine_wide_socket_is_refused_and_a_pinned_one_is_not
+      description: The machine-wide socket refusal holds on every platform.
+      status: passing
+      file: crates/ah-domain-types/tests/machine_wide_snapshots_socket_refused.rs
+
+*** Outstanding Tasks
+    None.
