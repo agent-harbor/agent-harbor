@@ -1,0 +1,56 @@
+#+TITLE: After restart adoption, a user's stop can be revived, and a revived session's row misses its later stop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ bfac0ed935 (agents; code reading during review, not reproduced)
+  :area: crates/ah-server/src/session_adoption.rs, crates/ah-server/src/recorder.rs (adopt_reconnected_session, the disconnect marker, the startup reconciliation), crates/ah-cli/src/daemon/runtime.rs (pre-REST pass), specs/Auto-Daemonization.md § Foreground reconnection (Adoption)
+  :END:
+
+* Observed
+
+  bfac0ed935 makes a restarted daemon adopt a session whose recorder
+  reconnects (issue
+  [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]]).
+  Its review found four edges that it does not handle. None of them was
+  reproduced.
+
+  1. *A user's stop recorded only in the row can be revived.* The
+     pre-REST pass and the revival decide from =events.ahr=. Suppose
+     =ah session stop= reached the session's row but its recording still
+     ends in a non-terminal status, and the daemon then restarts while the
+     recorder is alive. The recording awaits its recorder, so the session is
+     spared, or it is stopped with the restart mark and then revived. Either
+     way it is =running= again against the user's stop.
+  2. *A session launched during the daemon's start can be stopped before
+     its recording exists.* The pre-REST pass reads only recordings that
+     exist. A row created by a launch racing the start, whose =events.ahr=
+     is not written yet, is stopped unmarked and is never revived. The code
+     before bfac0ed935 behaved the same way.
+  3. *A revived session's later stop reaches only its recording.* After a
+     revival, a disconnect writes the disconnect marker and =stopped= to
+     =events.ahr=, but the row stays =running= with no end until the next
+     daemon start. =ah session list= reads the recording's newer status and
+     reports it correctly; anything reading only the row does not. This is
+     older behaviour, but before bfac0ed935 a restart never left a row
+     =running=.
+  4. *Two producers per session share one de-dup cursor.* The ACP client
+     opens two =DaemonSessionClient=s, for task events and for command
+     traces, and each numbers its events itself. The cursor that drops
+     resent events is per session, so the producer that is behind may have
+     events dropped. This was not reproduced.
+
+* Expected
+
+  specs/Auto-Daemonization.md § Foreground reconnection: "No agent state
+  is lost". An operator's stop is final, and the row and the recording
+  agree on a session's status.
+
+* Next step
+
+  Each item needs a failing scenario test first. Item 1 likely needs the
+  user's stop written to the recording, or the revival to check the row
+  for a stop with no restart mark. Item 3 needs the disconnect marker to
+  also stop the row (=publish_terminal_status=). Item 4 needs the cursor
+  keyed by producer, or one producer per session.

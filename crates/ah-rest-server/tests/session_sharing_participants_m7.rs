@@ -160,10 +160,13 @@ async fn e2e_manage_panel_participant_remove_and_downgrade() {
             .expect("seed participant");
     }
 
-    // Both are active on the roster.
+    // Both are active on the roster, after the Owner, who always is.
     let roster = get_participants(&client, &base_url, &session_id).await;
     let participants = roster["participants"].as_array().expect("participants array");
-    assert_eq!(participants.len(), 2);
+    assert_eq!(
+        participants.iter().map(|p| p["participant_id"].as_str()).collect::<Vec<_>>(),
+        vec![Some("owner"), Some("bob"), Some("carol")]
+    );
     assert!(participants.iter().all(|p| p["state"] == "active"));
     assert!(participants.iter().all(|p| p["trust"] == "trusted"));
 

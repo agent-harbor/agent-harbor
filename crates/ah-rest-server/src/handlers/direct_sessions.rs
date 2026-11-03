@@ -12,8 +12,12 @@
 //!   registration writes the `sessions` row (no placement: nothing launches
 //!   it here and no executor claims it) and the `direct_sessions` row that
 //!   records the origin, in one tenant transaction. Later registrations by
-//!   the same origin update the status and times; any other — another device,
-//!   or a session this server placed or imported itself — is `409`.
+//!   the same origin update the status, the times and the identity (agent
+//!   version and model, host, description); any other — another device, or a
+//!   session this server placed or imported itself — is `409`. The row names
+//!   its origin's host and description and lists what that machine withholds
+//!   (working directory, prompt, repository), which reads back empty rather
+//!   than as a placeholder (`runtime_config` below).
 //! * **Uploads.** The recording routes of a direct session admit only its
 //!   origin ([`require_direct_upload_origin`]).
 //! * **Reverse stream.** The daemon's `GET /api/v1/daemon-channel` carries the
@@ -28,8 +32,9 @@ use std::time::Duration;
 
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
-    DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER,
-    DaemonDiffAnswer, DirectSessionRegistered, DirectSessionRegistration, SessionStatus,
+    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT,
+    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistered,
+    DirectSessionRegistration, SessionStatus,
 };
 use axum::{
     Extension, Json,
@@ -43,7 +48,7 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::DeploymentMode;
 use crate::daemon_channel::AttachDelivery;
@@ -52,8 +57,60 @@ use crate::state::AppState;
 
 /// The longest device id accepted.
 const MAX_DEVICE_ID_LEN: usize = 128;
-/// The longest agent name accepted.
-const MAX_AGENT_LEN: usize = 64;
+
+/// How a value the hub was not told is logged (`specs/Fleet-Observability.md`
+/// § 3.1, AD-AREQ6).
+const NOT_REPORTED: &str = "not reported";
+
+/// How a field that does not apply to an event is logged (as opposed to a
+/// value the hub was not told, [`NOT_REPORTED`]).
+const NOT_APPLICABLE: &str = "-";
+
+/// The session id as it may be logged. A session id is caller-controlled
+/// path text that `is_safe_session_id_component` only keeps free of path
+/// separators, so it could carry a newline (forging a log line), unbounded
+/// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
+/// `-` that does not look like an Agent Harbor token is echoed; any other is
+/// logged as `invalid`.
+fn loggable_id(session_id: &str) -> &str {
+    let plain = !session_id.is_empty()
+        && session_id.len() <= MAX_DEVICE_ID_LEN
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !ah_rest_api_contract::redaction::contains_known_secret(session_id);
+    if plain { session_id } else { "invalid" }
+}
+
+/// Log a refused registration (`specs/Fleet-Observability.md` § 3.3): until
+/// now each was answered to the daemon only, so the hub's operator could not
+/// tell why a machine's session was missing. A session id that is not
+/// [`loggable_id`] is not echoed, and neither is an origin header that did not
+/// validate (`origin` is `None` then).
+fn log_refused(
+    session_id: &str,
+    origin: Option<&str>,
+    reason: &'static str,
+    registered_origin: Option<&str>,
+    detail: Option<&str>,
+) {
+    warn!(
+        target: "ah_audit",
+        event = "direct_session_registration_refused",
+        session_id = %loggable_id(session_id),
+        origin_device_id = %origin.unwrap_or(NOT_REPORTED),
+        reason = %reason,
+        registered_origin = %registered_origin.unwrap_or(NOT_APPLICABLE),
+        detail = %detail.unwrap_or(NOT_APPLICABLE),
+        "refused a direct session's registration"
+    );
+}
+
+/// The host a stored `runtime_config` names (see [`runtime_config`]).
+fn stored_host(runtime_config: Option<&str>) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(runtime_config?).ok()?;
+    config.get("workspace")?.get("host")?.as_str().map(str::to_string)
+}
 
 /// The origin a request names in `X-AH-Device-Id`, validated.
 #[allow(clippy::result_large_err)] // The refusal is the response itself, as in `recording.rs`.
@@ -139,30 +196,13 @@ pub async fn require_direct_upload_origin(
     warn!(
         target: "ah_audit",
         event = "direct_session_upload_refused",
-        session_id = %session_id,
+        session_id = %loggable_id(session_id),
         "a recording upload of a direct session did not come from the session's origin"
     );
     Err(ServerError::Forbidden(
         "this session's recording is uploaded only by the machine that registered it".to_string(),
     )
     .into_response())
-}
-
-/// Validate a registration's agent name.
-#[allow(clippy::result_large_err)]
-fn valid_agent(agent: Option<&str>) -> Result<(), Response> {
-    let Some(agent) = agent else { return Ok(()) };
-    let valid = !agent.is_empty()
-        && agent.len() <= MAX_AGENT_LEN
-        && agent.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(ServerError::BadRequest(
-            "agent must be 1-64 ASCII letters, digits, '-', '_' or '.'".to_string(),
-        )
-        .into_response())
-    }
 }
 
 /// A direct session is never queued here: nothing on this server would run
@@ -174,16 +214,42 @@ fn stored_status(status: &SessionStatus) -> SessionStatus {
     }
 }
 
-/// The `agent_config` of a new direct session, so the API's `Session.agent`
-/// names its agent; `None` for an agent the server does not know by name.
-fn agent_config(agent: Option<&str>) -> Option<String> {
-    let software = ah_domain_types::AgentSoftware::from_str_flexible(agent?)?;
+/// The `agent_config` of a direct session, so the API's `Session.agent` names
+/// its agent with the version and model its machine reported; `None` for an
+/// agent the server does not know by name.
+///
+/// A version or model the registration does not carry is stored empty — not
+/// reported — never as a guess (`unknown`, `latest`); `previous`, the stored
+/// configuration a re-registration replaces, keeps one that an earlier
+/// registration did report, so a registration that knows less never erases
+/// what the server learned.
+fn agent_config(
+    registration: &DirectSessionRegistration,
+    previous: Option<&str>,
+) -> Option<String> {
+    let software =
+        ah_domain_types::AgentSoftware::from_str_flexible(registration.agent.as_deref()?)?;
+    let previous = previous
+        .and_then(|raw| serde_json::from_str::<ah_domain_types::AgentChoice>(raw).ok())
+        .filter(|choice| choice.agent.software == software);
+    let reported = |sent: Option<&String>, stored: Option<&String>| {
+        sent.or(stored)
+            .and_then(|value| ah_rest_api_contract::reported_agent_detail(value))
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
     let choice = ah_domain_types::AgentChoice {
         agent: ah_domain_types::AgentSoftwareBuild {
             software,
-            version: "unknown".to_string(),
+            version: reported(
+                registration.agent_version.as_ref(),
+                previous.as_ref().map(|choice| &choice.agent.version),
+            ),
         },
-        model: String::new(),
+        model: reported(
+            registration.model.as_ref(),
+            previous.as_ref().map(|choice| &choice.model),
+        ),
         count: 1,
         settings: Default::default(),
         display_name: None,
@@ -191,6 +257,41 @@ fn agent_config(agent: Option<&str>) -> Option<String> {
         tier: None,
     };
     serde_json::to_string(&choice).ok()
+}
+
+/// The `runtime_config` of a direct session: what `record_to_internal_session`
+/// reads back as the API session's workspace, description and withheld
+/// fields (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
+///
+/// The workspace names only the origin's host: its path is withheld, so it is
+/// stored empty rather than as a placeholder, and its provider is empty until
+/// the session's own `session_metadata` event names it. The prompt and the
+/// repository are withheld too, which the read-back reports instead of filling
+/// them with `Unknown task`.
+fn runtime_config(registration: &DirectSessionRegistration) -> String {
+    let mut workspace = serde_json::Map::new();
+    workspace.insert("snapshotProvider".to_string(), json!(""));
+    workspace.insert("mountPath".to_string(), json!(""));
+    if let Some(host) = registration.host.as_deref() {
+        workspace.insert("host".to_string(), json!(host));
+    }
+    let mut config = serde_json::Map::new();
+    config.insert(
+        "workspace".to_string(),
+        serde_json::Value::Object(workspace),
+    );
+    if let Some(description) = registration.description.as_deref() {
+        config.insert("description".to_string(), json!(description));
+    }
+    config.insert(
+        "withheld".to_string(),
+        json!([
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE,
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT,
+            ah_rest_api_contract::SESSION_WITHHELD_VCS,
+        ]),
+    );
+    serde_json::Value::Object(config).to_string()
 }
 
 fn session_record(session_id: &str, registration: &DirectSessionRegistration) -> SessionRecord {
@@ -218,8 +319,8 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         workspace_path: None,
         started_at: started_at.to_rfc3339(),
         ended_at: registration.ended_at.map(|at| at.to_rfc3339()),
-        agent_config: agent_config(registration.agent.as_deref()),
-        runtime_config: None,
+        agent_config: agent_config(registration, None),
+        runtime_config: Some(runtime_config(registration)),
         parent_session_ids: None,
         continues_from: None,
         forked_from_session_id: None,
@@ -251,18 +352,40 @@ pub async fn register_direct_session(
     Json(registration): Json<DirectSessionRegistration>,
 ) -> Result<Response, Response> {
     single_user_only(&state)?;
-    let origin = origin_header(&headers)?;
+    let origin = origin_header(&headers).inspect_err(|_| {
+        log_refused(&session_id, None, "missing_origin", None, None);
+    })?;
     if !crate::ahr_events::is_safe_session_id_component(&session_id) {
+        log_refused(&session_id, Some(&origin), "invalid_session_id", None, None);
         return Err(ServerError::BadRequest("invalid session id".to_string()).into_response());
     }
-    valid_agent(registration.agent.as_deref())?;
+    if let Err(reason) = registration.validate() {
+        // The reason names the field and its rule, never the value sent.
+        log_refused(
+            &session_id,
+            Some(&origin),
+            "invalid_registration",
+            None,
+            Some(&reason),
+        );
+        return Err(ServerError::BadRequest(reason).into_response());
+    }
     let org_id = tenant_ctx.org_id().as_str().to_string();
 
     let created = match direct_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?
     {
-        Some(row) if row.origin_device_id != origin => return Err(conflict()),
+        Some(row) if row.origin_device_id != origin => {
+            log_refused(
+                &session_id,
+                Some(&origin),
+                "origin_mismatch",
+                Some(&row.origin_device_id),
+                None,
+            );
+            return Err(conflict());
+        }
         Some(_) => false,
         None => {
             // A session this server holds that is not a direct one (placed,
@@ -272,6 +395,13 @@ pub async fn register_direct_session(
                 .await
                 .map_err(internal)?;
             if existing.is_some() {
+                log_refused(
+                    &session_id,
+                    Some(&origin),
+                    "not_a_direct_session",
+                    None,
+                    None,
+                );
                 return Err(conflict());
             }
             let record = session_record(&session_id, &registration);
@@ -303,14 +433,37 @@ pub async fn register_direct_session(
                             .await?;
                         Ok(registered(StatusCode::OK, &session_id, &origin))
                     }
-                    _ => Err(conflict()),
+                    Some(row) => {
+                        log_refused(
+                            &session_id,
+                            Some(&origin),
+                            "origin_mismatch",
+                            Some(&row.origin_device_id),
+                            None,
+                        );
+                        Err(conflict())
+                    }
+                    None => {
+                        log_refused(
+                            &session_id,
+                            Some(&origin),
+                            "not_a_direct_session",
+                            None,
+                            None,
+                        );
+                        Err(conflict())
+                    }
                 };
             }
             tx.commit().await.map_err(|e| internal(e.into()))?;
             info!(
                 target: "ah_audit",
                 event = "direct_session_registered",
-                session_id = %session_id,
+                session_id = %loggable_id(&session_id),
+                origin_device_id = %origin,
+                host = %registration.host.as_deref().unwrap_or(NOT_REPORTED),
+                agent = %registration.agent.as_deref().unwrap_or(NOT_REPORTED),
+                status = %stored_status(&registration.status),
                 "registered a session that runs on another machine"
             );
             true
@@ -338,8 +491,8 @@ fn registered(status: StatusCode, session_id: &str, origin: &str) -> Response {
         .into_response()
 }
 
-/// Apply a re-registration: the origin's status and times are authoritative
-/// for its session.
+/// Apply a re-registration: the origin's status, times and identity (agent
+/// version and model, host, description) are authoritative for its session.
 async fn update_registered(
     state: &AppState,
     tenant: &TenantContext,
@@ -369,10 +522,133 @@ async fn update_registered(
         &registration.status,
     ));
     let ended_at = registration.ended_at.map(|at| at.to_rfc3339());
-    ah_local_db::SessionStore::for_database(&state.db, tenant)
+    let store = ah_local_db::SessionStore::for_database(&state.db, tenant);
+    // The identity, through the row's own columns as well: neither write
+    // records an event.
+    let stored = store.get(session_id).await.map_err(internal)?;
+    if let Some(config) = agent_config(
+        registration,
+        stored.as_ref().and_then(|record| record.agent_config.as_deref()),
+    ) {
+        store.update_agent_config(session_id, &config).await.map_err(internal)?;
+    }
+    store
+        .update_runtime_config(session_id, &runtime_config(registration))
+        .await
+        .map_err(internal)?;
+    store
         .update_status(session_id, &status, ended_at.as_deref())
         .await
-        .map_err(internal)
+        .map_err(internal)?;
+    // Logged once every write succeeded, so the log never reports an update
+    // the answer then refused.
+    log_re_registration(session_id, origin, registration, stored.as_ref(), &status);
+    // The session ended on its origin: release the writer its uploads were
+    // appended through (Auto-Daemonization.md § "Event writer lifetime"). A
+    // later upload reopens it.
+    if registration.status.is_terminal() {
+        if let Some(writers) = state.ahr_event_writers.as_ref() {
+            writers.finalize_session(session_id);
+        }
+    }
+    Ok(())
+}
+
+/// Log a re-registration against what the hub held before it
+/// (`specs/Fleet-Observability.md` § 3.3): INFO when the status, host or
+/// agent changed, DEBUG when nothing did (a daemon re-registers every session
+/// on each new connection), and a WARN when a host the hub knew is erased,
+/// because `runtime_config` rebuilds the workspace from this registration
+/// alone.
+fn log_re_registration(
+    session_id: &str,
+    origin: &str,
+    registration: &DirectSessionRegistration,
+    stored: Option<&SessionRecord>,
+    status: &str,
+) {
+    let previous_status = stored.map_or(NOT_REPORTED, |record| record.status.as_str());
+    let previous_host = stored.and_then(|record| stored_host(record.runtime_config.as_deref()));
+    let host = registration.host.as_deref();
+    if let (Some(previous_host), None) = (previous_host.as_deref(), host) {
+        warn!(
+            target: "ah_audit",
+            event = "direct_session_host_dropped",
+            session_id = %loggable_id(session_id),
+            origin_device_id = %origin,
+            previous_host = %previous_host,
+            "a re-registration names no host, so the hub's record of the session loses the one it had"
+        );
+    }
+    // Compared as the agent the server knows by name, so `claude-code` and
+    // `claude` are one agent, as `agent_config` stores them.
+    let previous_agent = stored
+        .and_then(|record| record.agent_config.as_deref())
+        .and_then(|raw| serde_json::from_str::<ah_domain_types::AgentChoice>(raw).ok())
+        .map(|choice| choice.agent.software);
+    let agent = registration
+        .agent
+        .as_deref()
+        .and_then(ah_domain_types::AgentSoftware::from_str_flexible);
+    let agent_changed = agent.is_some() && agent != previous_agent;
+    let changed = previous_status != status || previous_host.as_deref() != host || agent_changed;
+    let host = host.unwrap_or(NOT_REPORTED);
+    let previous_host = previous_host.as_deref().unwrap_or(NOT_REPORTED);
+    let named = |agent: Option<ah_domain_types::AgentSoftware>| {
+        agent.map_or_else(|| NOT_REPORTED.to_string(), |agent| agent.to_string())
+    };
+    let (agent, previous_agent) = (named(agent), named(previous_agent));
+    if changed {
+        info!(
+            target: "ah_audit",
+            event = "direct_session_updated",
+            session_id = %loggable_id(session_id),
+            origin_device_id = %origin,
+            status = %status,
+            previous_status = %previous_status,
+            host = %host,
+            previous_host = %previous_host,
+            agent = %agent,
+            previous_agent = %previous_agent,
+            "a direct session's origin updated it"
+        );
+    } else {
+        debug!(
+            target: "ah_audit",
+            event = "direct_session_updated",
+            session_id = %loggable_id(session_id),
+            origin_device_id = %origin,
+            status = %status,
+            previous_status = %previous_status,
+            host = %host,
+            previous_host = %previous_host,
+            agent = %agent,
+            previous_agent = %previous_agent,
+            "a direct session's origin registered it again, unchanged"
+        );
+    }
+}
+
+/// Logs the end of a daemon's reverse stream, whichever way it ends (the
+/// daemon went away, or a newer stream of the same origin replaced it): the
+/// value is held by the stream's state and dropped with it.
+struct ChannelLifetime {
+    origin: String,
+    generation: u64,
+    opened: std::time::Instant,
+}
+
+impl Drop for ChannelLifetime {
+    fn drop(&mut self) {
+        info!(
+            component = "daemon-channel",
+            event = "daemon_channel_closed",
+            origin_device_id = %self.origin,
+            generation = self.generation,
+            lived_ms = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "a local daemon's reverse stream ended"
+        );
+    }
 }
 
 /// `GET /api/v1/daemon-channel`: the reverse stream of the calling daemon.
@@ -385,11 +661,22 @@ pub async fn daemon_channel_stream(
     let origin = origin_header(&headers)?;
     let org_id = tenant_ctx.org_id().as_str().to_string();
     let opened = state.daemon_channels.open(&org_id, &origin);
+    let generation = opened.guard.generation();
     info!(
         component = "daemon-channel",
+        event = "daemon_channel_opened",
+        origin_device_id = %origin,
+        generation,
         "a local daemon opened its reverse stream"
     );
-    let guard = opened.guard;
+    let guard = (
+        opened.guard,
+        ChannelLifetime {
+            generation,
+            origin,
+            opened: std::time::Instant::now(),
+        },
+    );
     let stream = futures::stream::unfold(
         (opened.requests, guard),
         |(mut requests, guard)| async move {
@@ -438,13 +725,13 @@ pub async fn daemon_channel_answer(
         let _ = finished.await;
         return Ok(StatusCode::OK.into_response());
     }
-    let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(body, DAEMON_ANSWER_MAX_BYTES)
         .await
         .map_err(|_| ServerError::BadRequest("unreadable answer".to_string()).into_response())?;
     let answer: DaemonDiffAnswer = serde_json::from_slice(&bytes).map_err(|err| {
         ServerError::BadRequest(format!("malformed answer: {err}")).into_response()
     })?;
-    if !state.daemon_channels.answer_diff(&org_id, &origin, &request_id, answer) {
+    if !state.daemon_channels.answer_json(&org_id, &origin, &request_id, answer) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
     Ok(StatusCode::OK.into_response())
@@ -463,4 +750,145 @@ pub fn origin_unreachable_response(error: &crate::daemon_channel::ChannelError) 
         Json(json!({ "code": code, "message": error.to_string() })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-rest-server crate must be inside the workspace");
+        let dir = workspace_root.join("target").join("test-logs").join("ah-rest-direct-sessions");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn hint(path: &std::path::Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
+
+    fn registration() -> DirectSessionRegistration {
+        DirectSessionRegistration {
+            agent: Some("claude".to_string()),
+            agent_version: Some("1.2.3".to_string()),
+            host: Some("build-07".to_string()),
+            description: Some("nightly flaky-test triage".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        }
+    }
+
+    /// The API session a registration becomes names the host, the version
+    /// and the description, reports the model as not reported (empty), and
+    /// presents none of the placeholders the read-back used to fill the
+    /// withheld workspace and prompt with.
+    #[test]
+    fn a_direct_sessions_view_identifies_it_without_placeholders() {
+        let log = write_test_log(
+            "direct-session-view",
+            "verifies a registered direct session reads back with its host, agent version and \
+             description, the withheld fields listed, and no /tmp/workspace, in_place or \
+             Unknown task placeholder\n",
+        );
+        let record = session_record("s-direct", &registration());
+        let session =
+            crate::models::DatabaseSessionStore::record_to_internal_session(record, None).session;
+        assert_eq!(
+            session.workspace.host.as_deref(),
+            Some("build-07"),
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(
+            session.description.as_deref(),
+            Some("nightly flaky-test triage"),
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(session.agent.agent.version, "1.2.3", "{}", hint(&log));
+        assert_eq!(
+            session.agent.model,
+            "",
+            "an unreported model is empty; {}",
+            hint(&log)
+        );
+        assert_eq!(session.task.prompt, "", "{}", hint(&log));
+        assert_eq!(session.workspace.mount_path, "", "{}", hint(&log));
+        assert_eq!(session.workspace.snapshot_provider, "", "{}", hint(&log));
+        for field in [
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE,
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT,
+            ah_rest_api_contract::SESSION_WITHHELD_VCS,
+        ] {
+            assert!(session.withholds(field), "{field}; {}", hint(&log));
+        }
+        let text = serde_json::to_string(&session).expect("serialize");
+        for placeholder in ["/tmp/workspace", "Unknown task", "in_place", "unknown"] {
+            assert!(
+                !text.contains(placeholder),
+                "{placeholder}: {text}; {}",
+                hint(&log)
+            );
+        }
+    }
+
+    /// A re-registration that knows less keeps what an earlier one reported;
+    /// one that knows a new value replaces it; a stored stand-in is not kept.
+    #[test]
+    fn a_re_registration_keeps_reported_agent_details() {
+        let log = write_test_log(
+            "direct-session-agent-config",
+            "verifies the stored agent configuration of a re-registered direct session\n",
+        );
+        let read = |raw: Option<String>| -> ah_domain_types::AgentChoice {
+            serde_json::from_str(&raw.expect("a known agent")).expect("agent config")
+        };
+        let first = DirectSessionRegistration {
+            model: Some("opus".to_string()),
+            ..registration()
+        };
+        let stored = agent_config(&first, None);
+        let less = DirectSessionRegistration {
+            agent_version: None,
+            model: None,
+            ..registration()
+        };
+        let kept = read(agent_config(&less, stored.as_deref()));
+        assert_eq!(kept.agent.version, "1.2.3", "{}", hint(&log));
+        assert_eq!(kept.model, "opus", "{}", hint(&log));
+        let newer = DirectSessionRegistration {
+            model: Some("sonnet".to_string()),
+            ..registration()
+        };
+        assert_eq!(
+            read(agent_config(&newer, stored.as_deref())).model,
+            "sonnet",
+            "{}",
+            hint(&log)
+        );
+        let legacy = r#"{"agent":{"software":"claude","version":"unknown"},"model":"","count":1}"#;
+        assert_eq!(
+            read(agent_config(&less, Some(legacy))).agent.version,
+            "",
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(
+            agent_config(
+                &DirectSessionRegistration {
+                    agent: Some("not-an-agent".to_string()),
+                    ..registration()
+                },
+                None
+            ),
+            None,
+            "{}",
+            hint(&log)
+        );
+    }
 }

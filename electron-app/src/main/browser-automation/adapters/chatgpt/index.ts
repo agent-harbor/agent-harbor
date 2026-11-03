@@ -40,6 +40,13 @@ import {
   chatGptFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { voiceModeControlsFor } from '../../voice/providers.js';
+import {
+  PageVoiceSession,
+  type VoiceModeControls,
+  type WebVoiceSessionAdapter,
+  type WebVoiceSessionOptions,
+} from '../../voice/web-voice-session.js';
 import { chooseChatGptAnswer, markChatGptPriorAnswers, readChatGptAnswer } from './answer-dom.js';
 
 /**
@@ -49,7 +56,7 @@ import { chooseChatGptAnswer, markChatGptPriorAnswers, readChatGptAnswer } from 
  * This adapter automates the ChatGPT web interface at https://chatgpt.com
  * for prompt submission, response streaming, and conversation management.
  */
-export class ChatGptAdapter extends ChatServiceAdapter {
+export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessionAdapter {
   /** Unique service identifier */
   readonly serviceId = 'chatgpt';
 
@@ -153,6 +160,27 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   responseContainerSelector(): Selector {
     return chatGptSelectors.responseContainer;
+  }
+
+  // ==========================================================================
+  // Voice mode (WebVoiceSessionAdapter, specs/Voice-Backend-System.md)
+  // ==========================================================================
+
+  /**
+   * How to drive this service's web voice mode. The selectors are not yet
+   * verified on a logged-in UI (`verification`); run `probeVoiceMode` first.
+   */
+  voiceModeControls(): VoiceModeControls {
+    return voiceModeControlsFor(this.serviceId);
+  }
+
+  /**
+   * Start a voice conversation on `frame` by clicking the voice-mode control.
+   * The browser must have been started by `launchVoiceBrowser` (fake
+   * microphone, muted output, audio tap installed before the page loaded).
+   */
+  startVoiceSession(frame: Frame, options?: WebVoiceSessionOptions): Promise<PageVoiceSession> {
+    return PageVoiceSession.start(frame, this.voiceModeControls(), options);
   }
 
   messageSelector(role: MessageRole): Selector {

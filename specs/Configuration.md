@@ -592,6 +592,11 @@ Configuration keys are therefore split into two classes:
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
     entry (see [`[screen-activity]`](#screen-activity-section)).
+  - `[anti_halting.proxy_silence] on_silence` — `investigate` launches an
+    agent session that reads a stalled session's evidence and files issues
+    into a repository, so a repository or workspace layer may only set
+    `notify` (see
+    [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1997,7 +2002,9 @@ max-interval = "4h"
 collectors = ["provider_api", "agent_screen", "browser_page"]   # collector classes this device may run
 browser-enabled = false        # the browser collector also needs this
 agent-screen-enabled = false   # the agent-screen collector also needs this
-sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+sync-server = ""               # the hub: a [servers.<name>] to sync with and read the fleet view from (empty = none)
+hub-timeout = "3s"             # how long a display read waits for the hub before the local copy (AL40)
+fallback-max-age = "24h"       # the oldest fleet copy the fallback shows; older, this device's rows only (AL40)
 auto-refresh = true            # a stale reading triggers a quota-free refresh (AL25)
 auto-refresh-after = "15m"     # the trigger's age, and the least time between tries
 
@@ -2038,6 +2045,19 @@ exclude-accounts = []          # never probed, not even on an explicit refresh
   and the 6-hour drift backoff are not configurable.
 - **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
   is still subject to backoff, the signed-out stop and the per-host cap.
+- **The hub** (milestones AL16 and AL40; Account-Limits-Dashboard.md § "Hub as
+  the source of truth"). `sync-server` names the `[servers.<name>]` entry the
+  daemon synchronizes with, and since AL40 the hub every display surface reads:
+  the daemon's `GET /api/v1/account-limits*` routes relay the hub's fleet view,
+  and serve its local copy, marked, when the hub cannot be read. It is read from
+  the **user** configuration only and is a catalog name, never a URL (only a
+  catalog entry carries the hub's credential). `hub-timeout` (1 s to 60 s,
+  default 3 s) bounds each display read of the hub; `fallback-max-age` (at
+  least 1 s, default 24 h) is the oldest merged fleet copy the fallback shows,
+  beyond which it shows this device's own rows only. Both choose no
+  destination, so any configuration scope may set them. An invalid value makes
+  the table invalid as a malformed interval does (the scheduler logs the key
+  and makes no call that tick), and the display reads use the defaults.
 - **The agent-screen collector** (milestone AL19) reads an account's limits
   from the agent's own usage screen (Claude Code `/usage`, Codex's rate-limit
   read, Gemini CLI's quota rows) by starting the agent headless, behind the
@@ -2439,6 +2459,104 @@ grant the floor pins it `false` and the capture proxy refuses the launch with
 the floored value to the capture proxy as `--record-llm-traffic-in-ahr` and
 `--llm-traffic-max-bytes`; `ah agent replay --print-llm-traffic` prints what
 was captured.
+
+### `[anti_halting.proxy_silence]` Section
+
+The LLM proxy's session-silence detector
+([Halt-Discovery.md § Session silence detection](Halt-Discovery.md#session-silence-detection),
+HD-AREQ2), typed by `ProxySilenceSettings` in
+`crates/ah-command-trace-server/src/anti_halting/config.rs` with the rest of
+`[anti_halting]` (which
+[Agent-Anti-Halting.md § Configuration](Agent-Anti-Halting.md) documents).
+
+| Key                                          | Type                                        | Purpose                                                                      | Default    |
+| -------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                         | `false`    |
+| `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent          | `"10m"`    |
+| `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session | `"notify"` |
+| `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching            | `true`     |
+
+`threshold` **requires a unit**, like every other `[anti_halting]` duration: a
+bare number is refused. An `on_silence` this build cannot act on is reported
+through `settings_notices`, with every other unsupported key under the
+subsection, and the incident is only notified.
+
+`on_silence` is a **security-critical** key
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+its lattice is `investigate` → `notify`, `notify` is both the default and the
+safe rung, so a repository's or workspace's `.agents/config.toml` may only
+ever set `notify` and a request for `investigate` from one is clamped. The
+reason is what `investigate` does — by
+[Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions)
+it launches an agent session on a time budget that reads the stalled
+session's evidence and **files issues into a repository**. `enabled`,
+`threshold` and `unattended_only` carry no floor: they decide only whether,
+and how soon, an incident is recorded, so a repository may set them.
+
+The **underscore spelling is the only one** this subsection accepts. The
+other `[anti_halting]` subsections take a kebab alias; this one does not,
+because the floor matches the literal dotted path a layer wrote and a second
+accepted spelling of a floored key would be a bypass. A kebab spelling is
+reported through `settings_notices` and ignored.
+
+The launcher passes the resolved settings — `on_silence` read through the
+floor — to the capture proxy as `--proxy-silence-threshold`,
+`--proxy-silence-on` and `--proxy-silence-unattended-only`. Only an action
+this build performs is passed: a spelling it does not perform is reported by
+`settings_notices` rather than travelling to a proxy and a recorder that
+cannot act on it.
+
+### `[anti_halting.proxy_silence.investigator]` Section
+
+What `on_silence = "investigate"` launches
+([Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions),
+HD-AREQ3), typed by `InvestigatorSettings` beside `ProxySilenceSettings`.
+
+| Key                                                        | Type          | Purpose                                                  | Default    |
+| ---------------------------------------------------------- | ------------- | -------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.investigator.agent`            | string        | The agent that investigates; one of the direct launchers | `"claude"` |
+| `anti_halting.proxy_silence.investigator.model`            | string        | The model it runs; empty leaves the agent's own          | `""`       |
+| `anti_halting.proxy_silence.investigator.max_concurrent`   | integer       | Investigations of **one** stalled session at once        | `1`        |
+| `anti_halting.proxy_silence.investigator.cooldown`         | duration text | How soon this session may be investigated again          | `"1h"`     |
+| `anti_halting.proxy_silence.investigator.time_budget`      | duration text | How long one investigation may run                       | `"30m"`    |
+| `anti_halting.proxy_silence.investigator.issue_repository` | string        | Where bug reports are filed; empty files none            | `""`       |
+
+Both durations require a unit, like `threshold`. The table takes the
+**underscore spelling only**, for the same reason the parent does, and a key
+it does not know is reported through `settings_notices`.
+
+`agent` is an allowlist of the direct launchers (`claude`, `codex`, `goose`,
+`grok`, `muse`, `opencode`), every one of which sandboxes by default. A value
+outside it falls back to the default; `ah agent start`, whose sandbox default
+is the opposite, is deliberately not on the list.
+
+`issue_repository` is tilde-expanded (`~/ah/dev/agent-harbor` works) and must
+be absolute after expansion. A relative value files no bug report rather than
+resolving against the investigation's scratch directory, because the value
+becomes a writable carve-out in an otherwise sealed sandbox and the task must
+name the same path the sandbox opened.
+
+**The whole table is read from trusted scopes only.** It is not a set of
+individually floored keys: the `repo`, `repo-user` and un-enrolled
+workspace-file layers are dropped from this subsection before it is read, so a
+key added to it later is covered on the day it is added rather than defaulting
+to having no floor at all. The rule is the subsection's because every key in it
+shapes something `on_silence`'s own floor exists to bound — `issue_repository`
+becomes a writable mount, `agent` decides what runs, and `max_concurrent = 0`,
+`cooldown = "9999h"` or `time_budget = "1s"` each **suppress** the
+investigation, which the `investigate → notify` lattice does not stop because
+it is monotonic in the other direction. There is no order over repository
+paths or agent names to clamp to, so the verdict is the one
+§ "Security-critical keys and the monotonic policy floor" already names for
+the routing-rule attributes: an untrusted scope's value is not read.
+
+They do not travel through the proxy, which carries only the `on_silence`
+choice. The launcher resolves and floors them and hands them to the recorder
+(`ah agent record --silence-investigator <json>`), which owns the launch
+because it holds the session's AHR file and is the only process that exists
+for exactly one stalled session and for the whole of its life — which is also
+what makes `max_concurrent` and `cooldown`, both per stalled session,
+enforceable.
 
 ### `[breakage-reports]` Section
 
@@ -2975,8 +3093,9 @@ Flag and ENV mapping:
 Behavior:
 
 - `auto` selects the highest‑score provider for the repo and platform. Users can pin to `git` (or any provider) even if CoW is available.
+- Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
-- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
 ### Static syscall interception
 
@@ -3568,7 +3687,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-# Omit model to inherit the quality-first default.
+# Omit model to use the reviewer agent's own default (see Model-Selection.md).
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -3939,55 +4058,42 @@ executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
 
-## Quality-first model defaults
+## Model selection
 
-When both AH and native agent configuration omit a model/provider choice, Agent
-Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
-implementation supervisors, local `ah ask` queries (also used by planning and
-research), the fallback agent catalog, and proxy model mappings share this
-policy. Precedence is explicit AH model flags/configuration, then native agent
-configuration (including provider/profile choices), then this policy. Native
-choices must not be displaced by a policy `--model` argument. The `default`
-sentinel requests that precedence chain. Custom ACP commands whose
-provider is unknown retain their own policy unless an explicit model is supplied.
-A policy model is also withheld when the agent has no credential for the
-provider it names: OpenCode, which serves many providers, gets the policy
-`provider/model` only when that provider has a credential OpenCode reads (its
-own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
-launch environment). Otherwise OpenCode chooses its own default, since a model
-of a provider it cannot reach fails the launch.
-Proxy model mappings only route: they name the provider for a model pattern and
-no target model, so every request reaches the provider with the model it asked
-for — a family alias (`opus`, `sonnet`), a pinned dated ID
-(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
-The proxy matches patterns as substrings and cannot tell an alias from a pinned
-ID that contains it, so the policy is applied when the agent is launched, never
-by rewriting a request.
+Agent Harbor selects a model for an agent only when the user asked for one; with
+no request, the agent chooses its own default. The rule, what counts as a
+request, and the few places that still use built-in model names are specified in
+[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
+model defaults" policy, under which Agent Harbor injected a built-in model.
 
-The source of truth is
-[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
-Deployment overrides are inherited environment configuration:
+### Built-in model names
 
-| Route                                 | Built-in model                               | Override                      |
-| ------------------------------------- | -------------------------------------------- | ----------------------------- |
-| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
-| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
-| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
-| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
-| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
-| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
-| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
-| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
-| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+The names Agent Harbor uses where it calls a provider itself or must display a
+model (see [Model-Selection.md](Model-Selection.md) §"What remains of
+`model_defaults`") are in
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs). They are
+not applied to native agent launches. Deployment overrides are inherited
+environment configuration:
 
-Per-launch `--model` and agent-specific model flags override these defaults.
-Existing configured agent choices and deployment endpoint model selections remain
-explicit choices. Empty override variables are treated as unset. Provider access
-restrictions must be handled by configuring an available model, not by silently
-falling back to a cheaper model. Browser service model selectors and agents that
-do not expose model selection remain provider-owned.
+| Route                                 | Built-in model                               | Override                       |
+| ------------------------------------- | -------------------------------------------- | ------------------------------ |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`      |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`   |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`      |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`      |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`         |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`        |
+| AntiGravity (`agy`)                   | `gemini-3.1-pro-high` (unverified, below)    | `AH_MODEL_DEFAULT_ANTIGRAVITY` |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`      |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`      |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER`  |
 
-One model in the same module is not a launch default: `ANTHROPIC_PROBE`
+Empty override variables are treated as unset. Provider access restrictions
+must be handled by configuring an available model, not by silently falling back
+to a cheaper model. Browser service model selectors and agents that do not
+expose model selection remain provider-owned.
+
+One model in the same module is not a launch model: `ANTHROPIC_PROBE`
 (`claude-haiku-4-5`), the smallest current Claude model. Agent Harbor asks for it
 only in the one-token requests it sends to learn something about a Claude
 credential: the account-limits quota probe of a setup-token account and the
@@ -4028,21 +4134,9 @@ Whether a failure is retryable is read from structured fields only: ACP's reques
 (`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
 `server_error`. Message text never makes an error retryable, and a usage limit is
 never retryable — the session fails with the provider's message as its reason.
-An implicit policy selection may defer to a bridge returning method-not-found;
-an explicit choice cannot. Model selection has a 15-second timeout.
+A requested model that a bridge cannot select (method not found included)
+fails the session; with no request, no selection is made. Model selection has a
+15-second timeout.
 The source audit test `default_model_ids_have_one_source_of_truth`
 rejects model-ID-shaped literals in production code outside the shared source,
 with explicit exceptions for test fixtures and non-model identifiers.
-
-AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
-`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
-required sign-in in the review environment; availability is therefore an
-unverified assumption based on the documented native ID format. A rejection
-must be surfaced, never silently downgraded. Goose resolves native
-`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
-unknown/custom providers retain their own model configuration.
-
-OpenCode's native config and remembered recent/favorite model selection also
-precede policy. If stored credentials identify one known provider but no model
-was selected, AH uses that provider's policy model; custom or ambiguous
-credential sets retain native resolution.

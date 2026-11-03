@@ -6,6 +6,7 @@
 //! This crate provides a Ratatui-based TUI for creating, monitoring,
 //! and managing agent coding sessions with seamless multiplexer integration.
 
+pub mod account_limits;
 pub mod acp_client;
 pub mod agent_session_loop;
 pub mod click_to_open;
@@ -16,6 +17,9 @@ pub mod error;
 pub mod event;
 pub mod golden;
 pub mod inline_prompt;
+pub mod live_keys;
+pub mod live_mouse;
+pub mod live_relay;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod notification_inject;
@@ -31,6 +35,10 @@ pub mod session_safety;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
+/// The investigating agent session a silence incident starts, its read-only
+/// boundary, its per-session budget and the verdict it ends with.
+/// @spec specs/Halt-Discovery.md
+pub mod silence_investigation;
 pub mod switchable;
 pub mod task;
 pub mod terminal;

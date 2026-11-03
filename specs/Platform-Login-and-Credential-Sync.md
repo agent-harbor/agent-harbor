@@ -1,4 +1,4 @@
-<!-- cspell:ignore Argon Poly XChaCha dalek openmls Shamir hmac salamanders rewrap kek deks libsodium DPAPI keyring esapi orchestrator reauth claudeai webauthn totp passkey passkeys Bitwarden keypairs footgun HKDF libsecret CTAP Filippo Valsorda unlockable -->
+<!-- cspell:ignore PLCS Argon Poly XChaCha dalek openmls Shamir hmac salamanders rewrap kek deks libsodium DPAPI keyring esapi orchestrator reauth claudeai webauthn totp passkey passkeys Bitwarden keypairs footgun HKDF libsecret CTAP Filippo Valsorda unlockable -->
 
 # Platform Login and Credential Sync
 
@@ -54,6 +54,9 @@ that can decrypt a secret.
   JWT) — that already exists in the `platform/` submodule
   ([Platform-Commercial.md](Platform-Commercial.md),
   [Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)).
+- The OSS single-user hub's WebUI password and passkey sign-in
+  ([Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)) is
+  not a vault unlock method, and not platform identity.
   `ah login` _consumes_ it.
 - Replacing executor enrollment / mTLS identity (`ah enroll`,
   `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
@@ -61,6 +64,40 @@ that can decrypt a secret.
 - Managing the lifecycle of the upstream secrets themselves (e.g., it does not
   decide when a GitHub token must be rotated); it stores, syncs, shares, and can
   _drive_ refresh, but the provider remains the source of truth for validity.
+
+## Authoritative Requirements `[status:proposed]`
+
+Stated by the operator on 2026-10-30 and captured here as proposed. They become
+authoritative only when the developer confirms them
+([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The design that serves them is
+[WebUI Door Gate and App-Brokered Access](#webui-door-gate-and-app-brokered-access).
+
+### PLCS-AREQ1: An unauthenticated WebUI session sees no internal page
+
+A browser session that holds no valid credential is stopped at the door: it is
+sent to sign-in and receives no internal page, page shell, route code or data,
+and no in-page placeholder that stands in for a page it may not see. Observed:
+a direct visit to any internal route (for example `/portal/account-limits`)
+without a credential ends on the sign-in page, and no response in that exchange
+carries internal markup, internal route code or internal data. This holds for a
+typed URL, a deep link, an expired or revoked session, and the back button. Why:
+the operator reached `/portal/account-limits` unauthenticated and the page
+rendered, with "Sign in to see your account limits" inside it. If authentication
+fails, the user does not see internal pages at all.
+
+### PLCS-AREQ2: Even the local WebUI is reachable only through the app by default
+
+By default the WebUI served on the user's own machine accepts only credentials
+that the Agent Harbor app can obtain and a bare browser, another local user or
+another local process cannot. The intended entry point is the app, not the raw
+WebUI address. The one-time-link flow of `ah webui --open` remains available as
+a developer and escape-hatch path that the user opts into explicitly and is
+warned about. Observed: with default settings, a browser pointed at the WebUI
+address without the app reaches the sign-in page and nothing else; a process
+that does not hold the app's credential cannot obtain a session; and when the
+secure store that holds the credential is unavailable, access is refused with a
+message that names the escape hatch, not silently downgraded.
 
 ## Relationship to Existing Systems
 
@@ -803,6 +840,403 @@ hierarchy) include the selected `unlock-method`, the platform `--server`
 binding, the device id/name, and the background sync interval. Secret material is
 never written in plaintext to config; only wrapped blobs and non-secret metadata.
 
+## WebUI Door Gate and App-Brokered Access
+
+> **Status:** ☐ Proposed. Serves [PLCS-AREQ1](#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page)
+> and [PLCS-AREQ2](#plcs-areq2-even-the-local-webui-is-reachable-only-through-the-app-by-default).
+> Nothing below is implemented unless marked ✓. Decisions awaiting the operator
+> are collected in [Open design choices](#open-design-choices-for-the-operator).
+> User-facing behavior: [WebUI-PRD.md § Sign-in Gate](WebUI-PRD.md#sign-in-gate-and-unauthenticated-behavior).
+
+### Current behavior (investigated 2026-10-30)
+
+What the code does today, with the cause of the leak.
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                             | Where                                                                                                                                                                                   |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1  | The local daemon serves the CSR WebUI bundle as a fallback after the API routes. Any path that is not a file, not `api/` and has no static-asset extension returns `index.html` (a missing `.js` or `.map` gets `404`), so every portal route URL returns the full app shell to anyone who can reach the port.                                                                                   | `crates/ah-rest-server/src/webui_assets.rs:112-140` (embedded), `:145-170` (`AH_WEBUI_DIR`)                                                                                             |
+| C2  | The only server-side page gate in front of that router is `hosted_webui_access_middleware`, and it returns `next.run(req)` at once unless the hosted platform is enabled (`platform.enabled`). In local mode no navigation is ever redirected. Its hosted branch already does what PLCS-AREQ1 asks (redirect for page loads, JSON `401` otherwise).                                              | `crates/ah-rest-server/src/server.rs:3072-3090` (mount), `crates/ah-rest-server/src/handlers/hosted_platform.rs:213-222` (early return), `:229-282` (hosted branch)                     |
+| C3  | The browser decides "auth required" from capabilities. `isHostedAuthEnabled` is `auth === true && mode !== 'local'`, the default capabilities are local with `auth: false`, and `authenticated()` is `true` whenever auth is not required. In local mode the gate therefore renders its children for everyone.                                                                                   | `webui/app/src/contexts/PlatformContext.tsx:243-250`, `:352-354`, `:451-453`                                                                                                            |
+| C4  | `/portal` wraps every portal page in `HostedAuthGate`, a client component. With auth not required it shows the children immediately.                                                                                                                                                                                                                                                             | `webui/app/src/routes/portal.tsx:47`, `webui/app/src/components/platform/HostedAuthGate.tsx:64-72,89-99`                                                                                |
+| C5  | The redirect to sign-in is disabled outside hosted auth: a `401` never navigates a local viewer, because local mode has no sign-in page (`/auth/login` renders an upgrade panel there).                                                                                                                                                                                                          | `webui/app/src/lib/auth-redirect.ts:45-61`, `webui/app/src/contexts/PlatformContext.tsx:428`                                                                                            |
+| C6  | **Cause of the account-limits leak.** The page loads its data after mounting. The daemon's data endpoint answers `401 data-auth-required` to a caller without a UI credential, and the page handles that itself: it sets status `sign-in` and renders "Sign in to see your account limits" inside the already-rendered portal layout. The check is client-only; no route guard or loader exists. | `webui/app/src/routes/portal/account-limits.tsx:146-150` (catch), `:370-381` (notice), `webui/app/src/lib/chat-history-access.ts:32-36,23` (`isSignInRequiredError`, `SIGN_IN_COMMAND`) |
+| C7  | The data endpoints themselves are already closed: `/api/v1/chat-history/*`, `/api/v1/account-limits/*`, and reads of `/api/v1/credentials/*` never take the unauthenticated tenant-zero path. The leak is the page, not the data. But every other REST route still does on a single-user daemon.                                                                                                 | `crates/ah-rest-server/src/data_auth.rs:6-27` (module doc), `:278-309` (`data_endpoint_sources`)                                                                                        |
+| C8  | A UI credential is a WebUI cookie or a GUI token, minted only over the control socket. The cookie is `HttpOnly; SameSite=Strict; Path=/`, set by the one-time exchange `GET /api/v1/auth/ui-login?code=` (code TTL 120 s, session TTL 12 h, secrets kept as SHA-256 digests, a restart signs everyone out).                                                                                      | `crates/ah-rest-server/src/data_auth.rs:82-94,405-500,1360-1380`; route at `crates/ah-rest-server/src/server.rs:2725`                                                                   |
+| C9  | The control socket mints only for an attested peer: unsandboxed, and on macOS signed like the daemon. Linux has no signature check, and Windows cannot attest a pipe peer at all (the pipe's owner-only access is the boundary). So any unsandboxed same-user process on Linux or Windows can mint a UI credential.                                                                              | `crates/ah-server/src/rpc/server.rs:596-630`                                                                                                                                            |
+| C10 | `ah webui --open` mints a login code and opens it through an owner-only redirect file (`<meta name="referrer" content="no-referrer">`). If minting fails it **opens the WebUI signed out** with a warning, a silent downgrade.                                                                                                                                                                   | `crates/ah-cli/src/webui.rs:88-102` (fallback at `:91-97`), `:113-121`, `:272-330`                                                                                                      |
+| C11 | The Electron window gets a connection-bound GUI token from `ah webui --gui-token` and attaches it as `Authorization: AhUiToken` to the daemon's **data-endpoint paths only**, never to page page loads or assets, so the token never reaches the renderer.                                                                                                                                       | `electron-app/src/main/daemon-ui-token.ts:1-60` (header comment and `DATA_ENDPOINT_PATH_PREFIXES`)                                                                                      |
+| C12 | CORS allows `http://localhost:3000` and `http://127.0.0.1:3000` by default, and any origin when `enable_cors` is set. No `Host` header allow-list exists on the local path (the only `Host` handling is hosted-origin classification and WebAuthn RP derivation). Cookie requests are judged same-origin by `Sec-Fetch-Site` only when the header is present.                                    | `crates/ah-rest-server/src/server.rs:823-841`, `crates/ah-rest-server/src/config.rs:412,1162`, `crates/ah-rest-server/src/data_auth.rs:619-635`                                         |
+| C13 | The request trace span records method and path, never the query, so a login code does not reach the log. Audit events `ui_login` and `ui_login_failure` carry no secret.                                                                                                                                                                                                                         | `crates/ah-rest-server/src/server.rs:807-820`, `crates/ah-rest-server/src/data_auth.rs:1388,1394`                                                                                       |
+| C14 | A keystore abstraction exists: `keyring_core` entries under a service name, `install_native_keystore` (macOS login keychain, Windows Credential Manager, Linux Secret Service only when built with the `vault-os-keychain` feature, else `BackendUnavailable`), `os_keychain_available` probe, and an in-process mock store for tests. `ah-macos-keychain` adds a trusted-application ACL.       | `crates/ah-vault/src/unlock.rs:237-296` (probe), `:306-385` (install, mock), `:400-446` (entry); `crates/ah-macos-keychain/src/lib.rs:1-30`; `crates/ah-vault/Cargo.toml:35-93`         |
+| C15 | The key-custody spec records that the macOS Keychain binds an item to the app, while Windows Credential Manager/DPAPI and the Linux Secret Service do not (any same-user process can read once unlocked); a Linux broker prototype measured the gap.                                                                                                                                             | [Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)                                                                       |
+
+Net: in local mode the page shell and every route's code is served to anyone,
+the client decides it should render, and a page that gets a `401` explains
+itself inside the shell. Hosted mode already has a server-side door
+(C2); local mode has none.
+
+### Door gate
+
+**Rule.** A server-side layer in front of the WebUI router, and in front of
+every `/api/v1` route that is not on the public list, decides each request from
+its credential before any handler, router fallback or static file runs.
+Authentication precedes routing, so an unauthenticated probe cannot even learn
+which paths exist. The browser-side guard stays as defense in depth and is
+never the control. Serves: PLCS-AREQ1.
+
+**The public surface** is closed and exact. Nothing else is reachable without a
+credential in `app-brokered` mode.
+
+| Public item                                                       | Why                                                                                                             | Constraint                                                                                                                                                                                             |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /auth/sign-in`                                               | The sign-in page.                                                                                               | Built from its own minimal entry (see below); contains no internal route name, nav item, or data.                                                                                                      |
+| Sign-in assets                                                    | The script, style, logo and icon that page needs.                                                               | An explicit build-time manifest (`signin-assets.json`); not "every `.js`" (the hosted list allows any `.js`, `hosted_platform.rs:1517-1550`).                                                          |
+| `GET /healthz`                                                    | Liveness.                                                                                                       | Constant body, no version, no counts. `/readyz` and `/version` (`server.rs:896-898`) are gated.                                                                                                        |
+| `GET /api/v1/auth/status`                                         | Tells the sign-in page which access mode applies (`app-brokered` or `link`) and whether the store is available. | New. Returns only `{access, store: "ok" or a failure code}`. `GET /api/v1/platform/capabilities` is gated; its `401` already makes the client assume auth is required (`PlatformContext.tsx:286-306`). |
+| `GET /api/v1/auth/app-challenge`, `POST /api/v1/auth/app-session` | The app-brokered exchange.                                                                                      | New. Reveal nothing without a valid proof; rate limited; Host and Origin checked like every request.                                                                                                   |
+| `GET /api/v1/auth/ui-login`                                       | The link exchange.                                                                                              | Present only in `link` mode; `404` otherwise.                                                                                                                                                          |
+
+**Gate matrix.** "Today" is local mode, no credential.
+
+| Surface                                                    | Today (local, unauthenticated)                                    | Required without a valid credential                                                                                                                                      |
+| ---------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Document navigation to any non-public path                 | `200` app shell (C1); the page renders (C3, C4)                   | `303` to `/auth/sign-in?return_to=<safe path>`; no shell, no body                                                                                                        |
+| Unknown path that is a navigation                          | `200` app shell (SPA fallback)                                    | Same `303`; authentication runs before the `404`                                                                                                                         |
+| Non-sign-in JS/CSS chunks, source maps, images             | `200` to anyone                                                   | `401` with an empty body; never `200`                                                                                                                                    |
+| Data and action endpoints (`/api/v1/*`)                    | data endpoints `401` (C7); all other routes served as tenant zero | `401` problem document (`data-auth-required`); never data, never a redirect                                                                                              |
+| SSE streams (account limits, tasks, sessions)              | data streams `401`; others open                                   | `401` before the stream opens; an open stream is closed at revocation or expiry                                                                                          |
+| WebSocket upgrades (terminal, remote desktop, noVNC proxy) | `server.rs:3060` uses tenant middleware only                      | Refused with `401` before the upgrade completes; `Origin` must match the Host allow-list (no cross-site WebSocket hijacking); a connected socket is closed at revocation |
+| Embedded login surfaces of an interactive login request    | Served under the same ungated routes                              | Same credential as every other route; no bypass for "embedded" content                                                                                                   |
+| Error pages (`404`, `405`, `500`, panics, rejected bodies) | `404` names the missing path; SPA fallback hides unknown routes   | Authentication runs first, so an unauthenticated caller sees only the `303` or the uniform `401`; an error body never echoes a path, route name or internal detail       |
+| `OPTIONS` preflight, `HEAD`, other methods                 | CORS layer answers preflight for the `localhost:3000` origins     | Same gate; a preflight from a foreign origin gets no `Access-Control-Allow-Origin`; `HEAD` is gated like `GET`                                                           |
+| Second loopback port (session listener)                    | Token-only, serves no WebUI (`data_auth.rs:29-32`)                | Unchanged; the test enumerates it and asserts it serves no page, asset or WebUI route                                                                                    |
+| `/openapi.json`, `/readyz`, `/version`                     | Open (`server.rs:896-899`)                                        | Gated: they disclose routes and versions                                                                                                                                 |
+| Authenticated but wrong role                               | Hosted: explanatory panel                                         | Unchanged (`HostedAuthGate` `requireAdmin`); this spec adds no role model                                                                                                |
+
+**Redirect and return-to.** The sign-in redirect carries `return_to` as a path
+only: it must start with a single `/`, contain no `//` prefix, backslash,
+scheme, control character or `@`, be at most 512 bytes, and is percent-decoded
+once before these checks (`/%2f`, `/%5c` and a double-encoded slash are refused), and name a path the
+router knows after sign-in. The query and fragment of the original request are
+dropped when they could carry a secret (any `code`, `token`, `key` or `secret`
+parameter) and kept otherwise. It is validated again on use, so a forged
+`return_to` redirects to `/`. The hosted path signs its target
+(`hosted_return_target`, `hosted_platform.rs:270-282`); the local path may use
+the validated path alone because it never leaves the origin.
+
+**Holding for every way in.**
+
+- Direct URL and deep link: the first request is the one the gate sees; the
+  answer is the redirect, so there is nothing to render and nothing to hide.
+- Expired or revoked session: the daemon answers `401` to the next request. The
+  browser then clears the application's DOM before it navigates
+  (`location.replace` to sign-in), so a stale page does not stay readable under
+  the redirect.
+- Back button: every gated response (page and data) carries
+  `Cache-Control: no-store`, so the browser cannot restore an internal page from
+  its cache or back-forward cache after sign-out, expiry or revocation. The
+  sign-in page is served with `Cache-Control: no-store` too, so it never
+  captures a stale `return_to`.
+- API, SSE and WebSocket: gated by the same layer on the same credential, so
+  there is no second place where the rule can drift.
+- The gate fails closed: an error while evaluating the credential, an
+  unreadable session table, or an unparseable header is a denial.
+
+**No internal bundle for the unauthenticated.** The sign-in page must not be
+the application shell with a sign-in panel on top. The CSR build gains a
+second, minimal entry for `/auth/sign-in` (own HTML, own script, own CSS) that
+imports nothing from the portal, admin or dashboard route trees. The full
+bundle and every route chunk are served only to an authenticated request. The
+build emits the allow-list manifest, and a build check fails when a file on the
+manifest imports a module outside the sign-in entry's closure. This is what
+makes "the response body contains no portal markup or data" true by
+construction, not by hope.
+
+**No in-page placeholder.** The notice at `account-limits.tsx:370-381`, the
+`SIGN_IN_COMMAND` hint and `isSignInRequiredError` handling in that page are
+removed. A `401 data-auth-required` received by a mounted page means the session
+ended mid-use, and the response is the same everywhere: clear the DOM and
+navigate to sign-in (`auth-redirect.ts` is enabled whenever the gate is on,
+including local mode, replacing the `disabled` policy of C5). The Electron
+window follows the same rule.
+
+### App-brokered credentials
+
+**Idea.** The daemon and the Agent Harbor app share a device-local secret that
+lives in the OS secure store, where the OS (on macOS) lets only Agent Harbor
+binaries read it. The app proves possession of that secret to the daemon and
+receives a short-lived session credential for its window. A browser, another
+user, a page in a browser and a browser extension never hold the secret, so
+none of them can obtain a session. Another process of the same user is stopped
+only where the OS binds the secret to the app (macOS); see the threat model for
+Linux and Windows. This narrows the gap in C9 (it does not close it on Linux or
+Windows): the
+control socket attests the peer's sandbox and, on macOS only, its signature; the
+secure-store secret is the second factor that does not depend on the peer being
+attested. Serves: PLCS-AREQ2.
+
+**The device secret `K_webui`.** 32 random bytes, generated by the first Agent
+Harbor process that finds none, stored in the OS secure store through the
+existing `keyring_core` abstraction (C14) under service `agent-harbor` and
+account `webui-access/<install-id>`. It is used for nothing else, and it is not
+derived from, and cannot unwrap, any vault key
+([Key hierarchy](#key-hierarchy)): a separate random value, so a leak of one
+cannot reach the other. It is held in `zeroed-on-drop` buffers and never formatted
+into an error or log.
+
+**Minting a session (the exchange).**
+
+1. The app asks `GET /api/v1/auth/app-challenge` and receives a server nonce
+   `n_s` (128 bits, single use, valid 30 s, bound to the connection's Host).
+2. The app computes `proof = HMAC-SHA-256(K_webui, "ah-webui-app-session/v1" || n_s || n_c || client_id)` with its own nonce `n_c` and sends
+   `POST /api/v1/auth/app-session {client_id, n_c, proof}`.
+3. The daemon checks the proof in constant time against its copy of `K_webui`
+   (read from the same store at start), consumes `n_s` whether or not the proof
+   is right, and on success returns a new 256-bit session secret. Like today's
+   secrets (C8) it is kept only as a SHA-256 digest, has a TTL (12 h absolute,
+   30 min idle, proposed), and is bound to the `client_id`.
+4. `K_webui` never crosses the wire, and a recorded exchange cannot be replayed
+   because `n_s` is single use.
+
+**Presenting the session.** In `app-brokered` mode the credential is presented
+as `Authorization: AhUiToken <session>` and nothing else is accepted for the
+WebUI. The app's window attaches it in the main process to **every** request to
+the daemon origin, including page loads and assets (C11 limits it to data
+paths today), so the renderer's script never sees it and a page script cannot
+leak it. No cookie is set in this mode, so cross-site request forgery has no
+ambient credential to ride on. The WebUI is shown only inside the app window;
+the `agent-harbor://` link on the sign-in page asks the OS to open or focus the
+app and carries no secret.
+
+**Entry points.**
+
+- The app opens its window on the daemon and brokers the session itself.
+- `ah webui --open` in the default mode asks the app to open or focus its
+  window. If no app is installed or reachable it exits non-zero with a message
+  that names the `link` escape hatch. It never opens a bare browser tab. (This
+  replaces today's silent signed-out fallback, C10.)
+- `ah webui` without `--open` prints the daemon URL and a line saying that the
+  address is reachable only through the app.
+- A bare browser at the daemon address is redirected to `/auth/sign-in`, which
+  offers to open the app and, only in `link` mode, explains the link flow.
+
+**Threat model.** Attackers and what stops each. "Residual" states what the
+design does not claim.
+
+| Threat                                                                   | Defense                                                                                                                                                                                                                                                               | Residual                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Another local user                                                       | Loopback-only bind by default; per-user control socket and secure store; no credential in a shared place (the link redirect file is owner-only, `webui.rs:288-330`).                                                                                                  | A multi-user host that deliberately binds a non-loopback address is outside this spec and refuses `app-brokered` unless TLS and a client credential are configured.                                                                                                                                                                                                                          |
+| Another process of the same user                                         | No cookie, no query secret, no unauthenticated mint. Obtaining a session needs `K_webui`: on macOS the Keychain trusted-application list gives a visible prompt to any other binary; on Windows and Linux see the tier note below.                                    | Windows Credential Manager and the Linux Secret Service do not bind to the app (C15). There the secret raises the bar over today (C9 mints freely) but a same-user process that reads the store can mint. Linux gets real binding from the key-custody broker, tracked in Sensitive-Store-Key-Custody. The confused-deputy case (driving the real app) is not stopped here, as in SDS-AREQ1. |
+| Browser extension                                                        | The window that holds the session is the app's own, not the user's browser profile; the session is never in a cookie jar, `localStorage`, or a URL a browser records.                                                                                                 | An extension cannot reach the app window. An extension that makes requests from the user's browser to the daemon has no credential and is redirected.                                                                                                                                                                                                                                        |
+| Other website in the user's browser (CSRF)                               | No ambient credential in `app-brokered` mode. In `link` mode: `SameSite=Strict` cookie, `Sec-Fetch-Site` same-origin required on every state change, the custom `X-AH-Requested-With` header on refresh posts (C12, `data_auth.rs:171-230`).                          | A browser without Fetch Metadata falls back to `SameSite` alone, as today; `link` mode is the opt-in for developers.                                                                                                                                                                                                                                                                         |
+| DNS rebinding to `127.0.0.1`                                             | Every request, public ones included, must carry a `Host` in the allow-list built from the bound address (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`); anything else gets `403 host_not_allowed` before routing. The rebound page has the attacker's Host. | None for a browser that sends `Host` truthfully; no cookie or header is sent to a rebound origin anyway.                                                                                                                                                                                                                                                                                     |
+| Cross-origin reads (CORS)                                                | `app-brokered` mode configures no cross-origin allowance: the `localhost:3000` allow-list and `enable_cors = any` (C12) are dropped, and `enable_cors` is refused at config load in this mode. A dev server opts in per origin, in `link` mode only.                  | None.                                                                                                                                                                                                                                                                                                                                                                                        |
+| Secret in a URL (history, `referrer`, logs, shell history, process list) | `app-brokered` puts no secret in any URL. `link` mode keeps its existing controls: single use, 120 s TTL, owner-only redirect file with `no-referrer`, query not logged (C10, C13); the exchange answers with `303` to `/` so the code is not the final URL.          | In `link` mode the code is in the redirect file and the one history entry for the exchange URL until it is used or expires.                                                                                                                                                                                                                                                                  |
+| Stale or stolen session                                                  | Short TTLs, idle timeout, revocation (below), `no-store`, no cookie in `app-brokered`.                                                                                                                                                                                | A session read from the app window's memory while it is live (endpoint compromise, out of scope as in the threat model above).                                                                                                                                                                                                                                                               |
+| Raw secret in logs                                                       | See "Privacy and audit" below.                                                                                                                                                                                                                                        | None.                                                                                                                                                                                                                                                                                                                                                                                        |
+
+**Modes.** Set by `webui.access` in the user configuration (the standard
+[Configuration](Configuration.md) hierarchy) and, for a single run, by flag.
+
+| Mode                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app-brokered` (default) | Everything above. The only credential for the WebUI is a session brokered by the app from `K_webui`.                                                                                                                                                                                                                                                                                          |
+| `link`                   | Today's one-time-link flow (C8, C10) for developers and as an escape hatch. Requires an explicit `--link` flag or `webui.access = "link"`. Every run prints a warning on stderr (not stdout, so a printed URL stays machine-readable); every page carries a persistent banner (`data-testid="link-mode-banner"`); the daemon emits an audit event at start. Cookie rules of C8 and C12 apply. |
+| `off`                    | **Rejected.** A configuration that asks for an unauthenticated WebUI fails to load with an error that names PLCS-AREQ1. There is no mode in which internal pages render without a credential.                                                                                                                                                                                                 |
+
+An unknown value of `webui.access` also fails to load; it is never read as
+`link`.
+
+**Secure-store failure is fail-closed.** If the daemon cannot read or create
+`K_webui` (store locked, absent, denied, or not linked into the build), then:
+
+- the daemon serves only the public surface, and `GET /api/v1/auth/status`
+  reports `store: "unavailable"` with a stable code (`locked`, `absent`,
+  `denied`, `not-built-in`, `acl-mismatch`);
+- the sign-in page shows the code, what to do for the current OS, and the
+  explicit escape hatch (`ah webui --link` or `webui.access = "link"`);
+- `ah webui --open` exits non-zero with the same message and opens nothing;
+- `ah health` reports the failing check next to the existing keychain ACL
+  checks;
+- nothing falls back on its own: no file-held secret, no link mode, no
+  unauthenticated serving. A persisted file fallback exists only as the explicit
+  opt-in of open decision D4.
+
+**Cross-platform secure-store mapping.**
+
+| Platform | Store                                   | Backend (exists, C14)                                                             | App binding                                                                                                                                      | Headless / failure behavior                                                                                                                                                                                            |
+| -------- | --------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | Keychain generic password               | `apple_native_keyring_store`; trusted-application ACL through `ah-macos-keychain` | Yes: only the listed Agent Harbor binaries read it without a prompt                                                                              | A locked keychain or a refused prompt maps to `locked`/`denied`; the user is told to unlock or approve. An ad-hoc-signed build is asked again after each update (see custody spec); that is a prompt, not a downgrade. |
+| Linux    | Secret Service (GNOME Keyring, KWallet) | `dbus_secret_service_keyring_store` (build feature `vault-os-keychain`)           | No (any same-user client on the session bus). Real binding is the key-custody broker (separate uid, `SCM_PIDFD`), an upgrade, not a prerequisite | No session bus (SSH, container, CI) or no feature: `absent`/`not-built-in`; fail closed, explicit `link` is the way through. The kernel keyring is not used, because it does not survive reboot.                       |
+| Windows  | Credential Manager (generic credential) | `windows_native_keyring_store`                                                    | No (same-user processes can read it); VBS enclave or a broker service are the upgrade options in the custody spec                                | Store error maps to `denied`; fail closed as above.                                                                                                                                                                    |
+
+**Rotation and revocation.**
+
+- `K_webui` rotates on demand (`ah webui rotate-access`), on a schedule
+  (proposed 90 days), when `ah health` finds the store item's access list
+  changed or another build created it, and on reinstall of the app. Rotation
+  writes the new secret to the store first, switches the daemon's verifier, then
+  revokes every session minted under the old secret.
+- Sessions end at their TTL, at idle timeout, at daemon restart (secrets live in
+  memory only, C8), and on `ah webui revoke`, which drops every session and
+  closes open SSE streams and WebSockets within 5 s.
+- The window that is revoked mid-use gets `401` on its next request and
+  returns to sign-in (no placeholder).
+- A connection-bound token (C11, `UI_CREDENTIAL_CONNECTION_GUI_TOKEN`) is
+  revoked when its control connection closes. App sessions keep that rule where
+  the app holds such a connection.
+
+**Privacy and audit.** No raw `K_webui`, session secret, challenge, proof,
+login code or cookie value is logged, traced, put in an error message, a panic
+payload, a crash report, an audit field or a URL. Identifiers in logs are the
+short digest prefix the code already uses (`UiCredentialId::short`,
+`data_auth.rs:358`). The request span keeps recording method and path only
+(C13); a `return_to` in a log line is the path with its query stripped.
+Audit events (target `ah_audit`, in the style of C13), each with a reason code
+and no secret:
+
+| Event                            | When                                                                                                                                                                                                                                                              |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webui_app_session_minted`       | A proof was accepted. Fields: `client_id`, session short id, expiry.                                                                                                                                                                                              |
+| `webui_app_session_refused`      | Reason: `bad_proof`, `expired_challenge`, `replayed_challenge`, `rate_limited`.                                                                                                                                                                                   |
+| `webui_gate_denied`              | A request was refused at the door. Fields: class (`navigation`, `asset`, `api`, `stream`), path without query, reason (`no_credential`, `expired`, `revoked`, `host_not_allowed`, `origin_not_allowed`). Rate limited per class so a scan does not flood the log. |
+| `webui_session_revoked`          | Revoke, rotate, idle timeout. Count only.                                                                                                                                                                                                                         |
+| `webui_secret_rotated`           | `K_webui` rotated; reason.                                                                                                                                                                                                                                        |
+| `webui_secret_store_unavailable` | The failure code of the store, on start and on each retry.                                                                                                                                                                                                        |
+| `webui_access_mode_link`         | The daemon started or served a link exchange in `link` mode.                                                                                                                                                                                                      |
+| `ui_login`, `ui_login_failure`   | Existing (C13); only in `link` mode.                                                                                                                                                                                                                              |
+
+**Composition with existing sign-in, enrollment and interactive login.**
+
+- **Platform sign-in (`ah login`, hosted auth).** Orthogonal. This design
+  answers "is this window the user's Agent Harbor app on this device";
+  platform identity answers "who is the user to the platform". In local and
+  self-hosted use only the first applies. When the hosted platform is enabled
+  (`platform.enabled`), the existing hosted door (C2) keeps governing the
+  hosted origin unchanged; a local daemon in platform mode requires the device
+  credential first, then the platform session for platform features. Neither
+  replaces the other.
+- **Device enrollment and the vault.** `K_webui` is not a vault key and not a
+  device key ([Device Enrollment and Trust](#device-enrollment-and-trust)).
+  Enrolling or removing a device neither creates nor reads it, and unlocking the
+  vault does not unlock WebUI access.
+- **Interactive login requests.** [Interactive-Login-Requests.md](Interactive-Login-Requests.md)
+  surfaces a request as an Inbox card with an embedded browser surface. The
+  card and the surface's proxy routes are WebUI routes behind the same gate.
+  With no app window open, a pending request waits in the Inbox until the user
+  opens the app; nothing opens a gated page in a bare browser. The provider
+  login completed inside the surface is unrelated to the WebUI credential.
+- **Session listener.** The token-only loopback port for sandboxed sessions
+  (`data_auth.rs:29-32`, `session_listener_gate`) is unchanged and serves no
+  WebUI.
+- **Other REST callers.** The CLI and local tools already reach the daemon
+  without a UI credential on non-data routes (C7). Stage 2 of the milestone
+  gates all of `/api/v1` and gives the CLI a credential through the existing
+  control-socket mint (`cli_ui_credential`, `webui.rs:134`). That is wider than
+  the browser surface and needs an inventory of in-repo clients first (open
+  decision D6).
+
+### Test strategy (hermetic)
+
+Hermetic means no live account, no real browser profile and no real keychain.
+Each mock below is justified in the header comment of its test file, as the
+shared mocking rule ("mocks must be justified") requires.
+
+1. **Guard unit tests** (Rust, `ah-rest-server`, plus Vitest for the browser
+   guard). The gate is a pure decision function (request class, credential
+   state, mode) over a table: every row of the gate matrix is a case; plus
+   property tests that a `return_to` is always a same-origin path or `/`, that
+   a path with a `code`/`token` query loses it, and that any evaluation error is
+   a denial. Vitest covers the client rule: a mounted page that gets
+   `data-auth-required` clears its DOM and navigates, and renders no notice.
+2. **Real-router contract tests** (Rust, `tower::ServiceExt::oneshot` on the
+   real assembled router with the real `UiAuth`, no mock of the daemon). For
+   every non-public route family: no credential gives `401` JSON (API, stream,
+   upgrade) or `303` (navigation) and a body with no portal markup; a
+   credential minted over the real exchange gives `200`; an expired, revoked
+   or tampered session gives `401`; a WebSocket upgrade and an SSE request are
+   refused before any frame. A public-surface test enumerates the router's
+   routes and fails when a route is neither on the public list nor gated, so a
+   new route cannot be added ungated by accident.
+3. **Playwright e2e against the real daemon and the built bundle**
+   (`webui/e2e-tests`). For each portal route (`/portal`, `/portal/account-limits`,
+   `/portal/credentials`, `/portal/usage`, `/portal/settings`, `/portal/team`,
+   `/portal/billing`, `/portal/executors`, …, and `/`, `/admin`, `/tasks/x`) an
+   unauthenticated visit: the first response is `303` to
+   `/auth/sign-in?return_to=…`; every response of the exchange is recorded with
+   `page.on('response')` and the test asserts on those bodies, not only on the
+   screen: no body contains the portal layout (`portal-main`, nav labels), a
+   page title, or any `account-limits` string; no response is a route chunk
+   outside the sign-in manifest; no `/api/v1` response is `200` except the
+   public ones; the DOM has no `main#portal-main`. Also: a deep link keeps its
+   `return_to` through sign-in and lands on the page after a brokered session;
+   after revocation the next click lands on sign-in with an empty DOM; after
+   sign-out the back button shows sign-in, not the internal page (`no-store`).
+4. **Regression test for the account-limits leak.** Written first and run on
+   the unfixed tree to see it fail: start the daemon in default mode, open
+   `/portal/account-limits` with no credential, and assert that the
+   `account-limits-sign-in-required` test id is absent, the URL is the sign-in
+   page, and no `portal.tsx` layout markup was served. On the unfixed tree it
+   fails because the shell and the notice render (C1-C6). The existing
+   `hosted-auth-boundary.test.tsx` cases that assert a local-mode portal renders
+   its children for everyone encode the old behavior and are rewritten, not
+   deleted.
+5. **API 401 contract tests.** Every route family returns the same problem
+   document for "no credential" (`401`, type `data-auth-required`,
+   `WWW-Authenticate` naming `AhUiToken`), no data field, no route-specific
+   detail, identical body for an existing and a non-existing path; the same for `404`,
+   `405` and `500` bodies, which never echo a path or route name.
+6. **Keychain abstraction with a fake store.** The brokered exchange is tested
+   against the `keyring_core` mock store (`install_mock_keystore`,
+   `unlock.rs:381-387`). Justification: CI has no macOS Keychain, Secret
+   Service or Credential Manager, and a test must not touch the developer's real
+   store. The fake is exercised through the same trait as the real stores, so
+   what it proves is the daemon's and app's logic (challenge, proof, replay,
+   rotation, revoke), not the OS binding. The OS binding is NEEDS-LIVE. Fault
+   injection (locked, absent, denied) comes from the mock's error injection.
+   A second suite uses the throwaway keychain of `ah-macos-keychain`
+   (`Keychain::create_unlocked`) on macOS runners, which is a real store.
+7. **CSRF, rebinding and Host-header tests.** Requests with `Host:
+evil.example`, `Host: 127.0.0.1.evil.example`, a missing `Host`, and an IPv6
+   literal: `403 host_not_allowed` on every route including public ones. A
+   foreign `Origin` or `Sec-Fetch-Site: cross-site` on a state change: refused.
+   A CORS preflight from a foreign origin: no `Access-Control-Allow-Origin`.
+   `enable_cors = true` in `app-brokered` mode: config load fails. A `?code=`
+   or `?token=` on any route other than the link exchange is ignored and never
+   authenticates. In `link` mode the cookie is refused without
+   `Sec-Fetch-Site: same-origin` on a state change.
+8. **Link-mode warning.** `ah webui --link --login-url` writes the warning to
+   stderr and only the URL to stdout; the page carries `link-mode-banner`; the
+   audit event is emitted; a config of `link` without the flag still warns.
+   `webui.access = "off"` and an unknown value fail to load.
+9. **Fail-closed on secure-store failure.** With the fake store set to each
+   failure code, the daemon starts, serves only the public surface, reports the
+   code on `/api/v1/auth/status`, mints nothing, `ah webui --open` exits
+   non-zero and spawns no browser (the opener is injected and asserted
+   uncalled), and no file appears in the state directory (no silent fallback).
+10. **Secret hygiene.** With a fixed RNG the secrets are known to the test; the
+    suite captures tracing output, audit events, error strings and the
+    redirect file, and asserts that none contains `K_webui`, a session secret,
+    a nonce, a proof or a code. Fixtures are invented values, never real ones.
+
+### Open design choices for the operator
+
+All are proposed, pending the operator. The recommended default is what the
+milestone implements unless the operator decides otherwise.
+
+| #   | Choice                                                      | Options                                                                                                                             | Recommended default (proposed, pending operator)                                                                                    |
+| --- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | What the app presents                                       | (a) a session minted from `K_webui` by challenge-response; (b) the existing control-socket GUI token only                           | (a), keeping (b) as the transport the app already uses; it adds the second factor that C9 lacks on Linux and Windows                |
+| D2  | Where the credential travels                                | (a) `Authorization` header injected by the app main process; (b) a `Secure` cookie set in the app's session                         | (a): no ambient credential, no CSRF surface, not readable by page script; (b) only if a webview cannot inject headers on page loads |
+| D3  | Should a plain browser ever be admitted in the default mode | (a) never; (b) after the user approves a pairing prompt in the app                                                                  | (a). (b) is a later extension and needs its own threat model                                                                        |
+| D4  | Linux or Windows without a usable store                     | (a) fail closed, `link` is the explicit way; (b) also allow an opt-in 0600 file secret                                              | (a). (b) would weaken PLCS-AREQ2 for headless hosts; only on a separate decision                                                    |
+| D5  | Session lifetime                                            | 12 h absolute as today, with or without an idle timeout                                                                             | 12 h absolute and 30 min idle, refreshed by the app silently while the window is open                                               |
+| D6  | Breadth of stage 2                                          | (a) gate pages, assets, data endpoints, streams, upgrades only; (b) also every other `/api/v1` route (CLI gets a minted credential) | (a) first, (b) after an inventory of in-repo callers; both are in the milestone, (b) separately mergeable                           |
+| D7  | Sign-in page bundle                                         | (a) separate minimal entry; (b) the same shell, hidden until sign-in                                                                | (a): the only option that satisfies PLCS-AREQ1 by construction                                                                      |
+| D8  | `K_webui` rotation interval                                 | 30 / 90 days / on demand only                                                                                                       | 90 days and on demand, and on any ACL-change finding                                                                                |
+| D9  | Whether `link` mode keeps the cookie                        | (a) keep today's cookie; (b) switch to the header too                                                                               | (a), unchanged, so the dev and escape-hatch flow does not change behavior                                                           |
+| D10 | `GET /api/v1/auth/status` content                           | minimal (`access`, `store`) vs also version                                                                                         | minimal; the version stays behind the gate                                                                                          |
+
 ## Security Considerations
 
 ### Enterprise credential-storage policy (override)
@@ -870,6 +1304,11 @@ detail in [Platform-Login-and-Credential-Sync.milestones.org](../milestones/Plat
    the **zero-knowledge invariant** (stored objects are opaque ciphertext) and
    tenant isolation. A small number of cross-repo end-to-end tests cover the
    `ah login` → enroll → two-device-sync path.
+
+4. **WebUI door gate and app-brokered access tests** (`ah-rest-server`, `webui`,
+   `ah-cli`). Proposed; the hermetic plan, including the fake secure store and
+   the account-limits regression test, is in
+   [Test strategy (hermetic)](#test-strategy-hermetic).
 
 ## Crate Plan
 

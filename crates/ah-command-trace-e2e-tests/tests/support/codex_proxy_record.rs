@@ -210,6 +210,91 @@ impl CodexRecordOutcome {
     }
 }
 
+/// The `config.toml` written into every run's isolated `CODEX_HOME`, which
+/// makes the recorded tree hermetic: the LLM endpoint under test is the only
+/// thing Codex is allowed to reach.
+///
+/// `features.plugins = false` is what buys that. With plugins enabled (the
+/// built-in default: `codex-rs/features/src/lib.rs`, `Feature::Plugins` is
+/// `Stage::Stable` with `default_enabled: true`) Codex starts a
+/// `plugins-curated-repo-sync` thread on every `codex exec`, which runs
+/// `git ls-remote` and `git fetch --depth 1` against a HARD-CODED
+/// `https://github.com/openai/plugins.git`
+/// (`codex-rs/core-plugins/src/startup_sync.rs`, `OPENAI_PLUGINS_GIT_URL`).
+/// That call is pure startup work — it has nothing to do with the proxy path
+/// under test — but `codex exec` does not exit while it runs, the supervisor
+/// cannot retire a root that has not exited, and the recorder cannot exit
+/// before the supervisor, so a slow or throttled github reply is spent out of
+/// these cells' [`RECORD_TIMEOUT`] instead of out of the turn. Measured: it
+/// hung twelve cells at the `ls-remote` stage, ~116s after their turn had
+/// already finished. See
+/// `issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org`.
+///
+/// Why this key and not the alternatives, all measured on codex 0.154.0:
+/// seeding the snapshot the sync looks for (`.tmp/plugins.sha` plus
+/// `.tmp/plugins/.agents/plugins/marketplace.json`) does NOT help, because
+/// `sync_openai_plugins_repo_via_git` runs `ls-remote` *before* it compares
+/// the local sha, so the network call happens either way; and
+/// `CODEX_SANDBOX_NETWORK_DISABLED` / `CODEX_NETWORK_PROXY_ACTIVE` are not
+/// read by the sync at all. `features.plugins = false` gates it at the only
+/// place it is gated: `PluginManager::maybe_start_curated_repo_sync_for_config`
+/// runs only `if config.plugins_enabled`, which is
+/// `features.enabled(Feature::Plugins)`.
+///
+/// This does not weaken what the cells assert. `CODEX_HOME` is a fresh
+/// directory per run, so no plugin is installed and the effective plugin set
+/// is empty with the feature on or off; the cells assert on the proxy's
+/// overload absorption and on the AHR capture of Codex's LLM traffic, neither
+/// of which involves a plugin.
+const HERMETIC_CODEX_CONFIG: &str = "\
+# Written by crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs.
+# Keeps the recorded Codex tree off the network except for the proxy under
+# test: `plugins` would otherwise fetch github.com/openai/plugins.git at
+# startup and hold the recorder open past the test's own timeout.
+[features]
+plugins = false
+";
+
+/// Fail closed on the hermeticity [`HERMETIC_CODEX_CONFIG`] buys.
+///
+/// The curated-plugins sync takes its lock before it spawns any git, and the
+/// lock file it creates outlives the run
+/// (`lock_curated_plugins_startup_sync` → `<CODEX_HOME>/.tmp/plugins.sync.lock`
+/// in `codex-rs/core-plugins/src/startup_sync.rs`), so its absence is the
+/// cheapest post-hoc witness that the thread never reached the network — it
+/// catches a sync that started even if its git call failed fast. The other two
+/// names are what the sync leaves when it gets further: `git-XXXXXX` is the
+/// `ls-remote` scratch repo the twelve measured hangs were stuck in, and
+/// `plugins-clone-*` / `plugins.sha` are the fetch and its result.
+///
+/// Without this check a future Codex that re-enables the sync (or renames the
+/// feature key) would silently restore the 120s hang, and the only symptom
+/// would be the bare timeout panic the issue complains about.
+fn assert_curated_plugins_sync_never_ran(codex_home: &Path) {
+    let tmp = codex_home.join(".tmp");
+    let traces: Vec<String> = std::fs::read_dir(&tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name == "plugins.sync.lock"
+                || name == "plugins.sha"
+                || name == "plugins"
+                || name.starts_with("git-")
+                || name.starts_with("plugins-clone-")
+        })
+        .collect();
+    assert!(
+        traces.is_empty(),
+        "the recorded Codex ran its curated-plugins sync against github.com \
+         despite `features.plugins = false`: {traces:?} in {}. The cells are no \
+         longer hermetic and will hang on a slow github; see the issue named in \
+         HERMETIC_CODEX_CONFIG.",
+        tmp.display()
+    );
+}
+
 /// Run one Codex turn recorded by `ah agent record` through `run.path`.
 pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexRecordOutcome {
     let codex = codex_bin().expect("codex binary (checked by the caller)");
@@ -225,6 +310,8 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
     let codex_home = dir.join("codex-home");
     let work = dir.join("work");
     std::fs::create_dir_all(&codex_home).expect("create CODEX_HOME");
+    std::fs::write(codex_home.join("config.toml"), HERMETIC_CODEX_CONFIG)
+        .expect("write the hermetic CODEX_HOME config");
     std::fs::create_dir_all(&work).expect("create work dir");
     for (name, content) in &run.work_files {
         std::fs::write(work.join(name), content).expect("write work file");
@@ -322,7 +409,14 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
                 proxy.display().to_string(),
                 "raw-tls-mitm-launch".to_string(),
                 // Codex reaches the interceptor through HTTPS_PROXY; the
-                // redirect origin is required but unused.
+                // redirect origin is required by the flag but matches nothing
+                // Codex connects to. On macOS the `Redirector::Native` shim
+                // does load into Codex (it is dynamically linked there, unlike
+                // the static Linux binary) and its `connect(2)` hook sees every
+                // connection, but no rule matches this dummy origin, so the
+                // redirection is HTTPS_PROXY's on both platforms. Measured in
+                // H5; see specs/Halt-Discovery.md § Provider overload
+                // absorption.
                 "--origin".to_string(),
                 "127.0.0.1:9".to_string(),
                 "--out-dir".to_string(),
@@ -404,6 +498,7 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
         let _ = forwarding_proxy.kill().await;
     }
     let _ = mock.kill().await;
+    assert_curated_plugins_sync_never_ran(&codex_home);
 
     let context = format!(
         "path={}; logs in {} (record log {} bytes)",

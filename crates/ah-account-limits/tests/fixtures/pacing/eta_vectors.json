@@ -1,0 +1,81 @@
+{
+  "description": "Shared vectors of the ETA to a limit (specs/Account-Limits-Dashboard.md § Pacing and the underutilization score, \"The ETA to a limit\"; milestone AL44). Read by crates/ah-account-limits/src/pacing.rs and by webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts, so the server's rule and the view model's cannot drift apart. Each window is as served at now_ms (a rolled-over window reads its presumed 0 % with status unknown); at_ms compares exactly. Invented data only.",
+  "now_ms": 1792584000000,
+  "vectors": [
+    {
+      "name": "on pace lands on the reset",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": 1792594800000, "window_seconds": 18000 },
+      "expected": { "state": "not_before_reset", "at_ms": null }
+    },
+    {
+      "name": "over pace runs out before the reset",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 50, "status": "ok", "reset_at_ms": 1792598400000, "window_seconds": 18000 },
+      "expected": { "state": "exhausts_at", "at_ms": 1792587600000 }
+    },
+    {
+      "name": "under pace resets first",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 18000 },
+      "expected": { "state": "not_before_reset", "at_ms": null }
+    },
+    {
+      "name": "nothing used is idle",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 0, "status": "ok", "reset_at_ms": 1792591200000, "window_seconds": 18000 },
+      "expected": { "state": "idle", "at_ms": null }
+    },
+    {
+      "name": "100 percent is limited until the reset",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000 },
+      "expected": { "state": "limited", "at_ms": 1792587600000 }
+    },
+    {
+      "name": "a limited status at 62 percent is limited",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 62, "status": "limited", "reset_at_ms": 1792585800000, "window_seconds": 18000 },
+      "expected": { "state": "limited", "at_ms": 1792585800000 }
+    },
+    {
+      "name": "over 100 percent with a warning status is limited",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 104, "status": "warning", "reset_at_ms": 1792587600000, "window_seconds": 18000 },
+      "expected": { "state": "limited", "at_ms": 1792587600000 }
+    },
+    {
+      "name": "a window that just started floors the elapsed time at one minute",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 1, "status": "ok", "reset_at_ms": 1792602000000, "window_seconds": 18000 },
+      "expected": { "state": "exhausts_at", "at_ms": 1792590000000 }
+    },
+    {
+      "name": "a share without a reset is unknown",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": null, "window_seconds": 18000 },
+      "expected": { "state": "unknown", "at_ms": null }
+    },
+    {
+      "name": "no share is unknown",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": null, "status": "ok", "reset_at_ms": 1792587600000, "window_seconds": 18000 },
+      "expected": { "state": "unknown", "at_ms": null }
+    },
+    {
+      "name": "a rolled-over window as served is idle",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 0, "status": "unknown", "reset_at_ms": 1792580400000, "window_seconds": 18000 },
+      "expected": { "state": "idle", "at_ms": null }
+    },
+    {
+      "name": "a weekly window with no stated length is seven days long",
+      "window": { "window_kind": "weekly", "scope": "", "used_percent": 60, "status": "ok", "reset_at_ms": 1793016000000, "window_seconds": null },
+      "expected": { "state": "exhausts_at", "at_ms": 1792699200000 }
+    },
+    {
+      "name": "a reading observed after its reset resets first",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": 70, "status": "ok", "reset_at_ms": 1792582200000, "window_seconds": 18000 },
+      "expected": { "state": "not_before_reset", "at_ms": null }
+    },
+    {
+      "name": "a monthly window with no length is unknown",
+      "window": { "window_kind": "monthly", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1793448000000, "window_seconds": null },
+      "expected": { "state": "unknown", "at_ms": null }
+    },
+    {
+      "name": "a limited window with no reset is limited until an unknown time",
+      "window": { "window_kind": "rolling_5h", "scope": "", "used_percent": null, "status": "limited", "reset_at_ms": null, "window_seconds": 18000 },
+      "expected": { "state": "limited", "at_ms": null }
+    }
+  ]
+}

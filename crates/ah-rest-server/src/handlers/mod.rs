@@ -25,6 +25,7 @@ pub mod chat_webhook;
 pub mod config_reload;
 pub mod context_files;
 pub mod history;
+pub mod screen_activity;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
 pub mod credentials;
@@ -47,6 +48,7 @@ pub mod extras;
 pub mod extras_defaults;
 pub mod feedback;
 pub mod file_content;
+pub mod fleet_servers;
 pub mod github_oauth;
 pub mod gitlab_oauth;
 pub mod health;
@@ -105,5 +107,8 @@ pub mod vault_objects;
 pub mod vm_sessions;
 pub mod voice;
 pub mod whatsapp_oauth;
+/// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
+/// controller's committed steps and the progress driver's run pass.
+pub mod workflow_runs;
 pub mod workspaces;
 pub mod zulip_oauth;

@@ -14,10 +14,18 @@ Canonical invocations for starting tasks with the Antigravity GUI launcher:
   ```bash
   ah antigravity "Implement new auth module"
   ```
-- Specifying model (pro, flash, flash_lite):
+- Specifying a model: `agy` takes a display name with an effort level, as
+  `agy models` lists it (1.3.5: "Gemini 4 Argon (Medium)", "Claude Opus 5.5
+  (Medium)", …). The names are version-specific; `pro`, `flash` and
+  `flash_lite` are not accepted.
   ```bash
-  ah antigravity --model pro "Refactor core loop"
+  ah antigravity --model "Gemini 4 Argon (High)" "Refactor core loop"
   ```
+
+Without `--model`, Agent Harbor passes no model
+([Model-Selection.md](../Model-Selection.md)): `agy` uses its own choice,
+`AGY_MODEL` or the `model` in the `settings.json` of the app data directory the
+launch's last `--app_data_dir` selects (`.gemini/antigravity-cli` without one).
 
 For a managed task, Agent Harbor launches `agy` with `--new-project` and
 `--add-dir <workspace>`. AntiGravity does not infer an active workspace from
@@ -456,3 +464,27 @@ Measured 2026-10-26.
 **Selected strategy:** Every measured version: **M6**.
 
 **Needs a real test account:** The Google sign-in at start.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `agy --conversation=<id>`; the id names `~/.gemini/antigravity-cli/conversations/<id>.db` (§ Session continuation). **Not in code**: AH declares agy `Stateless` and restores it by prompt replay (`session_forker.rs`); LU-M6 adds the argv. |
+| `quit`             | assumption: `/exit`.                                                                                                                                                                                                                          |
+| `idle_prompt`      | assumption.                                                                                                                                                                                                                                   |
+| `turn_end_report`  | the `Stop` hook → turn boundary (in code; not observed in this work).                                                                                                                                                                         |
+| `sub_agent_report` | assumption: none.                                                                                                                                                                                                                             |
+| `background_store` | assumption: none beyond the process tree.                                                                                                                                                                                                     |
+| `watcher_classes`  | assumption: as the generic relay rules.                                                                                                                                                                                                       |
+| `rearm`            | the resume summary names background commands.                                                                                                                                                                                                 |
+| `resume_behavior`  | unmeasured (measured by `resume_behavior_agy`).                                                                                                                                                                                               |
+| `draft`            | assumption: read from the input box on screen.                                                                                                                                                                                                |
+| `quirks`           | none recorded.                                                                                                                                                                                                                                |
+| `tested_versions`  | none yet.                                                                                                                                                                                                                                     |

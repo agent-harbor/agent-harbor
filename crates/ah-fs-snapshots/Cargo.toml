@@ -87,6 +87,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "any",
   "migrate",
 ] }
+# Captures the reconciler's log lines so a test can assert a pass emitted no
+# warning (the absent-substrate tests in `src/reconciler.rs`).
+tracing-subscriber = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true, features = [

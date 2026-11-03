@@ -119,6 +119,12 @@ pub enum ExpectedEventRequest {
     /// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
     /// last so the SSZ union indices of the earlier variants are unchanged.
     LlmTraffic(LlmTrafficData),
+    /// A session-silence incident the proxy raised or closed
+    /// (`specs/Halt-Discovery.md` § "Session silence detection", HD-AREQ2):
+    /// the session has sent no LLM request for the configured threshold, or
+    /// new traffic has closed the incident that said so. Appended last so the
+    /// SSZ union indices of the earlier variants are unchanged.
+    ProxySilence(ProxySilenceData),
 }
 
 /// One request's absorbed-overload episode
@@ -187,6 +193,89 @@ pub mod llm_traffic_kinds {
     pub const RESPONSE: u8 = 1;
     /// The session's capture reached `monitoring.llm-traffic-max-bytes`.
     pub const CAP_REACHED: u8 = 2;
+}
+
+/// One session-silence incident ([`ExpectedEventRequest::ProxySilence`],
+/// `specs/Halt-Discovery.md` § "Session silence detection"). Mirrors the
+/// proxy side.
+///
+/// The proxy raises one incident per silent period, classified by how the
+/// session's last LLM exchange ended, and closes it when new traffic arrives.
+/// `unattended_only` and `on_silence` travel with it because the decisions
+/// they drive are the recorder's: only the recorder knows whether a human has
+/// typed into the session, and the notification socket is one-way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ProxySilenceData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The incident (UTF-8): one per silent period, shared by the
+    /// notification that opens it and the one that closes it.
+    pub incident_id: Vec<u8>,
+    /// One of [`silence_states`].
+    pub state: u8,
+    /// One of [`silence_classes`].
+    pub class: u8,
+    /// The session's last exchange (UTF-8); empty when there was none.
+    pub exchange_id: Vec<u8>,
+    /// A short description of that exchange
+    /// (`METHOD <endpoint family> -> status`), every part drawn from a
+    /// closed vocabulary rather than copied from the request.
+    pub detail: Vec<u8>,
+    /// When the last exchange ended (ns since the Unix epoch), or 0 when none
+    /// has: what a human's typing is compared against.
+    pub last_exchange_ended_at_ns: u64,
+    /// How long the session had been silent when the incident was raised, ms.
+    pub silent_ms: u64,
+    /// `[anti_halting.proxy_silence] threshold`, ms.
+    pub threshold_ms: u64,
+    /// `[anti_halting.proxy_silence] unattended_only`.
+    pub unattended_only: bool,
+    /// `[anti_halting.proxy_silence] on_silence`: 0 `notify`, 1 `investigate`.
+    pub on_silence: u8,
+    /// When the proxy sent this notification, **on the proxy's clock**
+    /// (ns since the Unix epoch).
+    ///
+    /// Named for the field it mirrors elsewhere on this socket; the proxy is
+    /// the only party that stamps it, and the recorder must not compare it
+    /// with its own clock. [`Self::last_exchange_ended_at_ns`] is on the
+    /// same clock, and it is their **difference** — how long ago the turn
+    /// ended when this was sent — that the recorder uses, because a
+    /// single clock's interval carries no offset even when the proxy runs on
+    /// another host.
+    pub received_at_ns: u64,
+}
+
+/// [`ProxySilenceData::state`] values. Mirrors the proxy side.
+pub mod silence_states {
+    /// The session went silent: the incident is open.
+    pub const OPENED: u8 = 0;
+    /// New LLM traffic arrived: the incident is closed.
+    pub const CLOSED: u8 = 1;
+}
+
+/// [`ProxySilenceData::on_silence`] values, the actions of
+/// `specs/Halt-Discovery.md` § "Session silence detection" → Configuration.
+/// Mirrors the proxy side.
+pub mod silence_actions {
+    /// Record the incident and deliver it, and nothing more.
+    pub const NOTIFY: u8 = 0;
+    /// Also launch an investigating agent session (HD-AREQ3). The recorder
+    /// owns that launch; see `ah_tui::silence_investigation`.
+    pub const INVESTIGATE: u8 = 1;
+}
+
+/// [`ProxySilenceData::class`] values, the four classes of
+/// `specs/Halt-Discovery.md` § "Session silence detection". Mirrors the proxy
+/// side.
+pub mod silence_classes {
+    /// A request is still in flight, with no response bytes.
+    pub const AWAITING_UPSTREAM: u8 = 0;
+    /// The response ended by asking for a tool call.
+    pub const AWAITING_TOOL: u8 = 1;
+    /// The proxy returned an error status or a failed stream.
+    pub const ERROR_RETURNED: u8 = 2;
+    /// The response ended the turn normally.
+    pub const TURN_ENDED: u8 = 3;
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`]. Mirrors the proxy side.
@@ -512,6 +601,12 @@ pub enum ExpectedEventResponse {
     Error(Vec<u8>),
 }
 
+/// The environment variable naming the recorder's notification sink: a
+/// listener the recorder binds, outside any sandbox, that a sandboxed capture
+/// connects to and delivers its notifications over
+/// (`specs/LLM-Request-Capture.md` § "The notification sink").
+pub const NOTIFICATION_SINK_ENV: &str = "AH_NOTIFICATION_SINK_SOCKET";
+
 /// Client that receives expected event notifications from llm-api-proxy.
 ///
 /// The client connects to the notification socket and receives events as they
@@ -541,6 +636,17 @@ impl ExpectedEventsClient {
         let stream = ah_ipc::connect(socket_path).await?;
         let reader = BufReader::new(stream);
         Ok(Self { reader })
+    }
+
+    /// A client over a connection the capture made to a listener the
+    /// recorder bound: the notification sink of a sandboxed capture, which
+    /// cannot bind a socket where the recorder connects
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink"). The stream
+    /// carries the same frames as a connection to the capture's own socket.
+    pub fn from_stream(stream: BoxedIpcStream) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+        }
     }
 
     /// Receive the next expected event.
@@ -806,6 +912,34 @@ mod tests {
         } else {
             panic!("Expected Shielding variant");
         }
+    }
+
+    /// SSZ round trip of `ExpectedEventRequest::ProxySilence`, pinned to
+    /// union selector 9: the proxy-side enum appends the same variant last,
+    /// and the proxy's own test pins the same selector, so a silence incident
+    /// decodes here as itself rather than as another variant.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_proxy_silence_roundtrip() {
+        let data = ProxySilenceData {
+            session_id: b"sess-silence".to_vec(),
+            incident_id: b"sil-1".to_vec(),
+            state: silence_states::OPENED,
+            class: silence_classes::AWAITING_TOOL,
+            exchange_id: b"x-3".to_vec(),
+            detail: b"POST /v1/responses -> 200".to_vec(),
+            last_exchange_ended_at_ns: 1_706_300_000_000_000_000,
+            silent_ms: 600_000,
+            threshold_ms: 600_000,
+            unattended_only: true,
+            on_silence: 1,
+            received_at_ns: 1_706_300_600_000_000_000,
+        };
+        let request = ExpectedEventRequest::ProxySilence(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 9, "union selector of ProxySilence");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::ProxySilence(data));
     }
 
     /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union

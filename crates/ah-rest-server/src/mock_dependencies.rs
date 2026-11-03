@@ -341,6 +341,7 @@ impl MockServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -841,6 +842,8 @@ impl SessionStore for ScenarioSessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: VcsInfo {
                         repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
@@ -863,6 +866,8 @@ impl SessionStore for ScenarioSessionStore {
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -873,6 +878,10 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
+                    provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
@@ -2215,6 +2224,7 @@ impl RealAgentDependencies {
             pdf_renderer: None,
             onboarding: None,
             daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),

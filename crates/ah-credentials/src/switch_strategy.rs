@@ -700,6 +700,11 @@ mod tests {
                 SwitchMethod::NativeFileNextTurn,
             ),
             (
+                AgentSoftware::Claude,
+                "2.1.316",
+                SwitchMethod::NativeFileNextTurn,
+            ),
+            (
                 AgentSoftware::Grok,
                 "0.2.82",
                 SwitchMethod::NativeFileCredentialError,
@@ -737,8 +742,8 @@ mod tests {
         for (agent, version) in [
             (AgentSoftware::Claude, None),
             (AgentSoftware::Claude, Some("2.1.139")),
-            (AgentSoftware::Claude, Some("2.1.301")),
-            (AgentSoftware::Claude, Some("2.1.312")),
+            (AgentSoftware::Claude, Some("2.1.317")),
+            (AgentSoftware::Claude, Some("2.2.0")),
             (AgentSoftware::Grok, Some("0.2.81")),
             (AgentSoftware::Grok, Some("1.0.53")),
             (AgentSoftware::Grok, Some("1.0.70")),

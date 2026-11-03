@@ -161,8 +161,47 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
 - The MITM path absorbs overloads of Responses inference requests only
   (`POST …/responses` and the Responses WebSocket); other Codex traffic passes
   through as before.
-- The overload tests run on Linux. macOS is H5's
-  ([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org)).
+- The overload tests run on **Linux and macOS**, on all four transports
+  (no-proxy baseline, request rewriting, MITM over HTTP, MITM over the
+  Responses WebSocket). Measured on `m4` (macOS 25.5.0, arm64) with Codex
+  0.154.0: `crates/llm-api-proxy/tests/codex_overload_absorption.rs`, 25
+  passed, 0 failed, 0 skipped in 95.9s — the same count and the same
+  assertions as the Linux run
+  ([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org),
+  H5).
+- The end-to-end prevented-halt count
+  (`crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs`)
+  holds on macOS over all three proxy paths, under the test harness as well as
+  by direct invocation. Its `rewriting` cell was one of the cells the
+  now-closed macOS harness gap affected; see "The macOS harness gap, and what
+  closed it" under
+  [LLM traffic capture in AHR](#llm-traffic-capture-in-ahr).
+- **The interposition shim is on the macOS MITM paths and off the Linux ones,
+  and that changes the mechanism only.** With no `--node-connect-shim`,
+  `raw-tls-mitm-launch` builds `Redirector::Native`, which injects the
+  command-trace cdylib into the agent — `LD_PRELOAD` on Linux,
+  `DYLD_INSERT_LIBRARIES` on macOS. The Linux Codex binary is statically
+  linked and therefore preload-immune, so the shim never loads there. The
+  macOS Codex 0.154.0 is a dynamically linked Mach-O (`DYLDLINK`, against
+  `libSystem`) behind a Nix sibling wrapper, so it does load: measured over
+  both MITM paths, the shim's constructor ran in all 32 Codex launches, twice
+  each — once in the 50 KB wrapper `bin/codex` (skip count 1, so the dylib is
+  deliberately carried through the wrapper's `exec`) and once in the real
+  `bin/.codex-wrapped` (skip count 0, which hides
+  `DYLD_INSERT_LIBRARIES` so it propagates no further; no third executable
+  ever reported the shim, so nothing leaks into the system `arm64e` tools).
+  Both constructor runs entered connect-redirection-only mode. Every TCP
+  `connect(2)` Codex made then passed through the shim's hook — 77 of them —
+  and **every one was `no-match`, none redirected**: the addresses requested
+  were the MITM listener on loopback, which Codex got from `HTTPS_PROXY`,
+  never the dummy redirect origin the flag requires. Redirection on this path
+  is `HTTPS_PROXY`'s on both platforms; the shim's presence is a difference in
+  what is loaded, not in what is absorbed, and the per-transport assertions
+  hold identically. One consequence worth naming: the shim's injection, the
+  bounded wrapper-chain skip count and the preload-hide step are exercised
+  inside a real agent **only** on macOS, because on Linux the preload cannot
+  take — so macOS coverage of this path is a superset of Linux's rather than
+  a gap in it.
 
 ## Session silence detection
 
@@ -216,21 +255,70 @@ agent session:
 
 ```toml
 [anti_halting.proxy_silence.investigator]
-agent = "claude"              # any agent `ah agent start` can launch
+agent = "claude"              # any agent a direct launcher can start
 model = ""                    # empty: the agent's default
-max_concurrent = 1
+max_concurrent = 1            # per stalled session, like `cooldown`
 cooldown = "1h"               # per stalled session
 time_budget = "30m"
-issue_repository = "~/ah/dev/agent-harbor"   # where bug reports are filed
+issue_repository = ""         # where bug reports are filed; empty files none
 ```
+
+The table is read by the **recorder**, which owns the launch, and is passed to
+it by the launcher — the layer that applies the policy floor.
+
+**A scope that may not ask for an investigation may not shape one either.**
+Two rules, and the guarantee needs both:
+
+1. `on_silence` is a security-critical key on the lattice
+   `investigate → notify`. A repository that asks for `investigate` is
+   clamped to `notify`, and therefore gets no investigator settings at all.
+2. The `investigator` subsection is rebuilt from the layers that are **not**
+   untrusted — the `repo`, `repo-user` and un-enrolled workspace-file layers
+   are dropped — before it is passed on. The rule is the subsection's rather
+   than any single key's, so a key added to it later is covered on the day it
+   is added.
+
+The second rule is not a refinement of the first; without it the first is a
+statement about who may ask that says nothing about who may answer. Every key
+here decides something the floor exists to bound: `issue_repository` becomes a
+writable carve-out in an otherwise sealed static sandbox, `agent` decides what
+runs, and `max_concurrent = 0`, `cooldown = "9999h"` or `time_budget = "1s"`
+each **suppress** the investigation — the monotonic floor stops a repository
+turning protection up, and these turn it off.
+
+There is no clamping vocabulary for these keys because there is nothing to
+clamp _to_: repository paths and agent names carry no order. The honest
+lattice answer is the one `Configuration.md` already names for the
+routing-rule attributes — an untrusted scope's value is not read.
+
+`agent` is additionally an allowlist of the direct launchers, each of which is
+sandboxed by default; `ah agent start`, whose default is the opposite, is not
+on it.
+
+Both limits are the stalled session's. The recorder is the only process that
+exists for exactly one stalled session and for the whole of its life, which is
+what makes them enforceable at all; a fleet-wide cap would need a registry
+Agent Harbor does not keep, and a limit nothing enforces is worse than one
+whose scope is written down.
+
+`issue_repository` has no default path. An unset repository files no bug
+report — the verdict is still recorded and delivered — rather than guessing a
+repository to write into. A leading `~` is expanded, and a value that is not
+absolute after expansion is refused rather than resolved against the
+investigation's scratch directory: the task names the same path the sandbox
+opened for writing, or it names none.
 
 ### What it can see
 
 The investigator gets read access to:
 
 - the stalled session's AHR file, including captured LLM traffic when
-  [capture](#llm-traffic-capture-in-ahr) is on;
-- a snapshot of its terminal screen (`ah agent pty-snapshot`);
+  [capture](#llm-traffic-capture-in-ahr) is on
+  (`ah agent replay <file.ahr> --print-llm-traffic`);
+- a snapshot of its terminal screen, **rendered from that recording**
+  (`ah agent replay <file.ahr> --fast`), not read from the live session: the
+  AHR file is already in this list, so the screen costs no new read path into
+  a session the investigator must not reach;
 - its process tree and the hang diagnosis
   ([Agent-Anti-Halting.md § Hang diagnosis](Agent-Anti-Halting.md));
 - the silence incident and its class;
@@ -241,10 +329,121 @@ It runs sandboxed. It has no write access to the stalled session's workspace,
 and none of that session's credentials. It cannot send input to the stalled
 session, resume it or end it.
 
+That last sentence is **enforced, not asserted**, in three independent places:
+
+- the launch is built by one function that emits no `--no-sandbox` and no
+  native-bypass flag, so an unsandboxed investigator has no code path — which
+  matters because an unsandboxed process running as this user holds the user's
+  own authority and no endpoint can refuse it
+  ([recorder_control's threat model](Sandboxing/Local-Sandboxing-on-Linux.md));
+- every endpoint that acts on a session that **already exists** refuses a peer
+  the **kernel** attests to be sandboxed: the recorder's follower socket
+  (`InjectInput`, `Signal`, `PtyResize`, `DeliverQuestionAnswer`), the
+  daemon's control plane (`StopTask`, `ClearTask`, `SendPrompt`,
+  `OpenSessionSocketTunnel`, `AttachSessionTerminal`, the routed `StopSession`
+  and `SendSessionPrompt`, and the workspace-lifecycle
+  `RegisterExternalSession`, `PrepareSession`, `CleanupArenaWorkspace` and
+  `CleanupWorkspace`) and the recorder's background-process control endpoint
+  (`SendKeys`, `Kill`). Reading over those endpoints is not refused:
+  `list-background` and `pty-snapshot` of a backgrounded command are
+  evidence, and the boundary is about acting.
+
+  The last four of those do not type into a session, which is why successive
+  readings of the boundary missed them. Each takes a **caller-chosen key**
+  and mutates state belonging to an existing session:
+  `CleanupArenaWorkspace` runs the real workspace teardown against it (a
+  running session's clone, overlay or worktree, removed underneath the agent,
+  and the cleanup record lost with it), `PrepareSession` overwrites its arena
+  entry, and `RegisterExternalSession` overwrites its record and then
+  publishes `Status { Running }` on that session's own event channel — a
+  forged signal to exactly the readers silence detection consumes.
+
+  `CleanupWorkspace` is the same teardown as the first of those, reached by a
+  different key, and it is the reason the key matters more than the name. Its
+  `cleanup_token` is **not** a secret the daemon issued and checks: nothing
+  verifies it beyond "not empty", and a ZFS token is a deterministic function
+  of the base dataset and the branch id — both of which a sandboxed peer can
+  read off this same socket, which it is meant to be able to do. Worse, the
+  harm does not need the destroy to succeed, because the resource intent is
+  marked `terminating` _before_ the teardown runs and that mark is read
+  elsewhere as "deletion already requested, finish it later". So a live
+  session's workspace is condemned even when the unmount fails.
+
+  All four are gated rather than authorized per session, because no sandboxed
+  caller needs any of them: they are sent by the launcher, the dashboard and
+  the CLI — the processes that _create_ sandboxes. Authorizing per session
+  would be a redesign rather than a gate; nothing tells the daemon which
+  session a peer belongs to.
+
+  What a sandboxed agent is handed this socket for — its own events, its
+  prompt subscription, and the reads — is untouched. Requests that **start**
+  work, or write state no session depends on, are a separate boundary which
+  this one does not claim to own: `LaunchTask`, `LaunchCommands`,
+  `PrepareWorkspace` (resource creation at a caller-chosen path),
+  `SetMcpConfigPath` (daemon-wide, and so a poisoning primitive for every
+  future launch) and `SaveDraftTask` (a dashboard composition nobody has
+  launched, under a caller-chosen id). See
+  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+
+  Each of those verdicts is written out per request beside the gate's own
+  classification, rather than implied by a request's position in a list.
+  Three review rounds each found one misclassification here, and every one
+  was made by reading a request's name instead of following its handler into
+  the task manager; an exhaustive match proves each variant is classified, not
+  that any classification is right.
+
+  The tunnel belongs on that list for a reason worth stating, because it is
+  the one route that defeats the attestation everywhere else: the **daemon**
+  connects to the session's follower socket and bridges raw bytes, so the
+  recorder attests the daemon rather than the caller, and whoever holds the
+  bridged stream can write an `InjectInput` down it. It also survives
+  `--home-isolation isolated` remapping the sandbox's `XDG_RUNTIME_DIR`,
+  because the daemon resolves the socket with its own environment. The gate
+  is therefore the **first** thing in the daemon's connection loop, ahead of
+  every handler, and its classification is exhaustive over the request union
+  — a request type added later does not compile until somebody states
+  whether it can reach a session;
+
+- the sandbox runs in static mode, which seals the mount tree read-only and
+  re-opens only the investigation's own scratch directory and the issue
+  repository. The stalled session's workspace is in neither.
+
 ### Verdict
 
-The investigator ends with one verdict, recorded in the stalled session's AHR
-and delivered with the incident:
+The investigator ends with one verdict, written as a single file —
+`verdict.json` in its scratch directory, which is its working directory and
+the only place it may write — and recorded by the recorder in the stalled
+session's AHR and delivered with the incident. `ah agent silence-verdict`
+composes and validates that file.
+
+A file rather than a channel for the same reason as everything above: the
+investigator must hold no connection into the stalled session, and a verdict
+written just after the time budget expired is still readable. An investigation
+that leaves no usable verdict is recorded as `inconclusive`, because a silence
+that was investigated must reach an answer rather than leave a standing
+incident with nothing after it.
+
+The verdict is delivered on the **same** notification-channel correlation id
+as the incident it answers, so the reader's standing line is updated rather
+than joined by a second one.
+
+Everything recorded is from a closed vocabulary or a **bounded** shape. The
+verdict word, the mechanism id (checked against the catalogue) and what an
+`inconclusive` verdict was missing are closed vocabularies; the last is also
+deduplicated and capped at the vocabulary's own size, because a per-element
+check with no cardinality bound is not a bound. Two fields are chosen by the
+agent — it owns its scratch directory and can write `verdict.json` itself —
+and each is bounded rather than trusted: the issue it filed, as a bare
+`YYYY-MM-DD-<slug>.org` name of limited length and never a path; and the
+investigating session's own id, as at most 128 bytes of lower-case ASCII,
+digits, `-` and `_`. Neither can carry a path, prose or a control sequence.
+
+The investigator's reasoning is deliberately not among them: it is an agent's
+prose, assembled from the stalled session's own content, and it belongs in the
+issue file and in the investigating session's own recording rather than in a
+field the channel labels `trust: substrate`.
+
+The four verdicts:
 
 - `known:<mechanism-id>`: a catalogued mechanism. It names the detector that
   should have caught it and says why that detector did not.
@@ -271,8 +470,39 @@ Harbor covers. Each entry has an ID, a one-line signature, and a link to the
 spec section of the detector that covers it. The list is assembled from
 [Agent-Anti-Halting.md § Detection Mechanisms](Agent-Anti-Halting.md),
 [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) and its prompt catalogue,
-and this spec. It lives in `specs/Halt-Mechanisms.md`, and an accepted
-`novel` issue adds an entry when its fix lands.
+and this spec. It lives in [Halt-Mechanisms.md](Halt-Mechanisms.md), and an
+accepted `novel` issue adds an entry when its fix lands.
+
+The four silence classes above are **not** entries: a class is what the
+cause-agnostic detector could see before anyone knew the cause — the
+investigation's input — and every entry can present as more than one class.
+`Halt-Mechanisms.md` says so, and a verdict naming a `silence.*` id is
+refused with that reason rather than as an unknown id.
+
+### Coverage notes
+
+- **Credential isolation is by provisioning, not by the filesystem.** The
+  investigation gets its own managed home and its own credential selection,
+  and inherits none of the stalled session's credential environment. It does
+  **not** have the stalled session's credential files hidden from it: the
+  direct launchers expose no path-hiding flag, and a static-mode sandbox seals
+  the tree read-only rather than removing it. "None of that session's
+  credentials" therefore holds for what the investigating agent is _given_ and
+  not for what a determined one could read off disk. Closing that needs a
+  launcher flag for the sandbox's existing blacklist, which is its own change.
+- The investigation tests run on **Linux and macOS**. Measured on `m4`
+  (macOS 25.5.0, arm64) at 2026-11-02, every count equal to the Linux one:
+  `ah-tui` `silence_investigation.rs` 18 passed (its two `#[cfg(unix)]`
+  production sites — the investigation's own process group, and the
+  `libc::kill` of that group when the time budget runs out — are compiled in
+  on macOS, so the budget-overrun cell exercises the same code);
+  `crates/ah-cli/tests/silence_investigation.rs` 5 passed (four scripted
+  cells, and the real-agent cell recording itself skipped through
+  `ci_skip_tracker` because `AH_TEST_REQUIRE_REAL_AGENTS` was unset — a cost
+  gate, not a platform one, and it behaves the same on both);
+  `ah-cli` `silence_verdict.rs` 2 passed; the launcher's policy floor 2 + 1
+  passed; the `investigator` configuration table 1 passed; the halt-mechanism
+  catalogue 5 passed.
 
 ## LLM traffic capture in AHR
 
@@ -357,7 +587,61 @@ uses.
   signature, is too short for the entropy heuristic and is not assigned to a
   secret-naming key can survive. That is why the capture is opt-in, trusted
   scopes only, and refused for third-party grants.
-- The capture tests run on Linux. macOS is H5's.
+- The capture tests run and pass on **Linux and macOS**, over all four
+  paths, under the test harness as well as by direct invocation. The
+  qualification this note used to carry — macOS only by direct invocation — was
+  lifted on 2026-11-02 by the hermeticity fix in the next note. Measured
+  on `m4` (macOS 25.5.0, arm64) at 2026-11-02 with Codex 0.154.0:
+  `crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs`,
+  13 passed, 0 failed. The two macOS hazards in this path are handled and
+  were confirmed in the run: the notification socket is created under a short
+  `/tmp` prefix, because a `sun_path` is limited to ~104 bytes and the
+  `$TMPDIR` under `/var/folders/…` that `tempfile` would otherwise pick
+  overruns it; and the recorder runs without the interposition shim, so the
+  macOS `DYLD_INSERT_LIBRARIES` preload path of the recorder is not in play
+  here.
+- **The macOS harness gap, and what closed it: the recorded Codex must not
+  reach the network except through the proxy under test.** Where `ah agent
+record` supervises Codex directly — the `rewriting` and
+  `rewriting_websocket` paths, not the MITM ones, whose direct child is the
+  MITM launcher — these cells used to time out at their own 120s record budget
+  on every harness run, three for three, even though the turn itself takes
+  ~3.4s, while passing every time when the libtest binaries were run directly
+  (zero of eight direct attempts failed). Which `rewriting*` cells failed
+  varied between runs (5 of 7, then 6 of 7), so the per-cell symptom was never
+  deterministic. Host load, free disk, the dev shell, the ephemeral
+  PostgreSQL, the harness's export set, `TMPDIR`, stdio and session shape, and
+  nextest's whole invocation shape were each eliminated by measurement, and so
+  was the first shape the tree suggested — a `setsid()` Codex descendant that
+  macOS cannot contain in a cgroup the way Linux does (the
+  snapshot-containment limitation of `ah-proc-contain`'s command supervisor,
+  and the escapable-group caveat in
+  [Agent-Anti-Halting](Agent-Anti-Halting.md#guaranteed-minimum-contract)).
+  `sample(1)` of the hung tree named the real blocker: `codex exec` itself did
+  not exit after `task_complete`, because its own `plugins-curated-repo-sync`
+  thread was waiting on a `git ls-remote` of a hard-coded
+  `github.com/openai/plugins.git` — an outbound call these cells were never
+  meant to make, and pure Codex startup work unrelated to the proxy path under
+  test.
+  **The cells are hermetic as of 2026-11-02**, and the harness command passes:
+  `crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs`
+  writes `[features] plugins = false` into each run's already-isolated
+  `CODEX_HOME`, which is Codex's only gate on that thread, and asserts per
+  cell that the sync left no trace. Disabling the feature removes a network
+  call and nothing else: with a fresh `CODEX_HOME` and API-key auth the
+  recorded upstream traffic is identical with it on and off — same request
+  count, same tool list, same headers, same token accounting — so no
+  assertion the cells make is weakened by it. The budget was **not** raised;
+  it is what made the hang visible at all.
+  Two robustness items the episode exposed remain open in the issue file: the
+  test's `Command::output()` wait needs the child's exit _and_ EOF on both
+  pipes, so any future surviving descendant reproduces the same symptom; and
+  inside Codex, `run_git_command_with_timeout` kills its `git` child at 30s and
+  then calls `wait_with_output()`, which reads both pipes to EOF before it
+  waits — while `git ls-remote`'s own `git-remote-https` grandchild inherits
+  those pipes and is not killed. That second one is upstream Codex, not an
+  Agent Harbor defect, and it is a plausible path from a slow github to the
+  full 116s that was observed.
 
 ## Testing
 
@@ -381,6 +665,21 @@ uses.
   tests prove that launch, the read-only boundary (an attempt to send input to
   the stalled session is refused), verdict recording, issue filing into a
   temporary git repository, and duplicate folding all work.
+  - The **refusals** are proved where they live, against a real process in a
+    new user and PID namespace rather than a stand-in: `send-keys` and `kill`
+    at the recorder's background-process control endpoint, and `StopTask`,
+    `ClearTask` and `SendPrompt` at the daemon's control plane. Each cell
+    also proves that a **read** over the same connection is still answered,
+    so a gate that refused everything could not pass.
+  - The **launch** is proved by its argument vector: no shape of the
+    investigator settings — including one that tries to smuggle a flag
+    through a value — produces a launch carrying `--no-sandbox` or a
+    native-bypass flag, and the writable carve-outs are exactly the scratch
+    directory and the issue repository.
+  - The **catalogue** cannot drift from the detectors: the `hang.`, `prompt.`
+    and `behaviour.` families are generated from the closed Rust enums that
+    produce them, and `specs/Halt-Mechanisms.md` is read out of the source
+    tree and compared with the list in the binary, in both directions.
   - One gated end-to-end run uses a real agent as the investigator. It
     investigates a synthetic halt that is not in the catalogue and must file
     one issue.

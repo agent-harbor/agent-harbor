@@ -98,14 +98,17 @@ Agent Harbor runs Codex with a `CODEX_HOME` other than the one the user
 reviewed their hooks in, holding the same files, every trusted hook would
 have a new key and no state: Codex 0.165 then opens "Hooks need review" at
 the start of an interactive session (`codex-rs/tui/src/startup_hooks_review.rs`)
-and a non-interactive one skips the hooks. Two launches do this: an isolated
-session home, which copies the user's `config.toml` into its `.codex`, and a
+and a non-interactive one skips the hooks. Three launches do this: an isolated
+session home, which copies the user's `config.toml` into its `.codex`; a
 remote-mode launch on a held login, whose session-scoped `held-login-<id>/`
 links every entry of the prepared directory
 ([Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md), decision
-Q101).
+Q101); and a local host-home launch with a stored account, whose projection
+`.codex` links every entry of the caller's but `auth.json`
+([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home),
+decision Q109).
 
-Both carry the user's trust with them (`ah_agents::codex_hook_trust`): each
+All three carry the user's trust with them (`ah_agents::codex_hook_trust`): each
 `hooks.state` entry of the relocated `config.toml` whose source is
 `config.toml` or `hooks.json` directly in the directory the files came from
 (the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)
@@ -538,3 +541,27 @@ Agent Harbor's `supports_skills()` returns `true` for Codex. When `--use-desktop
 - **Logging locations differ by mode:**
   - Interactive TUI logs to `~/.codex/log/codex-tui.log` and honors `RUST_LOG`
   - Exec mode defaults to `RUST_LOG=error` and prints inline
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `codex resume <id>`; the id is the rollout's `session_meta` thread id and cannot be set by a flag (§ Session continuation). Verified in code (`session_forker.rs`).           |
+| `quit`             | assumption: `/quit` at the idle prompt.                                                                                                                                       |
+| `idle_prompt`      | the `›` composer line with the model line below (verified, 0.165.0, lab).                                                                                                     |
+| `turn_end_report`  | the `notify` `agent-turn-complete` hook and the rollout's `task_complete` (`NativeTurnSettle`, which also tracks pending tools in code) (in code; not observed in this work). |
+| `sub_agent_report` | assumption: none.                                                                                                                                                             |
+| `background_store` | assumption: background terminals are recorded in the rollout.                                                                                                                 |
+| `watcher_classes`  | assumption: every command runs through the command relay, so background terminals appear as relay keepers.                                                                    |
+| `rearm`            | the resume summary names background terminals.                                                                                                                                |
+| `resume_behavior`  | unmeasured (measured by `resume_behavior_codex`).                                                                                                                             |
+| `draft`            | assumption: read from the `›` composer on screen; no draft store known.                                                                                                       |
+| `quirks`           | none recorded.                                                                                                                                                                |
+| `tested_versions`  | none yet.                                                                                                                                                                     |

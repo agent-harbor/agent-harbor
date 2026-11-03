@@ -183,6 +183,10 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -207,6 +211,8 @@ pub(crate) fn hosted_task_session(
                 mount_path: request.workspace_path.clone().unwrap_or_else(|| ".".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -231,6 +237,8 @@ pub(crate) fn hosted_task_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -519,6 +527,10 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+            request.extras.as_ref(),
+        ),
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: request.org_id.clone(),
@@ -543,6 +555,8 @@ async fn create_executor_startup_anchor_session(
                 mount_path: workspace_path,
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
@@ -565,6 +579,8 @@ async fn create_executor_startup_anchor_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -1015,6 +1031,67 @@ pub async fn create_task(
     Ok((status, Json(response)))
 }
 
+/// Give a task that names no repository, no working directory and no
+/// starting point a scratch workspace (Self-Hosted-Fleet M14,
+/// [`ah_core::scratch_workspace`]): `<scratch root>/<task id>`, created now,
+/// run in place (there is nothing to isolate it from). A task that names any
+/// of them is left as it is.
+fn allocate_scratch_workspace(request: &mut CreateTaskRequest, task_id: &str) -> ServerResult<()> {
+    let names_workspace =
+        request.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty());
+    if names_workspace || request.repo.url.is_some() || request.from_snapshot.is_some() {
+        return Ok(());
+    }
+    let root = ah_core::scratch_workspace::scratch_workspaces_root();
+    let path =
+        ah_core::scratch_workspace::create_scratch_workspace(&root, task_id).map_err(|error| {
+            ServerError::Internal(format!(
+                "could not create a scratch workspace for task {task_id} under {}: {error}",
+                root.display()
+            ))
+        })?;
+    tracing::info!(
+        task_id,
+        workspace = %path.display(),
+        "the task names no repository; it runs in a scratch workspace"
+    );
+    request.workspace_path = Some(path.to_string_lossy().into_owned());
+    request.working_copy_mode = Some("in_place".to_string());
+    Ok(())
+}
+
+/// Create `request` on the connected server `server` through the daemon's
+/// connection to it (Self-Hosted-Fleet M14, [`crate::fleet_upstream`]).
+///
+/// The label naming the server is removed first, so the server sees the task
+/// exactly as a client of its own would send it; the executor label and
+/// `requires` stay, and that server places the task (§3.4). A server with no
+/// connections refuses the task instead of running it here while the caller
+/// believes it runs there.
+async fn create_task_on_connected_server(
+    state: &AppState,
+    server: &str,
+    mut request: CreateTaskRequest,
+) -> ServerResult<(StatusCode, CreateTaskResponse)> {
+    let Some(upstream) = state.config.fleet_upstream.get() else {
+        return Err(ServerError::BadRequest(format!(
+            "this task names the connected server '{server}' ({}), but this server holds no \
+             connections to other servers; send the task to the local daemon that has \
+             '{server}' in its catalog, or to that server directly",
+            ah_rest_api_contract::TASK_SERVER_LABEL
+        )));
+    };
+    request.labels.remove(ah_rest_api_contract::TASK_SERVER_LABEL);
+    let response = upstream.create_task(server, &request).await?;
+    tracing::info!(
+        server,
+        task_id = %response.task_id,
+        sessions = ?response.session_ids,
+        "created a task on a connected server"
+    );
+    Ok((StatusCode::CREATED, response))
+}
+
 /// The `Idempotency-Key` header of a launch (`specs/REST-Service/API.md`
 /// § "API Conventions"): a retry with the same key and request returns the
 /// original task, created under the contract it was admitted with.
@@ -1060,6 +1137,7 @@ async fn existing_task_response(
         phase: None,
         executive_summary: None,
         elapsed_ms: None,
+        origins: Vec::new(),
     })
 }
 
@@ -1105,6 +1183,13 @@ pub(crate) async fn create_task_from_body(
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    // Self-Hosted-Fleet M14: a task whose labels name a connected server is
+    // created THERE, through this daemon's connection, before anything is
+    // admitted or prepared here; its placement is that server's decision.
+    if let Some(server) = crate::fleet_upstream::requested_server(&request.labels) {
+        let server = server.to_string();
+        return create_task_on_connected_server(&state, &server, request).await;
+    }
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
 
@@ -1662,6 +1747,16 @@ pub(crate) async fn create_task_from_body(
     let active_team = team_ctx.team().cloned();
     let task_store_db =
         TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(active_team.clone());
+    // Self-Hosted-Fleet M14: a native task this server runs itself that names
+    // no repository, no working directory and no starting point gets a scratch
+    // workspace of its own instead of a placeholder path that does not exist.
+    // A placed task is left alone: its executor creates one on its own disk.
+    if session_execution == crate::hosted_placement::SessionExecution::Local
+        && executor_engine == TaskExecutorEngineConfig::Native
+        && hosted_byo_executor_id.is_none()
+    {
+        allocate_scratch_workspace(&mut request, &task_id)?;
+    }
     let workspace_path = request
         .workspace_path
         .clone()
@@ -2304,17 +2399,10 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: stash the structured `ExtrasRequest` for each created session so
-    // the executor CONSUMES it (resolve + per-task option threading + per-role
-    // materialization) when it provisions the workspace. The request is not
-    // persisted with the session row, so this in-process registry bridges the
-    // create-task handler and the async executor pickup. A default (empty) request
-    // registers nothing.
-    if let Some(extras) = request.extras.clone() {
-        for session_id in &session_ids {
-            crate::extras_consume::register_task_extras(session_id, extras.clone());
-        }
-    }
+    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
+    // session (`InternalSession::extras_request`, set by the session store from
+    // the request), and the executor consumes it from there on every launch of
+    // the session, a relaunch included.
 
     // Create database records for each session:
     // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord
@@ -2528,6 +2616,7 @@ pub(crate) async fn create_task_from_body(
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
+            origins: Vec::new(),
         },
     ))
 }

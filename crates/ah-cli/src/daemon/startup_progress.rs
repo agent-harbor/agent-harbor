@@ -108,6 +108,7 @@ mod tests {
     use crate::daemon::handover::read_handover_record;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn steps_are_reported_into_the_handover_record_until_finished() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("server.pid");
@@ -142,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_handover_steps_only_log() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("server.pid");

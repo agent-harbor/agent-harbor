@@ -1796,6 +1796,12 @@ impl SessionManager {
         Ok(())
     }
 
+    /// How many sessions are prepared now (expired ones count until the
+    /// next cleanup).
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
     /// Clean up expired sessions
     pub async fn cleanup_expired_sessions(&self) -> usize {
         let mut sessions = self.sessions.write().await;
@@ -2303,10 +2309,13 @@ pub struct LlmApiProxy {
     overload_policy: crate::overload::OverloadPolicy,
     /// Decision Q95: when provider `401`s move a session to another account.
     account_health: Arc<LocalAccountHealth>,
-    /// The session's full LLM traffic capture for its AHR file (HD-AREQ5),
-    /// installed by the launcher when `--record-llm-traffic-in-ahr` resolved
-    /// for a trusted session ([`Self::set_llm_traffic_capture`]).
-    llm_traffic: Option<Arc<crate::traffic_capture::LlmTrafficCapture>>,
+    /// What observes every exchange this proxy serves: the session's full
+    /// LLM traffic capture for its AHR file (HD-AREQ5, installed when
+    /// `--record-llm-traffic-in-ahr` resolved for a trusted session) and the
+    /// session-silence watch (HD-AREQ2, installed when
+    /// `--proxy-silence-threshold` was given). Two independent opt-ins
+    /// ([`Self::set_exchange_monitors`]).
+    monitors: crate::traffic_capture::ExchangeMonitors,
 }
 
 impl LlmApiProxy {
@@ -2377,22 +2386,21 @@ impl LlmApiProxy {
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
             account_health: Arc::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         })
     }
 
-    /// Capture this proxy's full LLM traffic into `capture` (HD-AREQ5,
-    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR").
-    pub fn set_llm_traffic_capture(
-        &mut self,
-        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
-    ) {
-        self.llm_traffic = Some(capture);
+    /// Observe every exchange this proxy serves with `monitors`: the AHR
+    /// traffic capture (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM traffic
+    /// capture in AHR") and the session-silence watch (HD-AREQ2, § "Session
+    /// silence detection").
+    pub fn set_exchange_monitors(&mut self, monitors: crate::traffic_capture::ExchangeMonitors) {
+        self.monitors = monitors;
     }
 
-    /// The LLM traffic capture, when this proxy has one.
-    pub fn llm_traffic_capture(&self) -> Option<&Arc<crate::traffic_capture::LlmTrafficCapture>> {
-        self.llm_traffic.as_ref()
+    /// What observes this proxy's exchanges.
+    pub fn exchange_monitors(&self) -> &crate::traffic_capture::ExchangeMonitors {
+        &self.monitors
     }
 
     /// Check if scenario mode is enabled
@@ -4905,6 +4913,19 @@ impl LlmApiProxy {
     /// Get metrics collector
     pub fn metrics(&self) -> &Arc<MetricsCollector> {
         &self.metrics
+    }
+
+    /// How many sessions `/prepare-session` prepared and are still held.
+    pub async fn prepared_session_count(&self) -> usize {
+        self.session_manager.session_count().await
+    }
+
+    /// The local inference backends, when `--backends` configured any.
+    pub fn local_backends(&self) -> &[Arc<crate::backends::backend::Backend>] {
+        self.backend_router
+            .as_ref()
+            .map(|router| router.registry.backends())
+            .unwrap_or(&[])
     }
 
     /// Check if scenario playback is enabled

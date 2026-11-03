@@ -121,6 +121,15 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(working_dir.to_path_buf())
         .timeout(Duration::from_secs(60))
+        // `.model("")` for the same reason as the write and terminal tests
+        // below: an unset model makes the launch pass `--model test-model`,
+        // which `AcpScenarioPlaybackAgent` rejects with `-32601`, which
+        // `ah acp client` treats as fatal for an EXPLICIT model. The session
+        // then ends `failed` before a scripted step plays, and the assertions
+        // below — which were conditional until this change — passed on the
+        // handful of status events a dead session still emits. See
+        // `issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org`.
+        .model("")
         .build()
         .await
         .context("Failed to build harness")?;
@@ -176,25 +185,59 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
         tool_result_events.len()
     );
 
-    // Assertions
-    // Note: The specific events depend on how the mock-agent implements the scenario.
-    // At minimum, we should see some events indicating the file was processed.
+    // Assertions. These are deliberately UNCONDITIONAL.
+    //
+    // Steps 3 and 4 of this test's doc comment ("Verifies FileRead event is
+    // emitted", "Verifies the correct content was returned") used to sit
+    // inside `if !file_read_events.is_empty()`, so the test asserted only
+    // `!events.is_empty()` — which a session that died at `session/set_model`
+    // satisfied with its status events alone. A check guarded by the very
+    // condition it is checking is not a check; the same shape is what let
+    // `tool_execution_file_write.yaml`'s mis-keyed destination survive. See
+    // `issues/2026-10-31-writefile-fixtures-name-file-path-and-the-m4-artifact-assertion-is-conditional.org`.
     assert!(
         !events.is_empty(),
         "Should have received at least one event from the scenario"
     );
 
-    // If we have specific events, validate them
-    if !file_read_events.is_empty() {
-        // Verify the file path in the FileRead event
-        if let TestEvent::FileRead { path, .. } = file_read_events[0] {
-            assert!(
-                path.contains("test-input.txt"),
-                "FileRead event should reference test-input.txt, got: {}",
-                path
-            );
-        }
-    }
+    assert!(
+        !file_read_events.is_empty(),
+        "scenario {} declares an agentFileReads of test-input.txt, so the \
+         session must emit a FileRead event; {} events arrived in total and \
+         none was a FileRead. An event count is not evidence the read \
+         happened.",
+        "tests/scenarios/e2e/tool_execution_file_read.yaml",
+        events.len(),
+    );
+
+    // `let ... else`, not `if let`: the vector is filtered to `FileRead`, so the
+    // pattern always matches -- but an `if let` around an assertion can skip it
+    // silently, and that is the shape this test file exists to stop having.
+    let TestEvent::FileRead { path, .. } = file_read_events[0] else {
+        panic!(
+            "file_read_events is filtered to FileRead, so its first element must \
+             be one; got {:?}",
+            file_read_events[0]
+        );
+    };
+    assert!(
+        path.contains("test-input.txt"),
+        "FileRead event should reference test-input.txt, got: {}",
+        path
+    );
+
+    // The scenario's `readFile` step scripts the real file's content as its
+    // result, so a ToolResult carrying that content is what proves the read
+    // reached the client rather than only the event tap.
+    assert!(
+        !tool_result_events.is_empty(),
+        "no ToolResult event carried the pre-created file's content {:?}; \
+         {} events arrived in total, {} of them read-shaped ToolUse events, \
+         which is NOT evidence the content was returned.",
+        test_file_content,
+        events.len(),
+        tool_use_events.len(),
+    );
 
     // Cleanup
     harness.cleanup().await.context("Failed to cleanup")?;
@@ -248,6 +291,30 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(working_dir.to_path_buf())
         .timeout(Duration::from_secs(60))
+        // `.model("")` — an EMPTY model, not an unset one, and it is
+        // load-bearing. An unset model falls through to
+        // `model_for_acp_launch_command`, so the launch passes
+        // `--model test-model`; that makes the model EXPLICIT, and
+        // `ah acp client` treats a rejected explicit model as fatal.
+        // `AcpScenarioPlaybackAgent` implements no `session/set_model`, so the
+        // session ends `failed` with "ACP session/set_model rejected
+        // test-model: Method not found (JSON-RPC code -32601)" before a single
+        // scripted step plays — which is why the unconditional assertion below
+        // first failed with 0 FileEdit and 0 ToolUse events. That is the open
+        // defect
+        // `issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org`,
+        // and this is the remedy its Expected section gives a harness caller
+        // ("the harnesses should stop naming a model the agent cannot
+        // select"). `scenario_task_only_llm_mocked_m29.rs` already calls
+        // `.model("")`; `wa5_admission_e2e.rs` adopts the same remedy through
+        // the other surface, `"model": ""` in the agents payload its `agents()`
+        // helper builds. An empty model emits no
+        // `--model` argument (`normalize_model_id_for_launch`,
+        // `crates/ah-core/src/agent_executor.rs`), leaving the model implicit
+        // and the `-32601` tolerated. The model is not part of what M4
+        // verifies, and the strict behaviour for an explicitly named model is
+        // intended and stays.
+        .model("")
         .build()
         .await
         .context("Failed to build harness")?;
@@ -292,44 +359,48 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
         "Should have received at least one event from the scenario"
     );
 
-    // CRITICAL M4 ASSERTION: Verify REAL filesystem side-effect
-    // The file should actually exist after the scenario runs
-    if expected_file_path.exists() {
-        info!(
-            "SUCCESS: Output file was created at {}",
-            expected_file_path.display()
-        );
+    // CRITICAL M4 ASSERTION: Verify REAL filesystem side-effect.
+    //
+    // This assertion is deliberately UNCONDITIONAL. It used to be the body of
+    // an `if expected_file_path.exists()` whose `else` branch logged the
+    // absence as "expected ... in simulation mode", so the one test that
+    // exists to prove the write lands passed whether it landed or not — which
+    // is how `tool_execution_file_write.yaml` spelling the destination key
+    // `file_path` (a key `mock-agent` did not read) survived. See
+    // `issues/2026-10-31-writefile-fixtures-name-file-path-and-the-m4-artifact-assertion-is-conditional.org`.
+    assert!(
+        expected_file_path.exists(),
+        "CRITICAL M4: scenario {} declares a writeFile of {:?}, but no file \
+         exists at {} after the scenario ran. {} FileEdit and {} write ToolUse \
+         events were observed, which is NOT evidence the write landed: a \
+         writeFile whose destination mock-agent cannot resolve still appears \
+         in the event stream.",
+        "tests/scenarios/e2e/tool_execution_file_write.yaml",
+        expected_content,
+        expected_file_path.display(),
+        file_edit_events.len(),
+        tool_use_events.len(),
+    );
 
-        // Read and verify the content
-        let actual_content =
-            std::fs::read_to_string(&expected_file_path).context("Failed to read output file")?;
+    info!(
+        "SUCCESS: Output file was created at {}",
+        expected_file_path.display()
+    );
 
-        info!("File content: {:?}", actual_content);
+    // Read and verify the content
+    let actual_content =
+        std::fs::read_to_string(&expected_file_path).context("Failed to read output file")?;
 
-        // Verify content matches expected
-        assert_eq!(
-            actual_content.trim(),
-            expected_content,
-            "File content should match expected content"
-        );
+    info!("File content: {:?}", actual_content);
 
-        info!("SUCCESS: File content matches expected value");
-    } else {
-        // If file doesn't exist, log what we do have and note this is expected
-        // when mock-agent doesn't actually execute tools (simulation mode)
-        info!(
-            "NOTE: Output file was not created. This is expected if mock-agent \
-             is running in simulation mode without real tool execution."
-        );
+    // Verify content matches expected
+    assert_eq!(
+        actual_content.trim(),
+        expected_content,
+        "File content should match expected content"
+    );
 
-        // Still validate that we got events indicating the tool was called
-        if !file_edit_events.is_empty() || !tool_use_events.is_empty() {
-            info!(
-                "FileEdit/ToolUse events were generated, indicating the \
-                 tool call was processed even if not executed."
-            );
-        }
-    }
+    info!("SUCCESS: File content matches expected value");
 
     // Cleanup
     harness.cleanup().await.context("Failed to cleanup")?;
@@ -381,6 +452,30 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(working_dir.to_path_buf())
         .timeout(Duration::from_secs(60))
+        // `.model("")` — an EMPTY model, not an unset one, and it is
+        // load-bearing. An unset model falls through to
+        // `model_for_acp_launch_command`, so the launch passes
+        // `--model test-model`; that makes the model EXPLICIT, and
+        // `ah acp client` treats a rejected explicit model as fatal.
+        // `AcpScenarioPlaybackAgent` implements no `session/set_model`, so the
+        // session ends `failed` with "ACP session/set_model rejected
+        // test-model: Method not found (JSON-RPC code -32601)" before a single
+        // scripted step plays — which is why the unconditional assertion below
+        // first failed with 0 FileEdit and 0 ToolUse events. That is the open
+        // defect
+        // `issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org`,
+        // and this is the remedy its Expected section gives a harness caller
+        // ("the harnesses should stop naming a model the agent cannot
+        // select"). `scenario_task_only_llm_mocked_m29.rs` already calls
+        // `.model("")`; `wa5_admission_e2e.rs` adopts the same remedy through
+        // the other surface, `"model": ""` in the agents payload its `agents()`
+        // helper builds. An empty model emits no
+        // `--model` argument (`normalize_model_id_for_launch`,
+        // `crates/ah-core/src/agent_executor.rs`), leaving the model implicit
+        // and the `-32601` tolerated. The model is not part of what M4
+        // verifies, and the strict behaviour for an explicitly named model is
+        // intended and stays.
+        .model("")
         .build()
         .await
         .context("Failed to build harness")?;
@@ -431,42 +526,44 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
         "Should have received at least one event from the scenario"
     );
 
-    // CRITICAL M4 ASSERTION: Verify REAL filesystem side-effect from terminal command
-    if expected_file_path.exists() {
-        info!(
-            "SUCCESS: Output file was created by terminal command at {}",
-            expected_file_path.display()
-        );
+    // CRITICAL M4 ASSERTION: Verify REAL filesystem side-effect from terminal
+    // command. Unconditional for the same reason as the file-write test above:
+    // the `if expected_file_path.exists()` guard this replaces meant a runCmd
+    // whose command `mock-agent` could not resolve (it reads `args.cmd`, and
+    // the fixture spelled the key `command`) still passed the test.
+    assert!(
+        expected_file_path.exists(),
+        "CRITICAL M4: scenario {} declares a runCmd that redirects into {:?}, \
+         but no file exists at {} after the scenario ran. {} terminal ToolUse \
+         and {} ToolResult events were observed, which is NOT evidence the \
+         command ran: a runCmd whose command mock-agent cannot resolve is \
+         dispatched as an empty command and still appears in the event stream.",
+        "tests/scenarios/e2e/tool_execution_terminal.yaml",
+        "terminal-output.txt",
+        expected_file_path.display(),
+        tool_use_events.len(),
+        tool_result_events.len(),
+    );
 
-        // Read and verify the content
-        let actual_content =
-            std::fs::read_to_string(&expected_file_path).context("Failed to read output file")?;
+    info!(
+        "SUCCESS: Output file was created by terminal command at {}",
+        expected_file_path.display()
+    );
 
-        info!("File content: {:?}", actual_content);
+    // Read and verify the content
+    let actual_content =
+        std::fs::read_to_string(&expected_file_path).context("Failed to read output file")?;
 
-        // Verify content matches expected (allow for variations in whitespace/newlines)
-        assert!(
-            actual_content.trim().contains("hello"),
-            "File should contain 'hello', got: {:?}",
-            actual_content
-        );
+    info!("File content: {:?}", actual_content);
 
-        info!("SUCCESS: Terminal command produced expected output");
-    } else {
-        // If file doesn't exist, log what we do have
-        info!(
-            "NOTE: Output file was not created. This is expected if mock-agent \
-             is running in simulation mode without real tool execution."
-        );
+    // Verify content matches expected (allow for variations in whitespace/newlines)
+    assert!(
+        actual_content.trim().contains("hello"),
+        "File should contain 'hello', got: {:?}",
+        actual_content
+    );
 
-        // Still validate that we got events indicating the tool was called
-        if !tool_use_events.is_empty() {
-            info!(
-                "ToolUse events were generated, indicating the terminal \
-                 command was processed even if not executed."
-            );
-        }
-    }
+    info!("SUCCESS: Terminal command produced expected output");
 
     // Cleanup
     harness.cleanup().await.context("Failed to cleanup")?;
@@ -504,6 +601,14 @@ async fn test_rest_harness_event_content() -> Result<()> {
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(working_dir.to_path_buf())
         .timeout(Duration::from_secs(60))
+        // `.model("")` for the same reason as the other three tests in this
+        // file: an unset model makes the launch pass `--model test-model`,
+        // `AcpScenarioPlaybackAgent` answers `-32601`, and `ah acp client`
+        // treats that as fatal for an explicitly named model. This test exists
+        // to prove the scripted assistant text propagates REST -> ACP, which a
+        // session that dies before the prompt cannot show. See
+        // `issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org`.
+        .model("")
         .build()
         .await
         .context("Failed to build harness")?;
@@ -558,6 +663,37 @@ async fn test_rest_harness_event_content() -> Result<()> {
         events.iter().filter(|e| matches!(e, TestEvent::Status { .. })).collect();
 
     info!("Found {} Status events", status_events.len());
+
+    // This test's whole purpose is that event CONTENT propagates REST -> ACP,
+    // so it asserts on the content rather than only counting events.
+    // `!events.is_empty()` alone was satisfied by the status events a session
+    // that died at `session/set_model` still emitted, which made this test
+    // vacuous in both halves: it never reached the scripted text, and it never
+    // required it. `simple_text.yaml` scripts exactly one assistant message.
+    assert!(
+        !text_events.is_empty(),
+        "scenario {} scripts one assistant message, so the session must emit \
+         a Text event; {} events arrived in total, {} of them Status events, \
+         and none was Text.",
+        "tests/scenarios/e2e/simple_text.yaml",
+        events.len(),
+        status_events.len(),
+    );
+
+    const SCRIPTED_TEXT: &str = "Hello! How can I help you today?";
+    let scripted_text_seen = text_events.iter().any(
+        |event| matches!(event, TestEvent::Text { content, .. } if content.contains(SCRIPTED_TEXT)),
+    );
+    assert!(
+        scripted_text_seen,
+        "no Text event carried the assistant message {:?} scripted by {}; \
+         the {} Text events that arrived were {:?}. Text events of the wrong \
+         content do not show the pipeline propagated the scenario.",
+        SCRIPTED_TEXT,
+        "tests/scenarios/e2e/simple_text.yaml",
+        text_events.len(),
+        text_events,
+    );
 
     // Cleanup
     harness.cleanup().await.context("Failed to cleanup")?;

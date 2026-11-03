@@ -32,7 +32,80 @@
 
 use regex::Regex;
 
-/// Default patterns for detecting interactive prompts.
+/// The family an interactive prompt belongs to: the granularity the halt
+/// mechanism catalogue ([`crate::halt_mechanisms`], `specs/Halt-Mechanisms.md`)
+/// keys its `prompt.*` entries by.
+///
+/// The individual regexes below are spellings, not mechanisms: `[y/n]` and
+/// `(Y/N)` are one halt an investigating agent would describe the same way,
+/// and a catalogue entry per spelling would make `known:<mechanism-id>`
+/// depend on which capitalisation a tool happened to print. The family is the
+/// unit that survives a new spelling being added.
+///
+/// Every variant must have a catalogue entry; `halt_mechanisms` proves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PromptFamily {
+    /// A yes/no confirmation in brackets or parentheses.
+    YesNo,
+    /// A password or passphrase prompt, including SSH's and a PIN.
+    Password,
+    /// `sudo`'s own password prompt: a privilege escalation, which the
+    /// secret input path treats differently from an ordinary password.
+    PrivilegeEscalation,
+    /// "Press … to continue" and its variants: a pager or a pause.
+    Continuation,
+    /// A free-form "are you sure" / "proceed?" confirmation.
+    Confirmation,
+    /// A version-control tool waiting for a commit message.
+    CommitMessage,
+    /// A confirmation before a destructive action (overwrite, delete,
+    /// replace).
+    DestructiveAction,
+    /// A pattern an operator added through `[anti_halting]
+    /// interactive_patterns`. It has no built-in regex: the family exists so
+    /// a halt caught only by a configured pattern is still a catalogued
+    /// mechanism rather than a novel one.
+    Configured,
+}
+
+impl PromptFamily {
+    /// Every family, in catalogue order.
+    ///
+    /// The halt mechanism catalogue ([`crate::halt_mechanisms`]) keys one
+    /// `prompt.*` entry per variant and proves the two agree. A variant added
+    /// here must be added to this list: `code` is an exhaustive `match`, so
+    /// it does not compile without one, and the catalogue test then requires
+    /// its entry.
+    pub const ALL: &'static [PromptFamily] = &[
+        PromptFamily::YesNo,
+        PromptFamily::Password,
+        PromptFamily::PrivilegeEscalation,
+        PromptFamily::Continuation,
+        PromptFamily::Confirmation,
+        PromptFamily::CommitMessage,
+        PromptFamily::DestructiveAction,
+        PromptFamily::Configured,
+    ];
+
+    /// The closed-vocabulary code, the second half of the family's catalogue
+    /// id (`prompt.<code>`).
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            PromptFamily::YesNo => "yes_no",
+            PromptFamily::Password => "password",
+            PromptFamily::PrivilegeEscalation => "privilege_escalation",
+            PromptFamily::Continuation => "continuation",
+            PromptFamily::Confirmation => "confirmation",
+            PromptFamily::CommitMessage => "commit_message",
+            PromptFamily::DestructiveAction => "destructive_action",
+            PromptFamily::Configured => "configured",
+        }
+    }
+}
+
+/// Default patterns for detecting interactive prompts, each tagged with the
+/// [`PromptFamily`] it is a spelling of.
 ///
 /// These patterns cover the most common types of interactive prompts:
 /// - Yes/no confirmation prompts
@@ -40,44 +113,52 @@ use regex::Regex;
 /// - Continuation prompts
 /// - General confirmation prompts
 ///
-/// All patterns are case-insensitive and compiled at construction time.
-const DEFAULT_PATTERNS: &[&str] = &[
+/// All patterns are compiled at construction time.
+/// [`PromptFamily::Configured`] appears here with no pattern of its own: it
+/// is what `[anti_halting] interactive_patterns` adds at runtime.
+const DEFAULT_PROMPTS: &[(PromptFamily, &str)] = &[
     // Yes/no prompts in various formats
-    r"\[y/n\]",
-    r"\[Y/n\]",
-    r"\[y/N\]",
-    r"\[Y/N\]",
-    r"\(y/n\)",
-    r"\(Y/n\)",
-    r"\(y/N\)",
-    r"\(Y/N\)",
+    (PromptFamily::YesNo, r"\[y/n\]"),
+    (PromptFamily::YesNo, r"\[Y/n\]"),
+    (PromptFamily::YesNo, r"\[y/N\]"),
+    (PromptFamily::YesNo, r"\[Y/N\]"),
+    (PromptFamily::YesNo, r"\(y/n\)"),
+    (PromptFamily::YesNo, r"\(Y/n\)"),
+    (PromptFamily::YesNo, r"\(y/N\)"),
+    (PromptFamily::YesNo, r"\(Y/N\)"),
     // Password prompts (various capitalizations)
-    r"[Pp]assword\s*:",
-    r"[Pp]assphrase\s*:",
+    (PromptFamily::Password, r"[Pp]assword\s*:"),
+    (PromptFamily::Password, r"[Pp]assphrase\s*:"),
     // SSH-specific prompts
-    r"Enter passphrase for",
-    r"Enter PIN for",
+    (PromptFamily::Password, r"Enter passphrase for"),
+    (PromptFamily::Password, r"Enter PIN for"),
     // Sudo and privilege escalation
-    r"\[sudo\] password for",
+    (PromptFamily::PrivilegeEscalation, r"\[sudo\] password for"),
     // Continuation prompts
-    r"[Pp]ress .* to continue",
-    r"[Pp]ress [Ee]nter to continue",
-    r"[Pp]ress any key to continue",
+    (PromptFamily::Continuation, r"[Pp]ress .* to continue"),
+    (PromptFamily::Continuation, r"[Pp]ress [Ee]nter to continue"),
+    (PromptFamily::Continuation, r"[Pp]ress any key to continue"),
     // Confirmation prompts
-    r"[Aa]re you sure",
-    r"[Cc]ontinue\s*\?",
+    (PromptFamily::Confirmation, r"[Aa]re you sure"),
+    (PromptFamily::Confirmation, r"[Cc]ontinue\s*\?"),
     // Generic prompts
-    r"[Ee]nter to continue",
-    r"[Tt]ype .* to continue",
+    (PromptFamily::Continuation, r"[Ee]nter to continue"),
+    (PromptFamily::Continuation, r"[Tt]ype .* to continue"),
     // Git and version control prompts
-    r"[Pp]lease enter the commit message",
-    r"[Pp]lease enter a commit message",
+    (
+        PromptFamily::CommitMessage,
+        r"[Pp]lease enter the commit message",
+    ),
+    (
+        PromptFamily::CommitMessage,
+        r"[Pp]lease enter a commit message",
+    ),
     // Common CLI tool prompts
-    r"Do you want to continue\?",
-    r"Proceed\?",
-    r"Overwrite\?",
-    r"Delete\?",
-    r"Replace\?",
+    (PromptFamily::Confirmation, r"Do you want to continue\?"),
+    (PromptFamily::Confirmation, r"Proceed\?"),
+    (PromptFamily::DestructiveAction, r"Overwrite\?"),
+    (PromptFamily::DestructiveAction, r"Delete\?"),
+    (PromptFamily::DestructiveAction, r"Replace\?"),
 ];
 
 /// A pattern matcher for detecting interactive prompts in process output.
@@ -143,9 +224,9 @@ impl InteractivePatternMatcher {
     /// assert!(matcher.matches("[y/n]"));
     /// ```
     pub fn new() -> Self {
-        let mut patterns = Vec::with_capacity(DEFAULT_PATTERNS.len());
+        let mut patterns = Vec::with_capacity(DEFAULT_PROMPTS.len());
 
-        for pattern in DEFAULT_PATTERNS {
+        for (_family, pattern) in DEFAULT_PROMPTS {
             // Default patterns are validated at development time, so this
             // should never fail in practice. We use match to avoid unwrap.
             // If a pattern fails to compile (extremely unlikely), we skip it
@@ -363,7 +444,7 @@ mod tests {
     #[test]
     fn test_default_patterns_compile() {
         // All default patterns should compile without error
-        for pattern in DEFAULT_PATTERNS {
+        for (_family, pattern) in DEFAULT_PROMPTS {
             let result = Regex::new(pattern);
             assert!(
                 result.is_ok(),

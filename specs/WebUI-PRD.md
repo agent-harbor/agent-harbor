@@ -1,6 +1,8 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization -->
+<!-- cspell:words underutilization PLCS -->
 
 ### Product Summary
 
@@ -125,6 +127,10 @@ a simple, task-focused design with two main areas:
     the viewer holds the authorized role (see
     [Platform-Analytics.md](../platform/specs/Platform-Analytics.md) §Per-User Prompt
     Feed).
+  - **Portal** (top-bar navigation, Account-Limits-Dashboard AL46, AL47): a
+    **Portal pages** menu that reaches every portal page this deployment
+    offers, and the pinned **Account limits** link beside it. See
+    [Portal navigation from the home screen](#portal-navigation-from-the-home-screen).
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
     - **Local version**: Hamburger/settings icon (single user, no teams)
@@ -1075,6 +1081,120 @@ allowing users to see and change the active workspace context.
 4. On submit, workspace is created and becomes the active workspace
 5. User is redirected to configure repositories for the new workspace
 
+#### Portal Navigation from the Home Screen
+
+> Status: ⚠ implemented (Account-Limits-Dashboard AL47, 2026-11-02); the live
+> check on the operator's app is pending. **Remit:** this is app-wide
+> navigation, done in the account-limits campaign at the operator's request of
+> 2026-11-02 ("the account-limits page AND the rest of the PORTAL pages are NOT
+> discoverable from the app HOME screen"). Ownership may move to the WebUI
+> shell's owner; the rules below hold whoever owns them.
+
+The tasks view (`/`) is the app's home screen, in the browser (a WebUI
+served by `ah webui`, a daemon or a hub) and in the desktop app
+([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
+**must** reach every portal page (`/portal/*`) that the current deployment
+offers, without a detour through another page.
+
+**What is listed (the gating rule).** The home screen lists a portal page
+exactly when the portal's own side navigation would show it, under the same
+deployment mode and capability set:
+
+- hosted-only pages (`hostedOnly`, Self-Hosted-Fleet M14) appear only when
+  `capabilities.mode` is `hosted`;
+- a page or section gated on a capability (`requires`, `requiresAny`)
+  appears only when that capability is true;
+- everything else appears in every mode.
+
+So the home screen never shows a link the sidebar hides (a dead link, or an
+upgrade stub reached by surprise), and never hides one the sidebar shows. This
+section follows the gating decisions of the campaigns that own the pages; it
+changes none of them.
+
+| Page           | Path                      | Shown when                           |
+| -------------- | ------------------------- | ------------------------------------ |
+| Dashboard      | `/portal`                 | hosted                               |
+| API Keys       | `/portal/api-keys`        | hosted                               |
+| Credentials    | `/portal/credentials`     | always                               |
+| Account limits | `/portal/account-limits`  | always                               |
+| Usage          | `/portal/usage`           | hosted                               |
+| Documentation  | `/portal/docs`            | always                               |
+| Support        | `/portal/support`         | hosted                               |
+| Billing        | `/portal/billing`         | `billing`                            |
+| Team           | `/portal/team`            | `teams`                              |
+| Teams          | `/portal/team-management` | `teams`                              |
+| Settings       | `/portal/settings`        | `teams`                              |
+| Org & People   | `/portal/org-config`      | `teams` and `orgAccess`              |
+| Executors      | `/portal/executors`       | `byoExecutors` or `managedExecutors` |
+| Subscription   | `/portal/subscription`    | `billing`                            |
+| Marketplace    | `/portal/marketplace`     | `billing`                            |
+
+The table is descriptive; the registry below is normative. In local mode
+(the open-source daemon and the desktop app over it) the list is Credentials,
+Account limits and Documentation.
+
+**One source of truth.** The portal sidebar and the home screen are built
+from one registry, the portal sections of
+[`nav-registry.ts`](../webui/app/src/lib/nav-registry.ts): name, icon, path,
+section and gates are declared once. The home screen's list is _derived_
+from it (`getHomePortalNavSections`: the sidebar's filtered sections minus
+an exclusion list), never listed by hand, so a page added to the portal
+navigation reaches the home screen with no further change. The exclusion list
+(`HOME_PORTAL_EXCLUDED_HREFS`) is empty: no portal page is unsuitable for the
+home screen. Adding an entry requires a reason recorded here.
+
+A test enforces this
+([`portal-nav-completeness.test.ts`](../webui/app/src/lib/__tests__/portal-nav-completeness.test.ts)):
+it reads the route files under `webui/app/src/routes/portal/`, maps each to
+the path the router serves, and fails when a portal route is neither in the
+registry nor in the exclusion list, when a registry entry or exclusion names
+no route, or when, with every capability on, the home list differs from the
+routes not excluded. A second test checks every combination of mode and
+portal capability (96 sets) for equality between the home list and the
+sidebar.
+
+**Presentation.** The top bar's "Portal" group (`role="group"`, beside
+Analytics and Settings) holds:
+
+- the pinned **Account limits** link (AL46), one click from home, gated like
+  every other entry;
+- a **Portal pages** menu button. Up to fifteen entries do not fit a top bar
+  as links, so they live in a dropdown panel under the button, in the
+  sidebar's order and sections: the untitled core section first, then each
+  titled section (Organization, Compute, Billing) under its title. The
+  button shows a menu icon, the label "Portal" (hidden below the `md`
+  breakpoint like its neighbors' labels) and a chevron; its accessible name
+  is "Portal pages" at every width. With no portal page to list, the button
+  is not rendered.
+- The panel is right-aligned under the button, at most 16rem wide and never
+  wider than the viewport minus a gutter, and at most 70% of the viewport
+  high, scrolling inside itself; on a phone-width screen it stays within the
+  screen.
+
+**Keyboard and assistive technology.** The menu follows the WAI-ARIA
+[disclosure navigation](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/examples/disclosure-navigation/)
+pattern, so the entries remain links (open in a new tab, announced as links),
+with the arrow keys of a
+[menu button](https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/):
+
+- the button carries `aria-expanded` and `aria-controls` (the panel's id);
+- Enter or Space toggles the panel; ArrowDown or ArrowUp on the button opens
+  it and focuses the first or last entry;
+- inside the panel ArrowDown and ArrowUp move between entries, wrapping, and
+  Home and End go to the first and last; Tab moves through them in order;
+- Escape closes the panel and returns focus to the button;
+- focus leaving the menu, a pointer press outside it, following an entry, or
+  any other change of route (browser Back, a redirect) closes it;
+- each section's list is labelled by its title (the core list as "Portal");
+  the current page's entry carries `aria-current="page"`; the focused entry
+  is highlighted (`focus-visible`), and the button has the top bar's focus
+  ring.
+
+**Where it runs.** The menu is part of the WebUI, so it is the same in a
+browser on `ah webui`, on a daemon or a hub, and in the desktop app, which
+loads that WebUI; the capability set is the one the serving
+`/api/v1/platform/capabilities` reports.
+
 #### Global Controls
 
 #### Filter Bar
@@ -1198,6 +1318,58 @@ Filters and branch suggestion endpoints (restored technical details):
 - **Branch suggestions**:
   - Local mode: Use `git for-each-ref` against the local repo, cached in-memory per repo with debounce refresh.
   - Server mode: Query `/api/v1/repos/{id}/branches?query=<prefix>&limit=<n>` backed by the server's in-memory branch cache populated via standard git protocol.
+
+### Sign-in Gate and Unauthenticated Behavior
+
+> **Status:** ☐ Proposed (2026-10-30). Requirements:
+> [PLCS-AREQ1 and PLCS-AREQ2](Platform-Login-and-Credential-Sync.md#authoritative-requirements-statusproposed).
+> Design, gate matrix and tests:
+> [WebUI Door Gate and App-Brokered Access](Platform-Login-and-Credential-Sync.md#webui-door-gate-and-app-brokered-access).
+> Today a local WebUI renders internal pages without a credential
+> ([cause](Platform-Login-and-Credential-Sync.md#current-behavior-investigated-2026-10-30)).
+
+What a user sees:
+
+- **Unauthenticated means the sign-in page and nothing else.** A visit to any
+  internal route (the dashboard, `/portal/*`, `/admin/*`, a task, a deep link,
+  a bookmark) without a valid session redirects to the sign-in page and keeps
+  the original path as a safe return-to. The server sends no internal page, no
+  internal route code and no internal data before the redirect, and the sign-in
+  page shows no navigation, page title or placeholder of the page that was
+  asked for. There is no in-page "Sign in to see ..." message on an internal
+  page.
+- **The same on every path in.** A typed URL, a deep link, a session that
+  expired or was revoked while a page was open (the page is cleared and the
+  user lands on sign-in), the back button after signing out, and the
+  background connections of the page (data requests, live event streams,
+  terminals) all end at sign-in or a `401` with no data.
+- **The public surface is only** the sign-in page, the files it needs, and a
+  health probe.
+- **Local WebUI is entered through the app.** By default the raw address in a
+  browser reaches the sign-in page only, which offers to open the Agent Harbor
+  app. The app signs itself in with a credential only it can obtain, so no
+  one-time link is needed. If the device's secure store cannot be used, access
+  is refused with a message that names the store problem and the explicit
+  escape hatch.
+- **Developer escape hatch.** `ah webui --open --link` (or the
+  `webui.access = "link"` setting) keeps today's one-time-link sign-in. It
+  warns on every use, and every page shows a persistent banner while it is on.
+  There is no setting that turns sign-in off.
+
+> **OSS single-user hub:** the local WebUI sign-in offers an API key, a
+> password and a passkey (WebAuthn). A passkey needs HTTPS or `localhost`.
+> Methods and rules: [Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
+
+### Health Page (Electron only) `(proposed)`
+
+☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors
+`ah health` and offers a fix button per issue. It is deliberately **not** a
+WebUI route: it must render when the daemon that serves the WebUI is stopped or
+is another build, and a daemon-served page would be stopped at the door gate
+([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+when it is not signed in. The WebUI has no Health route and links to none.
+Design, data source and states:
+[Agent-Harbor-GUI.md § Health Page](Agent-Harbor-GUI.md#health-page-proposed).
 
 ### Account Menu
 
@@ -1811,15 +1983,32 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   (available, limited, signed out, stale).
 - **Dense table (AL28).** One compact row per account
   ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
-  "Dense table"): the account with its agent, provider and plan; a 5-hour and
-  a weekly bar, each with the percentage and an ideal-burn marker at the
-  elapsed share of the window (green under it, amber over it, red and full
-  when depleted); the compact times to the resets; the bankable resets (a
-  greyed dash for a provider without them, a plain dash for a count not
-  observed yet); and the freshness, age and source of the newest reading, or
-  "Refreshing…" while a refresh runs. The least important columns collapse
+  "Dense table"): the account with its provider icon (a monogram badge named
+  by the provider, AL44), agent and plan; a 5-hour and a weekly bar, each with
+  an ideal-burn marker at the elapsed share of the window (green under it,
+  amber over it, red and full when depleted) and, from AL44, no printed
+  percentage (the share is in the meter's accessible value and the row
+  detail) but the window's ETA to its limit under it ("limit in ~1h40m", "ok
+  until reset"); the compact times to the resets; the **Resets** column (the
+  bankable resets, named "Bankable" before AL44; a greyed dash for a provider
+  without them, a plain dash for a count not observed yet); and the
+  freshness, age and source of the newest reading, "Refreshing…" while a
+  refresh runs, or why "Refresh all" did not refresh the account. Times are
+  relative, with a friendly local time on hover ("Thu 15:00"). The least important columns collapse
   first on narrow screens. The account's name opens its **row detail**, one at
   a time (`aria-expanded`, Enter or Space), which holds everything below.
+- **One adaptive layout (AL44 addendum, operator principle of 2026-11-02).**
+  The dense table is the page's only layout, in every data state: the hub's
+  view, the local fallback copy, a device without a hub, a daemon that sends
+  no `view`, fresh, stale or rolled-over readings, an account with no
+  reading yet, an empty list, every account filtered out, loading, an
+  unreadable list, an older server that omits the newer fields, a single
+  account and a narrow screen. Only the view line or banner, the cells and
+  a placeholder row in the table's body (under the same column headers)
+  change; there is no card list, separate empty page or loading page
+  ([Account-Limits-Dashboard.md § One adaptive layout](Account-Limits-Dashboard.md#one-adaptive-layout-operator-principle-2026-11-02),
+  which holds the state matrix). The `ah tui` limits page and the
+  `ah account-limits` table follow the same rule.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
   `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
   provider gives counts, and a reset countdown that ticks every second against
@@ -1870,9 +2059,17 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
+  fleet view through the daemon's relay, and a header line or warning
+  banner says where the data comes from, including when it is the local
+  fallback copy ([Account-Limits-Dashboard.md § Hub as the source of truth](Account-Limits-Dashboard.md#hub-as-the-source-of-truth)).
 - **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
   not signed in (`401 data-auth-required`) shows "Sign in to see your account
-  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  limits" naming `ah webui --open`, never an empty list. ☐ Proposed change
+  ([Sign-in Gate](#sign-in-gate-and-unauthenticated-behavior)): an
+  unauthenticated session never reaches this page. The server redirects it to
+  sign-in, and a session that ends while the page is open clears the page and
+  goes to sign-in, so this in-page notice is removed. The Electron app's GUI
   window sends its `AhUiToken` to `/api/v1/account-limits*`
   (`electron-app/src/main/daemon-ui-token.ts`).
 - **Never a secret.** The rows render only the view model's whitelist

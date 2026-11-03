@@ -18,10 +18,14 @@
 //!   daemon (milestone AL19b).
 //! * [`retention`]: the timer that prunes the history to the retention
 //!   tiers on every open server (milestone AL18).
+//! * [`relay`]: the device daemon's read-through relay of the account limits
+//!   reads to the hub, with its local copy as the marked fallback (milestone
+//!   AL40).
 
 pub mod agent_output;
 pub mod breakage;
 pub mod manual;
+pub mod relay;
 pub mod retention;
 pub mod scheduler;
 pub mod settings;

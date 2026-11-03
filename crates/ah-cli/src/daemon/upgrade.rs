@@ -10,12 +10,12 @@
 //! implementation_ and `Auto-Daemonization.md`; in short, the successor
 //! inherits the advertised socket paths from the predecessor PID file,
 //! prepares without touching anything the predecessor can observe, commits
-//! (records the commit in the hand-over record and asks the predecessor to
-//! drain via SIGTERM), waits a bounded time for the predecessor to let go —
-//! forcing it out past the deadline — then migrates, rebinds the sockets and
-//! republishes the PID file with its own pid. See `daemon::handover` for the
-//! commit record that keeps the coordinator from killing a committed
-//! successor.
+//! (asks the predecessor to drain via SIGTERM and records the commit in the
+//! hand-over record once the signal was delivered), waits a bounded time for
+//! the predecessor to let go — forcing it out past the deadline — then
+//! migrates, rebinds the sockets and republishes the PID file with its own
+//! pid. See `daemon::handover` for the commit record that keeps the
+//! coordinator from killing a committed successor.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -116,10 +116,22 @@ pub(crate) fn spawn_activation_successor(
     if let Some(runtime_gc_root) = successor.runtime_gc_root {
         cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
     }
+    // The installed-version id names the payload in the activation store's
+    // live references (`AH_RUNTIME_VERSION`, `AH_RUNNER_VERSION`). It is not
+    // the daemon's payload identity: the successor computes that for its own
+    // executable (`own_payload_version`), the value every strict client of
+    // its build compares with, so it must not inherit one either — the
+    // coordinator may run where a parent daemon's stamp is in the
+    // environment.
+    cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION");
+    // `AH_BIN` names the executable the successor identifies itself by and
+    // launches sessions with (`identity_executable`). Inherited, it would be
+    // the coordinator's, which may be another generation (an activation run
+    // from an old shell, or the rollback below, whose coordinator is the new
+    // build), and the Nix wrapper keeps an inherited value.
+    cmd.env("AH_BIN", successor.daemon_bin);
     if let Some(store_name) = successor.runtime_root.file_name().and_then(|name| name.to_str()) {
-        cmd.env("AH_RUNTIME_VERSION", store_name)
-            .env("AH_DAEMON_PAYLOAD_VERSION", store_name)
-            .env("AH_RUNNER_VERSION", store_name);
+        cmd.env("AH_RUNTIME_VERSION", store_name).env("AH_RUNNER_VERSION", store_name);
     }
 
     if let Some(task_manager_sock) = successor.existing.task_manager_sock.as_ref() {
@@ -334,9 +346,17 @@ pub(crate) fn wait_for_activation_successor_ready(
     let prepare_deadline = started + budgets.prepare;
     let takeover_deadline = started + budgets.takeover.max(budgets.prepare);
     let mut next_report = started + PROGRESS_REPORT_INTERVAL;
-    // Set once we know the predecessor has been (or may have been) asked to
-    // drain; from then on the successor is never killed.
+    // Set once we know the predecessor has been asked to drain (the record is
+    // `committed` or later); from then on the successor is never killed and
+    // the activation pointer is the successor's.
     let mut committed = false;
+    // Set when the abort at the prepare deadline found the record in doubt
+    // (`signalling`): the drain signal may have been delivered, so the
+    // successor is not killed, but nothing says it was, so the pointer is not
+    // published either. Superseded by `committed` once the record moves on or
+    // the predecessor lets go (see `in_doubt_resolved_by_release`); the
+    // successor exiting ends the wait either way.
+    let mut in_doubt = false;
     let mut pointer = PointerAtCommit::Unchanged;
     loop {
         // (1) Crash detection. Authoritative for every successor on every OS,
@@ -367,11 +387,22 @@ pub(crate) fn wait_for_activation_successor_ready(
                     log_file.display()
                 );
             }
+            // Before commit. A record left `signalling` means the successor
+            // died while sending the drain signal. The predecessor still holds
+            // its PID file (had it let go, this would count as after commit
+            // above), so whether the signal arrived shows only in what it does
+            // next.
+            let signal = if record.as_ref().is_some_and(|r| r.phase == HandoverPhase::Signalling) {
+                "it exited while asking the predecessor to drain, before recording whether the signal was delivered"
+            } else {
+                "the predecessor was never signalled"
+            };
             bail!(
-                "successor daemon pid {successor_pid} exited with status {status} before taking over {} ({}); the predecessor was never signalled: {}; its log is {}",
+                "successor daemon pid {successor_pid} exited with status {status} before taking over {} ({}); {signal}: {}; {}; its log is {}",
                 pid_file_path.display(),
                 describe_record(record.as_ref()),
                 describe_daemon_state(pid_file_path, old_pid),
+                pointer.describe(installed_version_dir),
                 log_file.display()
             );
         }
@@ -402,9 +433,8 @@ pub(crate) fn wait_for_activation_successor_ready(
 
         let now = Instant::now();
         if !committed {
-            if successor_record(pid_file_path, successor_pid, old_pid)
-                .is_some_and(|r| r.phase.is_committed())
-            {
+            let record = successor_record(pid_file_path, successor_pid, old_pid);
+            if record.as_ref().is_some_and(|r| r.phase.is_committed()) {
                 committed = true;
                 info!(
                     successor_pid,
@@ -412,8 +442,30 @@ pub(crate) fn wait_for_activation_successor_ready(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "successor daemon committed the hand-over; waiting for it to take over"
                 );
+            } else if in_doubt_resolved_by_release(record.as_ref(), || {
+                predecessor_released(pid_file_path, old_pid)
+            }) {
+                committed = true;
+                info!(
+                    successor_pid,
+                    old_pid,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "successor daemon did not record its commit, but the predecessor let go while it was signalling; treating the hand-over as committed"
+                );
             } else if now >= prepare_deadline {
-                committed = abort_or_continue(child, pid_file_path, old_pid, budgets.prepare)?;
+                match abort_or_continue(child, pid_file_path, old_pid, budgets.prepare)? {
+                    PastPrepare::Committed => committed = true,
+                    PastPrepare::InDoubt => {
+                        if !in_doubt {
+                            warn!(
+                                successor_pid,
+                                old_pid,
+                                "the successor's hand-over record is in doubt (signalling); not killing it and not publishing the activation pointer until it resolves"
+                            );
+                        }
+                        in_doubt = true;
+                    }
+                }
             }
             if committed {
                 // The point of no return has passed: the activation is the
@@ -438,6 +490,18 @@ pub(crate) fn wait_for_activation_successor_ready(
                     installed_version_dir,
                     log_file,
                 })
+            );
+        }
+        if !committed && in_doubt && now >= takeover_deadline {
+            // Neither killed (its signal may have been delivered) nor
+            // committed (nothing says it was): report what is known.
+            bail!(
+                "successor daemon pid {successor_pid} has not recorded whether its drain signal reached predecessor daemon pid {old_pid} after {:?} ({}); it was left running: {}; {}; its log is {}",
+                budgets.takeover,
+                describe_record(successor_record(pid_file_path, successor_pid, old_pid).as_ref()),
+                describe_daemon_state(pid_file_path, old_pid),
+                pointer.describe(installed_version_dir),
+                log_file.display()
             );
         }
         if now >= next_report {
@@ -471,16 +535,45 @@ pub(crate) fn wait_for_activation_successor_ready(
     }
 }
 
+/// Whether an in-doubt record (`signalling`) has been resolved as committed by
+/// observation: the predecessor has let go of its PID file (or exited).
+///
+/// A successor whose drain signal was delivered takes over even if it cannot
+/// record `committed` (`SuccessorHandover::commit`), so its record can stay
+/// `signalling` for the rest of the hand-over. A predecessor that was not
+/// signalled keeps its PID file and keeps serving, so its letting go is the
+/// proof that it was asked to drain (or is gone anyway, in which case the
+/// successor is the only daemon left to serve). Treating it as committed keeps
+/// the activation pointer published with the daemon that takes over, instead
+/// of leaving it on the predecessor's version while that daemon is gone.
+fn in_doubt_resolved_by_release(
+    record: Option<&super::handover::HandoverRecord>,
+    predecessor_released: impl FnOnce() -> bool,
+) -> bool {
+    record.is_some_and(|r| r.phase == HandoverPhase::Signalling) && predecessor_released()
+}
+
+/// Why the coordinator keeps waiting past the prepare deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PastPrepare {
+    /// The successor committed (or, for a successor that predates the record,
+    /// the predecessor let go): wait for the takeover, never kill it.
+    Committed,
+    /// The record reads `signalling` (see [`HandoverPhase::Signalling`]): do
+    /// not kill the successor, and do not treat the hand-over as committed.
+    InDoubt,
+}
+
 /// The prepare deadline has passed and the successor has not been seen to
-/// commit. Abort atomically unless it commits first. Returns `Ok(true)` when it
-/// turns out to be committed (keep waiting), and an error describing the clean
-/// rollback otherwise.
+/// commit. Abort atomically unless it commits first. Returns why to keep
+/// waiting when it turns out to be committed or in doubt, and an error
+/// describing the clean rollback otherwise.
 fn abort_or_continue(
     child: &mut std::process::Child,
     pid_file_path: &Path,
     old_pid: u32,
     prepare: Duration,
-) -> Result<bool> {
+) -> Result<PastPrepare> {
     let successor_pid = child.id();
     // A successor that predates the hand-over record never writes one. The
     // only evidence of its commit is the predecessor letting go; if it has,
@@ -491,7 +584,7 @@ fn abort_or_continue(
             successor_pid,
             old_pid, "legacy successor: predecessor already released; waiting for takeover"
         );
-        return Ok(true);
+        return Ok(PastPrepare::Committed);
     }
     let outcome = abort_unless_committed(pid_file_path, successor_pid, old_pid, || {
         let _ = child.kill();
@@ -511,8 +604,9 @@ fn abort_or_continue(
                 phase = record.phase.as_str(),
                 "successor daemon committed just before the prepare deadline; waiting for takeover"
             );
-            Ok(true)
+            Ok(PastPrepare::Committed)
         }
+        AbortOutcome::InDoubt(_) => Ok(PastPrepare::InDoubt),
         AbortOutcome::Aborted { last } => {
             bail!(
                 "successor daemon pid {successor_pid} did not take over {}: it did not finish preparing within {prepare:?} ({}); the hand-over was rolled back before the predecessor was signalled: {}",
@@ -675,6 +769,20 @@ pub(crate) fn signal_readiness_if_requested() {
 /// [`SuccessorHandover::commit`].
 pub(crate) fn send_drain_signal(pid: u32) -> Result<()> {
     info!(old_pid = pid, "requesting daemon hot-upgrade drain");
+    if should_fail_drain_signal() {
+        // Test hook: the signal is not sent and fails as `kill()` does with
+        // `EPERM`, the predecessor still alive. The delay holds the commit
+        // window open long enough for the coordinator, which polls the record
+        // every 50 ms, to observe whatever is recorded while it is open.
+        warn!(
+            old_pid = pid,
+            delay_ms = DRAIN_SIGNAL_FAULT_DELAY.as_millis() as u64,
+            "test hook: failing the hot-upgrade drain signal"
+        );
+        std::thread::sleep(DRAIN_SIGNAL_FAULT_DELAY);
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .with_context(|| format!("signalling old daemon pid {pid}"));
+    }
 
     #[cfg(unix)]
     {
@@ -916,6 +1024,19 @@ pub(crate) fn should_fail_upgrade_before_drain() -> bool {
     )
 }
 
+/// How long the `drain-signal` fault holds the commit window open before
+/// failing (see [`send_drain_signal`]).
+const DRAIN_SIGNAL_FAULT_DELAY: Duration = Duration::from_secs(1);
+
+/// Test hook (`AH_DAEMON_UPGRADE_FAULT=drain-signal`): the successor's drain
+/// signal fails while the predecessor is alive, as `kill()` does with `EPERM`.
+fn should_fail_drain_signal() -> bool {
+    matches!(
+        std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
+        Some("drain-signal")
+    )
+}
+
 pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
     let store_path = std::env::var_os("AH_ACTIVATION_STORE").map(std::path::PathBuf::from);
     let Some(store_path) = store_path else {
@@ -1122,5 +1243,36 @@ mod tests {
             log_path.display(),
             log_size
         );
+    }
+
+    /// Only an in-doubt record is resolved by the predecessor letting go: a
+    /// record before `signalling` (or none) never is — a legacy successor is
+    /// handled by `abort_or_continue` — and a predecessor still holding its PID
+    /// file leaves the record in doubt.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn in_doubt_is_resolved_only_by_the_predecessor_letting_go() {
+        let record = |phase| super::super::handover::HandoverRecord {
+            successor_pid: 2,
+            predecessor_pid: 1,
+            phase,
+            updated_at_ms: 0,
+            detail: None,
+        };
+        let signalling = record(HandoverPhase::Signalling);
+        assert!(in_doubt_resolved_by_release(Some(&signalling), || true));
+        assert!(!in_doubt_resolved_by_release(Some(&signalling), || false));
+        for phase in [
+            HandoverPhase::Preparing,
+            HandoverPhase::Aborted,
+            HandoverPhase::FailedBeforeCommit,
+        ] {
+            let r = record(phase);
+            assert!(
+                !in_doubt_resolved_by_release(Some(&r), || true),
+                "{phase:?} must not be resolved as committed"
+            );
+        }
+        assert!(!in_doubt_resolved_by_release(None, || true));
     }
 }

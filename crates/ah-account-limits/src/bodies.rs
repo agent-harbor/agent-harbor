@@ -94,6 +94,19 @@
 //!   (five-hour `unit` 3, weekly `unit` 6, resets in epoch milliseconds).
 //!   That the Coding Plan has five-hour and weekly windows is documented
 //!   (docs.z.ai). AL20's live step confirms the shape.
+//! * **MiniMax** `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+//!   ([`parse_minimax_remains`]; milestone AL29): `{model_remains:
+//!   [{model_name, start_time, end_time, remains_time,
+//!   current_interval_total_count, current_interval_usage_count}],
+//!   base_resp: {status_code, status_msg}}`. **Unconfirmed on the wire**:
+//!   MiniMax documents the Token Plan (<https://platform.minimax.io/docs/token-plan/intro>)
+//!   but not this body; the layout is the community scripts' reading
+//!   (cc-switch's extractor, the OpenClaw `minimax-usage` skills). They
+//!   **disagree** on whether `current_interval_usage_count` counts the
+//!   requests used or the requests remaining, so the parser states each
+//!   window's length, total and reset and leaves its used share unknown
+//!   until AL29's live step settles the member's meaning (AL-AREQ9: never a
+//!   guessed reading).
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
@@ -136,6 +149,7 @@ use ah_domain_types::model_defaults::identifiers;
 use serde_json::{Map, Value};
 
 use crate::ObservedAccount;
+use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{
     CODEX_DEFAULT_LIMIT_ID, codex_credits_balance, codex_window_kind_and_scope,
     parse_reset_time_ms, status_from_used_percent,
@@ -177,6 +191,10 @@ pub enum UsageEndpoint {
     /// `GET https://api.z.ai/api/monitor/usage/quota/limit` (the GLM Coding
     /// Plan's quota windows; milestone AL20, unconfirmed on the wire).
     ZaiQuotaLimit,
+    /// `GET https://www.minimax.io/v1/api/openplatform/coding_plan/remains`
+    /// (the MiniMax Token Plan's per-model request windows; milestone AL29,
+    /// unconfirmed on the wire).
+    MinimaxRemains,
 }
 
 impl UsageEndpoint {
@@ -190,6 +208,7 @@ impl UsageEndpoint {
         UsageEndpoint::DeepSeekBalance,
         UsageEndpoint::MoonshotBalance,
         UsageEndpoint::ZaiQuotaLimit,
+        UsageEndpoint::MinimaxRemains,
     ];
 
     /// The request path, without a query string. It is the window's
@@ -204,6 +223,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "/user/balance",
             UsageEndpoint::MoonshotBalance => "/v1/users/me/balance",
             UsageEndpoint::ZaiQuotaLimit => "/api/monitor/usage/quota/limit",
+            UsageEndpoint::MinimaxRemains => "/v1/api/openplatform/coding_plan/remains",
         }
     }
 
@@ -216,7 +236,8 @@ impl UsageEndpoint {
             | UsageEndpoint::OpenRouterKey
             | UsageEndpoint::DeepSeekBalance
             | UsageEndpoint::MoonshotBalance
-            | UsageEndpoint::ZaiQuotaLimit => "GET",
+            | UsageEndpoint::ZaiQuotaLimit
+            | UsageEndpoint::MinimaxRemains => "GET",
             UsageEndpoint::GeminiRetrieveUserQuota => "POST",
         }
     }
@@ -251,6 +272,10 @@ impl UsageEndpoint {
             // (`open.bigmodel.cn`) serves the same path for its own accounts
             // and is not matched.
             UsageEndpoint::ZaiQuotaLimit => &["api.z.ai"],
+            // The international origin only, as for Kimi and Z.ai: the China
+            // platform (`www.minimaxi.com`) serves the same path for its own,
+            // separate accounts and is not matched.
+            UsageEndpoint::MinimaxRemains => &["www.minimax.io"],
         }
     }
 
@@ -265,6 +290,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => LimitProvider::DeepSeek,
             UsageEndpoint::MoonshotBalance => LimitProvider::Moonshot,
             UsageEndpoint::ZaiQuotaLimit => LimitProvider::Zai,
+            UsageEndpoint::MinimaxRemains => LimitProvider::Minimax,
         }
     }
 
@@ -280,6 +306,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => "deepseek.balance",
             UsageEndpoint::MoonshotBalance => "moonshot.balance",
             UsageEndpoint::ZaiQuotaLimit => "zai.quota_limit",
+            UsageEndpoint::MinimaxRemains => "minimax.remains",
         }
     }
 
@@ -324,6 +351,7 @@ impl UsageEndpoint {
             UsageEndpoint::DeepSeekBalance => DEEPSEEK_VARIANTS,
             UsageEndpoint::MoonshotBalance => MOONSHOT_VARIANTS,
             UsageEndpoint::ZaiQuotaLimit => ZAI_VARIANTS,
+            UsageEndpoint::MinimaxRemains => MINIMAX_VARIANTS,
         }
     }
 
@@ -591,6 +619,13 @@ fn read_body_reading(
     body: &UsageBody,
 ) -> Result<UsageReading, VariantError> {
     let (variant, mut windows) = read_variant(endpoint.variants(), body)?;
+    // Milestone AL48: whether the body shows a 5-hour limit, read from the
+    // variant's own windows and anchors, before the optional members add
+    // theirs.
+    let five_hour_verdict = match endpoint {
+        UsageEndpoint::AnthropicOauthUsage => anthropic_five_hour_verdict(body, &windows),
+        _ => None,
+    };
     let mut field_drifts = Vec::new();
     for (window, failure) in optional_members(endpoint, body) {
         match failure {
@@ -604,6 +639,9 @@ fn read_body_reading(
                 },
             }),
         }
+    }
+    if let Some(verdict) = five_hour_verdict {
+        windows.push(five_hour_marker_window(endpoint, verdict));
     }
     Ok(UsageReading {
         variant,
@@ -936,6 +974,73 @@ pub(crate) fn scope_from_display_name(name: &str) -> String {
         }
     }
     scope.trim_end_matches('_').to_string()
+}
+
+/// The `kind` of the `limits[]` entry that is the 5-hour (session) limit in
+/// the existing fixtures (`anthropic.oauth_usage/v1.json`: `{"kind":
+/// "session", "group": "session", …}`), the only spelling read (spec §
+/// "Accounts with no 5-hour limit", signal (a)).
+const ANTHROPIC_SESSION_LIMIT_KIND: &str = "session";
+
+/// What an Anthropic usage body says about the account's 5-hour limit
+/// (milestone AL48; spec § "Accounts with no 5-hour limit", signal (a)),
+/// from the variant's `windows` and the body's anchors:
+///
+/// * **present** when `five_hour` yielded the account-wide `rolling_5h`
+///   window (the idle reading included), or `limits[]` holds an entry of
+///   `kind` `session`;
+/// * **absent** when `five_hour` is missing or `null`, `limits[]` is an
+///   array with no `session` entry, and `seven_day` yielded the account-wide
+///   weekly window (the body reads the account's limits, so it is not an
+///   empty or partial answer);
+/// * `None` (no evidence) otherwise, such as a body with no `limits[]`.
+///
+/// How a verified account's body really represents the missing limit is
+/// unconfirmed (spec Open Question 25): nothing beyond the fixtures' members
+/// is read, and a shape this rule does not know is no evidence.
+fn anthropic_five_hour_verdict(
+    body: &UsageBody,
+    windows: &[BodyWindow],
+) -> Option<FiveHourVerdict> {
+    let members = body.members()?;
+    let account_wide = |kind| {
+        windows
+            .iter()
+            .any(|window| window.window_kind == kind && window.scope.is_empty())
+    };
+    let session_entry = members.get("limits").and_then(Value::as_array).map(|limits| {
+        limits.iter().any(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some(ANTHROPIC_SESSION_LIMIT_KIND)
+        })
+    });
+    if account_wide(WindowKind::Rolling5h) || session_entry == Some(true) {
+        return Some(FiveHourVerdict::Present);
+    }
+    let five_hour_missing = matches!(members.get("five_hour"), None | Some(Value::Null));
+    (five_hour_missing && session_entry == Some(false) && account_wide(WindowKind::Weekly))
+        .then_some(FiveHourVerdict::Absent)
+}
+
+/// The 5-hour-limit marker of a usage body (milestone AL48): an `other`
+/// window scoped [`crate::FIVE_HOUR_LIMIT_API_SCOPE`] whose `label` is the
+/// verdict, with no value. Every path that records the body's windows (the
+/// proxy, the provider-API collector, the browser collector's JSON route)
+/// records it with them.
+fn five_hour_marker_window(endpoint: UsageEndpoint, verdict: FiveHourVerdict) -> BodyWindow {
+    BodyWindow {
+        endpoint,
+        window_kind: WindowKind::Other,
+        scope: FiveHourSignal::UsageApi.scope().to_string(),
+        label: Some(verdict.as_str().to_string()),
+        used_percent: None,
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: WindowStatus::Ok,
+        reset_at_ms: None,
+        reset_basis: ResetBasis::Absolute,
+        window_seconds: None,
+    }
 }
 
 /// The Anthropic body's variants.
@@ -2583,6 +2688,147 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     Ok(windows)
 }
 
+// ---------------------------------------------------------------------------
+// MiniMax /v1/api/openplatform/coding_plan/remains (milestone AL29)
+// ---------------------------------------------------------------------------
+
+/// The unit of a MiniMax Token Plan window: model requests (the community
+/// scripts and the console both count requests, "次数").
+pub const MINIMAX_REMAINS_UNIT: &str = "requests";
+
+/// The longest model name the parser keeps as a window scope. A longer one
+/// is not a model id and is drift.
+const MINIMAX_MODEL_SCOPE_MAX: usize = 48;
+
+/// The MiniMax body's variants.
+const MINIMAX_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: minimax_v1_recognise,
+    parse: minimax_v1_parse,
+}];
+
+/// `v1`: an object with a top-level `model_remains` array.
+fn minimax_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("model_remains"))
+        .is_some_and(Value::is_array)
+}
+
+/// A model name as a window scope: lowercased, ASCII letters, digits, `.`,
+/// `_` and `-` only, at most [`MINIMAX_MODEL_SCOPE_MAX`] bytes. `None` for
+/// anything else, which the caller reports as drift rather than storing
+/// arbitrary body text.
+fn minimax_model_scope(name: &str) -> Option<String> {
+    let name = name.trim().to_ascii_lowercase();
+    let valid = !name.is_empty()
+        && name.len() <= MINIMAX_MODEL_SCOPE_MAX
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    valid.then_some(name)
+}
+
+/// Parse a `GET /v1/api/openplatform/coding_plan/remains` body. The body must
+/// be an object with a `model_remains` array; a `base_resp.status_code`
+/// other than 0 is an error envelope answered with HTTP 200, and drift.
+///
+/// Each entry with a positive `current_interval_total_count` is one window,
+/// scoped by its `model_name` ([`minimax_model_scope`]): its length is
+/// `end_time - start_time` (a five-hour interval is `rolling_5h`, a day
+/// `daily`, any other length `other`), its reset is `end_time`, its limit
+/// the total, in [`MINIMAX_REMAINS_UNIT`]. Its used share and status are
+/// **unknown**: whether `current_interval_usage_count` counts used or
+/// remaining requests is unconfirmed (module docs), so neither reading is
+/// stored. The count is still checked: a negative one, or one above the
+/// total (impossible under either reading), is drift. So is an interval
+/// that ends before it starts, two entries for one model, an unusable model
+/// name, and a body with no window at all.
+pub fn parse_minimax_remains(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::MinimaxRemains, body, now_ms)
+}
+
+fn minimax_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::MinimaxRemains;
+    let root = root(body)?;
+    if let Some(base) = root.object("base_resp")? {
+        if base.number("status_code")?.is_some_and(|code| code != 0.0) {
+            return Err(base.out_of_range("status_code"));
+        }
+    }
+    let models = root.required(
+        "model_remains",
+        Expected::Array,
+        root.array("model_remains")?,
+    )?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for item in models.iter() {
+        let model = models.object(item)?;
+        let total = model.required(
+            "current_interval_total_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_total_count")?,
+        )?;
+        if total <= 0.0 {
+            // A model this plan does not meter.
+            continue;
+        }
+        let count = model.required(
+            "current_interval_usage_count",
+            Expected::Number,
+            non_negative(&model, "current_interval_usage_count")?,
+        )?;
+        if count > total {
+            return Err(model.out_of_range("current_interval_usage_count"));
+        }
+        let name = model.required("model_name", Expected::String, model.string("model_name")?)?;
+        let scope = minimax_model_scope(name).ok_or_else(|| model.out_of_range("model_name"))?;
+        let start = model.required(
+            "start_time",
+            Expected::Number,
+            model.reset_time("start_time")?,
+        )?;
+        let end = model.required("end_time", Expected::Number, model.reset_time("end_time")?)?;
+        // `remains_time` (time left in the interval) is read for its type only.
+        model.number("remains_time")?;
+        if end <= start {
+            return Err(model.out_of_range("end_time"));
+        }
+        let seconds = (end - start) / 1_000;
+        let window_kind = match seconds {
+            FIVE_HOURS_SECONDS => WindowKind::Rolling5h,
+            86_400 => WindowKind::Daily,
+            _ => WindowKind::Other,
+        };
+        if windows.iter().any(|window| window.scope == scope) {
+            // Two entries for one model: which one counts is unknown.
+            return Err(model.out_of_range("model_name"));
+        }
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind,
+            scope,
+            label: Some("model_requests".to_string()),
+            used_percent: None,
+            used: None,
+            limit_value: Some(total),
+            unit: Some(MINIMAX_REMAINS_UNIT.to_string()),
+            status: WindowStatus::Unknown,
+            reset_at_ms: Some(end),
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: Some(seconds),
+        });
+    }
+    if windows.is_empty() {
+        return Err(failure(
+            FieldClass::MissingField,
+            models.path.clone(),
+            Expected::Object,
+            Observed::Missing,
+        ));
+    }
+    Ok(windows)
+}
+
 /// The members a Z.ai body may name its plan in, in CodexBar's order.
 const ZAI_PLAN_MEMBERS: &[&str] = &["planName", "plan", "plan_type", "packageName", "level"];
 
@@ -2750,9 +2996,20 @@ mod tests {
         assert_close(credits.used, 12.5);
         assert_eq!(credits.unit.as_deref(), Some("usd"));
         assert_eq!(credits.status, WindowStatus::Ok);
+        // Milestone AL48: the body shows a 5-hour limit (its `five_hour`
+        // window and its `limits[]` `session` entry), so it carries the
+        // usage-API 5-hour-limit marker, `present`.
+        let marker = window(
+            &anthropic,
+            WindowKind::Other,
+            crate::FIVE_HOUR_LIMIT_API_SCOPE,
+        );
+        assert_eq!(marker.label.as_deref(), Some("present"));
+        assert_eq!(marker.used_percent, None);
+        assert_eq!(marker.reset_at_ms, None);
         // No window for null members, the unknown session limit or anything
         // else.
-        assert_eq!(anthropic.len(), 7, "{anthropic:#?}");
+        assert_eq!(anthropic.len(), 8, "{anthropic:#?}");
         assert!(anthropic.iter().all(|w| w.endpoint == UsageEndpoint::AnthropicOauthUsage));
 
         // ChatGPT: primary, secondary, per-limit scopes and credits.

@@ -62,6 +62,9 @@ ah-bot-manager = { workspace = true }
 
 # Core functionality
 ah-account-limits = { workspace = true }
+# The hub-view reader the device daemon relays its account limits reads
+# through (milestone AL40).
+ah-account-limits-hub = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
@@ -118,6 +121,7 @@ ah-llm-cost = { workspace = true }
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-subscriptions = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
@@ -171,9 +175,18 @@ ah-scheduled-tasks-parser = { workspace = true }
 # server's `bind()` spawns one instance and stashes its wake-up channel
 # on `AppState` so PATCH handlers can signal "the schedule changed".
 ah-scheduled-tasks-runtime = { workspace = true }
+# SDS17: the screen-activity archive index (`ScreenActivityIndex`) the history
+# delivery surface searches, and its trust modes.
+ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+# TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
+# event-stream payload through `ah_third_party_sinks::ahr_event_stream`, so a
+# session under a third-party grant records the event's tag, index, correlation
+# digest, length and SHA-256 instead of the serialized event. A trusted-local
+# session's payload is unchanged, byte for byte.
+ah-third-party-sinks = { workspace = true }
 ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true, features = ["remote"] }

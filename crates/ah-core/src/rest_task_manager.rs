@@ -770,6 +770,35 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A session-silence incident (HD-AREQ2): a warning line, so a reader
+        // hydrating the session sees that the proxy stopped hearing from it.
+        ah_rest_api_contract::SessionEvent::ProxySilence(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "proxy-silence({} {} after {} ms)",
+                String::from_utf8_lossy(&event.state),
+                String::from_utf8_lossy(&event.class),
+                event.silent_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // The verdict an investigation reached (HD-AREQ3): the answer to
+        // the line above, so it is hydrated beside it. Every field is from
+        // a closed vocabulary.
+        ah_rest_api_contract::SessionEvent::InvestigationVerdict(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "silence-investigation({}{})",
+                String::from_utf8_lossy(&event.verdict),
+                match String::from_utf8_lossy(&event.mechanism) {
+                    mechanism if mechanism.is_empty() => String::new(),
+                    mechanism => format!(":{mechanism}"),
+                }
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -787,6 +816,135 @@ pub(crate) fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::Dat
     parsed.unwrap_or_else(chrono::Utc::now)
 }
 
+/// The `POST /api/v1/tasks` request a task launch sends: the REST task
+/// manager's, and (Self-Hosted-Fleet M14) the daemon's when it creates a
+/// launch with a fleet target on a connected server
+/// (`ah_server::fleet_tasks`), so both describe a launch the same way.
+#[must_use]
+pub fn create_task_request_for_launch(
+    params: &TaskLaunchParams,
+) -> ah_rest_api_contract::CreateTaskRequest {
+    let selector_repo = starting_point_selector_repo(params.starting_point());
+    let repository = selector_repo.as_deref().or_else(|| {
+        let repository = params.repository();
+        (!repository.is_empty()).then_some(repository)
+    });
+    let repo_url = repository.and_then(|repository| url::Url::parse(repository).ok());
+    let workspace_path = repository.filter(|_| repo_url.is_none()).map(str::to_string);
+
+    // Use agents directly from parameters
+    let agents: Vec<ah_domain_types::AgentChoice> = params.models().to_vec();
+
+    let repo = ah_rest_api_contract::RepoConfig {
+        mode: if repo_url.is_some() {
+            ah_rest_api_contract::RepoMode::Git
+        } else {
+            ah_rest_api_contract::RepoMode::None
+        },
+        url: repo_url,
+        branch: Some(params.branch().to_string()),
+        commit: None,
+    };
+
+    let runtime = ah_rest_api_contract::RuntimeConfig {
+        runtime_type: ah_rest_api_contract::RuntimeType::Local,
+        devcontainer_path: None,
+        resources: None,
+    };
+
+    // Convert AgentOutputConfig to REST API OutputConfig
+    let output_config = params.output_config();
+    let output = ah_rest_api_contract::OutputConfig {
+        format: match output_config.output_format {
+            ah_domain_types::OutputFormat::Text => ah_rest_api_contract::OutputFormatConfig::Text,
+            ah_domain_types::OutputFormat::BasicText => {
+                ah_rest_api_contract::OutputFormatConfig::BasicText
+            }
+            ah_domain_types::OutputFormat::Json => ah_rest_api_contract::OutputFormatConfig::Json,
+            ah_domain_types::OutputFormat::StreamJson => {
+                ah_rest_api_contract::OutputFormatConfig::StreamJson
+            }
+        },
+        flavor: match output_config.agent_ui_style {
+            ah_domain_types::AgentUiStyle::Native => {
+                ah_rest_api_contract::OutputFlavorConfig::Native
+            }
+            ah_domain_types::AgentUiStyle::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
+        },
+        non_interactive: output_config.non_interactive,
+    };
+
+    // Build sandbox configuration from task launch parameters.
+    // Only include sandbox config if any sandbox-related options are specified.
+    let sandbox = if params.allow_egress().is_some()
+        || params.allow_containers().is_some()
+        || params.allow_vms().is_some()
+    {
+        let mut sandbox_config = ah_rest_api_contract::SandboxConfig::default();
+
+        // Map individual options to SandboxConfig fields
+        if let Some(allow_egress) = params.allow_egress() {
+            sandbox_config.allow_network = Some(allow_egress);
+        }
+        if let Some(allow_containers) = params.allow_containers() {
+            sandbox_config.containers = Some(allow_containers);
+        }
+        if let Some(allow_vms) = params.allow_vms() {
+            sandbox_config.vm = Some(allow_vms);
+            // If VMs are allowed, also allow KVM for hardware acceleration
+            if allow_vms {
+                sandbox_config.allow_kvm = Some(true);
+            }
+        }
+
+        Some(sandbox_config)
+    } else {
+        None
+    };
+
+    ah_rest_api_contract::CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: params.description().to_string(),
+        repo,
+        runtime,
+        workspace: None,
+        workspace_path,
+        working_copy_mode: None,
+        sandbox,
+        secret_shielding: None,
+        sudo: None,
+        agents,
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output,
+        task_executor: None, // Uses default (native for API)
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: vec![],
+        fleet: None, // No fleet configuration
+        from_snapshot: starting_point_snapshot_selector(params.starting_point()),
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        // Tasks started here arrived on the CLI channel, so their
+        // feedback requests return to it (Communication-Channels.md).
+        origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
+            ah_rest_api_contract::builtin_channel::CLI,
+        )),
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    }
+}
+
 #[async_trait]
 impl<C> TaskManager for GenericRestTaskManager<C>
 where
@@ -797,129 +955,7 @@ where
     }
 
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
-        let selector_repo = starting_point_selector_repo(params.starting_point());
-        let repository = selector_repo.as_deref().or_else(|| {
-            let repository = params.repository();
-            (!repository.is_empty()).then_some(repository)
-        });
-        let repo_url = repository.and_then(|repository| url::Url::parse(repository).ok());
-        let workspace_path = repository.filter(|_| repo_url.is_none()).map(str::to_string);
-
-        // Use agents directly from parameters
-        let agents: Vec<ah_domain_types::AgentChoice> = params.models().to_vec();
-
-        let repo = ah_rest_api_contract::RepoConfig {
-            mode: if repo_url.is_some() {
-                ah_rest_api_contract::RepoMode::Git
-            } else {
-                ah_rest_api_contract::RepoMode::None
-            },
-            url: repo_url,
-            branch: Some(params.branch().to_string()),
-            commit: None,
-        };
-
-        let runtime = ah_rest_api_contract::RuntimeConfig {
-            runtime_type: ah_rest_api_contract::RuntimeType::Local,
-            devcontainer_path: None,
-            resources: None,
-        };
-
-        // Convert AgentOutputConfig to REST API OutputConfig
-        let output_config = params.output_config();
-        let output = ah_rest_api_contract::OutputConfig {
-            format: match output_config.output_format {
-                ah_domain_types::OutputFormat::Text => {
-                    ah_rest_api_contract::OutputFormatConfig::Text
-                }
-                ah_domain_types::OutputFormat::BasicText => {
-                    ah_rest_api_contract::OutputFormatConfig::BasicText
-                }
-                ah_domain_types::OutputFormat::Json => {
-                    ah_rest_api_contract::OutputFormatConfig::Json
-                }
-                ah_domain_types::OutputFormat::StreamJson => {
-                    ah_rest_api_contract::OutputFormatConfig::StreamJson
-                }
-            },
-            flavor: match output_config.agent_ui_style {
-                ah_domain_types::AgentUiStyle::Native => {
-                    ah_rest_api_contract::OutputFlavorConfig::Native
-                }
-                ah_domain_types::AgentUiStyle::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
-            },
-            non_interactive: output_config.non_interactive,
-        };
-
-        // Build sandbox configuration from task launch parameters.
-        // Only include sandbox config if any sandbox-related options are specified.
-        let sandbox = if params.allow_egress().is_some()
-            || params.allow_containers().is_some()
-            || params.allow_vms().is_some()
-        {
-            let mut sandbox_config = ah_rest_api_contract::SandboxConfig::default();
-
-            // Map individual options to SandboxConfig fields
-            if let Some(allow_egress) = params.allow_egress() {
-                sandbox_config.allow_network = Some(allow_egress);
-            }
-            if let Some(allow_containers) = params.allow_containers() {
-                sandbox_config.containers = Some(allow_containers);
-            }
-            if let Some(allow_vms) = params.allow_vms() {
-                sandbox_config.vm = Some(allow_vms);
-                // If VMs are allowed, also allow KVM for hardware acceleration
-                if allow_vms {
-                    sandbox_config.allow_kvm = Some(true);
-                }
-            }
-
-            Some(sandbox_config)
-        } else {
-            None
-        };
-
-        let request = ah_rest_api_contract::CreateTaskRequest {
-            execution_profile: None,
-            budget: None,
-            org_id: None,
-            project_id: None,
-            prompt: params.description().to_string(),
-            repo,
-            runtime,
-            workspace: None,
-            workspace_path,
-            working_copy_mode: None,
-            sandbox,
-            secret_shielding: None,
-            sudo: None,
-            agents,
-            llm_provider: None,
-            statistics: None,
-            delivery: None,
-            output,
-            task_executor: None, // Uses default (native for API)
-            extras: None,
-            manager: None,
-            labels: std::collections::HashMap::new(),
-            webhooks: vec![],
-            fleet: None, // No fleet configuration
-            from_snapshot: starting_point_snapshot_selector(params.starting_point()),
-            context_files: None,
-            task_context_files: None,
-            with_desktop: None,
-            allow_desktop_sharing: false,
-            parent_session_id: None,
-            requires: Vec::new(),
-            // Tasks started here arrived on the CLI channel, so their
-            // feedback requests return to it (Communication-Channels.md).
-            origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
-                ah_rest_api_contract::builtin_channel::CLI,
-            )),
-            sub_session_launch: None,
-            priority: None,
-            allowed_tools: None,
-        };
+        let request = create_task_request_for_launch(&params);
 
         // Make the API call
         match self.client.create_task(&request).await {
@@ -1218,6 +1254,7 @@ mod tests {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
 

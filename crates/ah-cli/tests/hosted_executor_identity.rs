@@ -1550,6 +1550,7 @@ async fn redeem_session_vm_token(
         &org.org_id,
         Some("ah-local-default".to_string()),
         session_id,
+        None,
     );
     let minted = hosted.enrollment.token_issuer.mint(scope).expect("mint the VM's token");
     hosted

@@ -9,5 +9,6 @@ Gemini CLI's `RetrieveUserQuotaResponse` and `LoadCodeAssistResponse`, the
 community `copilot-api`'s `CopilotUsageResponse`, OpenRouter's documented
 `/api/v1/key`; milestone AL20: DeepSeek's documented `/user/balance`, the Kimi
 platform's documented `/v1/users/me/balance` and the community CodexBar's
-reading of Z.ai's `/api/monitor/usage/quota/limit`). Every value is invented: no real account, email, organization
+reading of Z.ai's `/api/monitor/usage/quota/limit`; milestone AL29: the community scripts' reading of MiniMax's
+`/v1/api/openplatform/coding_plan/remains`, whose `unknown.json` is the `data`-wrapped form one script also accepts). Every value is invented: no real account, email, organization
 or project. `tests/variants.rs` reads them.

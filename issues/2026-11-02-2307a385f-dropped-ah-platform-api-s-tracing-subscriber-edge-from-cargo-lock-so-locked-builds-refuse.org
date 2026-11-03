@@ -1,0 +1,76 @@
+#+TITLE: 2307a385f dropped ah-platform-api's tracing-subscriber edge from Cargo.lock, so every --locked build of agents refuses to start
+
+* Issue
+  :PROPERTIES:
+  :status: resolved by db7a9cada (2026-11-02)
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor agents @ 14e0ad51c (platform pin 158415fc)
+  :area: Cargo.lock, the platform submodule pin
+  :END:
+
+* Observed
+
+  On the =agents= tip, with the pinned =platform= checked out and a pristine
+  =Cargo.lock=:
+
+  #+begin_example
+  cargo metadata --locked --offline --format-version 1
+  error: cannot update the lock file …/Cargo.lock because --locked was passed to prevent this
+  #+end_example
+
+  Any build without =--locked= (=just test-rust-package …=,
+  =just test-rust-package-focused …=) rewrites the lock, adding one line to
+  =ah-platform-api='s dependency list:
+
+  #+begin_example
+  @@ name = "ah-platform-api"
+     "tracing",
+  +  "tracing-subscriber",
+     "unicode-normalization",
+  #+end_example
+
+  =just lint-rust= runs =cargo clippy --locked=, so it refuses on this tree,
+  and every developer and agent build leaves a modified =Cargo.lock= behind.
+
+* Cause
+
+  - =1f0ed7a81= ("chore(platform): move the pin to TPWI M29 D1's writers")
+    moved =platform= from =e8caaf6b= to =158415fc=. There
+    =crates/ah-platform-api/Cargo.toml= gains =tracing-subscriber = "0.3"=
+    (platform =766bd24=), and the commit added the matching line to
+    =Cargo.lock=.
+  - =2307a385f= ("fix(fs-snapshots): an ah-lite launch snapshots nothing; …")
+    regenerated =Cargo.lock= for its own new dependencies (=tempfile= and
+    =which 7.0.3= of =ah-snapshot-service=) in a tree whose =platform= was
+    still at the old pin, and the regeneration removed that line again:
+
+  #+begin_example
+  git diff 2307a385f^ 2307a385f -- Cargo.lock
+     "tracing",
+  -  "tracing-subscriber",
+     "unicode-normalization",
+     …
+  +  "tempfile",
+     …
+  +  "which 7.0.3",
+  #+end_example
+
+  The lock line is present at =1f0ed7a81= and in the two merges that
+  followed it on the first-parent history, and absent from =2307a385f= on.
+
+* Resolution
+
+  =db7a9cada= ("fix(fs-snapshots): the machine-wide socket refusal is not
+  Linux-only") restores exactly the missing line. On the =agents= tip
+  (=7521d7f30=), with the pinned =platform= checked out,
+  =cargo metadata --locked --offline= succeeds and a regeneration leaves
+  =Cargo.lock= unchanged.
+
+  Why the existing =cargo-lock-is-locked= hook let =2307a385f= through, and
+  the guard that would stop it recurring, are a follow-up:
+  =2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org=.
+
+* Verification
+
+  =cargo metadata --locked --offline= succeeds on a fresh checkout of
+  =agents= with =git submodule update --init platform=.

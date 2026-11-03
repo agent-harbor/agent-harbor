@@ -128,6 +128,15 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Parse `--description <TEXT>`: the one rule a session description follows
+/// everywhere it is stored or sent
+/// (`ah_rest_api_contract::normalize_session_description`), so a launch is
+/// refused before it starts rather than having its label dropped later.
+fn parse_session_description(text: &str) -> Result<String, String> {
+    ah_rest_api_contract::normalize_session_description(text)
+        .map_err(|error| format!("invalid --description: {error}"))
+}
+
 /// Built-in `--llm-api` aliases → base URL. Local backends first, then the
 /// well-known cloud providers (mirrors the proxy's provider base URLs). User
 /// `[[llm-provider]]` presets take precedence over these.
@@ -313,6 +322,19 @@ pub struct CommonAgentFlags {
     #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
     pub requires: Vec<String>,
 
+    /// Start the session on this server instead of on this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (`specs/Self-Hosted-Fleet.md` §3.5) — exactly as
+    /// `ah agent start --server`. With `--executor` or `--requires` the
+    /// server places the session on one of its enrolled executors (§3.4).
+    /// The launch is then a thin REST client of the server: nothing is
+    /// recorded, detached or provisioned here. `--api-base-url` wins when
+    /// both are given.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
@@ -436,9 +458,9 @@ pub struct CommonAgentFlags {
     /// `ah session new`) so prepending `ah` to an existing command runs directly in
     /// the current working copy with minimal impact. Pass `--working-copy auto`
     /// (or `cow-overlay` / `worktree`) to provision an isolated working copy.
-    /// Accepted values: `in-place|auto|cow-overlay|worktree`. The legacy alias
-    /// `isolated` is still accepted for backward compatibility and decodes to
-    /// `auto`.
+    /// Accepted values: `in-place|auto|cow-overlay|worktree`; `auto` and
+    /// `isolated` name the same mode (a CoW overlay, else a worktree, never in
+    /// place).
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
@@ -447,14 +469,28 @@ pub struct CommonAgentFlags {
     /// Defaults to `auto`, which per
     /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
-    /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
-    /// requested but only Git qualifies, the orchestrator falls back to a
-    /// worktree and emits a diagnostic.
+    /// AgentHarborFS → Git and picks the highest-scoring one to prepare an
+    /// isolated working copy. When a CoW overlay is requested but only Git
+    /// qualifies, the orchestrator falls back to a worktree and emits a
+    /// diagnostic. Continuous snapshots (one after every file-changing tool
+    /// call) are off unless this names a provider (or the `fs-snapshots`
+    /// configuration key does); `auto` does not turn them on. `disable` takes
+    /// no snapshots at all; with `--working-copy in-place` no workspace is
+    /// prepared either.
     /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 
-    /// Controls whether third-party agents run with an Agent Harbor managed HOME.
+    /// Whose HOME the agent runs with: an Agent Harbor managed one
+    /// (`isolated`, the default) or the caller's own (`host`).
+    ///
+    /// With `host` the agent keeps its own configuration and login. A stored
+    /// account (`--account`, or one the selection policy chooses without
+    /// prompting) is projected without writing the caller's HOME, and needs
+    /// `--no-sandbox`. `ah <agent> --no-sandbox --working-copy in-place
+    /// --fs-snapshots disable --home-isolation host` runs the agent as if it
+    /// were run directly, still recorded and monitored. See
+    /// `specs/CLI/direct-launchers.md` § "Host-home launches".
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
@@ -497,6 +533,16 @@ pub struct CommonAgentFlags {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// One-line description of the session, shown by `ah session list` and
+    /// `ah session show` — here and on every server this machine's daemon
+    /// registers the session with, where it identifies the session in place
+    /// of its working directory, which they never learn. At most 200
+    /// characters, no line breaks or control characters. Without it the
+    /// session has no description: none is derived from the working
+    /// directory or the prompt.
+    #[arg(long = "description", value_name = "TEXT", value_parser = parse_session_description)]
+    pub description: Option<String>,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -527,15 +573,28 @@ pub struct CommonAgentFlags {
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
 
-    /// Disable AHR session recording (recording is ON by default)
+    /// Disable AHR session recording (recording is ON by default).
+    ///
+    /// The agent then runs without the recorder: no recording, no session
+    /// viewer, and no watch for a login prompt or a silent one-shot agent.
     #[arg(long)]
     pub no_record: bool,
 
     /// Disable Agent Harbor monitoring features while preserving basic launch/recording.
+    ///
+    /// Turns off live anti-halting supervision, request capture (and the token
+    /// usage derived from it) and command-trace snapshots.
     #[arg(long = "no-monitoring")]
     pub no_monitoring: bool,
 
-    /// Disable the session viewer overlay (viewer is ON by default)
+    /// Disable the session viewer overlay (viewer is ON by default).
+    ///
+    /// The session is still recorded, headless, and the agent's TUI draws on
+    /// the terminal directly. The viewer is also left out with
+    /// `--non-interactive`, in a detached run and without a terminal. In the
+    /// viewer every key it does not keep goes to the agent, Esc included; F10
+    /// closes the session (stops the agent), and under the Agent Harbor tmux
+    /// layout F1 switches to the dashboard without stopping it.
     #[arg(long)]
     pub no_viewer: bool,
 
@@ -798,7 +857,33 @@ impl CommonAgentFlags {
         PassthroughRoute {
             acp: self.acp,
             cloud: self.cloud,
-            remote: rest_base_url_is_configured(),
+            remote: self.server_target().is_some(),
+        }
+    }
+
+    /// The server this launch creates its session on, if any: the Direct API
+    /// base URL (`--api-base-url` / `AH_API_BASE_URL`, which wins, as for
+    /// `ah agent start`), else `--server` (Self-Hosted-Fleet M14). `None`:
+    /// the session runs on this machine.
+    #[must_use]
+    pub fn server_target(&self) -> Option<String> {
+        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| {
+                self.server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|server| !server.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    /// The REST target of this launch's server-side reads (the executor
+    /// gate's inventory): `--server` when given, else the ambient one.
+    #[must_use]
+    pub fn rest_target(&self) -> crate::rest_cli::RestTargetArgs {
+        crate::rest_cli::RestTargetArgs {
+            server: self.server.clone().filter(|server| !server.trim().is_empty()),
+            ..crate::rest_cli::RestTargetArgs::default()
         }
     }
 
@@ -877,7 +962,7 @@ impl CommonAgentFlags {
             branch: self.branch,
             executor: self.executor,
             requires: self.requires,
-            server: None,
+            server: self.server,
             attach: false,
             attach_split: None,
             role: self.role,
@@ -891,6 +976,7 @@ impl CommonAgentFlags {
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
             working_copy,
             fs_snapshots: self.fs_snapshots,
+            continuous_snapshots: None,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
@@ -955,6 +1041,7 @@ impl CommonAgentFlags {
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
+            description: self.description,
             // The launcher sets these from its own arguments after `--`.
             passthrough_args: Vec::new(),
             no_record: self.no_record,
@@ -2318,6 +2405,7 @@ mod tests {
             muse_model: None,
             executor: None,
             requires: Vec::new(),
+            server: None,
             cloud: false,
             acp: false,
             no_sandbox: false,
@@ -2375,6 +2463,7 @@ mod tests {
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
             priority: None,
+            description: None,
             native_bypass: NativeSandboxBypassFlags::default(),
             allowed_tools: None,
             sandbox_mode: None,

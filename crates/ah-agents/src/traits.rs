@@ -97,8 +97,17 @@ pub struct AgentLaunchConfig {
     /// No effect for Claude yet
     pub web_search: bool,
 
-    /// Command to execute after each tool use or agent edit (if supported by the agent)
+    /// Command to execute after each tool use or agent edit (if supported by
+    /// the agent): a filesystem snapshot. Set only when continuous snapshots
+    /// are opted into (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in").
     pub snapshot_cmd: Option<String>,
+
+    /// Base command for turn-boundary notifications (`<cmd> --activity
+    /// awaiting-input` / `--activity resumed`), which only notify the session
+    /// recorder and never snapshot. Installed whether or not continuous
+    /// snapshots are on.
+    pub activity_cmd: Option<String>,
 
     /// Model to use for the agent (optional, agent-specific defaults apply)
     pub model: Option<String>,
@@ -603,6 +612,7 @@ impl AgentLaunchConfig {
             allowed_tools: None,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -929,6 +939,11 @@ impl AgentLaunchConfig {
 
     pub fn snapshot_cmd(mut self, cmd: impl Into<String>) -> Self {
         self.snapshot_cmd = Some(cmd.into());
+        self
+    }
+
+    pub fn activity_cmd(mut self, cmd: impl Into<String>) -> Self {
+        self.activity_cmd = Some(cmd.into());
         self
     }
 

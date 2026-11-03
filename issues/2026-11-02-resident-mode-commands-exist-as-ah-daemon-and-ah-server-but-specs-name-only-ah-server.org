@@ -1,0 +1,50 @@
+#+TITLE: The resident-mode switches answer as both =ah daemon autostart|remote-tasks= and =ah server autostart|remote-tasks=; =ah --help= advertises the =daemon= spelling, which no CLI spec documents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ fd8227b9eaf (agents); released ah 0.6.16 on nixos-ci-bare-003
+  :area: ah daemon, ah server (CLI surface), specs/CLI/server.md, specs/Auto-Daemonization.md
+  :END:
+
+* Observed
+
+  #+begin_example
+  $ ah --help | grep -E '^  (daemon|server) '
+    daemon                  Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`)
+    server                  Run the Agent Harbor server
+  $ ah daemon remote-tasks status
+  accept remote tasks: not-signed-in
+  daemon.accept-remote-tasks = true
+  $ ah server remote-tasks status
+  accept remote tasks: not-signed-in
+  daemon.accept-remote-tasks = true
+  #+end_example
+
+  The top-level help points a user who wants "start tasks on this computer
+  from anywhere" at =ah daemon=. The specs a user or agent reads for the
+  resident modes name only =ah server autostart= / =ah server remote-tasks=
+  (CLI/server.md § "ah server autostart / ah server remote-tasks";
+  Auto-Daemonization.md § Resident modes; Executor-Enrollment.md §2.4.1).
+  The =daemon= spelling appears in specs only in passing
+  (Breakage-Ingestion-API.md). An agent following the specs and an agent
+  following =--help= use different commands for the same switch, and
+  nothing says they are the same.
+
+* Expected
+
+  CLI/server.md defines =ah server autostart= and =ah server remote-tasks=
+  as "the contract the wizard and the GUI settings call". A second
+  spelling of a contract surface needs to be specified as an alias, or not
+  exist. Not specified which. Proposed: one is canonical in the specs and
+  =--help=, and the other is documented as an alias in CLI/server.md (or
+  removed).
+
+* Evidence
+
+  The commands above, 2026-11-02.
+
+* Related
+
+  None.

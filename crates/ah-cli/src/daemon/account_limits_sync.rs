@@ -25,10 +25,16 @@
 //! `sync-server` is configured, so enabling sync needs no restart. A daemon
 //! whose device id or database cannot be resolved runs no worker and serves
 //! on; the reason is logged.
+//!
+//! Milestone AL40: the same server is **the hub** the daemon's account
+//! limits reads relay to ([`hub_relay_setup`]; spec § "Pull: every display
+//! surface from the hub"). The relay resolves it with this module's resolver,
+//! so it presents the credential the worker presents, and never one a caller
+//! of the daemon's REST API brought.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_rest_api_contract::{
     ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT, ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH,
@@ -37,8 +43,8 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::account_limits::sync::{
-    SyncError, SyncStatusHandle, SyncTarget, SyncTransport, SyncWorker, SyncWorkerDeps,
-    SyncWorkerHandle, TargetResolution, spawn_sync_worker,
+    DaemonMembers, SyncError, SyncStatusHandle, SyncTarget, SyncTransport, SyncWorker,
+    SyncWorkerDeps, SyncWorkerHandle, TargetResolution, spawn_sync_worker,
 };
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -55,11 +61,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Start the worker against the daemon database at `database_path`,
-/// publishing into `status`. `None` (logged) when it cannot be set up; the
-/// daemon serves on.
-pub async fn start(database_path: &Path, status: SyncStatusHandle) -> Option<SyncWorkerHandle> {
-    match build(database_path, status).await {
-        Ok(worker) => Some(spawn_sync_worker(worker)),
+/// publishing into `status`, with the refresh hand-over of milestone AL40
+/// (`refresh_pushed` after each manual refresh of `refresh`). `None`
+/// (logged) when it cannot be set up; the daemon serves on.
+pub async fn start(
+    database_path: &Path,
+    status: SyncStatusHandle,
+    refresh: ah_rest_server::account_limits::manual::ManualRefresh,
+) -> Option<SyncWorkerHandle> {
+    // Subscribed before the worker is set up: a manual refresh that ends
+    // meanwhile (one the command that started this daemon asked for) is
+    // still handed over.
+    let hand_over = ah_rest_server::account_limits::sync::RefreshHandOver::subscribe(&refresh);
+    match build(database_path, status, refresh).await {
+        Ok(worker) => Some(
+            spawn_sync_worker(worker).with_refresh_hand_over(hand_over, Arc::new(device_clock)),
+        ),
         Err(error) => {
             warn!(
                 error = %format!("{error:#}"),
@@ -70,7 +87,11 @@ pub async fn start(database_path: &Path, status: SyncStatusHandle) -> Option<Syn
     }
 }
 
-async fn build(database_path: &Path, status: SyncStatusHandle) -> Result<SyncWorker> {
+async fn build(
+    database_path: &Path,
+    status: SyncStatusHandle,
+    refresh: ah_rest_server::account_limits::manual::ManualRefresh,
+) -> Result<SyncWorker> {
     let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -88,41 +109,118 @@ async fn build(database_path: &Path, status: SyncStatusHandle) -> Result<SyncWor
         org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         device_id,
         targets: Arc::new(move || resolver.resolve()),
-        clock: Arc::new(|| {
-            chrono::Utc::now()
-                .timestamp_millis()
-                .saturating_add(ah_account_limits::sync_test_support::clock_offset_ms())
-        }),
+        clock: Arc::new(device_clock),
         status,
+        // Milestone AL39: the registry's accounts (names and agents only)
+        // and the scheduler's refreshes, pushed beside the windows.
+        members: Some(Arc::new(DaemonMembers {
+            registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    warn!(
+                        error = %format!("{err:#}"),
+                        "account limits sync: no credential registry; no roster is pushed"
+                    );
+                })
+                .ok(),
+            refresh,
+        })),
     }))
 }
 
 /// Resolves the configured server each round, keeping the client (and its
 /// renewed credential) while the configured name and the catalog's URL stay
-/// the same.
+/// the same. The sync worker and the hub relay (milestone AL40) share it, so
+/// both present the one credential the catalog entry resolves to.
 #[derive(Default)]
 struct TargetResolver {
-    cached: Mutex<Option<(String, String, SyncTarget)>>,
+    cached: Mutex<Option<CachedTarget>>,
+}
+
+/// One resolved server: its name, its URL, and its two transports over the
+/// same client.
+struct CachedTarget {
+    name: String,
+    url: String,
+    sync: SyncTarget,
+    hub: Arc<dyn ah_account_limits_hub::HubTransport>,
+}
+
+/// What the configured `sync-server` resolves to.
+enum Resolved {
+    Off,
+    Invalid {
+        server_id: String,
+    },
+    Target {
+        sync: SyncTarget,
+        hub: ah_account_limits_hub::HubTarget,
+    },
 }
 
 impl TargetResolver {
     fn resolve(&self) -> TargetResolution {
         let context = crate::server_access::ServerAccessContext::discover();
+        match self.resolve_in(&context) {
+            Resolved::Off => TargetResolution::Off,
+            Resolved::Invalid { server_id } => TargetResolution::Invalid {
+                server_id,
+                error: SyncError::NotConfigured,
+            },
+            Resolved::Target { sync, .. } => TargetResolution::Target(sync),
+        }
+    }
+
+    /// The hub the daemon's relay reads (milestone AL40), and the settings,
+    /// from one configuration resolution.
+    fn resolve_hub(&self) -> ah_account_limits_hub::HubResolution {
+        use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
+        let (context, settings) = match crate::config::load_config(None, None, None) {
+            Ok(config) => (
+                crate::server_access::ServerAccessContext::from_config_result(&config),
+                ah_rest_server::account_limits::settings::settings_from_resolved_json(
+                    &config.resolved_json,
+                )
+                .map(|settings| ReaderSettings {
+                    hub_timeout: settings.hub_timeout,
+                    fallback_max_age: settings.fallback_max_age,
+                })
+                .unwrap_or_else(|error| {
+                    // The error names a key, never a value.
+                    warn!(%error, "account limits: the hub view settings are invalid; using the defaults");
+                    ReaderSettings::default()
+                }),
+            ),
+            Err(error) => {
+                tracing::debug!("account limits: the configuration cannot be resolved: {error:#}");
+                (
+                    crate::server_access::ServerAccessContext::discover(),
+                    ReaderSettings::default(),
+                )
+            }
+        };
+        let choice = match self.resolve_in(&context) {
+            Resolved::Off => HubChoice::NotConfigured,
+            Resolved::Invalid { server_id } => HubChoice::Unusable { name: server_id },
+            Resolved::Target { hub, .. } => HubChoice::Hub(hub),
+        };
+        HubResolution { choice, settings }
+    }
+
+    fn resolve_in(&self, context: &crate::server_access::ServerAccessContext) -> Resolved {
         let name = match configured_sync_server(&context.user_config_path) {
             Ok(Some(name)) => name,
             Ok(None) => {
                 *self.cached.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-                return TargetResolution::Off;
+                return Resolved::Off;
             }
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "account limits sync: {SYNC_SERVER_KEY}");
-                return TargetResolution::Invalid {
+                return Resolved::Invalid {
                     server_id: "(invalid)".to_string(),
-                    error: SyncError::NotConfigured,
                 };
             }
         };
-        let access = match crate::server_access::resolve_server_access(&name, &context) {
+        let access = match crate::server_access::resolve_server_access(&name, context) {
             Ok(access) => access,
             Err(error) => {
                 warn!(
@@ -130,42 +228,100 @@ impl TargetResolver {
                     server = %name,
                     "account limits sync: the sync server is not in the catalog"
                 );
-                return TargetResolution::Invalid {
-                    server_id: name,
-                    error: SyncError::NotConfigured,
-                };
+                return Resolved::Invalid { server_id: name };
             }
         };
         let mut cached = self.cached.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some((cached_name, cached_url, target)) = cached.as_ref() {
-            if *cached_name == name && *cached_url == access.url {
-                return TargetResolution::Target(target.clone());
+        if let Some(target) = cached.as_ref() {
+            if target.name == name && target.url == access.url {
+                return Resolved::Target {
+                    sync: target.sync.clone(),
+                    hub: hub_target(target),
+                };
             }
         }
         let client = access
             .rest_client(ah_rest_client::AuthConfig::default())
             .and_then(|client| Ok(client.with_connect_timeout(CONNECT_TIMEOUT)?));
-        let client = match client {
-            Ok(client) => client,
+        let transports = client.and_then(|client| {
+            let hub = ah_account_limits_hub::RestHubTransport::new(client.clone())?;
+            Ok((client, hub))
+        });
+        let (client, hub) = match transports {
+            Ok(transports) => transports,
             Err(error) => {
                 warn!(
                     error = %format!("{error:#}"),
                     server = %name,
                     "account limits sync: no client for the sync server"
                 );
-                return TargetResolution::Invalid {
-                    server_id: name,
-                    error: SyncError::NotConfigured,
-                };
+                return Resolved::Invalid { server_id: name };
             }
         };
-        let target = SyncTarget {
-            server_id: name.clone(),
-            transport: Arc::new(RestSyncTransport { client }),
+        let target = CachedTarget {
+            name: name.clone(),
+            url: access.url,
+            sync: SyncTarget {
+                server_id: name,
+                transport: Arc::new(RestSyncTransport { client }),
+            },
+            hub: Arc::new(hub),
         };
-        *cached = Some((name, access.url, target.clone()));
-        TargetResolution::Target(target)
+        let resolved = Resolved::Target {
+            sync: target.sync.clone(),
+            hub: hub_target(&target),
+        };
+        *cached = Some(target);
+        resolved
     }
+}
+
+/// The reader's target of a resolved server: its catalog name (shown) and,
+/// for the outage state only, its name and URL (never shown).
+fn hub_target(target: &CachedTarget) -> ah_account_limits_hub::HubTarget {
+    ah_account_limits_hub::HubTarget {
+        name: target.name.clone(),
+        identity: format!("{}\n{}", target.name, target.url),
+        transport: Arc::clone(&target.hub),
+    }
+}
+
+/// How long one resolution of the hub serves the relay's reads: a list, its
+/// stream and a WebUI's reloads arrive together, and each resolution reads
+/// the whole configuration.
+const HUB_RESOLUTION_REUSE: Duration = Duration::from_secs(1);
+
+/// The device daemon's clock, as the sync worker reads it.
+fn device_clock() -> i64 {
+    chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(ah_account_limits::sync_test_support::clock_offset_ms())
+}
+
+/// The device daemon's hub relay (milestone AL40;
+/// `ah_rest_server::account_limits::relay`): the hub the user
+/// configuration's `sync-server` names, with the credential its catalog entry
+/// resolves to (the same as the sync worker's), and `hub-timeout` and
+/// `fallback-max-age` from the whole configuration (they choose no
+/// destination, so any scope may set them). Re-resolved at most every
+/// [`HUB_RESOLUTION_REUSE`].
+pub fn hub_relay_setup() -> ah_rest_server::account_limits::relay::HubRelaySetup {
+    let resolver = TargetResolver::default();
+    let reused: Mutex<Option<(Instant, ah_account_limits_hub::HubResolution)>> = Mutex::new(None);
+    ah_rest_server::account_limits::relay::HubRelaySetup::new(
+        Arc::new(move || {
+            let mut reused = reused.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some((at, resolution)) = reused.as_ref() {
+                if at.elapsed() < HUB_RESOLUTION_REUSE {
+                    return resolution.clone();
+                }
+            }
+            let resolution = resolver.resolve_hub();
+            *reused = Some((Instant::now(), resolution.clone()));
+            resolution
+        }),
+        Arc::new(device_clock),
+    )
 }
 
 /// `credentials.account-limits.sync-server` of the user configuration at
@@ -320,6 +476,7 @@ mod tests {
     /// Only a `409` whose body is a `local_seq_conflict` asks for renumbering;
     /// any other refusal stays a refusal.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_local_seq_conflict_asks_for_renumbering() {
         let conflict = r#"{"reason":"local_seq_conflict","resume_after_seq":41}"#;
         assert_eq!(
@@ -346,6 +503,7 @@ mod tests {
     /// The sync server is a catalog name from the user configuration: unset,
     /// empty and blank mean no sync; a URL is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_sync_server_is_a_catalog_name_of_the_user_configuration() {
         let (_dir, path) = config("[credentials.account-limits]\nsync-server = \"hub\"\n");
         assert_eq!(

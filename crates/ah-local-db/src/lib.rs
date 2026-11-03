@@ -71,6 +71,7 @@ pub mod session_git_state;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
@@ -83,6 +84,7 @@ pub mod team_membership;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -192,11 +194,12 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
-    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
-    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
-    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
-    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
+    DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
+    HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
+    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
@@ -335,6 +338,14 @@ pub use task_operations::{
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
 };
+/// Durable workflow-graph runs and their node instances (Graph-Workflows
+/// GW4): one row per (task, key), controller steps committed by
+/// compare-and-swap together with the instances they wrote.
+pub use workflow_runs::{
+    HOSTED_BACKGROUND_RUN_COLUMNS, HOSTED_RUN_PROGRESS_POLICY,
+    HOSTED_RUN_PROGRESS_POLICY_PREDICATE, NodeInstanceRow, RunInsertOutcome, UnsettledRun,
+    WorkflowRunRow, WorkflowRunStore, WorkflowRunSweepReader,
+};
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
     EnrollmentRecord, EnrollmentState, HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
@@ -382,6 +393,12 @@ pub use session_obligations::{
 /// by `ah review`'s registrar and the REST server's durable session store so
 /// their rows cannot drift apart.
 pub use session_parentage::SpawnParentage;
+/// The local task manager's write-ahead record of the workspaces it must
+/// remove when their sessions end (Git-Based-Snapshots.md § Cleanup, "Task
+/// session worktrees").
+pub use session_workspace_cleanups::{
+    NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

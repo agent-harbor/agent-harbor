@@ -234,6 +234,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_full_bucket_sends_one_second_at_once_then_paces() {
         let start = Instant::now();
         let mut bucket = TokenBucket::new(1000, start);
@@ -247,6 +248,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_request_larger_than_the_bucket_waits_for_its_excess() {
         let start = Instant::now();
         let mut bucket = TokenBucket::new(1000, start);
@@ -254,6 +256,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_total_wait_bounds_the_rate_whatever_the_batches() {
         // Sending B bytes at `rate`, with the sender waiting as told, takes
         // at least (B - capacity) / rate: the property the import's rate
@@ -281,6 +284,7 @@ mod tests {
     /// afterwards inherits it.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn every_thread_of_the_process_is_lowered() {
         fn priorities() -> (libc::c_int, libc::c_long) {
             // SAFETY: integer arguments only.
@@ -323,6 +327,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn idle_time_refills_only_up_to_the_capacity() {
         let start = Instant::now();
         let mut bucket = TokenBucket::new(1000, start);

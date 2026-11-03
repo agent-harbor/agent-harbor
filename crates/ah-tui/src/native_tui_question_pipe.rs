@@ -460,7 +460,11 @@ impl RecorderQuestionPipe {
         // it. `SessionAwaitingInput` opens the wait, `AgentQuestion` carries the
         // first-class question payload — the same pair the ACP park emits.
         let events = vec![
-            SessionEvent::session_awaiting_input(request.clone(), now),
+            SessionEvent::session_awaiting_input_of(
+                request.clone(),
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+                now,
+            ),
             SessionEvent::agent_question(request.clone(), kind, prompt, &options, now),
         ];
 
@@ -666,7 +670,11 @@ impl RecorderQuestionPipe {
             })
             .collect();
         vec![
-            SessionEvent::session_awaiting_input(request.to_string(), now),
+            SessionEvent::session_awaiting_input_of(
+                request.to_string(),
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+                now,
+            ),
             SessionEvent::agent_question(
                 request.to_string(),
                 SessionAgentQuestionKind::Confirmation,

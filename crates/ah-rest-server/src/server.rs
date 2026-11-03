@@ -1036,6 +1036,10 @@ impl Server {
             // (re-run the M2 login flow via the M5 orchestrator) / Verify /
             // 2FA / browser-session / reset. All endpoints reuse the tenant
             // middleware and are scoped to the caller's (tenant, user) owner.
+            // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
+            // coding-plan key, checked with its provider, then stored. Same
+            // tenant middleware and owner scoping as the credentials routes.
+            .route("/accounts", post(handlers::credentials::create_account))
             .route("/credentials", get(handlers::credentials::list_credentials))
             .route(
                 "/credentials/:id",
@@ -1174,6 +1178,28 @@ impl Server {
                 get(handlers::operations::list_wait_events)
                     .post(handlers::operations::deliver_wait_event),
             )
+            // GW4: durable workflow-graph runs — a pinned definition lowered
+            // into rounds of node instances, each operation node an operation
+            // of the task. SDK routes: see `handlers::workflow_runs` for the
+            // role gate and `sdk_auth::authorize_workflow_run_tail` for the
+            // allowlist.
+            .route(
+                "/tasks/:id/workflow-runs",
+                get(handlers::workflow_runs::list_workflow_runs)
+                    .post(handlers::workflow_runs::start_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id",
+                get(handlers::workflow_runs::read_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/wait",
+                get(handlers::workflow_runs::wait_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/cancel",
+                post(handlers::workflow_runs::cancel_workflow_run),
+            )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
             // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
@@ -1291,6 +1317,12 @@ impl Server {
             .route(
                 "/login-requests/:id/surface",
                 get(handlers::login::get_login_surface),
+            )
+            // GET /login-capabilities - every provider an account can be added
+            // for (Account-Onboarding OB6), so the picker is data.
+            .route(
+                "/login-capabilities",
+                get(handlers::login::get_login_providers),
             )
             // GET /login-capabilities/{provider} - per-provider Add-account consent
             // descriptor (benefit headline + hard-credential grant options).
@@ -1637,7 +1669,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/participants",
-                get(handlers::sessions::get_session_participants),
+                get(handlers::sessions::session_participants),
             )
             // Session-Sharing M7 — Manage panel roster control: remove a
             // participant (DELETE) or downgrade their authority (PATCH).
@@ -1841,6 +1873,16 @@ impl Server {
             .route(
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
+            )
+            // Self-Hosted-Fleet M14: the daemon's connected servers and their
+            // executors, for launching on the fleet from the local WebUI.
+            .route(
+                "/fleet/servers",
+                get(handlers::fleet_servers::list_fleet_servers),
+            )
+            .route(
+                "/fleet/servers/:name/executors",
+                get(handlers::fleet_servers::list_fleet_server_executors),
             )
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
@@ -2272,6 +2314,12 @@ impl Server {
                 get(handlers::history::list_conversations),
             )
             .route("/history/search", get(handlers::history::search))
+            // SDS17: the screen-activity archive search (entries, not
+            // conversations; `ah history search --source screen-activity`).
+            .route(
+                "/history/screen-activity/search",
+                get(handlers::screen_activity::search),
+            )
             .route(
                 "/history/conversations/:id",
                 get(handlers::history::get_conversation),
@@ -2744,6 +2792,14 @@ impl Server {
                 .route(
                     "/auth/step-up/passkey",
                     post(crate::data_access::handlers::register_passkey),
+                )
+                // SDS27: audit a revealed value copied to the clipboard and arm
+                // a clear-after-timeout. Human-UI-only and under the step-up
+                // path, so it needs a live grant and is reachable only by a
+                // signed-in UI.
+                .route(
+                    "/auth/step-up/clipboard-copy",
+                    post(crate::data_access::handlers::clipboard_copy),
                 )
                 .route(
                     "/audit/data-sources",
@@ -3556,6 +3612,7 @@ async fn boot_real_hosted_cell(
         EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
+    use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
     use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
@@ -3638,6 +3695,16 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the M1 gate's other half -- the generated
+        // third-party API contract plus a green conformance run. The source is
+        // a payload-free selector, so this line declares that the deployment
+        // stands behind the contract it was built from and the evidence is
+        // produced by running that contract's conformance suite in-process;
+        // there is no field here a configuration could use to present a run
+        // that never happened. While `third_party_flags` asks for nothing the
+        // interlock short-circuits before resolving it, so it costs this boot
+        // nothing. Spelled out rather than defaulted, like the fields above.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         // M26, closing M12 residual 3: the deployment topology the relay's three
         // per-process stores are sound under. Spelled out rather than defaulted,
         // because `RelayStoreTopology` has no `Default` — a deployment has to

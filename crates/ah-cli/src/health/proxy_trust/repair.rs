@@ -17,8 +17,8 @@
 //!    binaries;
 //! 4. on macOS, trust each current CA for SSL and remove the trust of the
 //!    stale CAs Agent Harbor added. These changes need an administrator
-//!    authorization that macOS shows on the Mac's own screen (the mechanism
-//!    that obtains it is being replaced, decision Q102); when the session
+//!    authorization that macOS shows in its own dialog on the Mac's screen,
+//!    to `security` run as this user (decision Q107); when the session
 //!    cannot answer it ([`super::system_trust::SessionSignals::reach`]) they
 //!    are not asked about or attempted, and fail with a message naming the
 //!    Mac's own screen and Screen Sharing.
@@ -35,11 +35,13 @@ use serde::Serialize;
 
 use super::record::TrustRecord;
 use super::system_trust::{
-    Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState, diagnose,
-    needs_console_user_message,
+    Diagnosis, FailureReason, PromptReach, SessionSignals, TrustState,
+    delete_from_system_keychain_hint, diagnose, needs_console_user_message, sha1_hex,
 };
-use super::{CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect, pem_to_der};
-use ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME;
+use super::{
+    CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect_with, pem_to_der, server_report,
+};
+use ah_proxy_ca_custody::{BuildPartition, CA_KEY_CREDENTIAL_NAME};
 use llm_api_proxy::remote::ca;
 use llm_api_proxy::remote::{CredentialEvidence, KeyLocation};
 
@@ -194,6 +196,11 @@ pub async fn repair(
         notice: None,
         session: SessionSignals::default(),
     };
+    // Asked once, and only when it decides whether a remote CA Agent Harbor
+    // trusted earlier was replaced: never removed on an unavailable report
+    // (decision Q105).
+    let report = server_report(ctx).await;
+    let inspect = |ctx: &ProxyTrustContext| inspect_with(ctx, report.as_ref());
     let initial = inspect(ctx);
     if initial
         .iter()
@@ -270,7 +277,7 @@ fn short(sha256: Option<&str>) -> String {
 }
 
 /// Whether `action` changes the system trust settings, which needs the
-/// macOS authorization prompt.
+/// macOS authorization dialog.
 const fn needs_authorization_prompt(action: Action) -> bool {
     matches!(action, Action::TrustCa | Action::UntrustStaleCa)
 }
@@ -494,18 +501,33 @@ impl Run<'_> {
         if matches!(
             state.key,
             Some(KeyLocation::OsStore | KeyLocation::OsStoreAndFile)
-        ) && state.access.as_ref().and_then(|access| access.problem()).is_some()
+        ) && (state.access.as_ref().and_then(|access| access.problem()).is_some()
+            || state.key_unreadable.is_some())
         {
             let key_store = self.ctx.key_store.clone();
             let fingerprint = sha.clone().unwrap_or_default();
+            // Decision Q108: the read below is this build's one approval.
+            // "Always Allow" adds it to the item's access list and partition
+            // list; the item is then re-created as this build's, which a
+            // build outside the partition list could not delete.
+            // A team-signed build re-creates the item in its team's
+            // partition, which later builds of the team share: this is the
+            // last approval. An ad-hoc build binds it to itself alone.
+            let readers = match &state.build_partition {
+                Some(BuildPartition::Team(team)) => format!(
+                    "this build of ah and later builds signed by the Apple team {team} may read \
+                     it without a prompt"
+                ),
+                _ => "this installation's ah may read it without a prompt".to_string(),
+            };
             self.propose(
                 state.role,
                 sha.as_deref(),
                 Action::RestrictKeyAccess,
                 &format!(
-                    "Re-create the Keychain item of {} {} so that only this installation's ah and \
-                     llm-api-proxy may read it without a prompt. macOS may ask you to allow \
-                     reading the old item first.",
+                    "Re-create the Keychain item of {} {} so that {readers}. macOS first asks \
+                     you to allow this build of ah to read the old item: choose \"Always \
+                     Allow\".",
                     state.role.describe(),
                     short(sha.as_deref())
                 ),
@@ -568,7 +590,7 @@ impl Run<'_> {
             PromptReach::OnTheMacsScreen { why } => {
                 self.notice = Some(format!(
                     "The trust changes below need an administrator authorization that macOS shows \
-                     on the Mac's own screen, and {why}: answer it there or over Screen \
+                     in its own dialog on the Mac's screen, and {why}: answer it there or over Screen \
                      Sharing. If nobody can, the changes fail and nothing is changed."
                 ));
             }
@@ -597,10 +619,16 @@ impl Run<'_> {
                     Action::UntrustStaleCa,
                     &format!(
                         "Remove the trust of {} {} that Agent Harbor added earlier: it has been \
-                         replaced. Needs administrator rights (the macOS authorization prompt, or \
-                         sudo on a terminal without a graphical session).",
+                         replaced (security remove-trusted-cert -d, run as you; macOS asks for an \
+                         administrator's name and password in its own dialog on the Mac's \
+                         screen), and delete it from your login keychain. If an earlier version put a \
+                         copy into the System keychain, that copy stays there, untrusted; deleting \
+                         it needs root: `{}`.",
                         state.role.describe(),
-                        short(Some(&sha))
+                        short(Some(&sha)),
+                        pem_to_der(&pem)
+                            .map(|der| delete_from_system_keychain_hint(&sha1_hex(&der)))
+                            .unwrap_or_default()
                     ),
                     "Remove the stale trust? [y/N] ",
                     &mut || {
@@ -708,12 +736,13 @@ impl Run<'_> {
             sha.as_deref(),
             Action::TrustCa,
             &format!(
-                "Trust {} {} for SSL in the System keychain (security add-trusted-cert -d -r \
-                 trustRoot -p ssl), so agents that verify only against the system trust settings \
+                "Trust {} {} for SSL in the admin trust settings, with the certificate in your \
+                 login keychain (security add-trusted-cert -d -r trustRoot -p ssl, run as you), \
+                 so agents that verify only against the system trust settings \
                  (Go agents such as agy) accept the proxy. The CA is name-constrained: it can \
-                 vouch only for the intercepted provider hosts and the proxy's own names. Needs \
-                 administrator rights (the macOS authorization prompt, or sudo on a terminal \
-                 without a graphical session).",
+                 vouch only for the intercepted provider hosts and the proxy's own names. macOS asks \
+                 for an administrator's name and password in its own dialog on the Mac's screen; \
+                 nothing runs as root.",
                 role.describe(),
                 short(sha.as_deref())
             ),

@@ -745,6 +745,27 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
     }))
 }
 
+/// Whether this daemon holds the machine's reverse stream on each connected
+/// server (`GET /api/v1/daemon-channel`).
+///
+/// Every session of the machine registers under one device id, and a server
+/// keeps one reverse stream per device, a newer one replacing the older. So
+/// only the user's primary daemon holds it: the one on the default ACP socket
+/// that auto-daemonization starts, in an environment that does not isolate its
+/// state. A secondary daemon, on a custom `--acp-uds` or an isolated state root,
+/// would replace the primary's stream, and be replaced by it in turn.
+fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolated: bool) -> bool {
+    !isolated && acp_sock == Some(default_acp_sock)
+}
+
+/// Whether this daemon's environment gives it state of its own, apart from the
+/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree.
+fn daemon_is_isolated() -> bool {
+    std::env::var_os("AH_HOME").is_some()
+        || std::env::var_os("AH_SOCKET_DIR").is_some()
+        || ah_domain_types::workspace::get_worktree_suffix().is_some()
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -807,6 +828,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // the device daemon's sync worker (started beside the scheduler) and
     // served by the REST list and stream as `sync_status`. Empty in a server.
     let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
+    // Self-Hosted-Fleet M14: the REST API's view of the connected servers
+    // (the local WebUI's fleet target and executor picker, and a task
+    // created on a server through this daemon). The upstream broker starts
+    // after the REST server and is installed into this shared handle then.
+    let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -883,10 +909,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     return Err(err);
                 }
 
-                // Phase 2 — commit: record it and ask the predecessor to drain,
-                // atomically with respect to a coordinator abort. From here on
-                // this process must take over; it never gives up on a
-                // predecessor that is already shutting down.
+                // Phase 2 — commit: ask the predecessor to drain and record
+                // the outcome (`committed` only once the signal was delivered),
+                // atomically with respect to a coordinator abort. A failed
+                // signal fails the hand-over before commit and the predecessor
+                // keeps serving. From here on this process must take over; it
+                // never gives up on a predecessor that is already shutting
+                // down.
                 handover.commit(|| send_drain_signal(existing.pid))?;
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),
@@ -1136,6 +1165,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Detached: the task ends with the runtime when the daemon exits.
         let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
     }
+    // Federated-Remote-Daemon M3: the session routing table calls a session
+    // local when the store behind this daemon's REST API holds it — the store
+    // the CLI's local path reads. `None` without a REST server.
+    let mut local_session_store: Option<Arc<dyn ah_rest_server::models::SessionStore>> = None;
     startup.step("binding the REST listener and building the REST stack");
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
@@ -1197,14 +1230,43 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                // First, a `running` row whose event log says the session
+                // ended (a server stopped between the two writes) takes that
+                // end, so the marking below does not make a finished session
+                // Dormant (`ah_rest_server::startup_reconciliation`).
+                let settled_sessions =
+                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                        db.pool(),
+                        &tenant,
+                    )
+                    .await
+                    .context("settling persisted running sessions whose event logs ended")?;
+                if settled_sessions > 0 {
+                    info!(
+                        settled_sessions,
+                        "settled persisted running sessions whose event logs had ended"
+                    );
+                }
                 let failed_vm_sessions = session_store
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
                     .context("marking stale persisted VM sessions failed")?;
-                let stopped_sessions = session_store
-                    .mark_running_sessions_stopped(&ended_at)
-                    .await
-                    .context("marking stale persisted running sessions stopped")?;
+                // A row whose recording still awaits its recorder is left to
+                // the recording aggregator's grace-aware reconciliation, which
+                // stops it only if no recorder returns and adopts it if one
+                // does (Auto-Daemonization.md § Foreground reconnection).
+                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                    recordings_dir
+                        .clone()
+                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+                });
+                let stopped_sessions = mark_stale_persisted_running_sessions_stopped(
+                    db.pool(),
+                    &tenant,
+                    aggregated_recordings.as_deref(),
+                    &ended_at,
+                )
+                .await?;
                 (failed_vm_sessions, stopped_sessions)
             };
             reconcile_startup_image_artifacts(&db).await;
@@ -1321,7 +1383,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
             account_limits_sync: account_limits_sync.clone(),
+            // Account limits (AL40): a device daemon answers the account limits
+            // reads through its hub (the `sync-server`), with its own store as
+            // the marked fallback; a server (the hub itself) serves its store.
+            account_limits_hub: account_limits_scheduler
+                .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
+            fleet_upstream: fleet_upstream.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2314,6 +2382,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Self-Hosted-Fleet M20: the daemon serves its sessions to every
         // connected server from this same state (`direct_upstream`).
         direct_upstream_state = Some(state.clone());
+        local_session_store = Some(Arc::clone(&state.session_store));
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -2368,6 +2437,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            // The daemon lives as long as its sessions; it finishes their
+            // worktree removals itself and, at its next start, the ones a
+            // restart interrupted.
+            outlives_sessions: true,
         },
         ah_domain_types::MultiplexerType::Tmux,
     )
@@ -2500,7 +2573,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // into the index of remote sessions, and elevate a remote session to its
     // full event and PTY streams while a local surface subscribes to it. Both
     // ride the pool's one connection per server.
-    let upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
+    let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
+    // Federated-Remote-Daemon M3: route session commands — local when this
+    // daemon's REST store holds the session, else to its connected server.
+    if let Some(store) = local_session_store {
+        upstream = upstream.with_local_sessions(Arc::new(
+            ah_server::session_router::StoreSessionLookup(store),
+        ));
+    }
+    // Self-Hosted-Fleet M13: and attach a remote session's terminal for
+    // `ah session attach` with no `--server`, through the same transport an
+    // attach with `--server` uses, with the server's pooled credential.
+    upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
+    // so the local WebUI launches on the fleet through this daemon.
+    fleet_upstream.install(Arc::new(upstream.clone()));
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -2553,6 +2640,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let session_socket_resolver = build_session_socket_resolver();
     // The handler closure below is `move`; keep `upstream` for shutdown.
     let upstream_for_control = upstream.clone();
+    // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
+    // it has no backend. Built once; each connection gets a handle.
+    let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2564,11 +2654,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
                 let upstream = upstream_for_control.clone();
+                let desktop = desktop_service_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
-                        .with_session_capability_minter(session_capability_minter);
+                        .with_session_capability_minter(session_capability_minter)
+                        .with_desktop_service(desktop);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -2672,6 +2764,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // pool's one connection per server, and served to it over the
         // reverse stream. Needs the REST state (for attach and diff) and
         // this machine's device id (the sessions' origin).
+        let reverse_stream = holds_reverse_stream(
+            acp_sock_path.as_deref(),
+            &ah_acp_bridge::default_uds_path(),
+            daemon_is_isolated(),
+        );
+        if !reverse_stream {
+            info!(
+                "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"
+            );
+        }
         let direct_upstream = direct_upstream_state.clone().map(|state| {
             ah_server::direct_upstream::DirectUpstream::start_resolving_device_id(
                 server_pool.clone(),
@@ -2683,7 +2785,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
                     state,
                 )),
-                ah_server::direct_upstream::DirectUpstreamConfig::default(),
+                ah_server::direct_upstream::DirectUpstreamConfig {
+                    reverse_stream,
+                    ..ah_server::direct_upstream::DirectUpstreamConfig::default()
+                },
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
@@ -2698,7 +2803,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream);
         if reconcile_stale_sessions_on_startup {
-            aggregator.spawn_startup_stale_recording_reconciliation();
+            // Once the grace period has told live sessions from the ones a
+            // previous daemon left behind, remove the Git worktrees the previous
+            // daemon's task manager still owed to the latter
+            // (Git-Based-Snapshots.md § Cleanup, "Task session worktrees").
+            // Non-fatal: a removal that fails stays recorded for the next start.
+            let task_manager = task_manager.clone();
+            aggregator.spawn_startup_stale_recording_reconciliation_then(
+                move |live_sessions| async move {
+                    match task_manager.reconcile_session_workspaces(&live_sessions).await {
+                        Ok(0) => {}
+                        Ok(removed) => info!(
+                            removed,
+                            "removed the workspaces of task sessions that ended before this daemon started"
+                        ),
+                        Err(error) => warn!(
+                            %error,
+                            "could not reconcile the workspaces a previous daemon's task sessions left behind"
+                        ),
+                    }
+                },
+            );
         }
         info!(
             path = %tm_pre.socket_path.display(),
@@ -2763,8 +2888,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: crate::daemon::own_payload_version(),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
@@ -2917,6 +3041,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         crate::daemon::account_limits_sync::start(
             &ah_server::recorder::default_daemon_db_path(),
             account_limits_sync.clone(),
+            account_limits_manual_refresh.clone(),
         )
         .await
     } else {
@@ -3072,6 +3197,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             "background credential sync driver stopped on daemon exit"
         );
     }
+    fleet_upstream.uninstall();
     if let Some(handle) = account_limits_sync_handle {
         handle.shutdown().await;
         debug!("account limits sync worker stopped on daemon exit");
@@ -3429,11 +3555,61 @@ fn autostart_self_heal_targets_this_daemon(
         == ah_core::resident::daemon_profile_environment(running_environment)
 }
 
+/// Mark the persisted `running` sessions a previous daemon left behind
+/// stopped, before REST is served, except those whose recording under
+/// `recordings_dir` still awaits its recorder
+/// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
+/// each one it stops
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+/// Returns how many it stopped.
+async fn mark_stale_persisted_running_sessions_stopped(
+    pool: &ah_local_db::AnyPool,
+    tenant: &ah_local_db::TenantContext,
+    recordings_dir: Option<&Path>,
+    ended_at: &str,
+) -> Result<u64> {
+    let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
+        pool,
+        tenant,
+        recordings_dir,
+        ended_at,
+    )
+    .await
+    .context("marking stale persisted running sessions stopped")?;
+    for session_id in &stopped {
+        info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "persisted running when this daemon started",
+            "marked a stale persisted session stopped"
+        );
+    }
+    Ok(stopped.len() as u64)
+}
+
+#[cfg(test)]
+mod reconciliation_logging_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn only_the_primary_daemon_holds_the_machine_reverse_stream() {
+        let default = Path::new("/run/user/1000/agent-harbor/acp.sock");
+        // The primary: the default ACP socket, in an environment that isolates nothing.
+        assert!(holds_reverse_stream(Some(default), default, false));
+        // A secondary daemon on its own socket, with or without isolation.
+        let custom = Path::new("/home/u/ws/acp.sock");
+        assert!(!holds_reverse_stream(Some(custom), default, false));
+        assert!(!holds_reverse_stream(Some(custom), default, true));
+        // A daemon on the default socket but in an isolated state root, and one with no socket.
+        assert!(!holds_reverse_stream(Some(default), default, true));
+        assert!(!holds_reverse_stream(None, default, false));
+    }
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = std::env::current_dir()

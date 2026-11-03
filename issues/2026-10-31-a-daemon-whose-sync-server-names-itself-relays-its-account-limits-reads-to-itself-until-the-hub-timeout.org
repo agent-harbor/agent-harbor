@@ -1,0 +1,65 @@
+#+TITLE: A daemon whose sync-server names itself relays its account-limits reads to itself until the hub timeout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ d0d20848ee (branch account-limits; found reading the code in the AL40 review, not reproduced)
+  :area: crates/ah-rest-server/src/account_limits/relay.rs (HubRelaySetup, HubRelay), crates/ah-account-limits-hub/src/lib.rs (HubViewReader), crates/ah-cli/src/daemon/account_limits_sync.rs (hub_relay_setup, TargetResolver::resolve_hub)
+  :END:
+
+* Observed
+
+  From AL40 every device daemon relays its =GET /api/v1/account-limits*=
+  reads to the hub its user configuration's
+  =credentials.account-limits.sync-server= names, through a
+  =HubViewReader= with the catalog entry's credential. Nothing checks that
+  the entry names another server. When it names the daemon itself (a
+  =[servers.<name>]= entry whose URL is the daemon's own listener, with a
+  credential the daemon accepts, for example a REST API key on a daemon with
+  REST authentication configured), each relayed read arrives at the same
+  daemon as a new caller, whose relay reads the "hub" again: the request
+  recurses, one nested request per hop, until the outermost read's
+  =hub-timeout= (default 3 s) expires. The outermost caller then gets the
+  marked local copy (=local_fallback=, =timeout=), so no answer is wrong, but
+  every read costs the full timeout and the nested requests (each hop is a
+  loopback round trip, so many within the timeout) are made and abandoned in
+  the meantime; the stream's upstream subscription recurses the same way.
+  The outage state then makes later reads serve the fallback at once and
+  re-probe in the background, which recurses again on every probe.
+
+  It needs a misconfiguration (a device naming itself as its hub), and a
+  daemon that accepts the relayed credential: a daemon without REST
+  authentication answers the relayed =ApiKey= with =401=, which the reader
+  takes as =refused= at once, without recursion.
+
+* Expected
+
+  Partly specified. specs/Account-Limits-Dashboard.md § "The hub" defines the
+  hub as the server a device's =sync-server= names, "an =ah server start=
+  deployment", distinct from "the daemon", which "is always the device's
+  own"; § "As implemented (AL40)", "Who relays", says a server without a
+  relay is the hub and a device daemon relays. A device daemon is therefore
+  never a hub, and its relay should not read from one; the spec does not say
+  what a daemon does when its configuration names one.
+
+  Not specified. Proposed: a relayed read is recognizable (the relay marks
+  its requests, or the reader treats a hub answer that is itself a relayed
+  view as not a hub), and a daemon that receives one from its own relay, or
+  whose configured hub answers as a device daemon, answers at once with the
+  marked fallback, =unsupported=, so that the line says the configured entry
+  is not a hub. The spec's § "Failure modes" table gains the row.
+
+* Evidence
+
+  - crates/ah-rest-server/src/account_limits/relay.rs: =HubRelaySetup::relay=
+    builds a =HubViewReader= over the resolver's hub with no check of the
+    target against the daemon's own listener.
+  - crates/ah-cli/src/daemon/account_limits_sync.rs: =hub_relay_setup= and
+    =TargetResolver::resolve_hub= resolve whatever the catalog entry names.
+  - No test covers a daemon configured with itself as the hub.
+
+* Notes
+
+  Recorded during AL41 (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org),
+  from the AL40 review; AL41 does not fix it.

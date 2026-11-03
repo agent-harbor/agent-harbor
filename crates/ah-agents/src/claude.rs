@@ -1010,10 +1010,19 @@ impl AgentExecutor for ClaudeAgent {
         // document with the snapshot hook.
         let mut session_only_settings: Option<String> = None;
         let mut hook_settings: Option<serde_json::Value> = None;
-        if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            // Build the snapshot command with recorder socket parameter if available
-            let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
-            hook_settings = Some(snapshot_hook_settings(&full_snapshot_cmd));
+        // The turn-boundary hooks only notify the recorder; the PostToolUse
+        // snapshot hook exists only when continuous snapshots were opted into
+        // (`config.snapshot_cmd`), so a launch with `--fs-snapshots disable`
+        // or none never snapshots from a hook.
+        let activity_cmd =
+            config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let snapshot_cmd =
+            config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        if activity_cmd.is_some() || snapshot_cmd.is_some() {
+            hook_settings = Some(snapshot_hook_settings(
+                activity_cmd.as_deref(),
+                snapshot_cmd.as_deref(),
+            ));
         }
         if let Some(compaction) = &config.compaction {
             let observer =
@@ -1136,10 +1145,7 @@ impl AgentExecutor for ClaudeAgent {
         // directory of this launch (`crate::resumed_session`).
         if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
             let source = source.as_path();
-            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
-                .unwrap_or_else(|| {
-                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
-                });
+            let claude_dir = crate::resumed_session::claude_config_dir(&config, using_custom_home);
             let carried = crate::resumed_session::carry_claude_session(
                 source,
                 &claude_dir,
@@ -1166,6 +1172,11 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            // The isolated home's `.claude` is the agent's configuration, not
+            // an inherited `CLAUDE_CONFIG_DIR` (the operator's); a launch that
+            // names one in its own environment still sets it below.
+            // `resumed_session::claude_config_dir` makes the same choice.
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`, because Claude
@@ -2004,11 +2015,23 @@ impl ClaudeToolAllowList {
     }
 
     /// The command-line half: the built-ins that exist, the refusing mode,
-    /// and no settings file.
+    /// no settings file, and no MCP server but the session's own.
+    ///
+    /// `--strict-mcp-config` makes Claude Code load MCP servers from the
+    /// `--mcp-config` file the launcher writes under the session's home (the
+    /// task's Extensions and Agent Harbor's own servers) and from nowhere else:
+    /// not the user-scope servers of the home's `.claude.json`, not a
+    /// repository's `.mcp.json`. With Claude Code 2.1.310 `--setting-sources
+    /// ""` happened to keep those servers out too, and either flag alone did
+    /// (measured by `tests/extension-mcp-session-config`, with both removed
+    /// they started and were offered); this one states the intent directly, so
+    /// the bound does not rest on how a later Claude Code scopes its settings
+    /// sources.
     fn push_args(&self, cmd: &mut tokio::process::Command) {
         cmd.arg("--tools").arg(self.builtins.join(","));
         cmd.arg("--permission-mode").arg("dontAsk");
         cmd.arg("--setting-sources").arg("");
+        cmd.arg("--strict-mcp-config");
     }
 
     /// Refuse operator passthrough that would widen the list.
@@ -2046,18 +2069,34 @@ fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
     }
 }
 
-/// The Claude Code settings that run `snapshot_cmd` after every file-changing
-/// tool call. `|| true` keeps a failed snapshot from failing the tool call.
-fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
-    serde_json::json!({
-        "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity awaiting-input || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "UserPromptSubmit": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity resumed || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "PostToolUse": [
+/// The Claude Code hook settings of a launch: `activity_cmd` on turn
+/// boundaries (`Stop`, `UserPromptSubmit`; recorder notifications only), and
+/// `snapshot_cmd` after every file-changing tool call — present only when
+/// continuous snapshots are on. `|| true` keeps a failed hook from failing the
+/// turn or the tool call.
+fn snapshot_hook_settings(
+    activity_cmd: Option<&str>,
+    snapshot_cmd: Option<&str>,
+) -> serde_json::Value {
+    let mut hooks = serde_json::Map::new();
+    if let Some(activity_cmd) = activity_cmd {
+        hooks.insert(
+            "Stop".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity awaiting-input || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        hooks.insert(
+            "UserPromptSubmit".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity resumed || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+    }
+    if let Some(snapshot_cmd) = snapshot_cmd {
+        hooks.insert(
+            "PostToolUse".to_string(),
+            serde_json::json!([
                 {
                     "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
                     "hooks": [
@@ -2068,9 +2107,10 @@ fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
                         }
                     ]
                 }
-            ]
-        }
-    })
+            ]),
+        );
+    }
+    serde_json::json!({ "hooks": hooks })
 }
 
 #[cfg(test)]
@@ -2093,7 +2133,7 @@ mod tests {
             "Running claude_hooks_signal_stop_and_prompt_resume\n",
         )
         .unwrap();
-        let settings = snapshot_hook_settings("ah agent fs snapshot");
+        let settings = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
         assert_eq!(
             settings["hooks"]["Stop"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity awaiting-input || true"
@@ -2102,6 +2142,28 @@ mod tests {
             settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity resumed || true"
         );
+    }
+
+    /// Continuous snapshots are opt-in: without a snapshot command the launch
+    /// installs the turn-boundary hooks only, never a `PostToolUse` snapshot
+    /// hook; with one, the hook runs that command after file-changing tools.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_post_tool_use_snapshot_hook_exists_only_when_snapshots_are_on() {
+        let off = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
+        assert!(
+            off["hooks"].get("PostToolUse").is_none(),
+            "no snapshot hook without opt-in: {off}"
+        );
+        let on = snapshot_hook_settings(
+            Some("ah agent fs snapshot"),
+            Some("ah agent fs snapshot --fs-snapshots zfs"),
+        );
+        assert_eq!(
+            on["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --fs-snapshots zfs || true"
+        );
+        assert!(on["hooks"].get("Stop").is_some(), "{on}");
     }
 
     #[cfg(unix)]
@@ -2529,6 +2591,7 @@ mod tests {
                 ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), String::new()),
             ],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2598,6 +2661,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2857,6 +2921,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2907,6 +2972,7 @@ mod tests {
                 copy_credentials: false,
                 env_vars: vec![],
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -3136,6 +3202,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3204,6 +3271,7 @@ mod tests {
                     .map(|value| ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), value.into()))
                     .collect(),
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -3295,6 +3363,10 @@ mod tests {
         assert_eq!(value_of("--tools").as_deref(), Some("Read,Grep,Edit,Write"));
         assert_eq!(value_of("--permission-mode").as_deref(), Some("dontAsk"));
         assert_eq!(value_of("--setting-sources").as_deref(), Some(""));
+        assert!(
+            args.iter().any(|a| a == "--strict-mcp-config"),
+            "an allow-list launch loads no MCP server but the session's own: {args:?}"
+        );
         let settings: serde_json::Value =
             serde_json::from_str(&value_of("--settings").expect("a --settings document"))
                 .expect("--settings is JSON");
@@ -3317,6 +3389,77 @@ mod tests {
             "a bare Write rule would allow writing anywhere"
         );
         assert_eq!(settings["permissions"]["defaultMode"], "dontAsk");
+    }
+
+    /// An Extension's MCP server reaches an allow-listed session through the
+    /// session's own `--mcp-config` file under its home, and
+    /// `--strict-mcp-config` keeps every other MCP configuration out; a launch
+    /// without an allow-list keeps loading the agent's other MCP
+    /// configuration as before (no `--strict-mcp-config`).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_an_allow_listed_launch_takes_mcp_servers_from_its_own_config_only() {
+        use crate::mcp_config::{McpServerConfig, McpTransportType};
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let server = McpServerConfig {
+            name: "probe".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("/usr/bin/env".to_string()),
+            args: Some(vec!["true".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+        for allow_listed in [true, false] {
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let mut config = AgentLaunchConfig::new(temp_home.path())
+                .api_key("test-key")
+                .unrestricted(true)
+                .mcp_servers(vec![server.clone()]);
+            if allow_listed {
+                config = config.allowed_tools(Some(vec!["mcp__probe__probe".to_string()]));
+            }
+            config.working_dir = temp_work.path().to_path_buf();
+            config.prompt = Some("test".to_string());
+            config.copy_credentials = false;
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+            let mcp_config = args
+                .windows(2)
+                .find(|pair| pair[0] == "--mcp-config")
+                .map(|pair| PathBuf::from(&pair[1]))
+                .unwrap_or_else(|| panic!("no --mcp-config in {args:?}"));
+            assert!(
+                mcp_config.starts_with(temp_home.path()),
+                "the session's MCP configuration is under its home, not the workspace: {mcp_config:?}"
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&mcp_config).unwrap()).unwrap();
+            assert!(
+                written["mcpServers"]["probe"].is_object(),
+                "the server is registered under its own name, which mcp__probe__* names: {written}"
+            );
+            assert!(
+                !temp_work.path().join(".mcp.json").exists(),
+                "nothing is written into the workspace"
+            );
+            assert_eq!(
+                args.iter().any(|a| a == "--strict-mcp-config"),
+                allow_listed,
+                "--strict-mcp-config exactly when the launch is allow-listed: {args:?}"
+            );
+        }
     }
 
     /// An empty allow-list leaves Claude Code no built-in at all, and is
@@ -3461,6 +3604,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3539,6 +3683,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3650,6 +3795,7 @@ mod tests {
             copy_credentials: true,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3698,6 +3844,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: Some("ah agent fs snapshot 2>/dev/null".to_string()),
+            activity_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -4805,6 +4952,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4887,6 +5035,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4958,6 +5107,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5038,6 +5188,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5135,6 +5286,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -5196,6 +5348,7 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
             mcp_servers: vec![], // No MCP servers
             acp_binary: None,
             acp_stdio_command: None,
@@ -5379,6 +5532,7 @@ mod tests {
                 )],
                 output_config: AgentOutputConfig::default(),
                 snapshot_cmd: None,
+                activity_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,

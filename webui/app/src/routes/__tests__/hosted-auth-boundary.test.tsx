@@ -214,13 +214,17 @@ describe('hosted auth route boundary', () => {
     expect(screen.queryByText('Administrator access required')).toBeNull();
   });
 
-  it('allows local mode admin routes without fetching a user session', async () => {
+  // Self-Hosted-Fleet M14: the admin plane is hosted-only. An open-source
+  // (local) deployment shows the not-available page, without fetching a user
+  // session and without rendering admin content or navigation.
+  it('shows local mode admin routes as not available without fetching a user session', async () => {
     const fetchMock = mockPlatformFetch(LOCAL_CAPABILITIES);
 
     renderAdmin();
 
-    expect(await screen.findByTestId('admin-content')).toBeTruthy();
-    expect(screen.getByText('Tenants')).toBeTruthy();
+    expect(await screen.findByTestId('hosted-route-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('admin-content')).toBeNull();
+    expect(screen.queryByText('Tenants')).toBeNull();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
   });
 

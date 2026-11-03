@@ -50,6 +50,11 @@
 //! whether the answer's refresh token is the placeholder's, and the SHA-256
 //! of its access token.
 //!
+//! With `--extra-request METHOD:PATH` (repeatable), it then sends each of
+//! those requests to the provider host, each on a connection (and a
+//! `CONNECT`) of its own, as an agent's session requests are (Claude Code's
+//! connector and registry requests, decision Q104), and reports each status.
+//!
 //! Usage: `remote-proxy-probe-agent --report PATH [--host HOST] [--path PATH]
 //! [--api-key-env NAME] [--api-key-header NAME] [--direct-addr ADDR]
 //! [--tunnel-target HOST:PORT] [--connect-probe ADDR]... [--check-path PATH]...
@@ -57,7 +62,8 @@
 //! [--account-id-header NAME] [--retry-status CODE] [--max-attempts N]
 //! [--login-token-pointer PTR] [--login-account-pointer PTR]
 //! [--login-refresh-pointer PTR] [--refresh-on-status CODE]
-//! [--refresh-host HOST] [--refresh-path PATH] [-- AGENT-ARGS...]`. `--version` prints a version and exits.
+//! [--refresh-host HOST] [--refresh-path PATH] [--extra-request METHOD:PATH]...
+//! [-- AGENT-ARGS...]`. `--version` prints a version and exits.
 
 // A test helper binary: it reports on stdout and stderr by design.
 #![allow(clippy::disallowed_methods)]
@@ -104,6 +110,10 @@ struct Options {
     refresh_on_status: Option<u16>,
     refresh_host: String,
     refresh_path: String,
+    /// `--extra-request METHOD:PATH`: further requests to `host`, each on a
+    /// connection (and so a `CONNECT`) of its own, after the provider
+    /// request.
+    extra_requests: Vec<(String, String)>,
     agent_args: Vec<String>,
 }
 
@@ -132,6 +142,7 @@ fn parse_options() -> Result<Option<Options>, String> {
         refresh_on_status: None,
         refresh_host: String::new(),
         refresh_path: "/oauth2/token".to_string(),
+        extra_requests: Vec::new(),
         agent_args: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -179,6 +190,14 @@ fn parse_options() -> Result<Option<Options>, String> {
             }
             "--refresh-host" => options.refresh_host = value("--refresh-host")?,
             "--refresh-path" => options.refresh_path = value("--refresh-path")?,
+            "--extra-request" => {
+                let spec = value("--extra-request")?;
+                let (method, path) = spec
+                    .split_once(':')
+                    .filter(|(method, path)| !method.is_empty() && path.starts_with('/'))
+                    .ok_or("--extra-request takes METHOD:PATH")?;
+                options.extra_requests.push((method.to_ascii_uppercase(), path.to_string()));
+            }
             "--max-attempts" => {
                 options.max_attempts = value("--max-attempts")?
                     .parse::<u32>()
@@ -340,6 +359,12 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     };
+    // `--extra-request`: each status (and an error answer's body).
+    let extra_requests: Vec<serde_json::Value> = options
+        .extra_requests
+        .iter()
+        .map(|(method, path)| send_extra_request(&options, method, path, &mut files_read))
+        .collect();
     let ancestors = ancestor_processes();
     let env: BTreeMap<String, String> = std::env::vars_os()
         .map(|(key, value)| {
@@ -364,6 +389,7 @@ fn main() {
             "account_id": outcome.account_id,
         },
         "attempts": attempts,
+        "extra_requests": extra_requests,
         "refreshes": refreshes,
         "tunnel": tunnel,
         "connects": connects,
@@ -748,5 +774,48 @@ fn connect_probe(addr: &SocketAddr) -> String {
     match TcpStream::connect_timeout(addr, CONNECT_PROBE_TIMEOUT) {
         Ok(_) => "connected".to_string(),
         Err(error) => format!("error: {error}"),
+    }
+}
+
+/// One `--extra-request`: `method` to `path` on the provider host, with the
+/// API key of the provider request, on a connection of its own.
+fn send_extra_request(
+    options: &Options,
+    method: &str,
+    path: &str,
+    files_read: &mut Vec<PathBuf>,
+) -> serde_json::Value {
+    let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
+    let body = if method == "GET" || method == "HEAD" || method == "DELETE" {
+        ""
+    } else {
+        r#"{"jsonrpc":"2.0","id":1,"method":"probe"}"#
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\ncontent-type: \
+         application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+        host = options.host,
+        header = options.api_key_header,
+        length = body.len(),
+    );
+    let mut route = String::new();
+    match exchange_https(
+        &options.host,
+        &request,
+        options.direct_addr,
+        files_read,
+        &mut route,
+    ) {
+        Ok((status, body)) => serde_json::json!({
+            "method": method,
+            "path": path,
+            "status": status,
+            "body": body.chars().take(4096).collect::<String>(),
+        }),
+        Err(error) => serde_json::json!({
+            "method": method,
+            "path": path,
+            "error": error,
+        }),
     }
 }

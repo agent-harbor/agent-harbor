@@ -1,8 +1,0 @@
----
-source: crates/ah-tui/tests/snapshot_indicator_integration.rs
-expression: normalized
----
-  Performing one time database migration, may take a few minutes...
-  Database migration complete.
-
-  [STATUS BAR]

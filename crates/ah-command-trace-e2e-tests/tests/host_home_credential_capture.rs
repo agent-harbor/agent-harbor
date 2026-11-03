@@ -483,16 +483,23 @@ impl World {
     }
 }
 
+/// A launch environment: the variables set, and the variables removed.
+type LaunchEnv = (Vec<(String, String)>, Vec<&'static str>);
+
 /// How a launch ended.
 struct Outcome {
     /// `None` when it was still running at the timeout and was killed.
     success: Option<bool>,
     /// stdout and stderr (or the terminal's output) together.
     output: String,
+    /// stdout alone, byte for byte (a pipe, or the file a launch on a
+    /// terminal sent it to). Empty for a launch whose stdout is the
+    /// terminal, whose output is all in `output`.
+    stdout: Vec<u8>,
     log_path: PathBuf,
 }
 
-/// Run `ah args` with stdin not a terminal (`/dev/null`).
+/// Run `ah args` with stdin not a terminal (`/dev/null`) and stdout a pipe.
 async fn run_without_terminal(
     world: &World,
     args: &[String],
@@ -519,12 +526,14 @@ async fn run_without_terminal(
             Outcome {
                 success: Some(output.status.success()),
                 output: text,
+                stdout: output.stdout,
                 log_path,
             }
         }
         Err(_) => Outcome {
             success: None,
             output: String::new(),
+            stdout: Vec::new(),
             log_path,
         },
     }
@@ -540,6 +549,22 @@ fn run_on_terminal(
     limit: Duration,
     label: &str,
 ) -> Outcome {
+    run_on_terminal_driven(world, args, env, limit, label, None, |_| {})
+}
+
+/// [`run_on_terminal`], with stdout sent to `stdout_file` when given (stdin
+/// and stderr stay on the terminal, as for `ah ... > file` typed at a shell)
+/// and `drive` run on its own thread with a function that types bytes on the
+/// terminal. With `stdout_file`, [`Outcome::stdout`] is that file's content.
+fn run_on_terminal_driven(
+    world: &World,
+    args: &[String],
+    env: (Vec<(String, String)>, Vec<&'static str>),
+    limit: Duration,
+    label: &str,
+    stdout_file: Option<&Path>,
+    drive: impl FnOnce(&dyn Fn(&[u8])) + Send + 'static,
+) -> Outcome {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     let log_path = unique_log(label);
@@ -551,7 +576,17 @@ fn run_on_terminal(
             pixel_height: 0,
         })
         .expect("allocate a pseudo-terminal");
-    let mut cmd = CommandBuilder::new(ah_path());
+    let mut cmd = match stdout_file {
+        Some(file) => {
+            // The shell only redirects stdout and then becomes `ah`.
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "out=$1; shift; exec \"$@\" > \"$out\"", "sh"]);
+            cmd.arg(file.as_os_str());
+            cmd.arg(ah_path().as_os_str());
+            cmd
+        }
+        None => CommandBuilder::new(ah_path()),
+    };
     cmd.args(args);
     cmd.cwd(&world.workspace);
     for key in env.1 {
@@ -592,6 +627,19 @@ fn run_on_terminal(
             }
         });
     }
+    {
+        let writer = Arc::clone(&writer);
+        // Not tracked either: a driver still waiting when the launch ends
+        // gives up on its own.
+        std::thread::spawn(move || {
+            drive(&|bytes: &[u8]| {
+                if let Ok(mut writer) = writer.lock() {
+                    let _ = writer.write_all(bytes);
+                    let _ = writer.flush();
+                }
+            });
+        });
+    }
 
     let deadline = Instant::now() + limit;
     let success = loop {
@@ -610,14 +658,21 @@ fn run_on_terminal(
     // Let the reader drain what the launch printed last.
     std::thread::sleep(Duration::from_millis(300));
     let text = String::from_utf8_lossy(&output.lock().expect("terminal output")).into_owned();
+    let stdout = stdout_file
+        .map(|file| std::fs::read(file).unwrap_or_default())
+        .unwrap_or_default();
     std::fs::write(
         &log_path,
-        format!("--- terminal ---\n{text}\n--- outcome ---\n{success:?}\n"),
+        format!(
+            "--- terminal ---\n{text}\n--- stdout file ---\n{}\n--- outcome ---\n{success:?}\n",
+            String::from_utf8_lossy(&stdout)
+        ),
     )
     .expect("write terminal log");
     Outcome {
         success,
         output: text,
+        stdout,
         log_path,
     }
 }
@@ -2195,6 +2250,181 @@ async fn one_shot_silence_stops_only_an_agent_that_streams_its_output() {
     );
 }
 
+/// A one-shot launch whose stdout is a pipe or a file hands the caller the
+/// agent's bytes and nothing else (`specs/CLI/direct-launchers.md` § "One-shot
+/// launches end after the answer"). The headless recorder's terminal handling
+/// is for a terminal: the restore at its teardown (leave the alternate screen,
+/// mouse tracking off, full scrolling region), the re-dump of a full-screen
+/// agent's frames for a dead tmux pane, and the mirror's alternate-screen
+/// emulation all wrote bytes after or into the answer
+/// (`issues/2026-10-31-a-one-shot-launch-ends-its-answer-with-terminal-reset-escapes-on-a-pipe.org`).
+/// Three claude `-p` stand-ins, stdin `/dev/null` and stdout a pipe:
+///
+/// - one that prints its answer: the teardown's restore was appended;
+/// - one that redraws from the top-left corner, as a full-screen agent does:
+///   its frames were dumped again after the answer;
+/// - one that draws on the alternate screen before answering: the mirror
+///   dropped the switches and wrote a redraw of the main screen in their place.
+///
+/// On a terminal (`--no-viewer`, so the same headless recorder) the teardown
+/// still restores the terminal's modes.
+///
+/// The PTY the agent runs on may turn its `\n` into `\r\n`; that is the
+/// agent's terminal, not Agent Harbor adding to the answer, so line endings
+/// are compared after folding `\r\n` back.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_launch_on_a_pipe_writes_only_the_agents_bytes() {
+    /// The restore the headless teardown writes on a terminal.
+    const RESTORE: &str = "\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
+    // (what the row is, the stand-in's body, what it writes to its stdout)
+    let rows: [(&str, &str, &str); 3] = [
+        ("plain answer", "printf 'hi\\n'\n", "hi\n"),
+        (
+            "redrawn frames",
+            "printf '\\033[Hworking\\n'\nprintf '\\033[Hhi\\n'\n",
+            "\x1b[Hworking\n\x1b[Hhi\n",
+        ),
+        (
+            "alternate screen",
+            "printf '\\033[?1049h\\033[Hbusy\\033[?1049l'\nprintf 'hi\\n'\n",
+            "\x1b[?1049h\x1b[Hbusy\x1b[?1049lhi\n",
+        ),
+    ];
+    let stand_ins: Vec<SilenceRow> =
+        rows.iter().map(|(_, body, _)| SilenceRow::new("claude", body)).collect();
+    let labels: Vec<String> = (0..rows.len()).map(|i| format!("one-shot-pipe-bytes-{i}")).collect();
+    let outcomes = futures::future::join_all(stand_ins.iter().zip(&labels).map(|(row, label)| {
+        let (args, env) = quiet_shim(row.one_shot_launch());
+        async move { run_without_terminal(&row.world, &args, env, LAUNCH_TIMEOUT, label).await }
+    }))
+    .await;
+
+    let mut failures = Vec::new();
+    for ((what, _, expected), outcome) in rows.iter().zip(&outcomes) {
+        let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+        if outcome.success != Some(true) {
+            failures.push(format!(
+                "{what}: the launch succeeds (got {:?}); log={}",
+                outcome.success,
+                outcome.log_path.display()
+            ));
+        }
+        if stdout != *expected {
+            failures.push(format!(
+                "{what}: stdout is the agent's bytes and nothing else\n  expected {expected:?}\n  \
+                 got      {stdout:?}\n  log={}",
+                outcome.log_path.display()
+            ));
+        }
+    }
+
+    let terminal_row = SilenceRow::new("claude", "printf 'hi\\n'\n");
+    let (mut args, env) = quiet_shim(terminal_row.one_shot_launch());
+    args.insert(1, "--no-viewer".to_string());
+    let on_terminal = tokio::task::block_in_place(|| {
+        run_on_terminal(
+            &terminal_row.world,
+            &args,
+            env,
+            LAUNCH_TIMEOUT,
+            "one-shot-terminal-restore",
+        )
+    });
+    let answer_at = on_terminal.output.find("hi");
+    let restore_at = on_terminal.output.rfind(RESTORE);
+    if on_terminal.success != Some(true)
+        || answer_at.is_none()
+        || restore_at.is_none()
+        || restore_at < answer_at
+    {
+        failures.push(format!(
+            "on a terminal the launch succeeds and restores the terminal after the answer \
+             (success {:?}, answer at {answer_at:?}, restore at {restore_at:?}); log={}",
+            on_terminal.success,
+            on_terminal.log_path.display()
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A headless launch typed at a terminal with its stdout sent to a file
+/// (`ah claude --no-viewer > out`) keeps the terminal for the keys and the
+/// file for the agent's bytes. The overlay key (`--overlay-key`, F2) has
+/// nowhere to draw the overlay, so it reaches the agent like any other key
+/// (`specs/ah-agent-record.md` § 7.2). It used to open the overlay into the
+/// file: the alternate-screen switch, mouse capture and the rendered session
+/// viewer went to `out`, and the invisible overlay took the keys typed after
+/// it
+/// (`issues/2026-11-02-the-headless-overlay-key-draws-the-viewer-into-a-redirected-stdout.org`).
+///
+/// The stand-in reads six bytes from its terminal and prints them in hex: F2
+/// (`ESC [ 1 2 ~`) and an `x` typed after it.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal() {
+    const KEYS: &[u8] = b"\x1b[12~x";
+    let row = SilenceRow::new(
+        "claude",
+        "stty -echo -icanon min 1 time 0\nprintf 'ready\\n'\n\
+         echo got $(head -c 6 | od -An -tx1)\n",
+    );
+    let (mut args, env) = quiet_shim(row.interactive_launch());
+    args.insert(1, "--no-viewer".to_string());
+    let out = row.world.workspace.parent().expect("temp root").join("out");
+    let driver_out = out.clone();
+    let outcome = tokio::task::block_in_place(|| {
+        run_on_terminal_driven(
+            &row.world,
+            &args,
+            env,
+            LAUNCH_TIMEOUT,
+            "overlay-key-stdout-file",
+            Some(&out),
+            move |type_keys| {
+                // Type once the agent is reading its terminal, as a person
+                // would after seeing it start.
+                let deadline = Instant::now() + LAUNCH_TIMEOUT;
+                while Instant::now() < deadline {
+                    let ready = std::fs::read(&driver_out)
+                        .is_ok_and(|bytes| bytes.windows(5).any(|window| window == b"ready"));
+                    if ready {
+                        std::thread::sleep(Duration::from_millis(500));
+                        type_keys(KEYS);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+        )
+    });
+    let stdout = String::from_utf8_lossy(&outcome.stdout).replace("\r\n", "\n");
+    let expected = "ready\ngot 1b 5b 31 32 7e 78\n";
+    assert!(
+        outcome.success == Some(true) && stdout == expected,
+        "the launch succeeds, the agent gets F2 and the key after it, and the file holds only \
+         the agent's bytes\n  success  {:?}\n  expected {expected:?}\n  got      \"{}\" ({} bytes)\n  \
+         log={}",
+        outcome.success,
+        stdout.chars().take(400).collect::<String>().escape_default(),
+        outcome.stdout.len(),
+        outcome.log_path.display()
+    );
+}
+
+/// `launch` with the command-trace shim's and stackable-hooks' debug logs off.
+/// The test runner exports `STACKABLE_HOOKS_LOG=1`, and a debug shim then logs
+/// to the agent's stdout, which [`one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`]
+/// compares byte for byte.
+fn quiet_shim((args, mut env): (Vec<String>, LaunchEnv)) -> (Vec<String>, LaunchEnv) {
+    for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+        env.0.push((key.to_string(), "0".to_string()));
+    }
+    (args, env)
+}
+
 /// One launch of [`one_shot_silence_stops_only_an_agent_that_streams_its_output`]:
 /// a stand-in `launcher` that answers `--version` and otherwise runs `body`.
 struct SilenceRow {
@@ -2230,26 +2460,38 @@ impl SilenceRow {
     }
 
     async fn run(&self, bound: Duration, label: &str) -> (Outcome, Duration) {
-        let binary_env = AGENTS
-            .iter()
-            .find(|agent| agent.launcher == self.launcher)
-            .expect("agent")
-            .binary_env;
+        let (args, env) = self.one_shot_launch();
+        let started = Instant::now();
+        let outcome = run_without_terminal(&self.world, &args, env, bound, label).await;
+        (outcome, started.elapsed())
+    }
+
+    /// The one-shot launch of the stand-in: `ah`'s arguments and environment.
+    fn one_shot_launch(&self) -> (Vec<String>, LaunchEnv) {
+        let (mut args, env) = self.interactive_launch();
         let print_args = MATRIX
             .iter()
             .find(|agent| agent.launcher == self.launcher)
             .expect("matrix agent")
             .print_args;
+        args.push("--".to_string());
+        args.extend(print_args.iter().map(|arg| (*arg).to_string()));
+        (args, env)
+    }
+
+    /// The launch of the stand-in with no prompt to print an answer for, as
+    /// an interactive session is started.
+    fn interactive_launch(&self) -> (Vec<String>, LaunchEnv) {
+        let binary_env = AGENTS
+            .iter()
+            .find(|agent| agent.launcher == self.launcher)
+            .expect("agent")
+            .binary_env;
         let ahr_path = self.world.workspace.parent().expect("temp root").join("session.ahr");
         let env = self.world.launch_env(&[
             (binary_env, self.stand_in.display().to_string()),
             ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
         ]);
-        let mut args = self.world.launch_args(self.launcher, None);
-        args.push("--".to_string());
-        args.extend(print_args.iter().map(|arg| (*arg).to_string()));
-        let started = Instant::now();
-        let outcome = run_without_terminal(&self.world, &args, env, bound, label).await;
-        (outcome, started.elapsed())
+        (self.world.launch_args(self.launcher, None), env)
     }
 }

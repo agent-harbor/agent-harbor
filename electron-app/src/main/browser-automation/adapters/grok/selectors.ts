@@ -362,3 +362,19 @@ export const grokFeatureSelectors = {
    */
   realtimeDataToggle: '[data-testid="realtime-data-toggle"]',
 };
+
+/**
+ * Voice mode controls (the browser voice-dialogue backend, voice/).
+ *
+ * The start control is `grokFeatureSelectors.voiceModeButton`, observed by the
+ * adapter's earlier UI survey (adapters/docs/Grok.status.md) but never driven:
+ * whether it starts a spoken conversation on grok.com (rather than on the
+ * mobile apps only) is UNVERIFIED, as is the stop control. A live probe must
+ * confirm them before a benchmark run.
+ */
+export const grokVoiceModeSelectors = {
+  /** Candidates for the button that starts voice mode, tried in order. */
+  start: [grokFeatureSelectors.voiceModeButton, 'button[aria-label*="voice mode" i]'],
+  /** Candidates for the control that ends it. */
+  stop: ['button[aria-label="Exit voice mode"]', 'button[aria-label="End voice mode"]'],
+};

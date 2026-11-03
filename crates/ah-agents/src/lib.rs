@@ -317,9 +317,10 @@ pub use extras_install::{
 
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extras_translate::{
-    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, PlannedCredential,
-    PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece, UnsupportedReason,
-    apply_to_launch_config, materialize, teardown, translate,
+    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, McpDelivery,
+    PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
+    UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
+    translate,
 };
 pub use extras_translate::{ExtraPieceKind as ExtensionPieceKind, ExtraSource as ExtensionSource};
 
@@ -397,9 +398,10 @@ pub use terminal_interceptor::{
 pub use command_trace_bridge::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
-    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
-    convert_command_end, convert_request_to_session_event, env_script_launch,
-    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, OpenStallIncident,
+    OpenStallIncidents, agent_shim_incompatibility, convert_command_end,
+    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in, shim_environment_vars,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
@@ -687,6 +689,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -1182,4 +1185,4 @@ mod tests {
 }
 
 mod native_model_policy;
-pub use native_model_policy::native_policy_model;
+pub use native_model_policy::opencode_model_for_provider;

@@ -1,0 +1,138 @@
+#+TITLE: The 1 MiB file ceiling is not enforced on every push: two commits on =origin/agents= modify =crates/ah-rest-server/src/executor.rs= and leave it 5 KB and 24 KB over the limit, while the same hook refuses a two-line change to that file from a working checkout
+
+# cspell:words repositorys
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ 47a5df8d9, still open at 2475eb507
+  :area: scripts/hooks/check-added-large-files.py, .pre-commit-config.yaml, .git/hooks/pre-push, crates/ah-rest-server/src/executor.rs
+  :END:
+
+* Observed
+
+  =check-added-large-files= refuses any file over =1048576= bytes and is
+  installed for both the =pre-commit= and the =pre-push= stage. It measures the
+  *file*, not the diff, so any commit that touches an over-sized file at all is
+  refused. Measured against =origin/agents= at =47a5df8d9=:
+
+  #+begin_example
+  $ for c in $(git log --since=2026-10-28 --format=%H origin/agents \
+      -- crates/ah-rest-server/src/executor.rs); do
+      s=$(git show "${c}:crates/ah-rest-server/src/executor.rs" | wc -c)
+      printf "%s %s %8d over_by=%+7d\n" "$(git log -1 --format=%h ${c})" \
+        "$(git log -1 --format=%cd --date=format:'%m-%d_%H:%M' ${c})" \
+        "$s" "$((s - 1048576))"
+    done
+  347e25503 10-29_23:25  1072724 over_by= +24148
+  f32dc9f7c 10-29_10:19  1054047 over_by=  +5471
+  002ad8113 10-28_14:24  1044351 over_by=  -4225
+  baad940ab 10-28_10:53  1044151 over_by=  -4425
+  #+end_example
+
+  Both =f32dc9f7c= and =347e25503= modify =executor.rs= and leave it over the
+  ceiling, and both are on =origin/agents=. Run by hand against the content of
+  either commit, the hook reports the file and exits non-zero:
+
+  #+begin_example
+  $ python3 scripts/hooks/check-added-large-files.py crates/ah-rest-server/src/executor.rs
+  File too large: crates/ah-rest-server/src/executor.rs (1054047 bytes)
+  #+end_example
+
+  In the same hours, the same hook — installed in this checkout for both
+  stages — refused a commit of ours touching that file, naming its size. So
+  the ceiling admits some changes to an over-sized file and refuses others.
+
+  Since that measurement, =a2c5f8cd7= answered *how*, in its own commit
+  message, while moving the test module out of =executor.rs= and bringing the
+  file back to =492344= bytes:
+
+  #+begin_quote
+  =check-added-large-files= refused the whole =prek run --all-files= that the
+  required =lint= gate runs -- reported against the file, not against anything
+  a test did. It has been over the limit since at least 2026-10-25 (1043416
+  bytes) and nothing noticed, because =lint= dies at the first failing contract
+  and =agents= runs no CI.
+  #+end_quote
+
+  -- =a2c5f8cd7=, "refactor(rest-server): move executor's test module into its
+  own file"
+
+  That closes the question of mechanism and leaves the question of policy. One
+  file being over the ceiling disabled the ceiling for *every* file, because
+  the gate that would have reported it is the same =prek run --all-files= that
+  the over-sized file aborts -- and no CI runs on =agents= to notice either
+  way. The file has been split, so the symptom is gone; nothing about that
+  split makes the next file to cross the line any more visible than this one
+  was for four days.
+
+* Expected
+
+  The ceiling applies to every commit that reaches the mainline branch, or it
+  is not a ceiling. =.pre-commit-config.yaml= puts the check on the push path
+  explicitly:
+
+  #+begin_quote
+  - id: check-added-large-files
+    name: check added large files (>1MB)
+    entry: python3 scripts/hooks/check-added-large-files.py
+    language: system
+    exclude: (^third_party/detours-rs/|^yarn\.lock$)
+    stages: [pre-commit, pre-push, manual]
+  #+end_quote
+
+  — =.pre-commit-config.yaml=, the =check-added-large-files= hook
+
+  with =default_install_hook_types: [pre-commit, pre-push]=. The only exemption
+  the hook itself offers is =REVIEWED_LARGE_FILES=, an exact path/size/SHA-256
+  allowlist, and =executor.rs= is not in it.
+
+  Not specified: whether the ceiling is meant to be a *local* convenience check
+  that a contributor may bypass, or an *invariant* of the mainline branch.
+  Proposed: an invariant, because the two readings differ in what the check is
+  worth. A local-only check that half the traffic skips does not keep any file
+  under any size; it only taxes whoever has hooks installed and does not pass
+  =--no-verify=. The measurement above is what that difference looks like.
+
+* Evidence
+
+  - Hook and limit: =scripts/hooks/check-added-large-files.py= (=main=, reading
+    =LIMIT= with a default of =1048576=; =is_reviewed_large_file=;
+    =REVIEWED_LARGE_FILES=).
+  - Stages and installation: =.pre-commit-config.yaml=, the
+    =check-added-large-files= entry (=stages: [pre-commit, pre-push, manual]=)
+    and =default_install_hook_types: [pre-commit, pre-push]=.
+  - The push path reaches prek: =.git/hooks/pre-push= ends with
+    =exec "$PREK" hook-impl --hook-dir "$HERE" --script-version 4
+    --hook-type=pre-push -- "$@"=, entering the dev shell first.
+  - Sizes: the loop quoted above, run at =origin/agents= =47a5df8d9=.
+  - Hook output: the hook run by hand against the =f32dc9f7c= content of the
+    file in a working tree.
+
+* Suggested direction
+
+  1. Decide which reading of the ceiling is intended, and write it down
+     wherever the answer lands. Everything below depends on that answer, and
+     the absence of it is why the question is open rather than a bug report.
+  2. If it is an invariant, enforce it where it cannot be skipped — a CI job
+     over the pushed commits, or a server-side =pre-receive= hook. A client
+     hook is advice; neither =--no-verify= nor a checkout without hooks
+     installed is an unusual state.
+  3. If it is a local convenience, say so next to the hook, and drop the
+     expectation that files stay under it — because today a contributor whose
+     hooks do run is blocked by bytes that someone else's commit added.
+  4. Either way, a warning threshold below the ceiling (say 80%) would make a
+     file visible on the way up rather than on the commit that crosses. The
+     trade-off is noise on the handful of files already near the line.
+
+  Deliberately not proposed: raising the limit. The limit is doing its job on
+  the files where it runs; whether it runs is the question.
+
+* Related
+
+  - =crates/ah-rest-server/src/executor.rs=, the file this was measured on and
+    the reason it was measured. Its own size is no longer an issue: =a2c5f8cd7=
+    moved =mod tests= to =executor/tests/mod.rs= and left =492344= bytes of
+    production code. This issue is not about that file's size; it is about
+    whether the ceiling holds for the next one.

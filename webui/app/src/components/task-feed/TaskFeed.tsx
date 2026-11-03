@@ -12,6 +12,7 @@ import { useSession } from '../../contexts/SessionContext';
 import { useDrafts } from '../../contexts/DraftContext';
 import { type DraftTask } from '../../lib/api.js';
 import { type SessionsResponse, type TasksResponse } from '../../lib/server-data.js';
+import { FleetLaunchNotices } from './FleetLaunchNotices';
 import { TaskFeedHeader } from './TaskFeedHeader';
 import { TaskFeedDraftsSection } from './draft/TaskFeedDraftsSection';
 import { TaskFeedSessionsSection } from './session/TaskFeedSessionsSection';
@@ -208,6 +209,7 @@ export const TaskFeed = (props: TaskFeedProps) => {
         }}
       >
         <div class="p-4">
+          <FleetLaunchNotices />
           <TaskFeedDraftsSection
             availableModels={props.availableModels ?? []}
             {...(props.repositoryCatalog ? { repositoryCatalog: props.repositoryCatalog } : {})}

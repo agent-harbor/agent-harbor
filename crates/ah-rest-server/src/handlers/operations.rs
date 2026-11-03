@@ -123,6 +123,7 @@ use ah_rest_api_contract::workflow::{
     is_operation_id, negotiate_operations_version, operation_id, peek_operation_header,
     validate_identifier, validate_registered_name,
 };
+use ah_rest_api_contract::workflow_run::{RunLineageEntry, is_workflow_run_id};
 use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
 use axum::{
     Extension, Json,
@@ -190,7 +191,9 @@ async fn executes_operation_programs(
     let fleet = crate::handlers::sdk::hosted_task_fleet(state, tenant_ctx, task_id).await?;
     let required = crate::placement::effective_requirements(
         &fleet.task_requires,
-        &[crate::hosted_placement::operation_program_requirement(None)],
+        &[crate::hosted_placement::operation_program_requirement(
+            None, None,
+        )],
     );
     Ok(
         crate::hosted_placement::choose_executor(state, tenant_ctx, &fleet.query(&required))
@@ -401,9 +404,63 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Who creates an operation: the caller recorded as its `createdBy`, and the
+/// nested-workflow path its execution acts within
+/// ([`StoredOperation::nesting`]).
+#[derive(Debug, Clone)]
+pub(crate) struct OperationCreator {
+    pub(crate) caller: OperationCaller,
+    pub(crate) nesting: Vec<RunLineageEntry>,
+}
+
+/// The nested-workflow path of an SDK caller, outermost first: what a run it
+/// starts is nested under, and what an operation it creates records
+/// (Graph-Workflows GW4, `specs/Graph-Workflows.md` §"Workflow runs").
+///
+/// It is derived from the AUTHENTICATED ORIGINATOR, never from the request:
+/// the SDK token the server issued to an operation's execution names that
+/// operation ([`crate::sdk_auth::SdkOrigin`]), and the operation's path was
+/// recorded by the server when it was created — a run's node carries the
+/// run's path plus the node, an operation an execution created carries that
+/// execution's path. Every hop therefore inherits its originator's path, so
+/// nothing an execution starts, directly or through operations it creates,
+/// is shallower than the execution itself. A caller holding no execution's
+/// token — the task's Manager, a REST caller — has an empty path.
+pub(crate) async fn caller_nesting(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    origin: Option<&crate::sdk_auth::SdkOrigin>,
+) -> OpResult<Vec<RunLineageEntry>> {
+    let Some(crate::sdk_auth::SdkOrigin::Operation { operation_id }) = origin else {
+        return Ok(Vec::new());
+    };
+    let row = TaskOperationStore::new(state.db.as_ref(), tenant_ctx)
+        .get(task_id, operation_id)
+        .await
+        .map_err(|err| internal("read the calling execution's operation", err))?
+        .ok_or_else(|| {
+            // The token is the server's own, for an operation of this very
+            // task: one that does not exist was not issued here.
+            ContractError::new(
+                ContractErrorCode::PolicyViolation,
+                format!(
+                    "the calling execution's operation {operation_id} is not an operation of \
+                     this task"
+                ),
+            )
+        })?;
+    let stored = StoredOperation::from_row(row)
+        .map_err(|err| internal("read the calling execution's operation", err))?;
+    Ok(stored.nesting)
+}
+
 /// The role gate, as a TYPED refusal: a client must be able to tell "my role
 /// may not do this" from "this token cannot reach this task", and both are 403.
-fn require_mutating_role(sdk: &SdkAuthContext, capability: &str) -> Result<(), ContractError> {
+pub(crate) fn require_mutating_role(
+    sdk: &SdkAuthContext,
+    capability: &str,
+) -> Result<(), ContractError> {
     if OPERATION_MUTATING_ROLES.contains(&sdk.role.as_str()) {
         Ok(())
     } else {
@@ -1091,6 +1148,38 @@ impl<'a> OperationContext<'a> {
             return Ok(Step::Lost);
         }
         self.probe(DispatchPoint::Claimed, &stored.record.id, attempt).await?;
+
+        // A script runs only where its pinned interpreter is. On a hosted
+        // deployment placement matches the executors' advertised
+        // `interpreters`; this server's own executor runs it here, so it must
+        // be on this server's PATH — otherwise the operation is blocked for
+        // placement (and `resume`d once it is), never started to fail.
+        if let CreateOperationRequest::Script(script) = request {
+            let interpreter = script.asset.interpreter;
+            if executes_locally(self.state)
+                && !crate::operation_execution::interpreter_available(
+                    &self.state.config.operations,
+                    interpreter,
+                )
+            {
+                let detail = format!(
+                    "no executor in this task's fleet satisfies its requirements: {} (interpreter \
+                     '{interpreter}' — program '{}' — is not on the PATH this server's executions \
+                     run with)",
+                    ah_executor_control_proto::OPERATION_PROGRAM_FEATURE,
+                    interpreter.program()
+                );
+                let error =
+                    ContractError::new(ContractErrorCode::PlacementUnsatisfied, detail.clone())
+                        .with_unmet(vec![UnmetRequirement {
+                            name: ah_executor_control_proto::OPERATION_PROGRAM_FEATURE.to_string(),
+                            reason: format!("interpreter '{interpreter}' is not available"),
+                        }]);
+                return self
+                    .record_dispatch(stored, attempt, &DispatchOutcome::Blocked { error, detail })
+                    .await;
+            }
+        }
 
         let spawn = spawn_request(&stored.record, request, attempt)?;
         // Boxed for the reason given on [`Self::advance`]: admission is the
@@ -2723,6 +2812,15 @@ fn parse_request(
             format!("operation request is malformed: {err}"),
         )
     })?;
+    validate_request(&request)?;
+    Ok(request)
+}
+
+/// Every check of a typed request that needs nothing but the request: its
+/// identifiers, its kind's shape, its schemas and its input. A request a
+/// workflow run builds for one of its nodes is held to exactly these, as a
+/// request from the wire is.
+fn validate_request(request: &CreateOperationRequest) -> Result<(), ContractError> {
     validate_identifier("key", request.key())?;
     if let Some(run_id) = request.scope().run_id.as_deref() {
         validate_identifier("scope.runId", run_id)?;
@@ -2730,7 +2828,7 @@ fn parse_request(
     if let Some(revision) = request.scope().definition_revision.as_deref() {
         validate_identifier("scope.definitionRevision", revision)?;
     }
-    match &request {
+    match request {
         CreateOperationRequest::Session(session) => validate_session_shape(session)?,
         CreateOperationRequest::Script(script) => validate_script_shape(script)?,
         CreateOperationRequest::Workflow(workflow) => validate_workflow_shape(workflow)?,
@@ -2739,8 +2837,7 @@ fn parse_request(
         }
         CreateOperationRequest::Wait(wait) => validate_wait_shape(wait)?,
     }
-    validate_schemas(&request)?;
-    Ok(request)
+    validate_schemas(request)
 }
 
 /// Every kind's declared schemas compile, and its input satisfies its own
@@ -3036,6 +3133,20 @@ async fn pin_execution(
     task_id: &str,
     request: &CreateOperationRequest,
 ) -> OpResult<Option<PinnedExecution>> {
+    pin_execution_checked(state, tenant_ctx, task_id, request, true).await
+}
+
+/// [`pin_execution`], optionally without holding the request's input to the
+/// registration's input schema — for a workflow run that resolves a
+/// registered command's pin when the run is admitted, long before the input
+/// of the node that invokes it is known.
+async fn pin_execution_checked(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateOperationRequest,
+    check_input: bool,
+) -> OpResult<Option<PinnedExecution>> {
     let registry = &state.config.operations;
     Ok(match request {
         CreateOperationRequest::Script(script) => Some(PinnedExecution {
@@ -3046,11 +3157,11 @@ async fn pin_execution(
             output_schema: None,
         }),
         CreateOperationRequest::Workflow(workflow) if !executes_locally(state) => {
-            Some(pin_hosted_workflow(state, tenant_ctx, task_id, workflow).await?)
+            Some(pin_hosted_workflow(state, tenant_ctx, task_id, workflow, check_input).await?)
         }
         CreateOperationRequest::Workflow(workflow) => {
             let command = registry.workflow_command(&workflow.command)?;
-            if let Some(schema) = command.input_schema.as_ref() {
+            if let Some(schema) = command.input_schema.as_ref().filter(|_| check_input) {
                 validate_input(schema, workflow.input.as_ref())?;
             }
             Some(command.pin(&workflow.command)?)
@@ -3083,6 +3194,7 @@ async fn pin_hosted_workflow(
     tenant_ctx: &TenantContext,
     task_id: &str,
     workflow: &ah_rest_api_contract::workflow::WorkflowOperationRequest,
+    check_input: bool,
 ) -> OpResult<PinnedExecution> {
     let fleet = crate::handlers::sdk::hosted_task_fleet(state, tenant_ctx, task_id).await?;
     let programs = crate::hosted_placement::advertised_operation_programs(
@@ -3103,6 +3215,7 @@ async fn pin_hosted_workflow(
             &fleet.task_requires,
             &[crate::hosted_placement::operation_program_requirement(
                 Some(&pin),
+                None,
             )],
         );
         let query = crate::hosted_placement::PlacementQuery {
@@ -3115,7 +3228,7 @@ async fn pin_hosted_workflow(
         {
             continue;
         }
-        if let Some(schema) = command.input_schema.as_ref() {
+        if let Some(schema) = command.input_schema.as_ref().filter(|_| check_input) {
             validate_input(schema, workflow.input.as_ref())?;
         }
         return Ok(crate::operation_registry::pin_advertised(
@@ -3179,32 +3292,6 @@ fn key_conflict(
     error.into()
 }
 
-/// Answer a create that named an operation which already exists: `409` for
-/// different input, otherwise the same record as a replay — brought up to
-/// date first (settled or not), because the replay may be the call that finds
-/// a dispatch a stopped server left in doubt, or the session of one that lost
-/// the race to record it.
-async fn replay(
-    ctx: &OperationContext<'_>,
-    existing: StoredOperation,
-    key: &str,
-    requested_digest: String,
-) -> OpResult<Response> {
-    if existing.record.input_digest != requested_digest {
-        return Err(key_conflict(key, &existing, requested_digest));
-    }
-    let existing = ctx.advance(existing, None).await?;
-    let etag = existing.etag();
-    with_etag(
-        StatusCode::OK,
-        &etag,
-        CreateOperationResponse {
-            disposition: OperationDisposition::Existing,
-            operation: existing.record,
-        },
-    )
-}
-
 /// `POST /api/v1/tasks/{taskId}/operations` — start (or replay) an operation.
 ///
 /// `201` with `disposition: created` the first time a key is used; `200` with
@@ -3224,19 +3311,105 @@ pub async fn create_operation(
     // A kind this deployment can never execute has no record to replay, so it
     // is refused at once.
     let request = parse_request(body, &deployment_kinds(&state))?;
-    let normalized = normalize_request(&request)?;
-    let id = operation_id(&task_id, request.scope(), request.key());
-
+    if let Some(run_id) = request.scope().run_id.as_deref().filter(|id| is_workflow_run_id(id)) {
+        // A workflow run's node operations are the run's own: only the run
+        // creates them, and records the run's nested-workflow path on them
+        // ([`StoredOperation::nesting`]). One created ahead of the run by
+        // another caller would carry that caller's path into the node.
+        return Err(ContractError::new(
+            ContractErrorCode::PolicyViolation,
+            format!(
+                "scope.runId '{run_id}' names a workflow run; a run's operations are created \
+                 only by the run"
+            ),
+        )
+        .with_field("scope.runId")
+        .into());
+    }
     let ctx = OperationContext::new(&state, &tenant_ctx, &task_id).await?;
+    let creator = OperationCreator {
+        caller: OperationCaller {
+            role: sdk.role.clone(),
+            subject: sdk.subject.clone(),
+        },
+        nesting: caller_nesting(&state, &tenant_ctx, &task_id, sdk.origin.as_ref()).await?,
+    };
+    let (disposition, stored) = start_operation_in(&ctx, creator, request).await?;
+    let etag = stored.etag();
+    let status = match disposition {
+        OperationDisposition::Created => StatusCode::CREATED,
+        OperationDisposition::Existing => StatusCode::OK,
+    };
+    let id = stored.record.id.clone();
+    let mut response = with_etag(
+        status,
+        &etag,
+        CreateOperationResponse {
+            disposition,
+            operation: stored.record,
+        },
+    )?;
+    if disposition == OperationDisposition::Created {
+        if let Ok(location) =
+            HeaderValue::from_str(&format!("/api/v1/tasks/{task_id}/operations/{id}"))
+        {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
+    }
+    Ok(response)
+}
+
+/// Answer a create that named an operation which already exists: `409` for
+/// different input, otherwise the same record as a replay — brought up to
+/// date first (settled or not), because the replay may be the call that finds
+/// a dispatch a stopped server left in doubt, or the session of one that lost
+/// the race to record it.
+async fn replay(
+    ctx: &OperationContext<'_>,
+    existing: StoredOperation,
+    key: &str,
+    requested_digest: String,
+) -> OpResult<(OperationDisposition, StoredOperation)> {
+    if existing.record.input_digest != requested_digest {
+        return Err(key_conflict(key, &existing, requested_digest));
+    }
+    let existing = ctx.advance(existing, None).await?;
+    Ok((OperationDisposition::Existing, existing))
+}
+
+/// Start (or replay) one operation in `ctx`'s task, on behalf of `caller`:
+/// the ONE admission every operation goes through — a program's request from
+/// the wire ([`create_operation`]) and a workflow run's node
+/// ([`TaskOperations::start`]) alike. The request is validated, refused if its
+/// kind cannot run here now, pinned, recorded exclusively, and brought as far
+/// forward as it can go.
+fn start_operation_in<'s>(
+    ctx: &'s OperationContext<'s>,
+    creator: OperationCreator,
+    request: CreateOperationRequest,
+) -> futures::future::BoxFuture<'s, OpResult<(OperationDisposition, StoredOperation)>> {
+    Box::pin(start_operation_inline(ctx, creator, request))
+}
+
+async fn start_operation_inline(
+    ctx: &OperationContext<'_>,
+    creator: OperationCreator,
+    request: CreateOperationRequest,
+) -> OpResult<(OperationDisposition, StoredOperation)> {
+    let (state, tenant_ctx, task_id) = (ctx.state, ctx.tenant_ctx, ctx.task_id);
+    validate_request(&request)?;
+    let normalized = normalize_request(&request)?;
+    let id = operation_id(task_id, request.scope(), request.key());
+
     if let Some(existing) = ctx.store.load(&id).await? {
-        return replay(&ctx, existing, request.key(), normalized.digest).await;
+        return replay(ctx, existing, request.key(), normalized.digest).await;
     }
     // Whether an execution can be placed right now depends on which of the
     // organization's executors are connected, so it is decided only for a
     // NEW record: a retry of a recorded operation (above) is answered from
     // its record even while no capable executor is connected, as the
     // idempotency contract requires.
-    let executable = executable_kinds(&state, &tenant_ctx, &task_id).await?;
+    let executable = executable_kinds(state, tenant_ctx, task_id).await?;
     if !executable.contains(&request.kind()) {
         return Err(unsupported_kind(request.kind(), &executable).into());
     }
@@ -3244,7 +3417,7 @@ pub async fn create_operation(
     let snapshot = ctx.snapshot().await?;
     match &request {
         CreateOperationRequest::Session(session) => {
-            validate_session_against_task(&state, &task_id, &id, session, &snapshot)?;
+            validate_session_against_task(state, task_id, &id, session, &snapshot)?;
         }
         CreateOperationRequest::Wait(WaitOperationRequest {
             until: WaitUntil::Operation {
@@ -3260,50 +3433,17 @@ pub async fn create_operation(
         }
         _ => {}
     }
-    let pinned = pin_execution(&state, &tenant_ctx, &task_id, &request).await?;
+    let pinned = pin_execution(state, tenant_ctx, task_id, &request).await?;
 
     let created_at = now();
-    let mut stored = StoredOperation {
-        store_version: STORE_VERSION,
-        record: OperationRecord {
-            contract_version: request.contract_version(),
-            id: id.clone(),
-            task_id: task_id.clone(),
-            key: request.key().to_string(),
-            scope: request.scope().clone(),
-            kind: request.kind(),
-            status: OperationStatus::Pending,
-            input_digest: normalized.digest.clone(),
-            request: normalized.value,
-            revision: 0,
-            attempts: 0,
-            session_id: None,
-            execution_contract: None,
-            result: None,
-            error: None,
-            receipts: Vec::new(),
-            pinned,
-            created_by: OperationCaller {
-                role: sdk.role.clone(),
-                subject: sdk.subject.clone(),
-            },
-            created_at: created_at.clone(),
-            updated_at: created_at.clone(),
-            settled_at: None,
-        },
-        events: Vec::new(),
-        dispatch_claim: None,
-        next_event_seq: 0,
-        stored_revision: None,
-        execution_report: None,
-        effect_nonce: None,
-    };
-    stored.push_event(
-        OperationEventKind::IntentRecorded,
+    let mut stored = new_stored_operation(
+        &request,
+        &id,
+        task_id,
+        normalized,
+        pinned,
+        creator,
         &created_at,
-        None,
-        None,
-        None,
     );
     let adopted = match &request {
         CreateOperationRequest::Session(session) => session.adopt_session_id.clone(),
@@ -3320,12 +3460,13 @@ pub async fn create_operation(
         stored.record.execution_contract = ctx.session_contract(adopt).await?;
         ctx.settle(&mut stored, &request, &snapshot).await?;
     }
+    let digest = stored.record.input_digest.clone();
     match ctx.store.create(&mut stored).await? {
         Created::Inserted => {}
         // Another request recorded this key between our read and our insert.
         // Its operation is authoritative; answer as a replay of it.
         Created::Existing(existing) => {
-            return replay(&ctx, *existing, request.key(), normalized.digest).await;
+            return replay(ctx, *existing, request.key(), digest).await;
         }
         Created::SessionBound(holder) => {
             let adopt = adopted.as_deref().unwrap_or_default();
@@ -3338,29 +3479,72 @@ pub async fn create_operation(
             return Err(already_bound(adopt).into());
         }
         Created::LimitReached => {
-            return Err(ContractError::new(
-                ContractErrorCode::OperationLimitExceeded,
-                format!("this task already holds {MAX_OPERATIONS_PER_TASK} operations"),
-            )
-            .into());
+            return Err(limit_reached().into());
         }
     }
 
     let stored = ctx.advance(stored, Some(&snapshot)).await?;
-    let etag = stored.etag();
-    let mut response = with_etag(
-        StatusCode::CREATED,
-        &etag,
-        CreateOperationResponse {
-            disposition: OperationDisposition::Created,
-            operation: stored.record,
+    Ok((OperationDisposition::Created, stored))
+}
+
+fn limit_reached() -> ContractError {
+    ContractError::new(
+        ContractErrorCode::OperationLimitExceeded,
+        format!("this task already holds {MAX_OPERATIONS_PER_TASK} operations"),
+    )
+}
+
+/// The record of a new operation's intent, before it is inserted.
+fn new_stored_operation(
+    request: &CreateOperationRequest,
+    id: &str,
+    task_id: &str,
+    normalized: crate::task_operations::NormalizedRequest,
+    pinned: Option<PinnedExecution>,
+    creator: OperationCreator,
+    created_at: &str,
+) -> StoredOperation {
+    let mut stored = StoredOperation {
+        store_version: STORE_VERSION,
+        record: OperationRecord {
+            contract_version: request.contract_version(),
+            id: id.to_string(),
+            task_id: task_id.to_string(),
+            key: request.key().to_string(),
+            scope: request.scope().clone(),
+            kind: request.kind(),
+            status: OperationStatus::Pending,
+            input_digest: normalized.digest,
+            request: normalized.value,
+            revision: 0,
+            attempts: 0,
+            session_id: None,
+            execution_contract: None,
+            result: None,
+            error: None,
+            receipts: Vec::new(),
+            pinned,
+            created_by: creator.caller,
+            created_at: created_at.to_string(),
+            updated_at: created_at.to_string(),
+            settled_at: None,
         },
-    )?;
-    if let Ok(location) = HeaderValue::from_str(&format!("/api/v1/tasks/{task_id}/operations/{id}"))
-    {
-        response.headers_mut().insert(header::LOCATION, location);
-    }
-    Ok(response)
+        events: Vec::new(),
+        dispatch_claim: None,
+        next_event_seq: 0,
+        stored_revision: None,
+        execution_report: None,
+        effect_nonce: None,
+        nesting: creator.nesting,
+    };
+    stored.push_event(
+        OperationEventKind::IntentRecorded,
+        created_at,
+        None,
+        None,
+        None,
+    );
+    stored
 }
 
 /// Load one operation and bring it up to date.
@@ -3543,9 +3727,37 @@ pub async fn cancel_operation(
     require_mutating_role(&sdk, "cancelOperation")?;
     checked_operation_id(&operation_id)?;
     let ctx = OperationContext::new(&state, &tenant_ctx, &task_id).await?;
+    let stored = cancel_operation_in(&ctx, &operation_id, &sdk.role, Some(&headers)).await?;
+    let etag = stored.etag();
+    with_etag(StatusCode::OK, &etag, stored.record)
+}
+
+/// Cancel one operation of `ctx`'s task on behalf of `role` — the lifecycle
+/// action of [`cancel_operation`], and what a workflow run does to an
+/// operation of a node it no longer needs. `if_match` is the request's
+/// precondition; an internal cancel has none.
+fn cancel_operation_in<'s>(
+    ctx: &'s OperationContext<'s>,
+    operation_id: &'s str,
+    role: &'s str,
+    if_match: Option<&'s HeaderMap>,
+) -> futures::future::BoxFuture<'s, OpResult<StoredOperation>> {
+    Box::pin(cancel_operation_inline(ctx, operation_id, role, if_match))
+}
+
+async fn cancel_operation_inline(
+    ctx: &OperationContext<'_>,
+    operation_id: &str,
+    role: &str,
+    if_match: Option<&HeaderMap>,
+) -> OpResult<StoredOperation> {
+    let state = ctx.state;
+    let operation_id = operation_id.to_string();
     for _ in 0..MAX_SWAP_ROUNDS {
         let mut stored = ctx.reload(&operation_id).await?;
-        require_if_match(&headers, &stored)?;
+        if let Some(headers) = if_match {
+            require_if_match(headers, &stored)?;
+        }
         let request = typed_request(&stored.record)?;
 
         // Fold in what already happened first: an execution that finished
@@ -3598,10 +3810,7 @@ pub async fn cancel_operation(
         );
         let error = ContractError::new(
             ContractErrorCode::Cancelled,
-            format!(
-                "cancelled through the operation lifecycle by role '{}'",
-                sdk.role
-            ),
+            format!("cancelled through the operation lifecycle by role '{role}'"),
         );
         stored.settle(OperationStatus::Cancelled, Some(error), &now);
         stored.push_event(
@@ -3623,12 +3832,11 @@ pub async fn cancel_operation(
         let settled = ctx.snapshot().await?;
         if let Some(session_id) = stored.record.session_id.as_deref() {
             if settled.is_live(session_id) {
-                stop_execution(&state, state.session_store.as_ref(), session_id).await?;
+                stop_execution(state, state.session_store.as_ref(), session_id).await?;
             }
         }
         ctx.cleanup(&stored, &settled).await?;
-        let etag = stored.etag();
-        return with_etag(StatusCode::OK, &etag, stored.record);
+        return Ok(stored);
     }
     Err(contention(&operation_id))
 }
@@ -3992,6 +4200,20 @@ pub fn spawn_progress_driver(state: AppState) -> tokio::task::JoinHandle<()> {
                     tracing::warn!(error = %error, "operation progress pass failed; retrying")
                 }
             }
+            // Then the workflow runs those operations belong to: a run whose
+            // operations settled moves on to its next nodes, round, gate and
+            // outcome with nobody reading it (GW4).
+            match crate::handlers::workflow_runs::drive_unsettled_runs(&state).await {
+                Ok(report) if report.advanced > 0 => tracing::debug!(
+                    examined = report.examined,
+                    advanced = report.advanced,
+                    "workflow run pass advanced runs"
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "workflow run pass failed; retrying")
+                }
+            }
         }
     })
 }
@@ -4109,6 +4331,195 @@ pub async fn reconcile_operation(
         return with_etag(StatusCode::OK, &etag, stored.record);
     }
     Err(contention(&operation_id))
+}
+
+// ---------------------------------------------------------------------------
+// The operations of a workflow run
+// ---------------------------------------------------------------------------
+
+/// One task's operations as a workflow run drives them
+/// (`handlers::workflow_runs`, `specs/Graph-Workflows.md` §"Lowering and
+/// durable execution").
+///
+/// A run's node instances are operations of the task, so a run admits,
+/// observes and cancels them through exactly the code a program's requests
+/// reach — [`start_operation_in`], [`OperationContext::advance`] and
+/// [`cancel_operation_in`] — with request authority for the run's own
+/// organization (on hosted PostgreSQL, in transactions signed for it). Its
+/// only addition is [`Self::preempt`], which lets a run that no longer needs
+/// a node make sure the node's operation can never start, whether or not a
+/// stalled replica is about to create it.
+pub(crate) struct TaskOperations<'a> {
+    ctx: OperationContext<'a>,
+}
+
+impl<'a> TaskOperations<'a> {
+    /// The operations of `task_id`, which the caller has already found in
+    /// `tenant_ctx`'s organization.
+    pub(crate) fn new(
+        state: &'a AppState,
+        tenant_ctx: &'a TenantContext,
+        task_id: &'a str,
+    ) -> Self {
+        Self {
+            ctx: OperationContext::for_known_task(
+                state,
+                tenant_ctx,
+                task_id,
+                0,
+                OperationBackend::for_request(state),
+            ),
+        }
+    }
+
+    /// Every operation scoped to `run_id`, each unsettled one brought as far
+    /// forward as a read of it would bring it.
+    pub(crate) async fn of_run(&self, run_id: &str) -> OpResult<Vec<StoredOperation>> {
+        let stored = self.ctx.store.list(Some(run_id)).await?;
+        let shared = if stored.iter().any(|operation| !operation.record.status.is_settled()) {
+            Some(self.ctx.snapshot().await?)
+        } else {
+            None
+        };
+        let mut operations = Vec::with_capacity(stored.len());
+        for operation in stored {
+            if operation.record.status.is_settled() {
+                operations.push(operation);
+            } else {
+                operations.push(self.ctx.advance(operation, shared.as_ref()).await?);
+            }
+        }
+        Ok(operations)
+    }
+
+    /// Start (or replay) the operation `request` names, on behalf of
+    /// `caller` ([`start_operation_in`]).
+    pub(crate) async fn start(
+        &self,
+        creator: OperationCreator,
+        request: CreateOperationRequest,
+    ) -> OpResult<StoredOperation> {
+        start_operation_in(&self.ctx, creator, request).await.map(|(_, stored)| stored)
+    }
+
+    /// Cancel `operation_id` on behalf of `role`. An operation that already
+    /// ended, or does not exist, has nothing left to cancel.
+    pub(crate) async fn cancel(&self, operation_id: &str, role: &str) -> OpResult<()> {
+        match cancel_operation_in(&self.ctx, operation_id, role, None).await {
+            Ok(_) => Ok(()),
+            Err(OperationFailure::Contract(error))
+                if matches!(
+                    error.error,
+                    ContractErrorCode::InvalidLifecycleTransition
+                        | ContractErrorCode::OperationNotFound
+                ) =>
+            {
+                Ok(())
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Make sure the operation `request` names ends CANCELLED having started
+    /// nothing, or is cancelled if something already started it: its intent
+    /// is recorded already settled `cancelled` by an exclusive insert, so a
+    /// replica that stalled before creating it can only ever replay the
+    /// cancelled record — or, when that replica created it first, it is
+    /// cancelled through the lifecycle (which stops its session).
+    pub(crate) async fn preempt(
+        &self,
+        creator: OperationCreator,
+        request: &CreateOperationRequest,
+        role: &str,
+    ) -> OpResult<StoredOperation> {
+        let ctx = &self.ctx;
+        let normalized = normalize_request(request)?;
+        let id = operation_id(ctx.task_id, request.scope(), request.key());
+        for _ in 0..MAX_SWAP_ROUNDS {
+            if let Some(existing) = ctx.store.load(&id).await? {
+                if existing.record.status.is_terminal() {
+                    return Ok(existing);
+                }
+                return match cancel_operation_in(ctx, &id, role, None).await {
+                    Ok(stored) => Ok(stored),
+                    Err(OperationFailure::Contract(error))
+                        if error.error == ContractErrorCode::InvalidLifecycleTransition =>
+                    {
+                        ctx.reload(&id).await
+                    }
+                    Err(failure) => Err(failure),
+                };
+            }
+            let now = now();
+            let mut stored = new_stored_operation(
+                request,
+                &id,
+                ctx.task_id,
+                normalized.clone(),
+                None,
+                creator.clone(),
+                &now,
+            );
+            stored.push_event(
+                OperationEventKind::CancelRequested,
+                &now,
+                None,
+                None,
+                Some(format!("preempted by role '{role}' before it was started")),
+            );
+            let error = ContractError::new(
+                ContractErrorCode::Cancelled,
+                format!(
+                    "cancelled by role '{role}' before it started: the workflow run no longer \
+                     needs it"
+                ),
+            );
+            stored.settle(OperationStatus::Cancelled, Some(error), &now);
+            stored.push_event(OperationEventKind::Cancelled, &now, None, None, None);
+            match ctx.store.create(&mut stored).await? {
+                Created::Inserted => return Ok(stored),
+                // Created meanwhile: cancel that one on the next round.
+                Created::Existing(_) => continue,
+                Created::SessionBound(holder) => {
+                    return Err(internal(
+                        "preempt operation",
+                        format!("{id} binds no session, yet {holder} was reported bound"),
+                    ));
+                }
+                Created::LimitReached => return Err(limit_reached().into()),
+            }
+        }
+        Err(contention(&id))
+    }
+
+    /// The pin a `workflow` operation naming registered command `command`
+    /// would record if it were created now ([`pin_execution`]), its input not
+    /// considered: `not_registered` when no registry this task's executions
+    /// reach registers it.
+    pub(crate) async fn pin_command(&self, command: &str) -> OpResult<PinnedExecution> {
+        let request = CreateOperationRequest::Workflow(WorkflowOperationRequest {
+            contract_version: ah_rest_api_contract::workflow::OPERATIONS_CONTRACT_VERSION,
+            key: "pin".to_string(),
+            scope: Default::default(),
+            command: command.to_string(),
+            args: Vec::new(),
+            input: None,
+            input_schema: None,
+            output_schema: None,
+            requires: Vec::new(),
+            timeout_seconds: None,
+            parent_session_ids: Vec::new(),
+        });
+        pin_execution_checked(
+            self.ctx.state,
+            self.ctx.tenant_ctx,
+            self.ctx.task_id,
+            &request,
+            false,
+        )
+        .await?
+        .ok_or_else(|| internal("pin command", format!("command '{command}' pinned nothing")))
+    }
 }
 
 // ---------------------------------------------------------------------------

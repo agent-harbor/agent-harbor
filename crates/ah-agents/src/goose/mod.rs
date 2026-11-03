@@ -319,7 +319,10 @@ impl GooseAgent {
             .or_else(|| has_openai_config.then(|| "openai".to_string()))
     }
 
-    fn model(config: &AgentLaunchConfig, provider: Option<&str>) -> Option<String> {
+    /// The model Goose is told to use: a requested one, or one the user already
+    /// configured for Goose. With neither, Goose keeps the default of its
+    /// provider (specs/Model-Selection.md).
+    fn model(config: &AgentLaunchConfig) -> Option<String> {
         config
             .model
             .clone()
@@ -327,22 +330,6 @@ impl GooseAgent {
             .or_else(|| Self::config_env(config, "GOOSE_MODEL"))
             .or_else(|| Self::process_env("GOOSE_MODEL"))
             .or_else(|| Self::native_setting(config, "GOOSE_MODEL"))
-            .or_else(|| {
-                provider
-                    .filter(|name| {
-                        matches!(
-                            *name,
-                            "openai"
-                                | "anthropic"
-                                | "google"
-                                | "gemini"
-                                | "xai"
-                                | "grok"
-                                | "openrouter"
-                        )
-                    })
-                    .map(ah_domain_types::model_defaults::provider_model)
-            })
     }
 
     fn has_config_openai_env(config: &AgentLaunchConfig) -> bool {
@@ -501,7 +488,7 @@ impl AgentExecutor for GooseAgent {
         let has_openai_config =
             Self::has_config_openai_env(&config) || openai_endpoint.is_some() || api_key.is_some();
         let provider = Self::provider(&config, has_openai_config);
-        let model = Self::model(&config, provider.as_deref());
+        let model = Self::model(&config);
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
@@ -740,6 +727,7 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
             model: Some("gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,
@@ -822,31 +810,25 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
-    fn goose_policy_model_matches_provider_and_preserves_explicit_choice() {
+    fn goose_selects_no_model_unless_one_was_requested_or_configured() {
         let _model = crate::test_support::EnvVarGuard::remove("GOOSE_MODEL");
         let _provider = crate::test_support::EnvVarGuard::remove("GOOSE_PROVIDER");
         let home = tempfile::tempdir().unwrap();
         let log = home.path().join("goose-policy.log");
         std::fs::write(&log, "provider pairing and explicit precedence").unwrap();
         let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
-        assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")),
-            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
-        );
-        assert_eq!(GooseAgent::model(&config, Some("ollama")), None);
+        assert_eq!(GooseAgent::model(&config), None);
         let config = config.env("GOOSE_PROVIDER", "anthropic");
         assert_eq!(
-            crate::native_policy_model(ah_domain_types::AgentSoftware::Goose, &config),
-            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
+            GooseAgent::model(&config),
+            None,
+            "a provider alone does not choose a model"
         );
         let config = config.env("GOOSE_MODEL", "user-model");
-        assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")).as_deref(),
-            Some("user-model")
-        );
+        assert_eq!(GooseAgent::model(&config).as_deref(), Some("user-model"));
         let config = config.model("explicit-model");
         assert_eq!(
-            GooseAgent::model(&config, Some("anthropic")).as_deref(),
+            GooseAgent::model(&config).as_deref(),
             Some("explicit-model")
         );
     }

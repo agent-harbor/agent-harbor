@@ -74,8 +74,10 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use super::ca::{self, PublicName};
+use super::relay_dial::{DialError, Dialer, Route};
 #[cfg(windows)]
 pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
+use super::relay_log::{TunnelEvent, TunnelLog, TunnelRoute};
 
 /// The largest credential payload accepted on the credential pipe.
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -317,13 +319,12 @@ pub enum CredentialLine {
 /// Classify `payload`, the bytes read from a credential pipe so far: the
 /// framing every platform's reader shares. Only the first line counts.
 pub fn credential_line(payload: &[u8]) -> CredentialLine {
-    if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
-        return CredentialLine::Complete(RelayCredential::parse(&payload[..end]));
+    use crate::secret_fifo::{Frame, first_line};
+    match first_line(payload, MAX_CREDENTIAL_BYTES) {
+        Frame::Complete(line) => CredentialLine::Complete(RelayCredential::parse(line)),
+        Frame::TooLarge => CredentialLine::TooLarge,
+        Frame::Incomplete => CredentialLine::Incomplete,
     }
-    if payload.len() > MAX_CREDENTIAL_BYTES {
-        return CredentialLine::TooLarge;
-    }
-    CredentialLine::Incomplete
 }
 
 /// The prefix of the private directory a credential FIFO is created in.
@@ -339,35 +340,13 @@ pub(crate) const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The launcher's half of the credential hand-off: a named pipe (FIFO),
 /// already holding the payload, that the relay drains and unlinks before it
-/// starts the agent.
+/// starts the agent ([`crate::secret_fifo::create`], which says why a
+/// pre-filled FIFO and how long its writer keeps it filled).
 ///
 /// `parent` is the launch's output directory, which every launch substrate
 /// makes visible to the relay at the same path (the Linux namespace sandbox
-/// bind-mounts it; the macOS sandbox profile allows it). A fresh `0700`
-/// directory is created in it and the FIFO (`0600`) inside, so no other user
-/// can reach it. Returns the FIFO's path, for the relay's
-/// `--remote-proxy-credential-fifo`.
-///
-/// Why a pre-filled FIFO and not an inherited descriptor: the Linux sandbox
-/// marks every descriptor above stderr close-on-exec before it starts the
-/// relay (`sandbox-core`'s `mark_inherited_fds_cloexec`), and the macOS
-/// sandbox launcher applies its profile to the launcher and `exec`s, so no
-/// single descriptor-passing scheme survives every substrate. A pipe's
-/// contents exist only in the kernel's pipe buffer, never on disk.
-///
-/// The payload stays in the pipe buffer only while some descriptor of the
-/// pipe is open, so this function opens the FIFO read-write itself, writes
-/// the payload, and **keeps that descriptor open for the rest of this
-/// process's life** (it is deliberately leaked). On macOS the descriptor is
-/// left inheritable, because the sandbox launcher `exec`s into the relay and
-/// a close-on-exec descriptor would take the payload with it; the relay
-/// drains the pipe before it starts the agent, so an agent that inherits the
-/// descriptor finds the pipe empty and its name unlinked. Elsewhere it is
-/// close-on-exec, so nothing this process spawns inherits it.
-///
-/// The payload is a few hundred bytes, far below any pipe buffer (POSIX
-/// guarantees `PIPE_BUF` >= 512 bytes written atomically; Linux and macOS
-/// buffer at least 16 KiB), so the write never blocks.
+/// bind-mounts it; the macOS sandbox profile allows it). Returns the FIFO's
+/// path, for the relay's `--remote-proxy-credential-fifo`.
 #[cfg(unix)]
 pub fn create_credential_fifo(
     parent: &Path,
@@ -388,133 +367,43 @@ pub fn create_credential_fifo_with_shim_key(
     token: &str,
     shim_key: Option<&ah_credentials::switch_shim::ShimKey>,
 ) -> std::io::Result<PathBuf> {
-    use std::ffi::CString;
-    use std::io::Write as _;
-    use std::os::fd::{FromRawFd as _, IntoRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::DirBuilderExt as _;
-
     // Validated and rendered before anything is created.
     let payload =
         credential_payload_line(capture_session_id, token, shim_key).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
         })?;
-    std::fs::create_dir_all(parent)?;
-    let dir = parent.join(format!(
-        "{CREDENTIAL_FIFO_DIR_PREFIX}{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let fifo = dir.join(CREDENTIAL_FIFO_NAME);
-    let c_path = CString::new(fifo.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    // SAFETY: `mkfifo` reads a NUL-terminated path.
-    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut flags = libc::O_RDWR | libc::O_NOFOLLOW;
-    if !cfg!(target_os = "macos") {
-        flags |= libc::O_CLOEXEC;
-    }
-    // SAFETY: `open` reads a NUL-terminated path; O_RDWR on a FIFO never
-    // blocks (it is its own reader and writer).
-    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `raw` was just opened and is owned here.
-    let mut holder = unsafe { std::fs::File::from_raw_fd(raw) };
     // `payload` is zeroed when it is dropped.
-    holder.write_all(payload.as_bytes())?;
-    // Kept open for this process's lifetime (see above).
-    let _ = holder.into_raw_fd();
-    Ok(fifo)
+    crate::secret_fifo::create(
+        parent,
+        CREDENTIAL_FIFO_DIR_PREFIX,
+        CREDENTIAL_FIFO_NAME,
+        payload.as_bytes(),
+    )
 }
 
 /// Read the credential from the FIFO the launcher created
-/// ([`create_credential_fifo`]), then unlink it and its directory.
-///
-/// The FIFO must be a FIFO (not a symlink) owned by this user with no group
-/// or other permission bits, in a directory owned by this user with none
-/// either; it is opened without following links and must be the same file
-/// after opening. Its name is unlinked as soon as it is open, so nothing
-/// started afterwards — the agent included — can open it. The payload is one
-/// JSON line of at most [`MAX_CREDENTIAL_BYTES`]; a pipe that stays empty for
-/// 30 seconds, or ends before a full line, fails the launch.
+/// ([`create_credential_fifo`]), then unlink it and its directory
+/// ([`crate::secret_fifo::read`], which lists the checks made before it is
+/// read). The payload is one JSON line of at most [`MAX_CREDENTIAL_BYTES`];
+/// a pipe that stays empty for 30 seconds, or ends before a full line, fails
+/// the launch.
 #[cfg(unix)]
 pub async fn read_credential_fifo(path: &Path) -> Result<RelayCredential, RelayError> {
-    use std::ffi::CString;
-    use std::io::Read as _;
-    use std::os::fd::FromRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-
-    let refuse = |detail: &str| RelayError::Credential(format!("{}: {detail}", path.display()));
-    // SAFETY: `geteuid` has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    let meta = std::fs::symlink_metadata(path).map_err(|error| refuse(&error.to_string()))?;
-    if !meta.file_type().is_fifo() {
-        return Err(refuse("not a FIFO"));
-    }
-    if meta.uid() != euid || meta.mode() & 0o077 != 0 {
-        return Err(refuse(
-            "must be owned by this user with no group or other access",
-        ));
-    }
-    let dir = path.parent().ok_or_else(|| refuse("has no parent directory"))?;
-    let dir_meta = std::fs::symlink_metadata(dir).map_err(|error| refuse(&error.to_string()))?;
-    if !dir_meta.is_dir() || dir_meta.uid() != euid || dir_meta.mode() & 0o077 != 0 {
-        return Err(refuse(
-            "its directory must be owned by this user with no group or other access",
-        ));
-    }
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse("NUL in path"))?;
-    // SAFETY: `open` reads a NUL-terminated path. O_NONBLOCK keeps the open
-    // from waiting for a writer.
-    let raw = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(refuse(&std::io::Error::last_os_error().to_string()));
-    }
-    // SAFETY: `raw` was just opened and is owned here.
-    let mut fifo = unsafe { std::fs::File::from_raw_fd(raw) };
-    let opened = fifo.metadata().map_err(|error| refuse(&error.to_string()))?;
-    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-        return Err(refuse("was replaced while it was opened"));
-    }
-    // Unlink at once: from here on nothing can open it by name.
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir(dir);
-
-    let deadline = tokio::time::Instant::now() + CREDENTIAL_READ_TIMEOUT;
-    let mut payload = Vec::new();
-    let mut chunk = [0_u8; 512];
-    let result = loop {
-        match credential_line(&payload) {
-            CredentialLine::Complete(credential) => break credential,
-            CredentialLine::TooLarge => break Err(refuse("the payload is too large")),
-            CredentialLine::Incomplete => {}
+    let read = crate::secret_fifo::read(path, "credential", CREDENTIAL_READ_TIMEOUT, |payload| {
+        match credential_line(payload) {
+            CredentialLine::Complete(credential) => crate::secret_fifo::Frame::Complete(credential),
+            CredentialLine::TooLarge => crate::secret_fifo::Frame::TooLarge,
+            CredentialLine::Incomplete => crate::secret_fifo::Frame::Incomplete,
         }
-        match fifo.read(&mut chunk) {
-            Ok(0) => break Err(refuse("the pipe ended before the credential was complete")),
-            Ok(read) => payload.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if tokio::time::Instant::now() >= deadline {
-                    break Err(refuse("no credential arrived within 30 seconds"));
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => break Err(refuse(&error.to_string())),
-        }
-    };
-    chunk.iter_mut().for_each(|byte| *byte = 0);
-    payload.iter_mut().for_each(|byte| *byte = 0);
-    result
+    })
+    .await;
+    match read {
+        Ok(credential) => credential,
+        Err(detail) => Err(RelayError::Credential(format!(
+            "{}: {detail}",
+            path.display()
+        ))),
+    }
 }
 
 /// Read a CA certificate file, check it is the verified one (`sha256`) and
@@ -574,7 +463,9 @@ pub struct RelayTarget {
 struct RelayInner {
     connector: TlsConnector,
     server_name: ServerName<'static>,
-    remote_authority: String,
+    /// How each tunnel reaches the proxy: the lookup, the remembered
+    /// address and the transient retries (decision Q112).
+    dialer: Dialer,
     /// The `Proxy-Authorization` value. Secret: never logged.
     authorization: String,
     /// The capture session the credential names (the shim's session).
@@ -587,6 +478,9 @@ struct RelayInner {
     /// guest access key every request must present; `None` for the relay an
     /// agent on this device is started under.
     guest_access: Option<GuestAccessKey>,
+    /// Every request the relay answers, refusals above all (decision Q104,
+    /// [`super::relay_log`]).
+    tunnel_log: Arc<TunnelLog>,
 }
 
 /// The `Proxy-Authorization` user name a guest presents to its guest relay,
@@ -787,10 +681,16 @@ impl DeviceRelay {
             inner: Arc::new(RelayInner {
                 connector: TlsConnector::from(Arc::new(config)),
                 server_name,
-                remote_authority: match target.dial {
-                    Some(dial) => dial.to_string(),
-                    None => format!("{}:{}", target.url.host(), target.url.port()),
-                },
+                dialer: Dialer::new(
+                    match target.dial {
+                        Some(dial) => Route::Fixed(dial),
+                        None => Route::Name {
+                            host: target.url.bare_host().to_string(),
+                            port: target.url.port(),
+                        },
+                    },
+                    STEP_TIMEOUT,
+                ),
                 authorization: target.credential.proxy_authorization(),
                 capture_session_id: target.credential.capture_session_id().to_string(),
                 proxy_authority: format!("{}:{}", target.url.host(), target.url.port()),
@@ -799,8 +699,15 @@ impl DeviceRelay {
                     .map(|host| host.to_ascii_lowercase())
                     .collect(),
                 guest_access,
+                tunnel_log: Arc::new(TunnelLog::default()),
             }),
         })
+    }
+
+    /// The relay's tunnel log (decision Q104): what it answered, refusals
+    /// above all. [`TunnelLog::open_file`] adds a file to it.
+    pub fn tunnel_log(&self) -> Arc<TunnelLog> {
+        Arc::clone(&self.inner.tunnel_log)
     }
 
     /// The bound address.
@@ -937,16 +844,8 @@ fn split_authority(target: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-async fn respond<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    status: &str,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    respond_with_headers(stream, status, "", code, message).await
-}
-
-/// [`respond`] with extra header lines, each ending in CRLF.
+/// Answer `status` with the relay's JSON error body `{"error": code, "message"}`
+/// and `extra_headers` (header lines, each ending in CRLF).
 async fn respond_with_headers<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: &str,
@@ -964,57 +863,94 @@ async fn respond_with_headers<S: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+/// Answer the agent a refusal and record it in the tunnel log (decision
+/// Q104): every request the relay refuses is logged once, here, with its
+/// method, target, route and code.
+async fn refuse<S: AsyncWrite + Unpin>(
+    inner: &RelayInner,
+    stream: &mut S,
+    event: TunnelEvent,
+    status: &str,
+    extra_headers: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    inner.tunnel_log.record(&event);
+    let code = event.code.as_deref().unwrap_or("remote_relay_refused");
+    respond_with_headers(stream, status, extra_headers, code, message).await
+}
+
+/// The numeric status of a status line such as `"502 Bad Gateway"`.
+fn status_code(status: &str) -> u16 {
+    status.split_whitespace().next().and_then(|code| code.parse().ok()).unwrap_or(0)
+}
+
 async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io::Result<()> {
     let (head, early) = read_head(&mut agent).await?;
     let Some(request) = parse_request_head(&head) else {
-        return respond(
+        let status = "400 Bad Request";
+        let event = TunnelEvent::new("", "", TunnelRoute::None, status_code(status))
+            .code("remote_relay_bad_request")
+            .detail("not an HTTP/1.1 request head");
+        return refuse(
+            inner,
             &mut agent,
-            "400 Bad Request",
-            "remote_relay_bad_request",
+            event,
+            status,
+            "",
             "not an HTTP/1.1 request",
         )
         .await;
+    };
+    let event = |route: TunnelRoute, status: &str| {
+        TunnelEvent::new(&request.method, &request.target, route, status_code(status))
     };
     // Decision Q64: a guest relay serves only the guest holding its session's
     // key, checked before anything else is answered. The guest's header is
     // never forwarded: the relay builds its own `CONNECT` to the proxy.
     if let Some(key) = &inner.guest_access {
         if !header_value(&head, "proxy-authorization").is_some_and(|value| key.admits(value)) {
-            tracing::warn!("guest relay: refused a request without the session's guest key");
-            return respond_with_headers(
+            let status = "407 Proxy Authentication Required";
+            return refuse(
+                inner,
                 &mut agent,
-                "407 Proxy Authentication Required",
+                event(TunnelRoute::None, status).code("remote_relay_guest_access_required"),
+                status,
                 "proxy-authenticate: Basic realm=\"agent-harbor-guest-relay\"\r\n",
-                "remote_relay_guest_access_required",
                 "this relay serves one guest session; the session's proxy URL carries its key",
             )
             .await;
         }
     }
     if !request.method.eq_ignore_ascii_case("CONNECT") {
-        return respond(
+        let status = "405 Method Not Allowed";
+        return refuse(
+            inner,
             &mut agent,
-            "405 Method Not Allowed",
-            "remote_relay_connect_only",
+            event(TunnelRoute::None, status).code("remote_relay_connect_only"),
+            status,
+            "",
             "the device relay serves CONNECT only; point the agent at it with HTTPS_PROXY",
         )
         .await;
     }
     let Some((host, port)) = split_authority(&request.target) else {
-        return respond(
+        let status = "400 Bad Request";
+        return refuse(
+            inner,
             &mut agent,
-            "400 Bad Request",
-            "remote_relay_bad_request",
+            event(TunnelRoute::None, status).code("remote_relay_bad_request"),
+            status,
+            "",
             "CONNECT needs a host:port target",
         )
         .await;
     };
     if inner.intercept_hosts.contains(&host) {
         tracing::debug!(target_host = %host, "device relay: forwarding to the remote proxy");
-        forward_to_remote(inner, agent, &request.target, early).await
+        forward_to_remote(inner, agent, &request.target, &host, early).await
     } else {
         tracing::debug!(target_host = %host, "device relay: tunnelling locally");
-        tunnel_locally(agent, &host, port, early).await
+        tunnel_locally(inner, agent, &request.target, &host, port, early).await
     }
 }
 
@@ -1024,21 +960,28 @@ async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io:
 /// checks set it so an agent's background traffic to hosts the remote proxy
 /// does not intercept (agy's feature catalog, telemetry and updater) never
 /// leaves the test host. It is not a setting: it only removes a capability,
-/// and the relay still logs every such target ("tunnelling locally").
+/// and the relay still records every such target in its tunnel log.
 pub const REFUSE_LOCAL_TUNNELS_TEST_ENV: &str = "_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS";
 
 /// Q8: a non-provider target is tunnelled from this device directly.
 async fn tunnel_locally(
+    inner: &RelayInner,
     mut agent: TcpStream,
+    target: &str,
     host: &str,
     port: u16,
     early: Vec<u8>,
 ) -> std::io::Result<()> {
+    let event =
+        |status: u16| TunnelEvent::new("CONNECT", target, TunnelRoute::Device, status).host(host);
+    let refused = "502 Bad Gateway";
     if std::env::var_os(REFUSE_LOCAL_TUNNELS_TEST_ENV).is_some_and(|value| value == "1") {
-        return respond(
+        return refuse(
+            inner,
             &mut agent,
-            "502 Bad Gateway",
-            "remote_relay_tunnel_refused",
+            event(502).code("remote_relay_tunnel_refused"),
+            refused,
+            "",
             "this relay tunnels nothing from the device directly (test seam)",
         )
         .await;
@@ -1046,16 +989,41 @@ async fn tunnel_locally(
     let dial = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect((host, port))).await;
     let mut upstream = match dial {
         Ok(Ok(stream)) => stream,
-        Ok(Err(_)) | Err(_) => {
-            return respond(
+        Ok(Err(error)) => {
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_tunnel_failed",
-                "the CONNECT target could not be reached",
+                event(502).code("remote_relay_tunnel_failed").detail(error.to_string()),
+                refused,
+                "",
+                &format!(
+                    "the device relay could not reach {host}:{port} from this device ({error}); \
+                     hosts other than the providers' are reached directly, not through the \
+                     remote LLM proxy"
+                ),
+            )
+            .await;
+        }
+        Err(_) => {
+            return refuse(
+                inner,
+                &mut agent,
+                event(502).code("remote_relay_tunnel_failed").detail(format!(
+                    "no connection within {} seconds",
+                    STEP_TIMEOUT.as_secs()
+                )),
+                refused,
+                "",
+                &format!(
+                    "the device relay could not reach {host}:{port} from this device (timed \
+                     out); hosts other than the providers' are reached directly, not through \
+                     the remote LLM proxy"
+                ),
             )
             .await;
         }
     };
+    inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     agent.flush().await?;
     if !early.is_empty() {
@@ -1067,35 +1035,42 @@ async fn tunnel_locally(
 
 /// Why a connection to the remote proxy could not be opened.
 enum RemoteDialError {
-    /// The TCP connection or the handshake did not complete in time, or the
-    /// connection was refused.
-    Unreachable,
+    /// No TCP connection after the dial's transient retries, or the
+    /// handshake did not complete in time (decision Q112): the refusal's code
+    /// and detail.
+    Unreachable(DialError),
     /// The handshake failed (the certificate is not the verified CA's).
     Tls(std::io::Error),
 }
 
 /// A TLS connection to the remote proxy, trusting only the verified CA.
+///
+/// The TCP connection comes from the relay's [`Dialer`], which repeats
+/// transient failures and falls back to the proxy's last working address
+/// when its name does not resolve (decision Q112). That address is
+/// remembered only once the handshake has completed here, against the
+/// verified CA and the URL's host, so an address that is not the proxy is
+/// never remembered. The handshake itself is never repeated.
 async fn dial_remote(
     inner: &RelayInner,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, RemoteDialError> {
-    let tcp = match tokio::time::timeout(
-        STEP_TIMEOUT,
-        TcpStream::connect(inner.remote_authority.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(tcp)) => tcp,
-        Ok(Err(_)) | Err(_) => return Err(RemoteDialError::Unreachable),
-    };
+    let dialed = inner.dialer.dial().await.map_err(RemoteDialError::Unreachable)?;
     match tokio::time::timeout(
         STEP_TIMEOUT,
-        inner.connector.connect(inner.server_name.clone(), tcp),
+        inner.connector.connect(inner.server_name.clone(), dialed.stream),
     )
     .await
     {
-        Ok(Ok(tls)) => Ok(tls),
+        Ok(Ok(tls)) => {
+            inner.dialer.remember(dialed.addr);
+            Ok(tls)
+        }
         Ok(Err(error)) => Err(RemoteDialError::Tls(error)),
-        Err(_) => Err(RemoteDialError::Unreachable),
+        Err(_) => Err(RemoteDialError::Unreachable(DialError::handshake_timed_out(
+            &inner.dialer.route_display(),
+            dialed.addr,
+            STEP_TIMEOUT,
+        ))),
     }
 }
 
@@ -1166,7 +1141,10 @@ impl ShimLink {
     ) -> Result<OpenShimLink, ShimLinkError> {
         use super::shim_link::{CREDENTIAL_SHIM_PATH, CREDENTIAL_SHIM_PROTOCOL};
         let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
-            RemoteDialError::Unreachable => ShimLinkError::Unreachable,
+            RemoteDialError::Unreachable(error) => {
+                tracing::info!(%error, "credential shim: the remote proxy could not be reached");
+                ShimLinkError::Unreachable
+            }
             RemoteDialError::Tls(error) => ShimLinkError::Tls(error.to_string()),
         })?;
         let mut body = serde_json::to_vec(request).map_err(std::io::Error::other)?;
@@ -1290,26 +1268,34 @@ async fn forward_to_remote(
     inner: &RelayInner,
     mut agent: TcpStream,
     target: &str,
+    host: &str,
     early: Vec<u8>,
 ) -> std::io::Result<()> {
+    let event = |status: u16| {
+        TunnelEvent::new("CONNECT", target, TunnelRoute::RemoteProxy, status).host(host)
+    };
+    let bad_gateway = "502 Bad Gateway";
     let unreachable = "the remote LLM proxy could not be reached";
     let mut remote = match dial_remote(inner).await {
         Ok(tls) => tls,
         Err(RemoteDialError::Tls(error)) => {
-            tracing::warn!(%error, "device relay: TLS to the remote proxy failed");
-            return respond(
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_tls_failed",
+                event(502).code("remote_relay_proxy_tls_failed").detail(error.to_string()),
+                bad_gateway,
+                "",
                 "the remote LLM proxy's certificate is not trusted",
             )
             .await;
         }
-        Err(RemoteDialError::Unreachable) => {
-            return respond(
+        Err(RemoteDialError::Unreachable(error)) => {
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_unreachable",
+                event(502).code(error.code()).detail(error.detail().to_string()),
+                bad_gateway,
+                "",
                 unreachable,
             )
             .await;
@@ -1323,11 +1309,15 @@ async fn forward_to_remote(
     remote.flush().await?;
     let (head, rest) = match read_head(&mut remote).await {
         Ok(read) => read,
-        Err(_) => {
-            return respond(
+        Err(error) => {
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_unreachable",
+                event(502)
+                    .code("remote_relay_proxy_unreachable")
+                    .detail(format!("the proxy answered no CONNECT head: {error}")),
+                bad_gateway,
+                "",
                 "the remote LLM proxy closed the connection",
             )
             .await;
@@ -1339,24 +1329,33 @@ async fn forward_to_remote(
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
     if status != 200 {
-        tracing::warn!(status, "device relay: the remote proxy refused the tunnel");
         // Relay the refusal (status and the proxy's JSON error) verbatim, so
         // the agent's diagnostic names the proxy's reason. Nothing in it is
-        // secret: the proxy never echoes the token.
-        agent.write_all(&head).await?;
-        agent.write_all(&rest).await?;
-        let mut body = Vec::new();
+        // secret: the proxy never echoes the token. The body is read first
+        // so the log names the proxy's code.
+        let mut body = rest;
         let _ = tokio::time::timeout(
             STEP_TIMEOUT,
             (&mut remote)
-                .take((MAX_ERROR_BODY_BYTES.saturating_sub(rest.len())) as u64)
+                .take((MAX_ERROR_BODY_BYTES.saturating_sub(body.len())) as u64)
                 .read_to_end(&mut body),
         )
         .await;
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value.get("error").and_then(|code| code.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "remote_proxy_refused".to_string());
+        inner.tunnel_log.record(
+            &event(status)
+                .code(&code)
+                .detail("the remote LLM proxy refused the tunnel; its log names the reason"),
+        );
+        agent.write_all(&head).await?;
         agent.write_all(&body).await?;
         agent.flush().await?;
         return Ok(());
     }
+    inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if !rest.is_empty() {
         agent.write_all(&rest).await?;
@@ -1498,6 +1497,13 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         &session_hosts,
     )
     .await?;
+    // Decision Q104: every request the relay answers is logged in the
+    // launch's directory, refusals above all.
+    let tunnel_log = relay.tunnel_log();
+    let tunnel_log_path = out_dir.join(super::relay_log::TUNNEL_LOG_FILE_NAME);
+    if let Err(error) = tunnel_log.open_file(&tunnel_log_path) {
+        tracing::warn!(path = %tunnel_log_path.display(), %error, "device relay: cannot open the tunnel log");
+    }
     let relay_addr = relay.local_addr()?;
     let shim_link = relay.credential_shim_link();
     let relay_task = tokio::spawn(relay.run());
@@ -1510,6 +1516,8 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         "ca_cert": trusted_ca,
         "ca_sha256": ca_sha256.trim().to_ascii_lowercase(),
         "inherit_child_stdio": inherit_child_stdio,
+        // Every request the relay answered (decision Q104).
+        "tunnel_log": tunnel_log_path,
         // What the session's credential shim runs beside (never its key).
         "credential_shim": credential_shim.as_ref().map(|shim| serde_json::json!({
             "agent": shim.agent.cli_arg(),
@@ -1581,18 +1589,140 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     relay_task.abort();
     let _ = relay_task.await;
+    // The agent has exited, so the terminal is the operator's again: say
+    // what the relay refused (decision Q104).
+    if let Some(line) = tunnel_log.summary_line() {
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("{line}");
+        }
+    }
     Ok(status?.code().unwrap_or(128))
 }
 
 #[cfg(test)]
 mod tests {
-    //! No mocks: pure parsing and the payload/credential rules. The relay's
-    //! network behaviour is covered by `tests/device_relay.rs` against the
+    //! Pure parsing and the payload/credential rules, and the relay's dial of
+    //! the proxy against real loopback TLS listeners. The relay's network
+    //! behaviour end to end is covered by `tests/device_relay.rs` against the
     //! real `serve-remote`.
+    //!
+    //! # Mocks
+    //!
+    //! - **Scripted lookup** in the dial test: the relay's lookup is replaced by
+    //!   one that answers from a script, so a name can resolve to an impostor,
+    //!   then to the proxy, then fail. Justification: the system resolver
+    //!   cannot be made to do that on demand.
 
     use super::*;
 
     const ID: &str = "0190f1d2-3a4b-7c5d-8e6f-0123456789ab";
+
+    /// A loopback TLS listener presenting a `localhost` leaf of `ca`, which
+    /// completes each handshake and then holds the connection open.
+    async fn tls_listener(ca: &crate::mitm::GeneratedCa) -> SocketAddr {
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let leaf = crate::mitm::issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &["localhost".to_string()],
+        )
+        .expect("leaf");
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            )
+            .expect("TLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        let mut byte = [0_u8; 1];
+                        let _ = tls.read(&mut byte).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Decision Q112: the relay remembers an address only once a handshake
+    /// with it has completed against the verified CA. An impostor that
+    /// answers for the proxy's name with another CA's certificate is refused
+    /// and never remembered; the verified proxy is; and when the lookup fails
+    /// later, the dial reaches the verified proxy at its remembered address
+    /// and the handshake still verifies it.
+    #[tokio::test]
+    async fn dial_remembers_only_an_address_that_completed_a_verified_handshake() {
+        let verified = crate::mitm::generate_ca("relay-dial-test-verified-ca").expect("CA");
+        let impostor_ca = crate::mitm::generate_ca("relay-dial-test-impostor-ca").expect("CA");
+        let proxy = tls_listener(&verified).await;
+        let impostor = tls_listener(&impostor_ca).await;
+
+        let credential = RelayCredential::parse(
+            format!(r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token"}}"#).as_bytes(),
+        )
+        .expect("credential");
+        let mut relay = DeviceRelay::bind_with_hosts(
+            "127.0.0.1:0".parse().expect("listen"),
+            RelayTarget {
+                url: LlmProxyUrl::parse(&format!("https://localhost:{}", proxy.port()))
+                    .expect("url"),
+                ca_pem: verified.cert_pem.clone(),
+                credential,
+                dial: None,
+            },
+            BTreeSet::new(),
+        )
+        .await
+        .expect("bind");
+        // The name resolves to the impostor, then to the proxy, then fails.
+        let script = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            Some(impostor),
+            Some(proxy),
+            None,
+        ])));
+        let lookup: super::super::relay_dial::Lookup = Arc::new(move |_host, _port| {
+            let answer = script.lock().expect("script").pop_front().flatten();
+            Box::pin(async move {
+                answer.map(|addr| vec![addr]).ok_or_else(|| std::io::Error::from_raw_os_error(16))
+            })
+        });
+        Arc::get_mut(&mut relay.inner).expect("sole owner").dialer = Dialer::with(
+            Route::Name {
+                host: "localhost".to_string(),
+                port: proxy.port(),
+            },
+            lookup,
+            vec![],
+            Duration::from_secs(5),
+        );
+        let inner = relay.inner.clone();
+
+        assert!(
+            matches!(dial_remote(&inner).await, Err(RemoteDialError::Tls(_))),
+            "the impostor's certificate is refused"
+        );
+        assert_eq!(inner.dialer.remembered(), None, "the impostor is not remembered");
+
+        assert!(dial_remote(&inner).await.is_ok(), "the verified proxy is reached");
+        assert_eq!(inner.dialer.remembered(), Some(proxy), "and remembered");
+
+        assert!(
+            dial_remote(&inner).await.is_ok(),
+            "a failed lookup reaches the verified proxy at its remembered address"
+        );
+        assert_eq!(inner.dialer.remembered(), Some(proxy));
+    }
 
     #[test]
     fn credential_payload_round_trips_and_redacts() {

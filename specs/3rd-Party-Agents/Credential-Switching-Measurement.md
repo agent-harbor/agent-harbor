@@ -2,8 +2,9 @@
 
 > **Status:** ✓ Implemented — `scripts/probe_agent_credential_switch.py`, its
 > `just` recipes and the coverage gate; measured 2026-10-26 for every pinned
-> version of the agents below. _Serves:_
-> [ACS-AREQ1](Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows):
+> version of the agents below, and 2026-11-03 for Claude Code 2.1.287 – 2.1.316
+> (its window refresh) and the methods of 2.1.312. _Serves:_
+> [ACS-AREQ1](Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
 > the selected strategies of
 > [Credential-Switching.md](Credential-Switching.md#selected-strategy) rest on
 > these records.

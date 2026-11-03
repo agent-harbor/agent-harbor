@@ -75,6 +75,16 @@ pub async fn add_held(setup: &ProxySetup, name: &str, login: Value) {
 
 impl Host {
     pub async fn start(log: &mut TestLog, run: &str) -> Self {
+        Self::start_with(log, run, |_| {}).await
+    }
+
+    /// [`Self::start`], letting `configure` add `serve-remote` options (for
+    /// example the admin surface's) to the setup before the proxy starts.
+    pub async fn start_with(
+        log: &mut TestLog,
+        run: &str,
+        configure: impl FnOnce(&mut ProxySetup),
+    ) -> Self {
         let work = tempfile::tempdir().expect("tempdir");
         let sim =
             RotatingProviderSim::start(work.path(), std::time::Duration::from_secs(3600)).await;
@@ -90,6 +100,7 @@ impl Host {
             add_held(&setup, name, login).await;
             families.insert(name.to_string(), issued.family);
         }
+        configure(&mut setup);
         let proxy = setup.start(log, run).await;
         let ca_pem = setup.ca_pem();
         Self {

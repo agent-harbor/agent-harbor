@@ -5,7 +5,7 @@
   :status: fixed (2026-10-29, on agents after 850beef7f)
   :recorded: 2026-10-29
   :observed_in: activate-installed-version on a busy fleet host, successor a release build of 35467432b
-  :area: crates/ah-cli/src/daemon/upgrade.rs (wait_for_activation_successor_ready, describe_daemon_state), crates/ah-cli/src/daemon/activate.rs (activation pointer publication), crates/ah-cli/src/daemon/runtime.rs (cold start before the PID file), crates/ah-fs-snapshots/src/reestablish.rs (spawn_local_reconciler)
+  :area: crates/ah-cli/src/daemon/upgrade.rs (wait_for_activation_successor_ready, describe_daemon_state), crates/ah-cli/src/daemon/activate.rs (activation pointer publication), crates/ah-cli/src/daemon/runtime.rs (cold start before the PID file), crates/ah-fs-snapshots/src/reestablish.rs (spawn_local_reconciler), crates/ah-cli/src/daemon/handover.rs (SuccessorHandover::commit, Defect C), crates/ah-cli/tests/daemon_hot_upgrade_handover.rs (daemon log location)
   :related: [[file:2026-10-28-hot-upgrade-handover-times-out-under-load.org][2026-10-28-hot-upgrade-handover-times-out-under-load]]
   :END:
 
@@ -164,6 +164,114 @@
      [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]
      § 4 and § 7.
 
+* Defect C: =committed= was recorded before the drain signal was sent
+
+** What the code meant
+
+   Found in review of the fix above, not observed on a host.
+   =SuccessorHandover::commit= (=handover.rs= at c3a569ec1) wrote the
+   =committed= record and only then ran the signal. The record is written by
+   rename, so the coordinator, which polls it every 50 ms without the lock
+   (=successor_record= in =wait_for_activation_successor_ready=), could see
+   =committed= before the predecessor had been signalled. If =kill()= then
+   failed while the predecessor was alive (=EPERM=, or any error other than
+   =ESRCH=), the successor put the record back to =failed-before-commit= and
+   exited, but a coordinator that had already seen =committed=:
+
+   1. published the activation pointer for the new version at commit (Defect
+      A's =PointerAtCommit::publish=),
+   2. while the old daemon kept its PID file and kept serving,
+   3. and reported that the predecessor "was told to drain".
+
+   A successor dying between the record and the signal, or failing to write
+   =failed-before-commit= (its write error was ignored), left =committed=
+   behind for good, with the same three consequences even for a coordinator
+   that polled too late to see the transient record.
+
+** Fix
+
+   The design options were: signal before recording anything (unsafe: a
+   successor that dies after the signal but before the record leaves a
+   draining predecessor that the coordinator then aborts, which is the
+   2026-10-28 defect again); turn a failed signal into =aborted= (it is
+   still observable as =committed= first); or gate the pointer on =draining=
+   (leaves =committed= meaning "maybe signalled"). The fix keeps the lock
+   held throughout, as before, and adds an in-doubt phase:
+
+   - =commit= records =signalling=, sends the signal, then records
+     =committed= if it was delivered or =failed-before-commit= (with the
+     error, and that the predecessor keeps serving) if it failed. A failure to
+     record =signalling= fails the hand-over before anything was signalled.
+     Once the signal was delivered the successor takes over even if it cannot
+     record =committed=.
+   - =committed= therefore means "the predecessor was asked to drain". The
+     coordinator publishes the pointer, and stops being able to kill the
+     successor, only on =committed= or a later phase.
+   - =signalling= is in doubt. =abort_unless_committed= returns =InDoubt= for
+     it: no kill (the signal may have been delivered) and no pointer (it may
+     not have been). The coordinator waits for the record to move on or the
+     successor to exit, says which when the successor exits ("it exited
+     while asking the predecessor to drain, before recording whether the
+     signal was delivered"), and reports at the takeover backstop if neither
+     happens.
+   - A delivered signal whose =committed= record could not be written (nor any
+     later phase) leaves the record at =signalling= while the successor takes
+     over. Found in review: the coordinator then reported at its backstop
+     that the successor "has not recorded whether its drain signal reached"
+     the predecessor, with "the activation pointer was not changed", while
+     the predecessor had exited and the successor was starting — the
+     pointer and the running daemon naming different versions again. The
+     coordinator now treats the predecessor letting go of its PID file (or
+     exiting) while the record reads =signalling= as proof of the commit
+     (=in_doubt_resolved_by_release= in =upgrade.rs=): a predecessor that was
+     not signalled keeps both. It then publishes the pointer and reports the
+     successor as committed.
+   - The before-commit exit report now also says that the activation pointer
+     was not changed.
+   - Invariants kept: exactly one decision (the lock is held from the abort
+     check to the outcome record); no rollback after a real commit (the
+     successor is never killed once the signal may have been delivered); no
+     daemon without a PID file (a predecessor that was not signalled keeps
+     it); no database access before the drain (the successor exits from the
+     prepare phase).
+   - Test hook: =AH_DAEMON_UPGRADE_FAULT=drain-signal= makes
+     =send_drain_signal= fail as =EPERM= without signalling, after holding the
+     window open for one second so the coordinator observes it.
+   - Spec: [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]]
+     § _Current implementation: signal-based hand-over_, steps 2 and 6.
+
+* The daemon log was not where =sigterm_drain_is_bounded_by_the_shutdown_watchdog= read it
+
+  =daemon_hot_upgrade_handover::sigterm_drain_is_bounded_by_the_shutdown_watchdog=
+  failed on every run on agents from c3a569ec1, with or without that commit's
+  =src=, because the daemon log was not under the test's =xdg-data=.
+
+  - Cause: aa05565ff ("test(isolation): route test logs into the run's temp
+    dir") made =scripts/run-test-suite.sh= export
+    =AH_LOG_FILE=$AH_TEST_TMPDIR/ah-logs/agent-harbor.log= for every test
+    (=scripts/run-test-suite.sh:574=). =AH_LOG_FILE= overrides the standard log
+    path (=ah_logging::get_standard_log_path_for_component=,
+    =crates/ah-logging/src/lib.rs:392=). The daemon of the test therefore
+    logged to the run-wide file, and the watchdog report was there.
+    The test read =xdg-data/agent-harbor/acp-access-point.log=, which no
+    longer existed.
+  - Not a product defect: the daemon honours =AH_LOG_FILE= as documented, and
+    an explicit =--log-file= still wins over it (the hot-upgrade successor's
+    =--log-file= is itself computed from =AH_LOG_FILE=, so the coordinator's
+    report names the file the successor actually writes). The wrapper's
+    change is intended: test runs no longer append to the developer's real
+    logs.
+  - Fix (test only): the test environment sets =AH_LOG_FILE= to =daemon.log=
+    in the test's private root for every =ah= process it starts, and the test
+    reads that file; failure hints name it. The assertions are unchanged: the
+    drain is bounded by the watchdog, exits 0, releases the PID file and the
+    control socket, and the stalled step is named on stderr and in the
+    daemon log.
+  - The other tests of the file, the step log of c3a569ec1, and
+    =daemon_hot_upgrade_m3=, =daemon_deployed_version_activation= and
+    =daemon_reconnect= read no log file, so they do not depend on its
+    location.
+
 * Regression tests
 
   =crates/ah-cli/tests/daemon_hot_upgrade_handover.rs=:
@@ -184,6 +292,39 @@
     5 s; with =runtime.rs= reverted it took 56 s and failed.
   - Unit tests in =startup_progress.rs=: steps reach the hand-over record until
     =finish=, and nothing overwrites =serving= afterwards.
+  - =failed_drain_signal_leaves_the_predecessor_serving_and_the_pointer_unchanged=
+    (Defect C): with =AH_DAEMON_UPGRADE_FAULT=drain-signal= the activation must
+    fail, and the report must say that the predecessor was never signalled,
+    that the last phase was =failed-before-commit= with the signal error, that
+    the predecessor still owns the PID file and that the pointer was not
+    changed. It must not say "was told to drain" or "already names". The
+    predecessor must still run, own the PID file and accept on its control
+    socket, the pointer must name N, and the record must read
+    =failed-before-commit=. With =commit= recording =committed= before the
+    signal again (the one-line revert), the test fails: the coordinator
+    reports "...after predecessor daemon pid <N> was told to drain ...;
+    predecessor daemon pid <N> still owns the PID file ...; the activation
+    pointer already names .../N-plus-1".
+  - Unit tests in =handover.rs= (Defect C):
+    =the_record_is_not_committed_until_the_signal_was_delivered= reads the
+    record from inside the signal and requires =signalling=;
+    =abort_of_a_signalling_successor_is_in_doubt= requires that an abort
+    neither kills nor overwrites a =signalling= record;
+    =failed_signal_records_failed_before_commit= checks the detail.
+  - =unrecorded_commit_is_proven_by_the_predecessor_letting_go= (Defect C,
+    in-doubt record): with =AH_DAEMON_UPGRADE_FAULT=commit-unrecorded= every
+    record the successor writes after the delivered signal fails, and the
+    successor is held starting past a 6 s backstop. The report must name the
+    successor as left running to finish the takeover with last phase
+    =signalling= and the pointer already naming N+1, and the pointer must name
+    N+1 before and after the successor serves. Without the coordinator's
+    =in_doubt_resolved_by_release= check the test fails with "has not
+    recorded whether its drain signal reached predecessor daemon pid <N> ...;
+    the activation pointer was not changed".
+  - Unit test in =upgrade.rs=:
+    =in_doubt_is_resolved_only_by_the_predecessor_letting_go=.
+  - =sigterm_drain_is_bounded_by_the_shutdown_watchdog= passes again with the
+    daemon log in the test's own root (see the log-location section above).
 
 * Guidance for the affected host
 
@@ -208,3 +349,16 @@
   - The activation still exits non-zero at the backstop while the successor
     keeps starting. A distinct exit status for "committed, still starting"
     would let a fleet manager tell it from a failure without parsing text.
+  - On Windows a failed =GenerateConsoleCtrlEvent= with the predecessor alive
+    is still logged and treated as delivered (=send_drain_signal=), so the
+    successor records =committed= and forces the predecessor out at the drain
+    deadline (45 s). That is bounded and leaves one daemon, but it is a forced
+    hand-over the operator did not ask for. Making it a before-commit failure
+    as on Unix needs a check that the console event can reach the
+    predecessor, which was not tried here.
+  - A successor of a build before Defect C's fix still records =committed=
+    before signalling, so the window remains when a new coordinator drives
+    such a successor (a rollback to an older generation, for example).
+  - A record left =signalling= with the successor still running is resolved
+    only by the successor's next phase or its exit; the coordinator does not
+    infer the outcome from the predecessor while the successor runs.

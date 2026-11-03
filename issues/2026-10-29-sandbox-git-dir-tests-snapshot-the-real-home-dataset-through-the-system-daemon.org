@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-29
+  :resolved: 2026-10-31
   :observed_in: agent-harbor agents @ 7e5191d87 plus uncommitted GW4 work; a `just test-rust` run on 2026-10-27, from about 01:13 EET (23:13Z on 2026-10-26)
   :area: crates/ah-cli/tests/sandbox_external_git_dir.rs, crates/ah-cli/tests/sandbox_repository_boundary.rs, crates/ah-cli/src/sandbox.rs (ZFS workspace cleanup), crates/ah-cli/src/gc.rs
   :END:
@@ -60,3 +61,57 @@
   2. =ah sandbox= ZFS cleanup uses the busy-teardown wait.
   3. =ah gc zfs-snapshots= reaps an expired ephemeral origin snapshot whose
      clone is gone, keeping its existing identity checks.
+
+* Resolution
+
+  1. *Tests stay off the host.*
+     =crates/ah-cli/tests/common/host_zfs_isolation.rs= holds the checks
+     =sandbox_jobs_rest.rs= introduced, for every real-ZFS =ah-cli= suite.
+     =isolated_snapshots_socket= resolves the checkout's own socket and
+     refuses one under =/run/agentharborfsd=. =zfs_fixture_root= returns the
+     test dataset's mount point and fails, never skips, when the dataset, its
+     delegation or the daemon is missing. =HostBranchSnapshots= fails a test
+     when an =ah_snapshot_branch= snapshot appears outside the test dataset
+     and its clones. =sandbox_external_git_dir.rs= and the five ZFS tests of
+     =sandbox_repository_boundary.rs= (=w6f_zfs_*=, =w6f_inherited_branch_cli_*=,
+     =w6g_*=, =w6h_saved_branch_*=) now put their fixtures on the test dataset
+     and end with that check. =run_sandboxed= and =branch_command= pin every
+     =ah= in that suite to the isolated socket. =w6h_branch_command_has_daemon_socket=
+     now expects that socket, not the machine-wide fallback. No other test in
+     the repository (including =platform/=) fell back to =/run/agentharborfsd=.
+     =specs/Test-Filesystem.md= § "Real-ZFS tests stay on the test dataset"
+     states the rule.
+  2. *Sandbox teardown waits out a busy clone.* =SandboxPreparedWorkspace=
+     (=crates/ah-cli/src/sandbox.rs=) has =cleanup_after_session=, which uses
+     =WorkspaceCleanupArgs::run_after_session=. All three post-command
+     teardowns (Linux, macOS, Windows) call it. Refusals before the command
+     ran keep the immediate =cleanup=, as the spec requires of rollbacks.
+     =sandbox_zfs_busy_teardown.rs= (=a_sandbox_waits_out_a_clone_still_busy_after_its_command=)
+     runs a real =ah sandbox --fs-snapshots zfs= on the test dataset. It
+     keeps the clone busy from outside for 2.5 s after the command ends, and
+     checks that =ah= exits 0, that its log shows the busy retry, and that no
+     clone or snapshot is left. With the fix reverted, =ah= exits 1 with
+     "dataset is busy".
+  3. *=ah gc zfs-snapshots= reaps orphaned origins.* An eligible
+     =ephemeral-workspace= snapshot with no clone in the inventory is now a
+     standalone candidate (=orphaned_origin= in the report). It must pass the
+     same owner, locally-set-property, lease-expiry, creation and age gates
+     as a pair. It must also carry AH's own origin naming for its branch:
+     =<dataset>@ah_snapshot_<ah:branch>= and lease id
+     =zfs-workspace:<ah:branch>=. Its ZFS =clones= property must be empty when
+     it is reported and again right before its destroy, which is
+     non-recursive. Unit tests in =gc.rs= cover the reap, non-AH names and
+     leases, the owner, lease and age gates, dependent clones the inventory
+     did not list, an unreadable =clones= value and a clone that appears
+     between report and destroy. =gc_zfs_orphaned_origin.rs= runs the real
+     command against a real fixture on the test dataset. The fixture is an
+     orphaned origin plus one each of: unexpired, foreign-owned, misnamed and
+     still-cloned. Only the orphan is destroyed. With the fix reverted,
+     nothing is. =specs/Durable-Execution-State-and-HA.md= ("Manual GC is
+     separate authority") specifies the rule.
+
+  The two 2026-10-09 =/home= snapshots are such orphans, owned by =ah-local=.
+  An operator's =ah gc zfs-snapshots --apply= (with the host timer's
+  =--min-age-hours=) now reaps them. This fix did not touch the host's
+  datasets.
+

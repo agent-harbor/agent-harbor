@@ -11,7 +11,9 @@
 
 pub mod adaptive_stream;
 pub mod client;
+pub mod desktop_input;
 pub mod direct_upstream;
+pub mod fleet_tasks;
 pub mod lifecycle;
 pub mod lifecycle_sync;
 pub mod paths;
@@ -20,7 +22,9 @@ pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
+pub mod session_adoption;
 pub mod session_index;
+pub mod session_router;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;

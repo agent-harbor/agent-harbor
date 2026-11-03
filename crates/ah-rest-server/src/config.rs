@@ -513,6 +513,10 @@ pub struct ServerConfig {
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+    /// Where each session's configured LLM credential is kept at rest
+    /// ([`crate::session_credentials`]). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one.
+    pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -580,6 +584,24 @@ pub struct ServerConfig {
     /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
     /// synchronizes with no one and serves no `sync_status`.
     pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
+
+    /// The device daemon's read-through relay of the account limits reads to
+    /// its hub (milestone AL40, [`crate::account_limits::relay`]): with it,
+    /// `GET /api/v1/account-limits*` answer the hub's view, or the marked
+    /// local copy, `local_only` while no `sync-server` is configured. `None`
+    /// by default: a server (the hub itself) serves its own store, marked
+    /// `hub`.
+    pub account_limits_hub: Option<crate::account_limits::relay::HubRelaySetup>,
+
+    /// The device daemon's connections to its `[servers.<name>]` entries
+    /// (Self-Hosted-Fleet M14): `GET /api/v1/fleet/servers`,
+    /// `GET /api/v1/fleet/servers/{name}/executors`, and a task labelled
+    /// `agentHarbor.server` created on that server, are served through what
+    /// the daemon runtime installs here once its connection pool runs. A
+    /// shared handle, like [`Self::account_limits_manual_refresh`]. Empty by
+    /// default: a server connected to no other lists none and refuses a task
+    /// that names one.
+    pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1001,6 +1023,15 @@ pub struct ServerConfig {
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
 
+    /// Test-support seam into a workflow run's step
+    /// ([`crate::workflow_run::WorkflowRunProbe`]): between a step's decision
+    /// and its commit, between the commit and its effects, and after an
+    /// effect before the next step folds it. `None` outside the tests of the
+    /// races a run's steps must survive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub workflow_run_probe: Option<std::sync::Arc<dyn crate::workflow_run::WorkflowRunProbe>>,
+
     /// Test-support seam into a feedback answer's window between the
     /// handler's checks and the store's write
     /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
@@ -1178,6 +1209,7 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            session_credentials: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
@@ -1188,6 +1220,8 @@ impl Default for ServerConfig {
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
             account_limits_sync: Default::default(),
+            account_limits_hub: None,
+            fleet_upstream: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1265,6 +1299,8 @@ impl Default for ServerConfig {
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
+            #[cfg(feature = "test-support")]
+            workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
         }

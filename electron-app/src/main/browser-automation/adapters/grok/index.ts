@@ -54,6 +54,13 @@ import {
   grokFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { voiceModeControlsFor } from '../../voice/providers.js';
+import {
+  PageVoiceSession,
+  type VoiceModeControls,
+  type WebVoiceSessionAdapter,
+  type WebVoiceSessionOptions,
+} from '../../voice/web-voice-session.js';
 
 /**
  * Options for Grok image generation.
@@ -123,7 +130,7 @@ export interface GrokService {
  * This adapter automates the Grok web interface at https://grok.com
  * for prompt submission, response streaming, and conversation management.
  */
-export class GrokAdapter extends ChatServiceAdapter implements GrokService {
+export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebVoiceSessionAdapter {
   /** Unique service identifier */
   readonly serviceId = 'grok';
 
@@ -234,6 +241,27 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
 
   responseContainerSelector(): Selector {
     return grokSelectors.responseContainer;
+  }
+
+  // ==========================================================================
+  // Voice mode (WebVoiceSessionAdapter, specs/Voice-Backend-System.md)
+  // ==========================================================================
+
+  /**
+   * How to drive this service's web voice mode. The selectors are not yet
+   * verified on a logged-in UI (`verification`); run `probeVoiceMode` first.
+   */
+  voiceModeControls(): VoiceModeControls {
+    return voiceModeControlsFor(this.serviceId);
+  }
+
+  /**
+   * Start a voice conversation on `frame` by clicking the voice-mode control.
+   * The browser must have been started by `launchVoiceBrowser` (fake
+   * microphone, muted output, audio tap installed before the page loaded).
+   */
+  startVoiceSession(frame: Frame, options?: WebVoiceSessionOptions): Promise<PageVoiceSession> {
+    return PageVoiceSession.start(frame, this.voiceModeControls(), options);
   }
 
   messageSelector(role: MessageRole): Selector {

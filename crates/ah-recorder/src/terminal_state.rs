@@ -132,12 +132,30 @@ impl ColumnIndex {
 }
 
 /// Terminal feature flags that track which input-affecting modes are active
+///
+/// The mouse tracking modes (`?9`, `?1000`, `?1002`, `?1003`) are handled by
+/// the vt100 parser itself and are read from its screen by
+/// [`TerminalState::term_features`]. The parser keeps a single current mouse
+/// *encoding*, so a program that enables both `?1006` and `?1005` would lose
+/// one of them there; [`TerminalState`] therefore tracks those two encodings
+/// as independent flags by scanning the PTY data itself
+/// ([`MouseEncodingModes`]). The parser does not know `?1015` (URXVT
+/// encoding) or `?1016` (SGR-pixel encoding); those reach the
+/// `unhandled_csi` callback and are tracked here
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
 #[derive(Debug, Clone, Default)]
 pub struct TermFeatures {
     pub mouse_1000: bool, // click
     pub mouse_1002: bool, // button-motion
     pub mouse_1003: bool, // any-motion
+    /// `?1005`: UTF-8 mouse encoding.
+    pub utf8_mouse_1005: bool,
+    /// `?1006`: SGR mouse encoding (`CSI < b ; x ; y M/m`).
     pub sgr_mouse_1006: bool,
+    /// `?1015`: URXVT mouse encoding (`CSI 32+b ; x ; y M`).
+    pub urxvt_mouse_1015: bool,
+    /// `?1016`: SGR mouse encoding with pixel coordinates.
+    pub sgr_pixel_mouse_1016: bool,
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
@@ -195,6 +213,8 @@ impl vt100::Callbacks for TermCallbacks {
                             1003 => feats.mouse_1003 = set,
                             1004 => feats.focus_1004 = set,
                             1006 => feats.sgr_mouse_1006 = set,
+                            1015 => feats.urxvt_mouse_1015 = set,
+                            1016 => feats.sgr_pixel_mouse_1016 = set,
                             2004 => feats.bracketed_paste_2004 = set,
                             _ => {}
                         }
@@ -271,6 +291,136 @@ pub struct TerminalState {
     last_captured_frame_plain: Option<Vec<String>>,
     /// Formatted (ANSI) version of `last_captured_frame_plain`.
     last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
+    /// The main screen as it was when the program switched to the alternate
+    /// screen, as bytes that redraw it (its visible contents, then its cursor
+    /// position), or `None` while the program is on the main screen.
+    ///
+    /// The alternate-screen switches are stripped (see [`Self::process_data`]),
+    /// so everything a program draws there lands on the one screen the parser
+    /// has. A program that leaves the alternate screen expects a terminal to
+    /// show the main screen again: agy, for one, draws its sign-in interstitial
+    /// ("You are currently not signed in. Signing in...") on the alternate
+    /// screen and its session on the main screen after leaving it. The leave
+    /// therefore redraws this saved main screen, so what was drawn on the
+    /// alternate screen does not stay visible under the program's next output
+    /// (`specs/ah-agent-record.md` § 7.2).
+    main_screen_before_alternate: Option<SavedMainScreen>,
+    /// The mouse encodings `?1005` and `?1006` the program has enabled, each
+    /// on its own (the parser keeps only the last one set).
+    mouse_encodings: MouseEncodingModes,
+}
+
+/// The mouse report encodings `?1005` (UTF-8) and `?1006` (SGR) a program has
+/// enabled, tracked as independent flags.
+///
+/// The vt100 parser handles both modes itself (they never reach the
+/// `unhandled_csi` callback) but keeps one current encoding, the last one set,
+/// and a reset of the other one leaves it at the default. A program that
+/// enables several encodings asks for the most capable one it knows, so the
+/// live recorder prefers SGR, then URXVT, then UTF-8
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8); that needs each flag. This
+/// scans the PTY data for `CSI ? Pm h` / `CSI ? Pm l`, keeping an incomplete
+/// sequence at the end of one chunk until the next
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
+#[derive(Debug, Clone, Default)]
+struct MouseEncodingModes {
+    utf8_1005: bool,
+    sgr_1006: bool,
+    /// The start of a DEC private mode sequence cut off at the end of the last
+    /// chunk.
+    pending: Vec<u8>,
+}
+
+/// The longest incomplete `CSI ? Pm` kept for the next chunk; a longer one is
+/// not a mode change any program sends and is dropped.
+const MAX_PENDING_DEC_MODE_BYTES: usize = 64;
+
+/// How a DEC private mode sequence starting at an ESC parses.
+enum DecModeScan<'a> {
+    /// `CSI ? Pm h|l`: its length, whether it sets, and its parameter bytes.
+    Complete {
+        len: usize,
+        set: bool,
+        params: &'a [u8],
+    },
+    /// A prefix of one, cut off by the end of the data.
+    Incomplete,
+    /// Not a DEC private mode set/reset.
+    Other,
+}
+
+impl MouseEncodingModes {
+    /// Scan a chunk of PTY data.
+    fn scan(&mut self, data: &[u8]) {
+        if self.pending.is_empty() {
+            let tail = self.scan_complete(data);
+            self.keep_pending(&data[tail..]);
+        } else {
+            let mut joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(data);
+            let tail = self.scan_complete(&joined);
+            self.keep_pending(&joined[tail..]);
+        }
+    }
+
+    /// Apply every complete DEC private mode change in `data`; return where an
+    /// incomplete one at its end starts (`data.len()` when there is none).
+    fn scan_complete(&mut self, data: &[u8]) -> usize {
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            match Self::parse(&data[i..]) {
+                DecModeScan::Complete { len, set, params } => {
+                    for param in params.split(|&b| b == b';') {
+                        match param {
+                            b"1005" => self.utf8_1005 = set,
+                            b"1006" => self.sgr_1006 = set,
+                            _ => {}
+                        }
+                    }
+                    i += len;
+                }
+                DecModeScan::Incomplete => return i,
+                DecModeScan::Other => i += 1,
+            }
+        }
+        data.len()
+    }
+
+    /// Parse the sequence at the start of `bytes`, which starts with ESC.
+    fn parse(bytes: &[u8]) -> DecModeScan<'_> {
+        const INTRODUCER: &[u8] = b"\x1b[?";
+        let prefix = bytes.len().min(INTRODUCER.len());
+        if bytes[..prefix] != INTRODUCER[..prefix] {
+            return DecModeScan::Other;
+        }
+        if bytes.len() < INTRODUCER.len() {
+            return DecModeScan::Incomplete;
+        }
+        let params_end = bytes[INTRODUCER.len()..]
+            .iter()
+            .position(|&b| !(b.is_ascii_digit() || b == b';'))
+            .map(|n| n + INTRODUCER.len());
+        match params_end {
+            None => DecModeScan::Incomplete,
+            Some(end) if bytes[end] == b'h' || bytes[end] == b'l' => DecModeScan::Complete {
+                len: end + 1,
+                set: bytes[end] == b'h',
+                params: &bytes[INTRODUCER.len()..end],
+            },
+            Some(_) => DecModeScan::Other,
+        }
+    }
+
+    fn keep_pending(&mut self, tail: &[u8]) {
+        self.pending.clear();
+        if tail.len() <= MAX_PENDING_DEC_MODE_BYTES {
+            self.pending.extend_from_slice(tail);
+        }
+    }
 }
 
 impl TerminalState {
@@ -297,6 +447,8 @@ impl TerminalState {
             frame_scrollback_plain: Vec::new(),
             last_captured_frame_plain: None,
             last_captured_frame_formatted: None,
+            main_screen_before_alternate: None,
+            mouse_encodings: MouseEncodingModes::default(),
         }
     }
 
@@ -308,7 +460,12 @@ impl TerminalState {
     /// Without this, scrolling in the session viewer would be impossible because the
     /// alternate screen buffer has no scrollback — `used_scrollback_lines()` returns 0.
     ///
-    /// This is the same technique tmux uses with its `alternate-screen off` option.
+    /// This is the same technique tmux uses with its `alternate-screen off` option,
+    /// with one difference: leaving the alternate screen redraws the main screen as
+    /// it was when the program switched away from it (as a terminal shows it), after
+    /// capturing the alternate screen's last frame into the frame scrollback. A
+    /// switch is therefore stripped but not ignored; see
+    /// [`Self::main_screen_before_alternate`].
     ///
     /// Additionally, for cursor-addressed TUI apps (which never produce natural scrollback),
     /// we detect full-screen redraws and capture the current screen content before the redraw
@@ -317,7 +474,49 @@ impl TerminalState {
     ///
     /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
     pub fn process_data(&mut self, data: &[u8]) {
-        let filtered = strip_alternate_screen_sequences(data);
+        self.mouse_encodings.scan(data);
+        for segment in split_alternate_screen_sequences(data) {
+            match segment {
+                AlternateScreenSegment::Data(bytes) => self.process_main_screen_data(bytes),
+                AlternateScreenSegment::Enter => self.enter_alternate_screen(),
+                AlternateScreenSegment::Leave => self.leave_alternate_screen(),
+            }
+        }
+    }
+
+    /// The program switched to the alternate screen: remember the main screen
+    /// so the matching leave can redraw it. A second switch without a leave in
+    /// between (a terminal ignores it) keeps the first saved screen.
+    fn enter_alternate_screen(&mut self) {
+        if self.main_screen_before_alternate.is_some() {
+            return;
+        }
+        self.main_screen_before_alternate = Some(SavedMainScreen::save(self.parser.screen()));
+    }
+
+    /// The program left the alternate screen: capture its last frame into the
+    /// frame scrollback (as a full-screen redraw would, so the session viewer
+    /// can still scroll to it), then redraw the main screen saved at the
+    /// switch. The cursor's visibility is the program's current one, which a
+    /// terminal does not restore on the leave. A leave without a switch (a
+    /// terminal ignores it) changes nothing.
+    fn leave_alternate_screen(&mut self) {
+        let Some(saved) = self.main_screen_before_alternate.take() else {
+            return;
+        };
+        if self.parser.screen().used_scrollback_lines() == 0 && !self.is_screen_blank() {
+            self.capture_frame_to_scrollback();
+        }
+        let redraw = saved.redraw(self.parser.screen());
+        self.parser.process(&redraw);
+        self.indicator_lines_computed = false;
+        for snapshot in &mut self.snapshots {
+            snapshot.indicator_line = None;
+        }
+    }
+
+    /// [`Self::process_data`] for bytes without alternate-screen switches.
+    fn process_main_screen_data(&mut self, filtered: &[u8]) {
         if !filtered.is_empty() {
             // Later PTY output can write a tool marker onto the same line where
             // a snapshot was just recorded, so indicator positions must be
@@ -335,7 +534,7 @@ impl TerminalState {
         // Only triggers when the parser has no natural scrollback (cursor-addressed mode)
         // to avoid interfering with apps that produce scrollback normally (shells, etc.).
         if self.parser.screen().used_scrollback_lines() == 0 {
-            let positions = find_frame_boundary_positions(&filtered);
+            let positions = find_frame_boundary_positions(filtered);
             if positions.len() > 1 {
                 // Multiple frame boundaries in one chunk (common when a TUI produces
                 // output quickly and the PTY read batches multiple frames together).
@@ -367,7 +566,7 @@ impl TerminalState {
             }
         }
 
-        self.parser.process(&filtered);
+        self.parser.process(filtered);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -383,20 +582,29 @@ impl TerminalState {
     /// callback-tracked flag would stay `false` forever. (Bracketed paste was
     /// tracked by the callback until Agent Notification Channel M6 found it never
     /// set: the paste the recorder forwards, and the notice TUI injection types,
-    /// both depend on it.) The remaining flags are tracked via the `unhandled_csi`
-    /// callback.
+    /// both depend on it.) The mouse tracking modes `?1000`/`?1002`/`?1003` are
+    /// likewise the parser's, which keeps one current mode (xterm's model: a
+    /// later mode replaces an earlier one). The encodings `?1005`/`?1006` are
+    /// tracked independently of each other ([`MouseEncodingModes`]). The
+    /// remaining flags are tracked via the `unhandled_csi` callback.
     pub fn term_features(&self) -> TermFeatures {
         let mut feats = self.term_features.lock().unwrap().clone();
         let screen = self.parser.screen();
         feats.app_cursor_1 = screen.application_cursor();
         feats.bracketed_paste_2004 = screen.bracketed_paste();
+        let mode = screen.mouse_protocol_mode();
+        feats.mouse_1000 = mode == vt100::MouseProtocolMode::PressRelease;
+        feats.mouse_1002 = mode == vt100::MouseProtocolMode::ButtonMotion;
+        feats.mouse_1003 = mode == vt100::MouseProtocolMode::AnyMotion;
+        feats.utf8_mouse_1005 = self.mouse_encodings.utf8_1005;
+        feats.sgr_mouse_1006 = self.mouse_encodings.sgr_1006;
         feats
     }
 
     /// Record a snapshot associated with the current cursor position
     ///
     /// This captures both the line and column that were active when the snapshot was taken,
-    /// providing accurate positioning for gutter indicators and branch-points output.
+    /// providing accurate positioning for moments and branch-points output.
     /// Unlike byte-position approaches that can become stale, this associates snapshots
     /// with the exact cursor position that was active at snapshot time.
     ///
@@ -1858,7 +2066,7 @@ impl TerminalState {
     ///
     /// This method is idempotent — calling it multiple times is harmless.
     /// It should be called once after all PTY data has been processed (or
-    /// lazily before the first gutter render).
+    /// lazily before the first render).
     pub fn compute_indicator_lines(&mut self) {
         if self.indicator_lines_computed {
             return;
@@ -2300,6 +2508,17 @@ impl TerminalState {
         total_in_memory + dropped_off_scrollback_lines
     }
 
+    /// The absolute [`LineIndex`] of the oldest line still held in memory,
+    /// i.e. the absolute index of `InMemoryLineIndex(0)`.
+    ///
+    /// It is the number of lines that have dropped off the top of the
+    /// scrollback: 0 until the scrollback reaches its cap, then advancing by
+    /// one with every new line. The held lines are the absolute range
+    /// `first_line_index_in_memory() .. total_output_lines()`.
+    pub fn first_line_index_in_memory(&self) -> LineIndex {
+        LineIndex(self.parser.screen().dropped_off_scrollback_lines())
+    }
+
     /// Get the current scrollback position (offset for display)
     pub fn get_current_scrollback(&self) -> usize {
         self.parser.screen().scrollback()
@@ -2425,13 +2644,70 @@ fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
     prev.iter().rev().zip(curr.iter().rev()).take_while(|(a, b)| a == b).count()
 }
 
-/// Strip alternate screen DECSET/DECRST sequences from PTY data.
+/// A main screen saved when a program switched to the alternate screen, as
+/// the bytes that redraw it on a terminal: its visible contents, its cursor
+/// position and its drawing attributes.
+///
+/// Both renderings of an agent's output whose terminal has one screen use it
+/// to emulate the switch (`specs/ah-agent-record.md` § 7.2, "Alternate
+/// screen"): [`TerminalState`], for the session viewer, and the headless
+/// mirror that writes the agent's output to the pane (`--no-viewer`), which
+/// keeps its own model of the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMainScreen(Vec<u8>);
+
+impl SavedMainScreen {
+    /// Save `screen`, the main screen at the switch to the alternate screen.
+    pub fn save(screen: &vt100::Screen) -> Self {
+        let mut redraw = screen.contents_formatted();
+        redraw.extend_from_slice(&screen.cursor_state_formatted());
+        // `cursor_state_formatted` may change the drawing attributes it uses
+        // to reach the cursor; end on the saved screen's own.
+        redraw.extend_from_slice(&screen.attributes_formatted());
+        Self(redraw)
+    }
+
+    /// The bytes that redraw the saved screen over `current`, the screen as
+    /// the program leaves the alternate screen. They start by homing the
+    /// cursor and erasing the whole screen (`CSI H CSI J`), which tmux, with
+    /// its default `scroll-on-clear`, scrolls into the pane's history first.
+    /// The cursor's visibility stays `current`'s: a terminal does not restore
+    /// it on the leave.
+    pub fn redraw(self, current: &vt100::Screen) -> Vec<u8> {
+        let mut redraw = self.0;
+        redraw.extend_from_slice(if current.hide_cursor() {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+        redraw
+    }
+}
+
+/// A piece of PTY data as [`split_alternate_screen_sequences`] divides it.
+#[derive(Debug, PartialEq, Eq)]
+enum AlternateScreenSegment<'a> {
+    /// Bytes without alternate-screen switches.
+    Data(&'a [u8]),
+    /// `ESC[?1049h`, `ESC[?47h` or `ESC[?1047h`: the program switched to the
+    /// alternate screen.
+    Enter,
+    /// `ESC[?1049l`, `ESC[?47l` or `ESC[?1047l`: the program switched back to
+    /// the main screen.
+    Leave,
+}
+
+/// Split PTY data at its alternate screen DECSET/DECRST sequences, which are
+/// left out of the data segments.
 ///
 /// TUI applications (Codex, Claude Code, etc.) enter the alternate screen buffer via
 /// `ESC[?1049h` (and variants `?47h`, `?1047h`). The alternate screen has no scrollback,
 /// which makes the session viewer unable to scroll through past output. By filtering
 /// these sequences, all output stays on the main screen and accumulates in the scrollback
-/// buffer normally.
+/// buffer normally; the switches themselves are reported as [`AlternateScreenSegment::Enter`]
+/// and [`AlternateScreenSegment::Leave`], in their place in the stream, so the caller can
+/// redraw the main screen on the leave (Reference:
+/// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>).
 ///
 /// Matched sequences (case-sensitive, both set `h` and reset `l` variants):
 ///   - `ESC[?1049h` / `ESC[?1049l`  — xterm: save/restore cursor + alternate screen
@@ -2440,46 +2716,61 @@ fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
 ///
 /// The filter scans for `ESC[?` and then checks if the parameter + final byte form one
 /// of the known alternate-screen sequences. Non-matching `ESC[?` sequences are passed
-/// through unchanged.
-fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
-    // Fast path: if no ESC byte is present, return as-is (zero-copy).
-    if !data.contains(&0x1b) {
-        return data.to_vec();
-    }
-
-    let mut out = Vec::with_capacity(data.len());
+/// through unchanged. Empty data segments are not produced.
+fn split_alternate_screen_sequences(data: &[u8]) -> Vec<AlternateScreenSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
     let mut i = 0;
 
     while i < data.len() {
-        // Look for ESC (0x1b)
-        if data[i] == 0x1b {
-            // Try to match `ESC [ ?` prefix
-            if i + 2 < data.len() && data[i + 1] == b'[' && data[i + 2] == b'?' {
-                // Scan the parameter bytes (digits) after `ESC[?`
-                let param_start = i + 3;
-                let mut j = param_start;
-                while j < data.len() && data[j].is_ascii_digit() {
-                    j += 1;
-                }
+        // Look for `ESC [ ?`
+        if data[i] == 0x1b && i + 2 < data.len() && data[i + 1] == b'[' && data[i + 2] == b'?' {
+            // Scan the parameter bytes (digits) after `ESC[?`
+            let param_start = i + 3;
+            let mut j = param_start;
+            while j < data.len() && data[j].is_ascii_digit() {
+                j += 1;
+            }
 
-                // Check for the final byte `h` (set) or `l` (reset)
-                if j < data.len() && (data[j] == b'h' || data[j] == b'l') {
-                    let param = &data[param_start..j];
-                    // Check if this is an alternate-screen parameter
-                    if param == b"1049" || param == b"47" || param == b"1047" {
-                        // Skip this entire sequence
-                        i = j + 1;
-                        continue;
-                    }
+            // Check for the final byte `h` (set) or `l` (reset) of an
+            // alternate-screen parameter.
+            if j < data.len()
+                && (data[j] == b'h' || data[j] == b'l')
+                && matches!(&data[param_start..j], b"1049" | b"47" | b"1047")
+            {
+                if start < i {
+                    segments.push(AlternateScreenSegment::Data(&data[start..i]));
                 }
+                segments.push(if data[j] == b'h' {
+                    AlternateScreenSegment::Enter
+                } else {
+                    AlternateScreenSegment::Leave
+                });
+                i = j + 1;
+                start = i;
+                continue;
             }
         }
-
-        out.push(data[i]);
         i += 1;
     }
+    if start < data.len() {
+        segments.push(AlternateScreenSegment::Data(&data[start..]));
+    }
+    segments
+}
 
-    out
+/// The bytes of `data` without its alternate screen DECSET/DECRST sequences.
+#[cfg(test)]
+fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
+    split_alternate_screen_sequences(data)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            AlternateScreenSegment::Data(bytes) => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -5047,6 +5338,71 @@ mod tests {
         );
     }
 
+    /// Once the scrollback passes its cap, the in-memory line count stops
+    /// growing while the absolute numbering keeps counting: an absolute
+    /// `LineIndex` is the in-memory index plus the lines that dropped off the
+    /// top. The session viewer works in the absolute numbering
+    /// (issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org).
+    #[test]
+    fn test_absolute_line_index_is_in_memory_index_plus_dropped_lines_past_the_cap() {
+        let _log = TestLog::new("absolute_line_index_past_the_cap");
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            state.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        state.process_data(b"MARKER\r\n$ ");
+
+        // 32 lines output (30 numbered, the marker, the prompt); 10 of
+        // scrollback plus 5 screen rows held; the other 17 dropped.
+        let in_memory = state.total_output_lines_in_memory();
+        let dropped = state.parser.screen().dropped_off_scrollback_lines();
+        assert_eq!(in_memory, 15, "scrollback cap plus screen rows");
+        assert_eq!(dropped, 17, "lines that fell off the top");
+        assert_eq!(state.total_output_lines(), in_memory + dropped);
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+
+        // The oldest held line is absolute `dropped`, the newest is
+        // absolute `in_memory + dropped - 1`; anything older is gone.
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(dropped)),
+            Some(InMemoryLineIndex(0))
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped)).as_deref(),
+            Some("line 18")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped - 2)).as_deref(),
+            Some("MARKER")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped - 1)),
+            None
+        );
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(in_memory + dropped)),
+            None
+        );
+
+        // The visible screen and recorded moments use the same numbering.
+        assert_eq!(
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            LineIndex(in_memory + dropped - 5)
+        );
+        let moment = state.record_snapshot(crate::AhrSnapshot::new(1));
+        assert_eq!(moment.line, LineIndex(in_memory + dropped - 1));
+
+        // One more line: the count held stays put, the absolute numbering
+        // advances.
+        state.process_data(b"\r\nNEXT\r\n$ ");
+        assert_eq!(state.total_output_lines_in_memory(), in_memory);
+        assert_eq!(state.total_output_lines(), in_memory + dropped + 2);
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped)).as_deref(),
+            Some("NEXT")
+        );
+    }
+
     /// Verifies word-wrapping handles extremely long lines and mixed content.
     #[test]
     fn test_word_wrapping_edge_cases() {
@@ -5310,6 +5666,111 @@ mod tests {
             "With alternate screen stripped, scrollback should accumulate. \
              Got {lines_in_memory} lines, expected > 5 (screen height)"
         );
+    }
+
+    /// The switches are reported in their place in the stream, between the
+    /// data around them, and no empty data segment is produced.
+    #[test]
+    fn split_alternate_screen_sequences_keeps_the_switches_in_order() {
+        let data = b"Before\x1b[?1049hMiddle\x1b[?25l\x1b[?47lAfter\x1b[?1047h";
+        assert_eq!(
+            split_alternate_screen_sequences(data),
+            vec![
+                AlternateScreenSegment::Data(b"Before"),
+                AlternateScreenSegment::Enter,
+                AlternateScreenSegment::Data(b"Middle\x1b[?25l"),
+                AlternateScreenSegment::Leave,
+                AlternateScreenSegment::Data(b"After"),
+                AlternateScreenSegment::Enter,
+            ]
+        );
+        assert!(split_alternate_screen_sequences(b"").is_empty());
+    }
+
+    /// The visible rows of `state`, trailing blanks trimmed.
+    fn visible_rows(state: &TerminalState) -> Vec<String> {
+        let screen = state.parser().screen();
+        let first = screen.used_scrollback_lines();
+        (0..screen.size().0 as usize)
+            .map(|row| screen.row_by_global_index(first + row).trim_end().to_string())
+            .collect()
+    }
+
+    /// FC4 UXFIX 7 (`specs/ah-agent-record.md` § 7.2): agy 1.4.9 draws its
+    /// sign-in interstitial on the alternate screen and, once signed in,
+    /// leaves it and draws its session on the main screen, clearing only from
+    /// the cursor down (these bytes are the shape of its output under the
+    /// recorder, abridged). Leaving the alternate screen redraws the main
+    /// screen saved at the switch, so the interstitial ("You are currently
+    /// not signed in") is not left above the session as if it were current,
+    /// and the main screen's earlier line is back; the interstitial stays
+    /// reachable in the frame scrollback. Fails if the leave is ignored, as
+    /// it was when the switches were only stripped.
+    #[test]
+    fn leaving_the_alternate_screen_redraws_the_main_screen() {
+        let mut state = TerminalState::new_with_scrollback(10, 80, 100);
+        state.process_data(b"$ ai --ah-lite agy\r\n");
+        state.process_data(
+            b"\x1b[>q\x1b[c\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J\n Welcome to the Antigravity CLI. \
+              You are currently not signed in.\r\n\n Signing in...",
+        );
+        assert!(
+            visible_rows(&state).iter().any(|row| row.contains("not signed in")),
+            "the interstitial is shown while the program is on the alternate screen"
+        );
+        state.process_data(
+            b"\r \x1b[?1049l\x1b[0 q\r\x1b[J\n  Antigravity CLI 1.4.9\r\n  user@example.com\r\n> ",
+        );
+        let rows = visible_rows(&state);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("not signed in") || row.contains("Signing in")),
+            "the interstitial is gone after the leave: {rows:#?}"
+        );
+        assert_eq!(
+            rows[0], "$ ai --ah-lite agy",
+            "the main screen is back: {rows:#?}"
+        );
+        assert_eq!(rows[2], "  Antigravity CLI 1.4.9", "{rows:#?}");
+        assert_eq!(rows[3], "  user@example.com", "{rows:#?}");
+        assert!(
+            state.parser().screen().hide_cursor(),
+            "the cursor stays as the program last set it"
+        );
+        assert!(
+            state.frame_scrollback_plain.iter().any(|line| line.contains("not signed in")),
+            "the interstitial is kept in the frame scrollback: {:?}",
+            state.frame_scrollback_plain
+        );
+    }
+
+    /// A switch arriving in its own read, a second enter without a leave and
+    /// a leave without an enter are handled as a terminal handles them: the
+    /// main screen of the first enter is redrawn once, and a stray leave
+    /// changes nothing.
+    #[test]
+    fn alternate_screen_switches_across_reads_and_unpaired_ones() {
+        let mut state = TerminalState::new_with_scrollback(5, 40, 100);
+        state.process_data(b"main\r\n");
+        state.process_data(b"\x1b[?1049l");
+        assert_eq!(
+            visible_rows(&state)[0],
+            "main",
+            "a stray leave changes nothing"
+        );
+        state.process_data(b"\x1b[?1049h");
+        state.process_data(b"\x1b[H\x1b[2Jfirst");
+        state.process_data(b"\x1b[?1049h\x1b[H\x1b[2Jsecond");
+        state.process_data(b"\x1b[?1049l");
+        let rows = visible_rows(&state);
+        assert_eq!(
+            rows[0], "main",
+            "the main screen of the first enter: {rows:#?}"
+        );
+        assert!(rows.iter().all(|row| !row.contains("first") && !row.contains("second")));
+        state.process_data(b"\x1b[?1049l");
+        assert_eq!(visible_rows(&state)[0], "main");
     }
 
     // ── frame scrollback tests (cursor-addressed TUI) ──────────────────
@@ -5881,6 +6342,73 @@ mod tests {
             "Without filter, alt screen content should not accumulate scrollback. \
              Expected exactly screen height (5), got {lines_in_memory}"
         );
+    }
+
+    /// The mouse modes a program enables are reported by `term_features()`: the
+    /// tracking modes and SGR encoding from the vt100 parser (which never passed
+    /// them to the callback, so these flags used to stay `false`), and the
+    /// URXVT (`?1015`) and SGR-pixel (`?1016`) encodings, which the parser does
+    /// not know, from the callback. The live recorder mirrors them
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+    #[test]
+    fn term_features_report_mouse_tracking_modes_and_encodings() {
+        let _log = TestLog::new("mouse_modes");
+        let mut state = TerminalState::new(24, 80);
+        let f = state.term_features();
+        assert!(!f.mouse_1000 && !f.mouse_1002 && !f.mouse_1003 && !f.sgr_mouse_1006);
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016);
+
+        state.process_data(b"\x1b[?1000h\x1b[?1006h");
+        let f = state.term_features();
+        assert!(f.mouse_1000 && f.sgr_mouse_1006, "{f:?}");
+
+        state.process_data(b"\x1b[?1002h");
+        let f = state.term_features();
+        assert!(
+            f.mouse_1002 && !f.mouse_1000,
+            "a later mode replaces the earlier one: {f:?}"
+        );
+
+        state.process_data(b"\x1b[?1015h\x1b[?1016h");
+        let f = state.term_features();
+        assert!(f.urxvt_mouse_1015 && f.sgr_pixel_mouse_1016, "{f:?}");
+
+        state.process_data(b"\x1b[?1002l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
+        let f = state.term_features();
+        assert!(!f.mouse_1002 && !f.sgr_mouse_1006, "{f:?}");
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016, "{f:?}");
+    }
+
+    /// `?1005` (UTF-8) and `?1006` (SGR) are tracked as independent flags,
+    /// unlike the vt100 parser's single current encoding: enabling 1005 after
+    /// 1006 keeps 1006, resetting one leaves the other, compound parameter
+    /// lists count, and a sequence split across two chunks of PTY data is
+    /// still seen (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8: SGR wins when
+    /// several are on, which needs both flags).
+    #[test]
+    fn term_features_track_utf8_and_sgr_mouse_encodings_independently() {
+        let _log = TestLog::new("mouse_encodings_independent");
+        let mut state = TerminalState::new(24, 80);
+        state.process_data(b"\x1b[?1000h\x1b[?1006h\x1b[?1005h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1006l");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1005;1006");
+        state.process_data(b"l\x1b[?10");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+        state.process_data(b"06h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+
+        // Other DEC modes and other CSI sequences change neither.
+        state.process_data(b"\x1b[?25l\x1b[1006h\x1b[?2004h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
     }
 
     /// Regression: `term_features().app_cursor_1` must reflect the DECCKM state from the

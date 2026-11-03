@@ -810,6 +810,8 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.to_string(),
             org_id: None,
@@ -842,6 +844,8 @@ fn continuation_session(
                 mount_path: cwd.unwrap_or(".").to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -864,6 +868,8 @@ fn continuation_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),

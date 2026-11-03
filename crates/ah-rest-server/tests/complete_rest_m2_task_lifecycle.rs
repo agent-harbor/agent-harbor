@@ -419,6 +419,7 @@ async fn spawn_m2_server_with_recordings_dir(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, state).await?;

@@ -777,7 +777,16 @@ actual work the agent does in response to LLM instructions.
     (optional boolean).
   - `editFile`: Edit file with exact string replacements. Fields: `path`,
     `old_string`, `new_string`, `replace_all` (optional boolean).
-  - `writeFile`: Write content to file. Fields: `path`, `content`.
+  - `writeFile`: Write content to file. Fields: `path`, `content`. For
+    compatibility with scenarios transcribed from real agent traffic,
+    `file_path` is accepted as an alias for `path` and `text` as an alias
+    for `content`; `path` and `content` remain canonical and new scenarios
+    MUST use them. A `writeFile` whose argument set yields no non-empty
+    destination under either spelling is an ERROR: the write MUST NOT be
+    dispatched, and the tool call MUST be reported to the session with
+    status `failed`. It MUST NOT be dispatched with an empty path and
+    reported as successful, which is what made a mis-keyed fixture
+    undetectable.
   - `task`: Launch specialized agent for complex tasks. Fields: `description`,
     `prompt`, `subagent_type`.
   - `webFetch`: Fetch content from URL with AI analysis. Fields: `url`,

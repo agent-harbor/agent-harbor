@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * **The site-side enforcement layer must freeze the same effective manifest the
  * consent screen displayed** (TPWI M14; M13 residual 3).

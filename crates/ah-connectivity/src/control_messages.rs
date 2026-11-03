@@ -1202,6 +1202,7 @@ mod tests {
             ah_executor_control_proto::AccountLimitObservationsReported {
                 acked_through_seq: 3,
                 clock_skew_ms: -40,
+                accepted: Vec::new(),
             },
         );
         let json = serde_json::to_string(&reported).expect("serialize");

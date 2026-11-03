@@ -115,6 +115,7 @@ impl ServersArgs {
                     api_key.is_some() || api_key_file.is_some(),
                 )?;
                 let entry = ServerEntry {
+                    fallback_urls: Vec::new(),
                     url,
                     auth_mode,
                     api_key,
@@ -175,14 +176,8 @@ impl ServersArgs {
 /// spawns one: a status query must not bring up the thing it reports on.
 async fn running_daemon_server_connections()
 -> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
-    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-        _ => return Ok(None),
-    };
-    let mut stream: ah_ipc::BoxedIpcStream = match ah_ipc::connect(&control_sock).await {
-        Ok(stream) => Box::new(stream),
-        Err(_) => return Ok(None),
+    let Some(mut stream) = crate::session_broker::running_daemon_control_stream().await else {
+        return Ok(None);
     };
     let rows = ah_server::rpc::client::server_connections_on_stream(&mut stream)
         .await
@@ -856,6 +851,7 @@ mod tests {
 
     fn api_key_entry(url: &str, key: &str) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some(key.to_string()),
@@ -1043,6 +1039,7 @@ mod tests {
             &path,
             "home-lab",
             ServerEntry {
+                fallback_urls: Vec::new(),
                 url: "http://192.168.1.100:4000".to_string(),
                 auth_mode: ServerAuthMode::Header,
                 api_key: None,
@@ -1163,6 +1160,7 @@ mod tests {
 
     fn key_file_entry(url: &str, key_file: &Path) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: None,
@@ -1367,6 +1365,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let header = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::Header,
             api_key: None,

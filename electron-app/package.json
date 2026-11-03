@@ -33,6 +33,7 @@
   },
   "devDependencies": {
     "@agent-harbor/webui-shared": "workspace:*",
+    "@electron/fuses": "^1.8.0",
     "@playwright/test": "1.59.1",
     "@types/node": "^22.10.2",
     "@typescript-eslint/eslint-plugin": "^8.18.1",

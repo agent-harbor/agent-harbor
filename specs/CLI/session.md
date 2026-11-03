@@ -74,6 +74,17 @@ something else hold the session record they run inside?
   store a level; when a layer set one the launch prints, on stderr,
   `warning: session priority <level> (from <layer>) is not stored: …` and runs.
 
+**Which description.** `--description <TEXT>` gives the session a one-line
+label, stored on the session's record next to its priority (so a `--no-record`
+launch keeps none) and printed by `ah session list` and `ah session show`. It is
+what this machine's daemon discloses to the servers it registers the session
+with, where it identifies the session in place of the working directory they
+never learn ([Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The
+text is trimmed and must be one line of at most 200 characters with no control
+characters; anything else is refused before the launch starts. A launch without
+it has no description, here or on a server: none is derived from the working
+directory or the prompt.
+
 ### ah session priority
 
 ```text
@@ -140,6 +151,41 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
+- Each row is the session's short id and status, then, when known, the
+  agent's reported outcome, whether it awaits input, `host: <name>` when the
+  session names the machine it runs on, and the session's `--description`;
+  `--json` carries them as `workspace.host` and `description`.
+- **Sub-sessions fold under their parent.** A session whose parent
+  (`parentSessionIds`, the session DAG of
+  [`ah session children`](#ah-session-children--ah-session-tree), which also
+  links an imported sub-agent or fork to its parent session,
+  [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow)) is
+  among the listed sessions is printed right after that parent, indented by two
+  spaces per level, instead of as a row of its own at its place in the order:
+
+  ```text
+  6c1e2a4f completed host: build-03
+    a7342e21 completed host: build-03
+    b91f0c33 completed host: build-03
+  0f5c77d1 running
+  ```
+
+  - The row itself is unchanged: the indentation is leading spaces before the
+    id column, so a reader that splits on whitespace (`awk '{print $1}'`, a
+    shell `read`) reads the same fields, and one that splits on tabs trims the
+    first field.
+  - The parents and the children keep the list's order (most recent first)
+    among themselves. A session naming several listed parents (a merge node)
+    is printed once, under the first of them in `parentSessionIds`.
+  - A session whose parent is not among the listed sessions (another page, a
+    filtered-out status, a parent the server does not hold) is printed at top
+    level at its own place, so nothing a page holds is hidden, and paging is
+    unchanged: a page is the same sessions, folded. A parentage cycle, which
+    the ledger should never hold, is broken at the first of its sessions in
+    the order, which is printed at top level.
+  - `--json` is the flat page the server returned, in its order; each session
+    carries its `parentSessionIds`, from which a consumer folds it.
+
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
@@ -277,6 +323,18 @@ DESCRIPTION
                                           over that executor's enrollment
                                           channel and pipes it to you.
     3. A share permalink / token         → `ah session join` semantics.
+
+  With no server named (no `--server`, `--remote-server`, `--api-base-url` or
+  configured `remote-server`), case 2 is the local daemon's: a running daemon
+  that does not hold the session itself is asked to attach it
+  (`AttachSessionTerminal` on its control socket). When the session runs on
+  one of its connected `[servers.<name>]`, the daemon opens that server's
+  terminal WebSocket with the entry's credential (its `ah login` session or
+  API key, which never reaches this command) and the attach reads and writes
+  the terminal over the control connection; a session on an offline server
+  fails with that server's connection state, and a session nobody knows falls
+  through to case 3 with an error naming the servers asked
+  ([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
   Case 2 requires a server (`ah login`, or `--remote-server`); the machine
   running the session does NOT need a public address, an SSH daemon, or an open
@@ -432,6 +490,31 @@ DESCRIPTION
   The report is assembled on the caller's side, before any worker workspace is
   torn down, and stored beside the daemon database. It therefore answers after
   an isolated workspace is gone, and it answers from the moment a run starts.
+
+  Every session a recorded `ah` launch starts has one, detached or not. (An
+  unrecorded `--no-record` launch that registers its own session row because
+  it runs under an `ah agent record` it did not start assembles none, and
+  `ah session report` says the daemon holds it, below.) A FOREGROUND direct
+  launch (`ah claude ...`, `ah session new ...` without `--detach`)
+  assembles its report when it registers its session, before its recorder
+  starts, and settles it when the agent ends, exactly as a detached launch
+  does: the same report, carrying the outcome (`succeeded`; `failed` for a
+  non-zero exit, including an agent ended by a signal; `cancelled` after an
+  operator's stop) and the failure text, and one `session.finished` published
+  on the session's queue. Holding the terminal is not a reason to publish
+  nothing: the caller of a foreground launch may itself be an agent waiting on
+  `ah agent monitor`.
+
+  An ID with no stored report is refused, and the refusal says which of two
+  things it is. When this installation's daemon database holds a session row
+  for ID, the session exists and no report was ever assembled for it (a
+  session recorded before foreground launches assembled reports, the
+  `--no-record` launch above, or one whose report store could not be
+  written); the refusal says so and names
+  `ah session show <ID>`. The database is read as a file, read-only: the
+  refusal neither starts nor waits for a daemon, and never creates or migrates
+  its database. Otherwise the id is unknown here: it is wrong, or the run was
+  started by another installation.
 
   Output is concise by default: the verdict, the retries and the next action.
   `--detail` adds the agent-written sections, which quote the reviewed material
@@ -761,6 +844,16 @@ ah session logs <SESSION_ID> [OPTIONS]
 DESCRIPTION
   Stream or tail session logs.
 
+  The logs are the session's log entries and, for a session run under a
+  terminal, its terminal output as text, one line per rendered terminal line,
+  in time order (`GET /api/v1/sessions/{id}/logs`, REST-Service/API.md § Logs
+  and Events). An interactive agent writes no log entry of its own — it talks
+  to its user through its terminal — so its logs are what its screen showed.
+  Through a server, a session that runs on another machine (a direct session)
+  has its logs asked of that machine; while it cannot be reached the command
+  fails with `origin_unreachable` instead of printing nothing. Without --json
+  and --follow, a session with no log output at all says so on stderr.
+
 OPTIONS
   -f, --follow   Follow log output
   --tail <N>     Show last N lines
@@ -779,9 +872,19 @@ DESCRIPTION
   loop that launches its sessions one by one (as `ah review` does for its
   reviewers) still ends up with one window.
 
+  With --server, each pane runs `ah session logs <SESSION_ID> --follow
+  --server <NAME|URL>`: the sessions are looked up on that server, which
+  is resolved and authenticated as for every session command
+  (Self-Hosted-Fleet.md §3.5), and a short session id is resolved there
+  too, before any pane opens. A pane is given the server's name or URL,
+  never a credential.
+
 OPTIONS
   --title <TITLE>              Window to add the panes to [default: ah-sessions]
   --multiplexer <MULTIPLEXER>  Multiplexer to use; detected when omitted
+  --server <NAME|URL>          Server the sessions are on: a [servers.<name>]
+                               catalog name or a URL [default: the
+                               configured / logged-in server]
 ```
 
 ### ah session pause
@@ -1041,6 +1144,17 @@ BEHAVIOR:
 - Lists all available filesystem snapshots for the session
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
+- A session with no snapshot is not an empty, successful stdout: without
+  `--json` the command says so on stderr and exits 0 — `no snapshots:
+filesystem snapshots are disabled for this session` when the session runs
+  with snapshots disabled (`--fs-snapshots disable`), otherwise `no snapshots
+recorded yet` (`no branchable snapshots recorded yet` under `--branchable
+true`). The reason is the server's `snapshotsDisabled`
+  (REST-Service/API.md, `GET /api/v1/sessions/{id}/fs-snapshots`); the CLI
+  does not guess it. `--json` prints the server's document unchanged.
+- Through a server, a session that runs on another machine (a direct session)
+  has its snapshots asked of that machine, as its logs are; while it cannot be
+  reached the command fails with `origin_unreachable`.
 
 ### ah session import
 
@@ -1257,6 +1371,16 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
+`show` prints the session's `Description:` when it has one and its `Host:`
+when the server names one. A field the server does not know is printed as
+such, never as a stand-in value: for a session another machine registered,
+whose working directory, prompt and repository that machine withholds
+(`withheld` in the REST session), `show` prints `Workspace: not disclosed by
+its host (runs on <host>)` and `Prompt: not disclosed by its host` and no
+repository lines, and an agent version or model the machine did not report
+prints as `not reported` (`Agent: claude 1.2.3 (model: not reported, count:
+1)`).
+
 `show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
 prints the turns of the session around the turns that match QUERY, from the
 server's session index (`GET /api/v1/sessions/{id}/excerpt`,
@@ -1270,6 +1394,23 @@ control socket for the run); the daemon charges it as one transcript read,
 masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+`show` reports the session's workspace on a `Workspace:` line as
+`Workspace: <path> (provider: <provider>)`, where `<provider>` is the
+**resolved** snapshot provider recorded for the run per
+[README.md "Session Workspace Recording"](README.md#session-workspace-recording)
+(`zfs`/`btrfs`/`agentharborfs`/`git`/`disable`, or `in_place`). An
+auto/isolated launch records its resolved provider at workspace-prep time, so
+an isolated run reports the provider that made its workspace rather than
+`in_place`. When isolation is via a namespaced home clone — a snapshot clone of
+the home dataset bound over the canonical workspace path
+(`--home-isolation`/`--working-copy auto` resolving to a snapshot provider) —
+`show` additionally prints an `Isolated:` line naming the clone's
+dataset/subvolume identifier and the path it is bound at, so an operator (or a
+coordinator watching `ah agent monitor`) can tell a safely isolated run from one
+running in place. A provider recorded as `unrecorded` is rendered distinctly
+from a confirmed `in_place`, so an unrecorded provider is never presented as a
+confirmed in-place run.
 
 The message may be a **second positional argument** or the `--message` flag;
 the two are mutually exclusive, because two messages in one invocation is a
@@ -1303,7 +1444,21 @@ The server authorizes the claimed identity against the caller's credential (a
 capability grant or the caller's own identity); it is the CLI form of the REST
 `from` field. Omitting it attributes the message to the caller, unchanged.
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
-agents) via `GET /api/v1/sessions/{id}/participants`.
+agents) via `GET /api/v1/sessions/{id}/participants`. It prints one line per
+roster participant (`<participant_id>\t<kind>\t<state>\t<display name>`); the
+Owner is always among them. Then one line per live **attachment** to the
+session's terminal (`attachment\t<attachment_id>\t<viewer|driver>\t<where>\tsince
+<time>`), where `<where>` is `launch-terminal` for the terminal the session was
+launched from, `through-server` for an attachment relayed by a server the
+session's machine is connected to, and `local` otherwise. An attachment is
+listed while it is connected and is never a roster participant: attaching
+announces nothing to the agent ([Session-Sharing.md § Roster, presence, and
+authority](../Session-Sharing.md#roster-presence-and-authority)). With no
+attachment the command says `no terminal is attached to this session` on
+stderr and exits 0. `--json` prints the server's document. Through a server, a
+direct session's participants are asked of the machine running it, which
+serves every attachment, relayed ones included; while it cannot be reached the
+command fails with `origin_unreachable`.
 
 ### ah session share
 
@@ -1352,6 +1507,23 @@ encoded and forwarded to the remote agent's PTY. History navigation uses the
 viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
 Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
 
+The native view of a followed session is a **live** terminal, as in the
+recorder's own viewer: it has no task-entry composer, its grid starts empty
+(the follower's backlog replays the session's terminal from its start), and it
+stays scrolled to the newest output until the user scrolls away. The Agent
+Activity view is fed from the same REST server: `ah session view` opens the
+session's event stream (`GET /api/v1/sessions/{id}/events`, which replays the
+recorded history from the start and then follows live) when the viewer opens,
+so the timeline is caught up whichever view is shown and keeps following while
+hidden (`ah-agent-record.md` §6.0.2). It reads the session record
+(`GET /api/v1/sessions/{id}`) to name the session's agent in the Activity
+view's title (`<agent> session`) and its switch affordance (e.g.
+`F4 Switch to Claude TUI`). Both are best effort: a server that does not know
+the session leaves the Activity view empty and the generic `Switch to Native
+TUI`, and never stops the terminal view. Having a structured event stream does
+not take the native view away: the switch is offered because the session has a
+terminal to follow.
+
 Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with
@@ -1370,6 +1542,12 @@ Transport selection:
   `WS /api/v1/sessions/{id}/terminal?framing=binary`, which carries the same
   follower protocol verbatim. This is the route to a session launched directly
   from a terminal, whose recorder serves no session socket.
+
+- **Through the local daemon (remote sessions).** With no explicit target and
+  no session socket on this machine, a running daemon is asked where the
+  session runs; a session on a connected server is viewed read-only through
+  the daemon's elevated stream of it (its PTY frames; typed keys are dropped).
+  See [Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering).
 
 If no transport reaches the session, `ah session view` exits with an error that
 names each route it tried, before opening the viewer.
@@ -1453,6 +1631,24 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
 
+**Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
+configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
+(and `attach`, see above) first ask a running local daemon where the session runs; a session on a
+connected server is served over the daemon's pooled connection to it and printed
+exactly as a local one, a session on an offline server fails with that server's
+connection state, and everything else takes the path described here
+([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
+
+**Direct sessions through a server.** A session launched directly on a machine
+and registered with a server by that machine's daemon has its workspace, and
+its Git launch baseline, on that machine only. The server asks the machine for
+all three commands' answers over the daemon's reverse stream
+([Auto-Daemonization.md § Daemon as local proxy](../Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+item 6), so `ah session files|file|diff <id> --server <name>` from another
+machine print what the same command prints on the session's machine, filters
+included. While that machine's daemon is not connected they fail with `503
+origin_unreachable`.
+
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
 created during the session contribute all their files as additions. A terminal
@@ -1460,6 +1656,39 @@ session without a finalized manifest returns an explicit inspection error. An
 unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
 Live responses may reuse a capture for up to two seconds, with capture locks scoped
 to the workspace and session.
+
+**Answering while a capture runs.** The first capture of a large working copy
+can take longer than any client should wait (a 40,000-file working copy took
+over 30 s), so a request never waits for a capture beyond the **answer
+deadline**: 10 s by default, set by `AH_INSPECTION_ANSWER_DEADLINE_MS` on the
+machine that holds the workspace and capped at 20 s, so the answer always
+reaches a server relaying it for a direct session within that server's 30 s
+wait. Every request that needs the live capture (`files`, one file's metadata
+or content, the session diff and a per-file diff) starts the capture if none is
+running for the session, or joins the one that is, and then answers with the
+result if the capture finishes within the deadline. Otherwise it answers at
+once `503 Service Unavailable` with a `Retry-After` header and the problem
+document `{"type": "…/errors/inspection-in-progress", "code":
+"inspection_in_progress", "detail": "the session's changes are still being
+captured; retry shortly", "retryAfterSeconds": N}`. A wait on a host cache lock
+that runs out answers the same way, never as an internal error. The capture
+keeps running in the background after the refusal. When it finishes with no
+request still waiting for it, the first request that comes back is answered from
+it if it finished within the last minute, even when it is older than the
+two-second reuse window, and every later request follows that window again. A
+capture that fails is reported, as before, to the requests that were waiting
+for it; the next request starts a new one. Through a server the
+origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
+included, so the answer is the same through the server as on the host and is
+never `origin_no_answer` while the machine is still capturing.
+
+`ah session files`, `file` and `diff` do not retry on their own: the answer
+deadline already bounds how long one invocation waits, and a caller that wants
+to wait longer reruns the command. They print the server's sentence, for
+example `Error: the session's changes are still being captured; retry shortly`,
+and exit non-zero. `AH_TEST_INSPECTION_CAPTURE_DELAY_MS` holds every live
+capture for at least that many milliseconds; it is a test seam for the
+behaviour above, honoured only by a debug build, and has no other use.
 
 Inspection runs outside the agent sandbox and must never execute repository-selected
 clean or process filters. It hashes ordinary worktree bytes without filters and
@@ -1679,6 +1908,10 @@ options) accepts:
   --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
 ```
 
+✓ `--description` is implemented (2026-10-31) for `ah session new` and every
+direct launcher, with `list` and `show` printing it; see
+[Which description](#ah-session-new). The rest of this item is planned.
+
 An alias is unique among a workspace's sessions and is written `@NAME` wherever a
 `SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An
 argument beginning with `@` is always resolved as an alias; a session whose derived
@@ -1837,6 +2070,47 @@ OPTIONS
                          refs/ah-rewound/<session-id>/<timestamp> (default: true).
   --json                 Machine-readable output.
 ```
+
+### Planned Changes: Fleet Monitoring Selectors, Attention and Keys
+
+☐ Draft, awaiting operator approval ([Fleet-Monitoring.md](../Fleet-Monitoring.md)).
+
+Launch (`ah session new` and every launcher sharing its options):
+
+```text
+  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner, else the launcher itself)
+  --label <KEY[=VALUE]>  Record a label (repeatable; also AH_LABELS=k=v,k2)
+```
+
+Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
+same meaning in each:
+
+```text
+  --owner <NAME>            Sessions owned by NAME, or launched by NAME's session, transitively
+  --launched-by <ALIAS|ID>  Only structural descendants (as above)
+  --status <STATUS>         Lifecycle status, evaluated at the time of an event on a stream
+  --host <NAME>             Sessions on a host (globs; repeatable)
+  --label <KEY[=VALUE]>     Sessions with the label (repeatable, AND)
+  --actionable              Only sessions whose attention is actionable
+```
+
+`--json` and `show` carry `owner`, `labels` and `activity.attention`
+(`{state, reason, since, actionable}`); `list` prints the state and reason after
+the status when the session is actionable. `awaiting_input` stays and equals
+`attention.state == input`.
+
+```text
+ah session label <SESSION_ID> [--owner <NAME>] [--label <KEY[=VALUE]>]... [--unlabel <KEY>]...
+ah session ack <SESSION_ID>...
+ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
+```
+
+`label` changes the record after launch (recorded with the caller and time).
+`ack` marks the session's current attention handled (driver or owner permission; a session-level record, cleared when the state or prompt changes).
+`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`,
+or one printable character) to the session's terminal, so a modal menu a text prompt cannot dismiss
+can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `prompt_id` given by `--expect` (`--force`
+skips both checks), needs driver permission, and is recorded with the caller.
 
 ---
 

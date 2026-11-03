@@ -10,6 +10,10 @@ They exercise both directions of the historical lock ping-pong: an edge left in
 the lock after its manifest declaration is removed, and a declaration added
 without regenerating the lock. The repository case checks both required real
 workspace locks under every supported target family.
+
+The platform snapshot case uses the product's recorded gitlink, so an unrelated
+submodule checkout cannot make an inconsistent product lock appear valid. No
+Cargo process, dependency manifest, or source file is mocked.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -707,6 +712,131 @@ class ThisRepositoryTests(LoggedCargoTestCase):
             check_cargo_lock.PORTABILITY_TARGETS,
             EXPECTED_PORTABILITY_TARGETS,
             self.detail("Cargo metadata portability matrix drifted"),
+        )
+
+    def test_the_committed_platform_dependency_requires_its_lock_edge(self) -> None:
+        """Resolve real sources with the product gitlink, then remove one edge.
+
+        Use the index's gitlink so a deliberately staged platform upgrade is
+        checked before commit too. Never use platform/HEAD or its working files:
+        those may belong to unrelated work. Root manifests and Rust target files
+        are copied from the working tree; metadata needs no compiled artifacts.
+        """
+
+        def git(repo: Path, *args: str) -> str:
+            return _run_fixture_command(
+                ["git", *args], cwd=repo, log_path=self.log_path, label="snapshot git"
+            ).stdout
+
+        entry = git(ROOT, "ls-files", "--stage", "--", "platform").split()
+        self.assertEqual(len(entry), 4, self.detail("platform must have one gitlink"))
+        mode, revision, stage, name = entry
+        self.assertEqual(
+            (mode, stage, name), ("160000", "0", "platform"),
+            self.detail("invalid platform gitlink"),
+        )
+        original_lock = (ROOT / "Cargo.lock").read_bytes()
+        with tempfile.TemporaryDirectory(prefix="cargo-platform-lock-") as raw:
+            snapshot = Path(raw) / "product"
+            snapshot.mkdir()
+            # Copy actual tracked Cargo inputs, including target sources Cargo
+            # discovers by convention. Do not copy build outputs or Git state.
+            for relative in git(ROOT, "ls-files", "-z").split("\0"):
+                source = ROOT / relative
+                if not relative or not source.is_file():
+                    continue
+                if (
+                    source.name not in ("Cargo.toml", "Cargo.lock")
+                    and source.suffix != ".rs"
+                    and not relative.startswith(".cargo/")
+                ):
+                    continue
+                destination = snapshot / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            archive = Path(raw) / "platform.tar"
+            git(ROOT / "platform", "archive", "--format=tar", f"--output={archive}", revision)
+            with tarfile.open(archive) as contents:
+                contents.extractall(snapshot / "platform", filter="data")
+
+            api_manifest = snapshot / "platform/crates/ah-platform-api/Cargo.toml"
+            api = tomllib.loads(api_manifest.read_text(encoding="utf-8"))
+            # The regression is consistency with the recorded revision, not an
+            # everlasting requirement for a particular dependency. Prefer the
+            # edge 1d726becb7 wrongly removed from a drifted checkout, while it
+            # exists; later pins may replace it.
+            parent_dependencies = {
+                name: (api_manifest.parent / declaration["path"]).resolve()
+                for name, declaration in api["dependencies"].items()
+                if isinstance(declaration, dict)
+                and declaration.get("path", "").startswith("../../../crates/")
+            }
+            self.assertTrue(
+                parent_dependencies, self.detail("no parent dependency to exercise"),
+            )
+            dependency = (
+                "ah-third-party-sinks" if "ah-third-party-sinks" in parent_dependencies
+                else sorted(parent_dependencies)[0]
+            )
+            self.note("gitlink and selected dependency", (revision, dependency))
+            manifest = snapshot / "Cargo.toml"
+            result = check_cargo_lock.check_locked(manifest, cargo=CARGO)
+            self.record("recorded platform gitlink: positive", result)
+            self.assertEqual(
+                result.returncode, 0,
+                self.detail("recorded platform gitlink rejects the root lock"),
+            )
+            metadata = json.loads(result.stdout)
+            by_manifest = {
+                Path(package["manifest_path"]).resolve(): package["id"]
+                for package in metadata["packages"]
+            }
+            api_id = by_manifest[api_manifest.resolve()]
+            dependency_id = by_manifest[parent_dependencies[dependency] / "Cargo.toml"]
+            node = next(node for node in metadata["resolve"]["nodes"] if node["id"] == api_id)
+            self.assertIn(
+                dependency_id, node["dependencies"],
+                self.detail("Cargo did not resolve the declared parent edge"),
+            )
+            lock = snapshot / "Cargo.lock"
+            self.assertEqual(
+                lock.read_bytes(), original_lock, self.detail("positive check changed the lock"),
+            )
+
+            # Remove the edge only within the resolved package's stanza. Keep
+            # its package node and every other dependency byte-for-byte intact.
+            stanzas = original_lock.decode("utf-8").split("[[package]]")
+            package_name = api["package"]["name"]
+            matches = [
+                index for index, stanza in enumerate(stanzas)
+                if stanza.startswith(f'\nname = "{package_name}"\n')
+            ]
+            self.assertEqual(
+                len(matches), 1, self.detail("expected exactly one platform API lock stanza"),
+            )
+            index = matches[0]
+            edge = f' "{dependency}",\n'
+            self.assertEqual(
+                stanzas[index].count(edge), 1, self.detail("declared edge missing from lock"),
+            )
+            stanzas[index] = stanzas[index].replace(edge, "", 1)
+            mutated = "[[package]]".join(stanzas).encode("utf-8")
+            lock.write_bytes(mutated)
+            result = check_cargo_lock.check_locked(manifest, cargo=CARGO)
+            self.record("recorded platform gitlink: missing-edge mutation", result)
+            self.assertNotEqual(
+                result.returncode, 0, self.detail("Cargo accepted a missing required edge"),
+            )
+            self.assertIn(
+                "--locked was passed", result.stderr,
+                self.detail("mutation failed for an unrelated reason"),
+            )
+            self.assertEqual(
+                lock.read_bytes(), mutated, self.detail("rejected check rewrote the lock"),
+            )
+        self.assertEqual(
+            (ROOT / "Cargo.lock").read_bytes(), original_lock,
+            self.detail("snapshot changed the live lock"),
         )
 
     def test_the_workspace_lock_satisfies_every_supported_target(self) -> None:

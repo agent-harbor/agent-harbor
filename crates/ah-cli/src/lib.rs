@@ -15,6 +15,9 @@ mod version;
 mod workspace_artifacts;
 pub use version::{BuildInfo, build_info, version_string};
 
+pub mod account_limits;
+pub mod accounts;
+pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
@@ -42,6 +45,9 @@ pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
+pub mod connect_retry;
+/// Whether a launch takes continuous (per-tool-call) filesystem snapshots.
+pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;
@@ -86,6 +92,7 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
@@ -115,6 +122,7 @@ pub mod session_attach;
 pub mod session_attach_placement;
 pub mod session_attach_resolve;
 pub mod session_attach_terminal;
+pub mod session_broker;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
@@ -441,6 +449,17 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Add, list, show and remove provider accounts: the one front door over
+    /// `ah credentials` (`specs/Account-Onboarding.md`).
+    Accounts(accounts::AccountsArgs),
+    /// Every account's usage limits from the hub: the fleet's limit windows,
+    /// reset times, bankable resets and the age of the newest reading, in the
+    /// WebUI dashboard's columns and order (`specs/CLI/account-limits.md`).
+    #[command(override_usage = "ah account-limits [ACCOUNT] [OPTIONS]")]
+    AccountLimits(account_limits::AccountLimitsArgs),
+    /// Account-centric repository policy: which repositories an account may
+    /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
+    Policy(policy::PolicyArgs),
     /// Manage Extensions — named bundles of skills + MCP servers + plugins and
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
@@ -760,6 +779,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::evidence::EvidenceCommands,
     },
+    /// Record this investigation's verdict on a silent session.
+    ///
+    /// Run by the investigating agent session a silence incident starts
+    /// under `[anti_halting.proxy_silence] on_silence = "investigate"`
+    /// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    SilenceVerdict(agent::silence_verdict::SilenceVerdictArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),
@@ -929,6 +954,9 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Accounts(_)) => {}
+            Some(Commands::AccountLimits(_)) => {}
+            Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}

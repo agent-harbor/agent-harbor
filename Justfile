@@ -2472,6 +2472,26 @@ test-tpwi-m22-browser-e2e:
     "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=tpwi-m22/playwright.config.ts
 
+# Self-Hosted-Fleet M14: the local WebUI's fleet launch
+# (test_workstation_launches_on_chosen_fleet_executor) and the OSS guard on
+# hosted-only routes (test_oss_hides_hosted_routes), in a real browser against
+# real `ah` binaries — an `ah server start` hub, `ah server enrollment-agent`
+# executors and a workstation `ah daemon serve` serving the CSR WebUI build
+# (shf-m14/fleet-harness.ts). No mock server and no dev server. Builds the
+# `ah` binary, the WebUI libraries and the CSR WebUI first, so the run never
+# exercises stale artifacts. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:
@@ -3266,9 +3286,21 @@ build-network-tests: build-sbx-helper build-network-test-binaries
 
 # Build every binary the Linux sandbox isolation suites drive: sbx-helper, the
 # debugging/overlay/network orchestrators and their probes, and `ah`.
+# `{{CARGO_DEBUG_ENV}}` (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`), which
+# this recipe and `test-sandbox-isolation` below were the only cargo
+# invocations in the `Sandbox isolation` job to go without. Full debuginfo plus
+# an incremental session is what fills a disk: run 40853255413 cleared its
+# target root to 60 GiB free, passed the 20 GiB pre-flight, and then died
+# compiling `ah-rest-server` with
+#
+#   error: failed to write file .../debug/incremental/ah_rest_server-.../
+#   dep-graph.part.bin: No space left on device (os error 28)
+#
+# while `test-plugin-host-namespaces` and
+# `test-delegated-session-native-sandbox`, in the same job, carried it.
 build-sandbox-isolation-tests:
-    cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
-    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{CARGO_DEBUG_ENV}} cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
 
 # Mutation-test the sandbox isolation modules (AH4 part 2). Mutates the
 # filesystem write-policy planner and executor, the mount-API wrappers and the
@@ -3307,8 +3339,8 @@ mutants-sandbox-isolation *args:
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -3960,6 +3992,16 @@ webui-build-matrix mode="both":
 webui-admin-build:
     ./scripts/webui-admin-build.sh
 
+# An Extension's MCP server reaches a session under a tool allow-list through
+# the session's own --mcp-config, and no other MCP server does (user
+# configuration, a repository's .mcp.json, the session home); a repository's
+# tracked .mcp.json is left byte-identical; a task naming a missing Extension is
+# refused. Runs a real `ah server` and `ah agent start` with the real Claude
+# Code and a scripted model (see the script's header). AH_BIN names the `ah`
+# binary; ROOT, when set, is the scratch root (never under /tmp).
+t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
+    python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
+
 # Reject floating registry dependencies in deployable WebUI manifests.
 test-dependency-manifest-contract:
     python3 tests/dependency_manifest_contract.py
@@ -4531,6 +4573,27 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate Windows CLI staging, including a relocated Cargo target directory.
+test-stage-windows-cli:
+    @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
+
+# Package and import the real Playwright dependency closure with production rules.
+[positional-arguments]
+test-electron-playwright-package *cases:
+    @node "{{root-dir}}/tests/electron_playwright_package_test.cjs" "$@"
+
+# Build the actual custody crate for musl and run its real ancillary-message tests.
+test-key-custody-musl:
+    nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
+# Run production daemon socket cleanup regressions with the pinned musl libc.
+test-server-socket-cleanup-musl:
+    nix build .#checks.{{arch()}}-linux.server-socket-cleanup-musl --no-link --print-out-paths
+
+# Exercise a production Background Process binary on private X11 and D-Bus.
+test-background-linux-dbus binary:
+    python3 "{{root-dir}}/tests/background_linux_dbus_runtime.py" "{{binary}}"
+
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
@@ -4611,6 +4674,10 @@ test-nix-flake-output-contract:
 # Builds the CLI twice with Nix, plus the release daemons.
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
+
+# Real portable release selector, committed-source checks and Cargo closures.
+test-electron-linux-release-channels:
+    @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -4937,6 +5004,35 @@ build-fskit-test-host-release-dev:
     @echo "🔐 Signed with: {{ CODESIGN_IDENTITY }} (Apple Development)"
     @echo "📋 Provisioning profile: {{ APPLE_PROVISIONING_PROFILE }}"
     @echo "📋 FSKit provisioning profile: {{ APPLE_FSKIT_PROVISIONING_PROFILE }}"
+
+# Sign a Nix-built `ah` package on this Mac with CODESIGN_IDENTITY (the FSKit
+# signing identity) and install the signed copy as
+# ~/.local/share/agent-harbor/signed-cli/current, so the device CA's Keychain
+# item is held in the team's partition and survives upgrades (decision Q108,
+# specs/Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade).
+#   just sign-macos-cli /nix/store/<hash>-agent-harbor-cli-<version>
+#   just sign-macos-cli "$(dirname "$(dirname "$(readlink -f "$(command -v ah)")")")" --dry-run
+[positional-arguments]
+sign-macos-cli source *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source="$1"
+    shift
+    export CODESIGN_IDENTITY="{{ CODESIGN_IDENTITY }}" CODESIGN_KEYCHAIN="{{ CODESIGN_KEYCHAIN }}"
+    export APPLE_DEVELOPMENT_TEAM="{{ APPLE_DEVELOPMENT_TEAM }}"
+    exec ./scripts/sign-macos-cli.sh --source "$source" "$@"
+
+# The decisions of scripts/sign-macos-cli.sh, with stub codesign, security and
+# nix-store (runs on any host).
+test-sign-macos-cli:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_sign_macos_cli
+
+# The release check that the macOS app and DMG carry the Background Process
+# bundle with its entitlements (scripts/check-macos-background-process.py), and
+# the staging of a loadable ah-background (scripts/stage-darwin-cli-binaries.sh).
+# Layout tests run on any host; the signature, DMG and staging tests need macOS.
+test-check-macos-background-process:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts/test_check_macos_background_process.py
 
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
@@ -6277,12 +6373,177 @@ dev-psql:
     @source ./scripts/dev-postgres-setup.sh && \
         psql -h "$AH_DEV_PGHOST" -p "$AH_DEV_PGPORT" -d agent_harbor
 
-# Run the REST server in multi-tenant mode with local PostgreSQL
+# NOTE ON THE NAME of the recipe below: it does NOT boot the real-hosted
+# platform cell, despite `multi-tenant`. `configs/rest-server-test.toml` sets
+# neither `[platform] enabled` nor `[server] deployment_mode`, so
+# `ServerConfig::is_real_hosted` (crates/ah-rest-server/src/config.rs:1021-1025)
+# is false and the server takes the single-user/OSS branch at
+# crates/ah-rest-server/src/server.rs:272 -- `hosted_boot` never runs and the
+# third-party interlock is never armed. The `DATABASE_URL` it exports is itself
+# forbidden in a real-hosted serving process. For the hosted surface use the
+# `*-hosted-local` recipes below.
+
+# Run the REST server in multi-tenant mode with local PostgreSQL (NOT real-hosted)
 start-rest-server-multi-tenant:
     @source ./scripts/dev-postgres-setup.sh && \
         DATABASE_URL="$AH_DEV_DATABASE_URL" \
         cargo run -p ah-rest-server --bin ah-rest-server -- \
             --config configs/rest-server-test.toml
+
+# ----------------------------------------------------------------------------
+# Local REAL-HOSTED bring-up (TPWI M29 Phase A1)
+# ----------------------------------------------------------------------------
+# The only path in this repository that reaches `boot_real_hosted_cell`
+# (crates/ah-rest-server/src/server.rs:273) from a checked-in configuration, and
+# therefore the only one under which the third-party runtime interlock is armed
+# and its `third_party_posture` line is logged. Three recipes, in order:
+#
+#   just hosted-local-bootstrap   # prepare the database (idempotent, once)
+#   just start-rest-server-hosted-local
+#   just smoke-hosted-local       # assert, from the running processes
+#
+# The bootstrap is separate from the serve step because the real-hosted serving
+# path is serving-only by construction: `PreparedHostedServingParams` cannot
+# carry a migration URL, and the serving process refuses to start if a migration
+# credential is even VISIBLE in its environment. Something other than the server
+# has to migrate, and that something is the one-shot `ah-migrate-hosted`.
+
+# Prepare the worktree's dev PostgreSQL for a real-hosted boot (idempotent)
+hosted-local-bootstrap:
+    @just dev-services-start
+    @bash "{{root-dir}}/scripts/hosted-local-bootstrap.sh"
+
+# Run the REST server on the REAL-HOSTED surface against the dev PostgreSQL
+start-rest-server-hosted-local:
+    @bash "{{root-dir}}/scripts/hosted-local-serve.sh"
+
+# The check asserts three things, and the verdict is their AND: Postgres answers
+# a query, the server answers on its bind address, and the running process logged
+# a `third_party_posture` line naming the refusal. Defaults to `--expect-up`;
+# pass `--expect-down` for the negative control, or use the recipe below to run
+# both arms in one command.
+
+# Smoke-check the local real-hosted bring-up from the running processes
+[positional-arguments]
+smoke-hosted-local *args:
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm stops the dev
+# services and requires the check to REPORT the stack as not up; the up arm then
+# restarts them, re-converges the database and requires a pass. A smoke check
+# only ever observed in its passing arm cannot be distinguished from one that
+# asserts nothing, which is precisely the artefact this phase exists to refuse.
+#
+# It leaves the services RUNNING, because the up arm is last. Stop them with
+# `just dev-services-stop`.
+
+# The local real-hosted smoke check AND its negative control, in one command
+smoke-hosted-local-with-negative-control:
+    @echo "=== negative control: dev services DOWN, the check must report NOT up ==="
+    @just dev-services-stop || true
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: dev services UP, the check must report UP ==="
+    @just hosted-local-bootstrap
+    @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# ----------------------------------------------------------------------------
+# TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM
+# ----------------------------------------------------------------------------
+# `tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs`
+# drives an AcpScenarioPlaybackAgent scenario through the production REST server
+# against REAL PostgreSQL — a per-run database carrying the platform's
+# forced-RLS security layer, served under the production signed org context —
+# with `llm-api-proxy test-server` as the only mock, and asserts that the
+# scenario's real `writeFile` steps left real
+# artifacts on a real filesystem. Every arm is in the one target, so this single
+# command runs the positive arm AND its negative control (the same stack driven
+# by the scenario that withholds the artifact-producing steps, required to
+# report them absent) AND the tripwire on the fail-closed org-context guard the
+# first two satisfy. A smoke check only ever observed in its passing arm cannot
+# be distinguished from one that asserts nothing.
+#
+# The serving login is the cluster's migration-capable identity and NOT the
+# restricted request role, so this recipe establishes nothing about forced-RLS
+# read scoping. That is a measured product constraint — no single non-superuser
+# login can serve a deployment that also runs the session — recorded in the
+# test's module header and filed as
+# `issues/2026-10-31-a-postgresql-deployment-outside-the-hosted-plane-cannot-serve-under-a-least-privilege-login.org`.
+# The restricted-role readings live in
+# `crates/ah-rest-server/tests/{hosted_rls_boot,draft_store_request_role_pg,hosted_boot_pg}.rs`.
+#
+# Three things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a superuser `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping: C1's subject is the real
+#    database, so a skip would be indistinguishable from a pass. It needs a
+#    SUPERUSER URL because the designated migrator creates the platform's
+#    schemas and roles. It provisions its own database inside that cluster and
+#    releases both the database and the cluster-global roles through
+#    `ah_platform_api::test_support::HostedFixture`'s `Drop` guard.
+#  - the two binaries the stack spawns are built first. `mock-agent` is the
+#    AcpScenarioPlaybackAgent itself and `llm-api-proxy` is the one permitted
+#    mock; the test fails rather than skips when either is missing, so building
+#    them here is what makes a run possible, not merely faster.
+#  - `--test scenario_task_only_llm_mocked_m29` narrows the build to this ONE
+#    test target. `cargo nextest run -p acp-client-runs-scenario` compiles all
+#    ~110 of this package's test binaries to run four of them — the same trap
+#    the durable-HA recipe below documents.
+
+# TPWI M29 C1: the scenario task against real Postgres, AND its negative control
+test-tpwi-m29-c1: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_task_only_llm_mocked_m29 --profile single'
+
+# ----------------------------------------------------------------------------
+# TPWI M29 C2: a session through the real relay
+# ----------------------------------------------------------------------------
+# Drives C1's vehicle — the production REST server on a per-run PostgreSQL
+# database carrying the platform's security layer, real tools on a real
+# filesystem — at the **API** LLM boundary rather than C1's agent boundary: the
+# real `opencode-local acp` process issues real HTTP requests and
+# `llm-api-proxy test-server` answers them from the scenario file. The facts of
+# that real exchange are then carried through a real relay attach and a real
+# relay frame: `RelaySessionSupervisor::attach` and `accept_frame`, which are
+# the production entry points `Plane::exercise` declares for the two
+# already-`Covered` planes `relay_attach` and `relay_frames`.
+#
+# The figure that separates this recipe from `test-tpwi-m29-c1` is
+# `llm_request_records`. C1 asserts it is ZERO in every arm, because a playback
+# agent displaces the LLM at the agent boundary and the endpoint has nothing
+# left to serve; C2's vehicle arm asserts it is NON-ZERO, because the plan's
+# Phase C preamble requires this row's relay frames to originate from a real
+# request/response exchange. Both readings are in this one command: arm 2 drives
+# the identical stack and the identical scenario file with the
+# AcpScenarioPlaybackAgent and requires the zero, so the non-zero figure is
+# discriminated rather than merely observed. Arms 3 and 4 are the controls for
+# the attach and the frame — a foreign key is refused, and a body changed after
+# signing is refused — so a green cannot be reported for a relay that admits
+# anything.
+#
+# Four things this recipe does that a bare `cargo nextest run` would not:
+#
+#  - `with-ephemeral-postgres.sh` exports a SUPERUSER `DATABASE_URL`. The test
+#    REFUSES to run without one rather than skipping, for C1's reason: a skip is
+#    indistinguishable from a pass. The designated migrator needs a superuser to
+#    create the platform's schemas and roles; the test provisions its own
+#    database inside that cluster and releases both the database and the
+#    cluster-global roles through `HostedFixture`'s `Drop` guard.
+#  - the two workspace binaries the stack spawns are built first: `llm-api-proxy`
+#    (the one permitted mock) and `mock-agent` (the AcpScenarioPlaybackAgent arm
+#    2 drives). The test fails rather than skips when either is missing.
+#  - the real agent, `opencode-local`, comes from the dev shell rather than from
+#    this recipe — it is not a workspace binary. A MISSING `opencode-local`
+#    fails the run; only the runner's own CPU-compatibility pre-flight
+#    (`AH_TEST_OPENCODE_INCOMPATIBLE`, set by `run-test-suite.sh`) produces a
+#    tracked skip, because that is the one condition no assertion can fix.
+#  - `--test scenario_session_through_the_real_relay_m29` narrows the build to
+#    this ONE target instead of this package's ~110 test binaries.
+test-tpwi-m29-c2: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p mock-agent --bin mock-agent
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_session_through_the_real_relay_m29 --profile single'
 
 # ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
@@ -6504,12 +6765,27 @@ test-vault-pki: identity-services-start
 # `types`/`main` entries of the ones before it, which point into their `dist/`.
 # Building `ah-lib` before `sdk`/`milestones-file` fails on a clean checkout
 # with "Cannot find module '@agent-harbor/sdk'".
+#
+# `embed-protocol` is here because `@agent-harbor/embed` started importing it in
+# M27 (`js-libs-embed-check` records that build order) and nothing added it to
+# this list, which is the ONE place ci.yml's TypeScript matrix builds sibling
+# dists -- its "Build TypeScript packages" step runs exactly this recipe. So
+# every `TypeScript tests | embed` run since has failed to COLLECT, all four
+# suites, on
+#
+#   Error: Failed to resolve entry for package "@agent-harbor/embed-protocol".
+#
+# which is a missing `dist/`, not a test. It belongs here and not in
+# `test-embed` for the reason the `test-typescript` comment gives: rewriting a
+# `dist/` underneath a running vitest produces phantom failures, so the build
+# runs once, before any suite starts.
 build-loop-driver:
-    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
+    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sse-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
+    cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc
     cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
@@ -7257,6 +7533,12 @@ build-docker-admin-api:
 build-webui-csr-embed:
     ./scripts/build-webui-csr-embed.sh
 
+# Repin the WebUI dependency fingerprint and fixed-output Yarn cache together
+# (nix/webui-csr.nix) after a manifest, yarn.lock or platform-pin change. The
+# `webui-deps-pin` pre-push hook refuses a push that needs this.
+repin-webui-deps:
+    ./scripts/repin-webui-deps.sh
+
 # Verify the embedded WebUI bundle exists and is usable. Use as a release/deploy
 # preflight before building or pinning an `agent-harbor` revision that a hosted
 # deployment will serve. Fails loudly instead of shipping a WebUI-less binary.
@@ -7627,11 +7909,7 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # portability gate. Overwrite them with the portable musl-static binaries (the same
     # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
-    mkdir -p target/x86_64-unknown-linux-gnu/release
-    cp -f "$(nix build .#ah-portable --no-link --print-out-paths)/bin/ah" target/x86_64-unknown-linux-gnu/release/ah
-    cp -f "$(nix build .#ah-fs-snapshots-daemon-portable --no-link --print-out-paths)/bin/ah-fs-snapshots-daemon" target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-    cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
-    chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+    just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
     # build:libs first: the main process bundles @agent-harbor/webui-shared
     # (and its @agent-harbor/rest-client import), which resolve through their
@@ -7639,6 +7917,11 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
+
+# Inspect or stage the exact portable outputs consumed by the x64 installer.
+[positional-arguments]
+stage-electron-linux-portable-cli-x64 *args:
+    @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
 # Environment variables tell electron-builder to use system-provided tools
@@ -7695,7 +7978,19 @@ verify-electron-appimage path="":
 # For Windows: Builds x64 binaries with .exe suffix
 
 # Build CLI binaries for macOS (both architectures for universal Electron app)
-# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-background,ah-fs-snapshots-daemon,llm-api-proxy}
+#
+# ah-background is built by a cargo invocation of its own. Cargo unifies the
+# features of every package selected in one build, and ah-cli turns on
+# ah-semantic-index (fastembed, ONNX Runtime) in crates ah-background shares
+# with it (ah-server -> ah-rest-server). Built together, ah-background links
+# @rpath/libonnxruntime with an LC_RPATH into /nix/store: in a DMG it fails to
+# load on any Mac without that store path, and under the hardened runtime even
+# with it (library validation rejects the differently signed dylib). Built
+# alone it links only system libraries, as the Nix-built app's does
+# (specs/Packaging.md, "Nix-Built macOS App"), and
+# scripts/check-macos-background-process.py fails a release where it does not.
+#
 # Build CLI binaries for the current macOS architecture
 build-cli-darwin-current-arch:
     @if [ "$(uname -s)" != "Darwin" ]; then \
@@ -7714,6 +8009,7 @@ build-cli-darwin-current-arch:
     set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    cargo build --release --target "$TRIPLE" --package ah-background; \
     ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
@@ -7723,10 +8019,12 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
@@ -7735,7 +8033,8 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
@@ -7744,7 +8043,8 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-background
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
@@ -7839,6 +8139,7 @@ build-cli-linux-arm64:
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
@@ -7856,18 +8157,23 @@ build-cli-linux-arm64:
 # see crates/ah-semantic-index/Cargo.toml), so the build places Microsoft's
 # pinned onnxruntime.dll, with its license and notices, beside ah.exe
 # (scripts/provision-onnxruntime-windows.py); electron-builder.yml ships them.
+# Stage Cargo outputs before provisioning: CARGO_TARGET_DIR may relocate the
+# build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
+#   - ah-background.exe                (resident tray and launcher process)
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 
 # ============================================================================

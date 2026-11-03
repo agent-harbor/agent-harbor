@@ -16,7 +16,9 @@
 //!    conversion, Agent Harbor's own test sessions
 //!    (`ah_agents::session_pollution`) and sessions the recorder listed in its
 //!    ledger (`ah_agents::recorded_native_sessions`; a transcript followed for
-//!    an in-place resume is not listed there, so it is imported);
+//!    an in-place resume is not listed there, so it is imported); the
+//!    sub-agents and forks of a listed session are imported, naming the
+//!    session that recorded it as their parent (`parent_session_id`);
 //! 3. skips, without a request, a session whose per-file state ([`state`])
 //!    says the server holds it as it is now;
 //! 4. converts every other session (`crate::session_import`), registers it and
@@ -698,16 +700,28 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         native_session_id: native_session_id.clone(),
     };
     let continued_in = continued_in(&converted);
+    // A parent the recorder listed is never imported (it was excluded
+    // above when it was this job), so the server cannot resolve its native
+    // id: name the session that recorded it (Fleet-Session-Archive.md §3,
+    // "Sub-agents and forks").
+    let recorded_parent = converted
+        .provenance
+        .parent_native_session_id
+        .as_deref()
+        .and_then(|parent| context.ledger.recording_session(job.agent.as_str(), parent))
+        .map(str::to_string);
     let converted = &converted;
     let upload = |target: Arc<ImportTarget>| {
         let hooks = &hooks;
         let continued_in = continued_in.clone();
+        let recorded_parent = recorded_parent.clone();
         let known = prior.as_ref().map(|prior| prior.native_len);
         async move {
             let options = UploadOptions {
                 device_id: context.device_id.clone(),
                 known_native_len: known,
                 continued_in_native_session_id: continued_in,
+                parent_session_id: recorded_parent,
                 limiter: context.limiter.as_ref(),
                 hooks,
             };
@@ -1007,6 +1021,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn since_takes_a_time_or_a_date() {
         assert_eq!(
             parse_since("2026-10-01").unwrap().to_rfc3339(),
@@ -1020,6 +1035,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn excludes_match_prefixes_and_globs() {
         let excludes = ExcludePatterns::new(&[
             "/srv/scratch".to_string(),
@@ -1034,6 +1050,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ledger_agent_names_are_the_imports() {
         for agent in SessionFileAgent::value_variants() {
             assert_eq!(

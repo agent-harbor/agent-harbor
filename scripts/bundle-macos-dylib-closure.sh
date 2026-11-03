@@ -26,6 +26,8 @@
 #   4. verifies that no /nix/store reference or unresolvable @rpath dependency
 #      remains (`verify_no_nix_refs`, `verify_rpath_resolvable`).
 #
+# When nothing needed bundling, <cli-dir>/lib is not left behind.
+#
 # It generalises the `onnxruntime-portable` derivation in nix/packages.nix (which
 # relocates ONNX Runtime alone, for electron-builder's afterPack.cjs to place
 # next to a cargo-built `ah`) to every library a Nix-built binary links. It does
@@ -229,4 +231,11 @@ done
 if [[ "$status" -ne 0 ]]; then
   exit "$status"
 fi
-echo "Bundled $(find "$LIB_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ') dylibs for ${CLI_DIR}"
+bundled_count="$(find "$LIB_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+# A binary that links only system libraries (`ah-background` in the
+# Background Process bundle) leaves lib/ empty. Remove it rather than ship an
+# empty directory inside the signed bundle (`rmdir` refuses a non-empty one).
+if [[ "$bundled_count" -eq 0 ]]; then
+  rmdir "$LIB_DIR"
+fi
+echo "Bundled ${bundled_count} dylibs for ${CLI_DIR}"

@@ -44,6 +44,11 @@
 //!   and [`ZaiQuotaLimitCollector`], `zai.quota_limit` (`GET
 //!   https://api.z.ai/api/monitor/usage/quota/limit`, unconfirmed on the
 //!   wire): milestone AL20.
+//! * [`MinimaxRemainsCollector`], `minimax.remains` (`GET
+//!   https://www.minimax.io/v1/api/openplatform/coding_plan/remains`,
+//!   unconfirmed on the wire): milestone AL29, an OpenCode account's
+//!   `minimax` key, by the same rules as the three above. It records each
+//!   model's window, total and reset, and an unknown used share.
 //!
 //! **Which DeepSeek, Kimi and Z.ai credentials.** An account of limit
 //! provider `deepseek`, `moonshot` or `zai` whose stored credential presents
@@ -216,7 +221,45 @@ pub const BASE_URL_OVERRIDE_ENVS: &[&str] = &[
     DEEPSEEK_BASE_URL_OVERRIDE_ENV,
     MOONSHOT_BASE_URL_OVERRIDE_ENV,
     ZAI_BASE_URL_OVERRIDE_ENV,
+    MINIMAX_BASE_URL_OVERRIDE_ENV,
+    crate::key_check::KIMI_CODE_BASE_URL_OVERRIDE_ENV,
 ];
+
+/// The environment variable that confines every provider collector a daemon
+/// builds (`for_daemon`) to loopback, in **every** build, `test-support` or
+/// not: set to `1`, a collector whose base URL is not a loopback URL calls
+/// [`TEST_SUPPORT_UNREACHABLE_BASE_URL`] instead, so it fails to connect
+/// before anything leaves the host ([`loopback_only`]).
+///
+/// The `test-support` gate is a property of how the `ah` binary was
+/// compiled, and a test runs whatever binary is at its path when it spawns a
+/// daemon: `CARGO_BIN_EXE_ah` names the shared `target/debug/ah`, which any
+/// plain `cargo build -p ah-cli` in the same target directory replaces with
+/// a build that calls the real origins. Every test daemon harness sets this
+/// variable (`crates/ah-cli/tests/common/private_daemon.rs`), so whichever
+/// binary runs, an invented credential never reaches a provider.
+///
+/// Honouring it in a shipped daemon is safe: it can only take calls away
+/// from the provider, never send a credential anywhere else. It follows the
+/// remote proxy's `AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY`
+/// (`ah_credentials::outbound_guard`, which this crate may not depend on):
+/// a switch that only refuses, honoured in every build, always set by the
+/// harnesses. It replaces the base URL rather than the resolver, so a
+/// system proxy (`HTTPS_PROXY`) cannot carry the call out either. The daemon also
+/// leaves out the collectors that reach a provider through another program
+/// (the agent screens and the browser pages), since those cannot be
+/// confined to loopback (`ah_cli::daemon::account_limits_scheduler`).
+pub const LOOPBACK_ONLY_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY";
+
+/// What a daemon logs when [`LOOPBACK_ONLY_ENV`] confines its collectors, so
+/// that a test harness can check that the `ah` it started honours it.
+pub const LOOPBACK_ONLY_LOG: &str = "account limits: provider collectors confined to loopback (AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY)";
+
+/// Whether [`LOOPBACK_ONLY_ENV`] is set to `1` in this process's
+/// environment.
+pub fn loopback_only() -> bool {
+    std::env::var(LOOPBACK_ONLY_ENV).is_ok_and(|value| value.trim() == "1")
+}
 
 /// The `github_copilot.copilot_internal_user` collector id.
 pub const GITHUB_COPILOT_COPILOT_INTERNAL_USER: CollectorId =
@@ -397,21 +440,29 @@ pub fn plan_tier_name(raw: &str) -> Option<String> {
 /// staleness trigger (milestone AL25) refreshes a stale account with no
 /// flag, a test daemon whose registry holds an invented credential would
 /// otherwise send it to the real provider, and no test may reach one.
+///
+/// In any build, with [`LOOPBACK_ONLY_ENV`] set, a base URL that is not a
+/// loopback URL is replaced by [`TEST_SUPPORT_UNREACHABLE_BASE_URL`]: the
+/// guard that does not depend on how the binary was compiled.
 pub(crate) fn daemon_base_url(env: &str, default: &str) -> String {
     #[cfg(feature = "test-support")]
-    {
+    let chosen = {
         let _ = default;
         std::env::var(env)
             .ok()
             .as_deref()
             .and_then(loopback_base_url_override)
             .unwrap_or_else(|| TEST_SUPPORT_UNREACHABLE_BASE_URL.to_string())
-    }
+    };
     #[cfg(not(feature = "test-support"))]
-    {
+    let chosen = {
         let _ = env;
         default.to_string()
+    };
+    if loopback_only() && loopback_base_url_override(&chosen).is_none() {
+        return TEST_SUPPORT_UNREACHABLE_BASE_URL.to_string();
     }
+    chosen
 }
 
 /// Where a `test-support` build's collectors call when no loopback override
@@ -1314,6 +1365,9 @@ pub const MOONSHOT_BALANCE: CollectorId = CollectorId("moonshot.balance");
 /// The `zai.quota_limit` collector id.
 pub const ZAI_QUOTA_LIMIT: CollectorId = CollectorId("zai.quota_limit");
 
+/// The `minimax.remains` collector id (milestone AL29).
+pub const MINIMAX_REMAINS: CollectorId = CollectorId("minimax.remains");
+
 /// The DeepSeek API origin (<https://api-docs.deepseek.com/>: base URL
 /// `https://api.deepseek.com`, which also serves `/user/balance`).
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
@@ -1327,6 +1381,12 @@ pub const MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai";
 /// endpoint is `/api/monitor/usage/quota/limit` on the same origin,
 /// unconfirmed: [`crate::bodies`]).
 pub const ZAI_BASE_URL: &str = "https://api.z.ai";
+
+/// The MiniMax international origin the community scripts call for the
+/// Token Plan's remains (`www.minimax.io`; the China platform is
+/// `www.minimaxi.com`, a separate account). Unconfirmed until AL29's live
+/// step ([`crate::bodies`] module docs).
+pub const MINIMAX_BASE_URL: &str = "https://www.minimax.io";
 
 /// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the DeepSeek
 /// collector ([`DeepSeekBalanceCollector::for_daemon`]), with the same
@@ -1342,6 +1402,11 @@ pub const MOONSHOT_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_MOONSHO
 /// ([`ZaiQuotaLimitCollector::for_daemon`]), with the same `test-support`
 /// and loopback restrictions.
 pub const ZAI_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_ZAI_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the MiniMax
+/// collector ([`MinimaxRemainsCollector::for_daemon`]), with the same
+/// `test-support` and loopback restrictions.
+pub const MINIMAX_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_MINIMAX_BASE_URL";
 
 /// The fixed, non-secret headers of `GET /user/balance`: DeepSeek's
 /// documented request sends `Accept: application/json` and the key as
@@ -1362,6 +1427,14 @@ pub const MOONSHOT_BALANCE_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "appli
 /// says it was checked against the live service, and is **unconfirmed**
 /// here until AL20's live step.
 pub const ZAI_QUOTA_LIMIT_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
+
+/// The fixed, non-secret headers of `GET
+/// /v1/api/openplatform/coding_plan/remains`: the community scripts send the
+/// Token Plan key as `Authorization: Bearer` and JSON headers. None of them
+/// sends the account's `GroupId` to this endpoint, so the collector does not
+/// either; whether the endpoint needs it is unconfirmed until AL29's live
+/// step.
+pub const MINIMAX_REMAINS_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
 
 /// `GET /user/balance` with the account's DeepSeek API key (the documented
 /// balance call), parsed by [`crate::bodies::parse_deepseek_balance`]: one
@@ -1387,6 +1460,15 @@ pub struct MoonshotBalanceCollector {
 /// tier.
 #[derive(Debug, Clone)]
 pub struct ZaiQuotaLimitCollector {
+    http: CollectorHttp,
+}
+
+/// `GET /v1/api/openplatform/coding_plan/remains` with the account's MiniMax
+/// Token Plan key (the call the community scripts make; unconfirmed on the
+/// wire), parsed by [`crate::bodies::parse_minimax_remains`]: one window per
+/// metered model, with its total and reset but an unknown used share.
+#[derive(Debug, Clone)]
+pub struct MinimaxRemainsCollector {
     http: CollectorHttp,
 }
 
@@ -1438,6 +1520,11 @@ keyed_collector_constructors!(
     ZaiQuotaLimitCollector,
     ZAI_BASE_URL,
     ZAI_BASE_URL_OVERRIDE_ENV
+);
+keyed_collector_constructors!(
+    MinimaxRemainsCollector,
+    MINIMAX_BASE_URL,
+    MINIMAX_BASE_URL_OVERRIDE_ENV
 );
 
 #[async_trait]
@@ -1533,6 +1620,49 @@ impl AccountLimitCollector for MoonshotBalanceCollector {
 }
 
 #[async_trait]
+impl AccountLimitCollector for MinimaxRemainsCollector {
+    fn id(&self) -> CollectorId {
+        MINIMAX_REMAINS
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is a MiniMax Token Plan key (limit
+    /// provider `minimax`: an OpenCode `minimax` key) presented as a bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        serves_bearer_of(LimitProvider::Minimax, account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let read = keyed_get(
+            &self.http,
+            UsageEndpoint::MinimaxRemains,
+            MINIMAX_REMAINS_CLIENT_HEADERS,
+            account,
+            ctx,
+        )
+        .await?;
+        Ok(CollectedLimits {
+            windows: observations(read.windows, account, ctx),
+            facts: None,
+            retry_after: read.retry_after,
+            variant: Some(read.variant),
+            member_drifts: Vec::new(),
+        })
+    }
+}
+
+#[async_trait]
 impl AccountLimitCollector for ZaiQuotaLimitCollector {
     fn id(&self) -> CollectorId {
         ZAI_QUOTA_LIMIT
@@ -1597,7 +1727,7 @@ mod tests {
     }
 
     /// Each collector's base-URL override, with the origin it replaces.
-    fn daemon_collectors() -> [(&'static str, &'static str, String); 8] {
+    fn daemon_collectors() -> [(&'static str, &'static str, String); 9] {
         [
             (
                 ANTHROPIC_BASE_URL_OVERRIDE_ENV,
@@ -1638,6 +1768,11 @@ mod tests {
                 ZAI_BASE_URL_OVERRIDE_ENV,
                 ZAI_BASE_URL,
                 ZaiQuotaLimitCollector::for_daemon().http.base_url,
+            ),
+            (
+                MINIMAX_BASE_URL_OVERRIDE_ENV,
+                MINIMAX_BASE_URL,
+                MinimaxRemainsCollector::for_daemon().http.base_url,
             ),
         ]
     }
@@ -1687,6 +1822,37 @@ mod tests {
                     "{env}={remote} is ignored: the discard port, never the provider"
                 );
             }
+        }
+    }
+
+    /// `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY` is on only at `1`: a daemon with
+    /// the variable unset or set to anything else calls its origins.
+    #[test]
+    fn loopback_only_needs_the_value_one() {
+        for value in ["", "0", "true", "yes"] {
+            std::env::set_var(LOOPBACK_ONLY_ENV, value);
+            assert!(!loopback_only(), "{value:?}");
+        }
+        std::env::remove_var(LOOPBACK_ONLY_ENV);
+        assert!(!loopback_only());
+        std::env::set_var(LOOPBACK_ONLY_ENV, " 1 ");
+        assert!(loopback_only());
+    }
+
+    /// With `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`, in any build, every daemon
+    /// collector calls a loopback URL and never its provider's origin, even
+    /// with every override set to a remote host.
+    #[test]
+    fn loopback_only_confines_every_build_to_loopback() {
+        std::env::set_var(LOOPBACK_ONLY_ENV, "1");
+        for (env, _, _) in daemon_collectors() {
+            std::env::set_var(env, "https://collector.example.com");
+        }
+        for (env, origin, base_url) in daemon_collectors() {
+            assert_eq!(
+                base_url, TEST_SUPPORT_UNREACHABLE_BASE_URL,
+                "{env}: the discard port, never {origin}"
+            );
         }
     }
 

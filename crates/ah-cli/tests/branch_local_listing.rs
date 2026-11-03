@@ -34,6 +34,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -257,7 +260,9 @@ async fn serve_branch_list(
 /// Before the fix this printed nothing at all on stdout and failed asking for a
 /// REST target.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_list_reports_a_branch_only_the_ledger_knows() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -305,7 +310,9 @@ async fn local_list_reports_a_branch_only_the_ledger_knows() {
 /// branch id, its age/idle seconds, its abandonment verdict, and the resources
 /// it owns.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_list_json_carries_the_same_facts_as_the_human_form() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -383,7 +390,9 @@ async fn local_list_json_carries_the_same_facts_as_the_human_form() {
 /// REST shape (`id<TAB>workspacePath`), and the local ledger's branches are not
 /// mixed in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
 async fn remote_list_still_takes_the_rest_path() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -431,7 +440,9 @@ async fn remote_list_still_takes_the_rest_path() {
 /// filter that is accepted and then ignored is the same class of defect as this
 /// whole issue — a command that looks like it answered.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_list_refuses_the_filters_only_a_server_can_apply() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let _db = open_ledger().await;
 
@@ -458,7 +469,9 @@ async fn local_list_refuses_the_filters_only_a_server_can_apply() {
 /// `show` resolves an id the local ledger holds, and reports the same facts
 /// `list` prints for that branch.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_show_resolves_a_ledger_id() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -500,7 +513,9 @@ async fn local_show_resolves_a_ledger_id() {
 /// enumerate ids. The reported failure mode was the opposite: a command that
 /// refused ids only `resources` and `zfs list` could produce, and said nothing.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_show_and_delete_name_the_listing_for_an_unknown_id() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let _db = open_ledger().await;
 
@@ -527,7 +542,9 @@ async fn local_show_and_delete_name_the_listing_for_an_unknown_id() {
 /// --remote-server", which is what a user asking about a local branch used to
 /// get.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_delete_reaches_the_local_reclaim() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -561,7 +578,9 @@ async fn local_delete_reaches_the_local_reclaim() {
 /// not reclaimed — the symptom it replaces was exit 1 with nothing on either
 /// stream, which reads as a no-op.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn local_delete_reports_a_reclaim_failure_instead_of_exiting_silently() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());

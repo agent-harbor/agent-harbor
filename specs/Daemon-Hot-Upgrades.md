@@ -1,10 +1,30 @@
 ---
 title: Server Hot Upgrades
-status: Draft, Needs-Implementation
-last_updated: 2026-05-22
+status: Partially implemented (signal-based hand-over); runner adoption, sequenced frames and listener hand-off planned
+last_updated: 2026-11-03
 ---
 
 # Server Hot Upgrades
+
+> **Status (2026-11-03):**
+>
+> - ✓ `ah server activate-installed-version` and `ah server start --upgrade-from`:
+>   the signal-based hand-over (§ Current implementation), exercised with live
+>   `ah claude` sessions from the fleet pin `7521d7f30` to `agents` `2abe08905`.
+> - ✓ Runners survive the daemon and reconnect through `DaemonSessionClient`
+>   (`RegisterSession { last_event_seq }`); `RegisterRunner` exists on the wire.
+> - ⚠ After a hand-over the successor published a payload identity no client
+>   computed, so the next launch replaced it, and any non-hand-over restart
+>   marks live sessions `stopped`
+>   ([Live-Upgrades.md § Defects Found](Live-Upgrades.md#defects-found-2026-11-03)).
+> - ☐ Upgrade socket and negotiation, runner control socket, `AdoptByDaemon`,
+>   `frame_seq` acks, listener fd hand-off (M1 upgrade socket, M2–M5).
+> - ☐ The default `ah <agent>` launch is not the § Launch Shapes → Native TUI
+>   Agents shape: its recorder lives in the viewer process
+>   ([Live-Upgrades.md § Process Model Today](Live-Upgrades.md#process-model-today-measured-2026-11-03)).
+>
+> Viewer and third-party agent upgrades, and the target process model, are
+> specified in [Live-Upgrades.md](Live-Upgrades.md).
 
 ## Summary
 
@@ -254,8 +274,12 @@ can participate in interruption-free daemon upgrades.
   new process. Those connections must drain or reconnect.
 - Hot-patching Rust tasks, Tokio `JoinHandle`s, `Arc` graphs, or in-process
   memory.
-- Replacing session runner binaries for already-running sessions. Old runners
-  may keep running until their session ends.
+- Replacing session runner binaries for already-running sessions _within this
+  protocol_. The daemon hand-over never touches a runner. Runners (and the
+  agents they host) move to a new build only at a safe checkpoint or at a
+  recovery that restarts them anyway, by the upgrade policies of [Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)
+  (amended 2026-11-03; previously old runners always ran until their session
+  ended).
 - Replacing OS service managers. When systemd or launchd socket activation is
   available, Agent Harbor should integrate with it; otherwise it uses the
   internal handoff protocol.
@@ -409,7 +433,12 @@ ah agent record --session-id <id> --headless \
   -- <agent command ...>
 ```
 
-The multiplexer launches this argv. `ah agent record` writes the manifest,
+The runner is started outside the pane and outside every supervised tree, in
+the parenting model of
+[Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+(amended 2026-11-03: previously "the multiplexer launches this argv", which
+would make the runner the pane's descendant); the pane runs
+`ah session attach` as its viewer. `ah agent record` writes the manifest,
 starts the child agent in a PTY, starts its session socket, and registers with
 the daemon. The inner agent never connects directly to the daemon unless it is
 using a protocol that already has its own durable reconnect path.
@@ -654,18 +683,44 @@ serving after it. The phases are ordered around that step:
    default 120 s). Past it the coordinator aborts: it kills the successor, the
    predecessor was never signalled and keeps serving with its PID file intact,
    and the activation pointer is unchanged.
-2. **Commit.** The successor records `committed` in the hand-over record and
-   signals the predecessor, atomically with respect to a coordinator abort.
+2. **Commit.** The successor signals the predecessor and records `committed`
+   in the hand-over record, atomically with respect to a coordinator abort.
    The record is `<pid file>.handover` (JSON: `successor_pid`,
    `predecessor_pid`, `phase`, `updated_at_ms`, `detail`). Every
    read-modify-write of it holds an exclusive `flock` on
    `<pid file>.handover-lock`, so either the abort is recorded first and the
-   successor never signals, or the commit is recorded first and the
-   coordinator does not kill the successor. Phases: `preparing`, `aborted`,
-   `failed-before-commit`, `committed`, `draining`, `starting`, `serving`,
+   successor never signals, or the successor signals first and the
+   coordinator does not kill it. Under the lock, held throughout, the
+   successor records `signalling`, sends the signal, and then records
+   `committed` if the signal was delivered or `failed-before-commit` if it
+   failed (`kill()` returning `EPERM`, for example). `committed` is therefore
+   never visible, not even to a coordinator polling the record without the
+   lock, for a predecessor that was not asked to drain. A failed signal ends
+   the hand-over before commit: the predecessor keeps its PID file and keeps
+   serving, the activation pointer is unchanged, and the successor exits
+   without having touched the database. `signalling` is in doubt: a record
+   stays there only if the successor died while signalling or could not
+   record the outcome. The coordinator then neither kills the successor (the
+   signal may have been delivered) nor publishes the pointer (it may not
+   have been); it reports the state when the successor exits, or at the
+   takeover backstop. A successor that has delivered the signal takes over
+   even if it cannot record `committed`; its later phases then show the
+   commit. If it cannot record those either, the predecessor letting go of
+   its PID file (or exiting) while the record reads `signalling` is the
+   proof: a predecessor that was not signalled keeps both, so the
+   coordinator then treats the hand-over as committed and publishes the
+   pointer. Phases: `preparing`, `aborted`, `failed-before-commit`,
+   `signalling`, `committed`, `draining`, `starting`, `serving`,
    `failed-after-commit`. A record counts only for the hand-over whose
    successor and predecessor pids it names, so a stale record of an earlier
-   attempt (a crashed successor) is ignored by both sides.
+   attempt (a crashed successor) is ignored by both sides. A coordinator of a
+   build before `signalling` existed reads that phase as a malformed record,
+   which it treats as absent; the lock still keeps it from aborting while the
+   successor signals. A successor of such a build records `committed` before
+   signalling, so a failed signal there can still be seen as a commit
+   (issue
+   [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org),
+   Defect C).
 3. **Bounded drain.** The successor waits until the predecessor has exited,
    or has removed its PID file and released its instance lock (it may then
    still be tearing its runtime down, which does not delay the takeover). The
@@ -715,13 +770,18 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    daemon.
 6. **Activation pointer.** Commit makes the activation the successor's. The
    coordinator publishes the activation pointer (`current.json`) as soon as it
-   sees the commit, not after the takeover, so a coordinator that stops waiting
+   sees `committed` (or a later phase), which the successor records only once
+   the drain signal was delivered, or sees the predecessor let go while the
+   record reads `signalling`, and not after the takeover, so a
+   coordinator that stops waiting
    at its backstop, or is interrupted, cannot leave the running daemon and the
    pointer naming different versions. It publishes again after the takeover
    (idempotent); if that publication fails it restores the previous pointer and
    hands the daemon back to the previous generation, as before. A hand-over
-   that ends before commit (abort, `failed-before-commit`) leaves the pointer
-   unchanged. After a `failed-after-commit` the pointer names the new version
+   that ends before commit (abort, `failed-before-commit`, a failed drain
+   signal included) or in doubt (`signalling`, while the predecessor still
+   holds its PID file) leaves the pointer unchanged.
+   After a `failed-after-commit` the pointer names the new version
    too: the predecessor is gone either way, so new processes resolve the
    version the operator activated.
 

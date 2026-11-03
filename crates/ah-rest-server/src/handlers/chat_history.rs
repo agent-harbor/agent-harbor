@@ -374,6 +374,33 @@ pub(crate) fn audit_org(tenant: Option<&Extension<TenantContext>>) -> String {
         .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string())
 }
 
+/// Whether a `content` parameter asks for the metadata-only (no-content) view
+/// (SDS27). `metadata` and `titles` select it; absent, empty, `snippets` or
+/// `full` keep the default content view.
+fn wants_metadata_only(content: Option<&str>) -> ServerResult<bool> {
+    match content.map(str::trim) {
+        None | Some("") | Some("snippets") | Some("full") => Ok(false),
+        Some("metadata") | Some("titles") => Ok(true),
+        Some(other) => Err(ServerError::BadRequest(format!(
+            "invalid value for parameter `content`: {other:?} (use `snippets` or `metadata`)"
+        ))),
+    }
+}
+
+/// Strip every content field from a list item, leaving only the structural
+/// metadata a budget-exhausted UI may still show (ids, timestamps, counts,
+/// provider and profile labels). SDS27: the metadata view carries no content —
+/// no title, snippet, preview, source URL or account — so it can never leak a
+/// secret and is charged nothing.
+fn strip_content(item: &mut ChatHistorySessionItem) {
+    item.title.clear();
+    item.preview_snippet.clear();
+    item.snippet = None;
+    item.matched_snippet = None;
+    item.source_url = None;
+    item.account_email = None;
+}
+
 /// Mask the content fields of a list item: titles, snippets and the source
 /// URL (a URL can carry a token in its query).
 fn mask_item(item: &mut ChatHistorySessionItem, masked: &mut usize) {
@@ -426,6 +453,7 @@ pub async fn list_or_search_sessions(
     Query(params): Query<ChatHistorySessionsParams>,
 ) -> ServerResult<Json<ChatHistorySessionsResponse>> {
     let request = SessionsRequest::parse(&params)?;
+    let metadata_only = wants_metadata_only(params.content.as_deref())?;
     let search = params.q.as_deref().is_some_and(|q| !q.trim().is_empty());
     let read = state
         .data_access
@@ -435,7 +463,14 @@ pub async fn list_or_search_sessions(
             principal.as_ref().map(|Extension(principal)| principal),
             ReadRequest {
                 sources: history_sources(),
-                kind: ReadKind::List,
+                // SDS27: the metadata-only view carries no content, so it is a
+                // `Metadata` read that charges no content budget — the view a
+                // UI shows when the content budget is spent.
+                kind: if metadata_only {
+                    ReadKind::Metadata
+                } else {
+                    ReadKind::List
+                },
                 resource: "chat-history/sessions",
                 search,
             },
@@ -447,7 +482,16 @@ pub async fn list_or_search_sessions(
     }
     let mut response = sessions_response(&store, &request, &store).await?;
     let mut masked = 0usize;
-    if read.masks() {
+    if metadata_only {
+        // No content leaves the daemon in this view, so there is nothing to
+        // mask and nothing to charge against the content budget.
+        for item in response.items.iter_mut() {
+            strip_content(item);
+        }
+        for item in response.sessions.iter_mut() {
+            strip_content(item);
+        }
+    } else if read.masks() {
         for item in response.items.iter_mut() {
             mask_item(item, &mut masked);
         }
@@ -459,10 +503,14 @@ pub async fn list_or_search_sessions(
         }
     }
     let items: Vec<String> = response.items.iter().map(|item| item.session_id.clone()).collect();
-    let charge = Charge {
-        sessions: 0,
-        snippets: items.len() as u64,
-        bytes: response_bytes(&response)?,
+    let charge = if metadata_only {
+        Charge::default()
+    } else {
+        Charge {
+            sessions: 0,
+            snippets: items.len() as u64,
+            bytes: response_bytes(&response)?,
+        }
     };
     read.commit(charge, items, masked).await?;
     Ok(Json(response))

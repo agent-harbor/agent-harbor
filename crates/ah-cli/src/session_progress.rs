@@ -62,7 +62,8 @@ use ah_notification_routing::{
     ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
     SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
     register_anti_halting_producer, register_issue_confirmed_producer, register_m3_producers,
-    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
+    register_proxy_silence_producer, register_safety_prompt_producer,
+    register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -392,6 +393,13 @@ impl ProgressChannel {
         // reason: without this line every park fails closed at admission, so
         // the halt the notification exists to make visible would be silent.
         register_safety_prompt_producer(&mut allowlist);
+        // HD-AREQ2: the LLM proxy's session-silence detector raises the
+        // fourth class-1 kind, and the recorder in this binary delivers it
+        // (`specs/Halt-Discovery.md` § "Session silence detection"). Its own
+        // registrar, following its own detector, and load-bearing the same
+        // way: without this line every silence incident fails closed at
+        // admission and the halt stays invisible.
+        register_proxy_silence_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = Self::with_queue(queue, org_id, recipient_session);
         // The workspace feed lives in the same file. Opening it is best-effort:
@@ -619,6 +627,27 @@ impl ProgressChannel {
                 subject_session,
                 handle,
             ),
+        )
+    }
+
+    /// The Class 1 publisher a silent session's incidents are delivered
+    /// through (HD-AREQ2, `specs/Halt-Discovery.md` § "Session silence
+    /// detection").
+    ///
+    /// The shape `anti_halting_channel` has, and for the same reason: this
+    /// layer knows the session's notification database and its tenant, and
+    /// the recorder — which is the party that decides whether a silence is a
+    /// halt — only needs something it can call.
+    #[must_use]
+    pub fn proxy_silence_notifier(
+        &self,
+        subject_session: &str,
+    ) -> ah_notification_routing::ProductionProxySilenceNotifier {
+        ah_notification_routing::ProductionProxySilenceNotifier::new(
+            self.progress.clone(),
+            self.org_id.clone(),
+            self.recipient_session.clone(),
+            subject_session,
         )
     }
 
@@ -865,7 +894,7 @@ pub struct Recipient {
 ///     that reader is concerned. Inverting the precedence would redirect every
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
-///     own (`detach::DetachedChildSettlement`).
+///     own (`detach::LaunchSettlement`).
 ///
 ///     Which variable carries that agent's id depends on what the launch did to
 ///     the environment: [`ENV_SESSION_ID`] for every process a session

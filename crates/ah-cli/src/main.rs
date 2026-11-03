@@ -369,6 +369,13 @@ async fn run() -> Result<()> {
         Some(&cli_overrides),
     )?;
 
+    // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
+    // flag) is one of the two opt-ins to continuous snapshots; launches and
+    // `ah agent fs snapshot` read it from here.
+    ah_cli::continuous_snapshots::set_configured_fs_snapshots(
+        config_result.config.fs_snapshots().provider.clone(),
+    );
+
     // Resolve the effective static-syscall-interception method (CLI > env >
     // repo-user > repo > user > system > default `supervisor`) and export it to
     // this process's environment as the canonical
@@ -835,6 +842,7 @@ async fn run() -> Result<()> {
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
+            AgentCommands::SilenceVerdict(ref args) => args.run(),
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
@@ -893,10 +901,26 @@ async fn run() -> Result<()> {
             // rather than adding a second, vaguer line under it.
             Err(error) => match error.downcast_ref::<ah_cli::credentials::login::LoginExit>() {
                 Some(exit) => std::process::exit(exit.code),
+                // `credentials status` (milestone AL42): the fallback (3) or
+                // nothing printed (4), said on stderr already.
+                None => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                    Some(exit) => std::process::exit(exit.code),
+                    None => Err(error),
+                },
+            },
+            Ok(()) => Ok(()),
+        },
+        Some(Commands::Accounts(args)) => args.run(&config_result).await,
+        // Exit statuses 2, 3 and 4 (`specs/CLI/account-limits.md` § Exit
+        // status), each said on stderr already.
+        Some(Commands::AccountLimits(args)) => match args.run(&config_result).await {
+            Err(error) => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
+                Some(exit) => std::process::exit(exit.code),
                 None => Err(error),
             },
             Ok(()) => Ok(()),
         },
+        Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
@@ -1038,6 +1062,12 @@ async fn run() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::StopAll(ref args) => {
+                        args.clone().stop().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Resume(ref args) => {
+                        args.clone().resume().await
+                    }
                     ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
                         args.clone().run().await
                     }
@@ -1177,6 +1207,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes() -> anyhow::Result<()>
     {
         use std::io::Write;

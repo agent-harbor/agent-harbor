@@ -552,6 +552,24 @@ extends over the queue: the owner can designate which Drive-holders may approve,
 promote a suggester to Drive, downgrade a driver to suggest, or clear the queue; and,
 as everywhere, a grant never exceeds the owner's own access and ends with it.
 
+**Presence is not the roster.** The roster holds the participants that can
+deliver messages, folded from recorded participant events; the Owner is always
+in it, whether or not a participant event was ever recorded for them
+([Multi-Participant-Sessions.md § Roster lifecycle](Multi-Participant-Sessions.md#roster-lifecycle)).
+Who is _watching_ is live **presence**: one attachment per connected terminal
+— the terminal the session was launched from, `ah session attach`, a WebUI
+terminal panel, a server relaying any of these — with its role (`viewer` when
+read-only, `driver` when read-write). An attachment is listed while it is
+connected and is never recorded as a participant event, so attaching or
+detaching emits no join or departure announcement into the agent's context;
+those are for participants who can deliver messages. `GET
+/api/v1/sessions/{id}/participants` returns both: the roster as `participants`
+and presence as `attachments`. For a session running on a machine connected to
+a server through its reverse stream (a direct session,
+[Auto-Daemonization.md § Daemon as local proxy](Auto-Daemonization.md), item 6),
+that machine serves every attachment, relayed ones included, so the server asks
+it for the whole answer.
+
 ## Access Control
 
 The per-session **capability grant** is the first mechanism by which someone who is
@@ -712,18 +730,18 @@ both links), but each is minted, scoped, and revoked independently.
 
 Network-agnostic, added under the session resource:
 
-| Method | Path                                                  | Description                                                                                                         |
-| ------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| POST   | `/api/v1/sessions/{id}/shares`                        | Mint a share grant `{mode, scope, expires_in?, max_drivers?, approval_policy?}`; returns the permalink + token      |
-| GET    | `/api/v1/sessions/{id}/shares`                        | List active grants (owner/operator only)                                                                            |
-| DELETE | `/api/v1/sessions/{id}/shares/{grant_id}`             | Revoke a grant                                                                                                      |
-| GET    | `/api/v1/sessions/{id}/participants`                  | Live roster (viewers + suggesters + drivers + agents)                                                               |
-| DELETE | `/api/v1/sessions/{id}/participants/{participant_id}` | Remove / downgrade a participant                                                                                    |
-| POST   | `/api/v1/sessions/{id}/suggestions`                   | Submit a proposal (a Suggest grantee or an advisor agent)                                                           |
-| GET    | `/api/v1/sessions/{id}/suggestions`                   | List pending proposals (approvers)                                                                                  |
-| POST   | `/api/v1/sessions/{id}/suggestions/{sid}/approve`     | Approve, or edit-and-approve (`{edited_body?}`) → deliver attributed                                                |
-| POST   | `/api/v1/sessions/{id}/suggestions/{sid}/dismiss`     | Dismiss a proposal (`{reason?}`)                                                                                    |
-| GET    | `/api/v1/shared/{session_id}`                         | Resolve a permalink; `st` token authorizes; returns the scoped view descriptor (view/suggest/drive, live/completed) |
+| Method | Path                                                  | Description                                                                                                             |
+| ------ | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/api/v1/sessions/{id}/shares`                        | Mint a share grant `{mode, scope, expires_in?, max_drivers?, approval_policy?}`; returns the permalink + token          |
+| GET    | `/api/v1/sessions/{id}/shares`                        | List active grants (owner/operator only)                                                                                |
+| DELETE | `/api/v1/sessions/{id}/shares/{grant_id}`             | Revoke a grant                                                                                                          |
+| GET    | `/api/v1/sessions/{id}/participants`                  | Live roster (viewers + suggesters + drivers + agents) and live terminal attachments (§ Roster, presence, and authority) |
+| DELETE | `/api/v1/sessions/{id}/participants/{participant_id}` | Remove / downgrade a participant                                                                                        |
+| POST   | `/api/v1/sessions/{id}/suggestions`                   | Submit a proposal (a Suggest grantee or an advisor agent)                                                               |
+| GET    | `/api/v1/sessions/{id}/suggestions`                   | List pending proposals (approvers)                                                                                      |
+| POST   | `/api/v1/sessions/{id}/suggestions/{sid}/approve`     | Approve, or edit-and-approve (`{edited_body?}`) → deliver attributed                                                    |
+| POST   | `/api/v1/sessions/{id}/suggestions/{sid}/dismiss`     | Dismiss a proposal (`{reason?}`)                                                                                        |
+| GET    | `/api/v1/shared/{session_id}`                         | Resolve a permalink; `st` token authorizes; returns the scoped view descriptor (view/suggest/drive, live/completed)     |
 
 The suggestion endpoints reuse the draft-approval delivery path
 ([Delegated-Agent-Layer](Delegated-Agent-Layer.md#outbound-policy-and-draft-approval-workflow))

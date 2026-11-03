@@ -175,6 +175,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             host: None,
             devcontainer_details: None,
             snapshot_preference: vec![],
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,
@@ -197,6 +199,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),

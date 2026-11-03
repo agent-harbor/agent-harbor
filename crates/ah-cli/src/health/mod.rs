@@ -12,10 +12,12 @@ mod credentials;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+mod key_custody;
 #[cfg(unix)]
 mod leaks;
 mod local_state;
 pub mod proxy_trust;
+mod screen_capture;
 mod self_test;
 pub mod starting_points;
 pub(crate) mod terminal;
@@ -248,12 +250,36 @@ impl HealthArgs {
         // every migration root. Constants of this binary; opens no store.
         let local_state = local_state::collect();
 
+        // Key custody (SDS21): the active Tier-1/Tier-2 protection level and
+        // the read budget it tightens to. Reads only presence markers; never
+        // touches a key.
+        let key_custody = key_custody::collect();
+
+        // Screen capture (SDS27): which OS gate applies to silent screen
+        // capture on this host (TCC, a Wayland portal, or none). Reads only the
+        // session environment and installed portal service files; never the
+        // display or the session bus.
+        let screen_capture = screen_capture::collect();
+
         // Leaked resources: ZFS objects that outlived their owner and
         // sandboxes whose launcher is gone — the leak GC's own selection,
         // read-only (`specs/Task-Resource-Management.md` § "Owner death and
         // the leak GC").
         #[cfg(unix)]
         let leaks_report = leaks::collect().await;
+
+        // Executor-Enrollment §3.1.1: whether the account agent sessions run
+        // as here can become root, and so read an executor identity key on this
+        // host. Informational, never fatal to the exit status.
+        let session_root =
+            tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+                .await
+                .unwrap_or_else(|error| {
+                    ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                        None,
+                        format!("the probe did not complete: {error}"),
+                    )
+                });
 
         // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
         let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
@@ -315,6 +341,18 @@ impl HealthArgs {
                     "local_state".to_string(),
                     serde_json::to_value(&local_state).unwrap_or_default(),
                 );
+                map.insert(
+                    "key_custody".to_string(),
+                    serde_json::to_value(&key_custody).unwrap_or_default(),
+                );
+                map.insert(
+                    "screen_capture".to_string(),
+                    serde_json::to_value(&screen_capture).unwrap_or_default(),
+                );
+                map.insert(
+                    "session_root".to_string(),
+                    serde_json::to_value(&session_root).unwrap_or_default(),
+                );
                 #[cfg(unix)]
                 map.insert(
                     "leaks".to_string(),
@@ -364,6 +402,12 @@ impl HealthArgs {
             }
             print!("{}", environment::format_human(&environment_caps));
             print!("{}", local_state::format_human(&local_state));
+            print!("{}", key_custody::format_human(&key_custody));
+            print!("{}", screen_capture::format_human(&screen_capture));
+            print!(
+                "{}",
+                crate::server::session_root_probe::format_human(&session_root)
+            );
             #[cfg(unix)]
             print!("{}", leaks::format_human(&leaks_report));
             match &proxy_trust_checks {

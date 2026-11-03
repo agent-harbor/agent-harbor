@@ -1,0 +1,862 @@
+#+TITLE: Background Process Packaging: Ship ah-background in Every App Build Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); home-pc: resume BPP-M2 final AppImage qualification, checking that =git submodule status platform= is clean before trusting any Cargo lock result. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :last_updated: 2026-11-03
+  :current_milestone: BPP-M3
+  :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every packaged Agent Harbor GUI build (Nix macOS app, DMG, Linux AppImage/deb/rpm, Windows) ships the Background Process, and launching the GUI starts it, as the specs require. A build that lacks it is visible rather than silent.
+  :related_specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../docs/Component-Architecture.md][Component-Architecture.md]]
+  :END:
+
+  Starting point (2026-11-02), from reading the code (BPP-M0 has since built
+  and verified it; see its Implementation Details):
+  - =electron-app/src/main/background-process.ts= starts =ah-background= from
+    the LoginItems bundle when the app is packaged. When the binary is missing
+    it only writes a console warning.
+  - The installed app is =agent-harbor-macos-app-release= (dotfiles
+    =flake.nix:604=), built by =nix/macos-app.nix=.
+  - Branch =fix/background-in-macos-app= (pushed, not merged), commit
+    =10f743f54= changes =nix/macos-app.nix=:
+    - =skiaBinaries=: a pinned skia-bindings 0.87.0 archive, passed through
+      =SKIA_BINARIES_URL=;
+    - =backgroundBinary=: builds =ah-background=;
+    - =backgroundApp=: assembles the helper bundle;
+    - the helper goes into =Contents/Library/LoginItems= and is signed with its
+      own entitlements.
+  - Commit =834cb1666= (made with =--no-verify=, because =platform/= was missing
+    in that worktree; re-run its hooks):
+    - =scripts/stage-darwin-cli-binaries.sh= stages =ah-background= for
+      electron-builder;
+    - =.github/workflows/release.yml= gives the nested app its own
+      entitlements on re-sign.
+
+  Executors:
+  | Host    | Milestones, in order                    | Why                                              |
+  |---------+-----------------------------------------+--------------------------------------------------|
+  | m3      | BPP-M0 (Nix builds), BPP-M1 (DMG build) | aarch64-darwin builds; m4's disk is too full     |
+  | m4      | BPP-M0 (checks, launch), BPP-M1, BPP-M3 | bundle checks, signing, GUI launch               |
+  | home-pc | BPP-M2                                  | x86_64-linux packaging (Nix, AppImage)           |
+
+  BPP-M0's Nix derivations are built on m3 (=nix build --eval-store auto
+  --store ssh-ng://m3=, evaluated on m4) and only the final app is copied to
+  m4 (=nix copy --from ssh-ng://m3=), where the bundle checks and the launch run.
+  Cargo tests and clippy for BPP-M0 also ran on m3, and its commits were made
+  there, in a fresh workspace cut with =repro branch --unstable= (with
+  =platform/=), so the prek hooks, clippy included, ran for real; m4 fetched
+  them back and pushed.
+
+  External steps: the operator updates the dotfiles =agent-harbor= flake input
+  and runs =home-switch= after BPP-M0 lands (BPP-M0 prints the exact commands).
+  Never do this on m1-mini: it is the operator's desktop.
+
+* Milestones
+
+** BPP-M0: The Nix macOS app ships and starts the Background Process
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on:
+   :complexity: medium
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [x] =nix build .#agent-harbor-macos-app.backgroundApp= succeeds. Fix what it hits: the Skia archive name or hash, macOS framework linking, =bundle-macos-dylib-closure.sh= handling of =Contents/MacOS/lib=.
+      Built on m3: =/nix/store/vn83qkrrbb16fccq7a4c9zzas93lb6j0-agent-harbor-background-app=. The pinned Skia archive and the framework linking needed no change. =ah-background= links only system libraries and frameworks, so the closure script bundled 0 dylibs but left an empty =Contents/MacOS/lib/=; the script now removes an empty =lib/= (with a test).
+    - [x] =nix build .#agent-harbor-macos-app= succeeds, and the bundle checks pass:
+      Built on m3: =/nix/store/my5spw9yxq12cw09kjvwiv943w8g8421-agent-harbor-macos-app-0.6.16=, copied to m4 and checked there.
+      - the LoginItems Info.plist has =com.agentharbor.AgentHarbor.BackgroundProcess=, =LSUIElement= and =NSMicrophoneUsageDescription=;
+      - =otool -L= shows no =/nix/store= paths in =ah-background= or its bundled libraries;
+      - =codesign --verify --deep --strict= passes;
+      - the nested app's entitlements include audio-input;
+      - =ah-background --help= runs.
+    - [x] =agent-harbor-macos-app-release.backgroundApp= evaluates from a clean, committed tree.
+      Checked in a clean checkout of =348767b25= (the BPP-M0 code commits): =/nix/store/ds3sv2hcd23ipsapk0czbg10zb5i4jg7-agent-harbor-background-app-release.drv=.
+    - [x] Launching the built app on m4 starts =ah-background=; the process is visible in =pgrep=, and it registers its login item.
+    - [x] Re-run the hooks for =834cb1666= in a full workspace (with =platform/=). Merge the branch into =agents=.
+      =prek run --from-ref 834cb1666~1 --to-ref 834cb1666= passed on m3 in a full clone with =platform/=. bg-packaging (the branch merged at =92acd8b86=, plus the BPP-M0 commits =af67a53f7= and =348767b25=) is merged into =agents= by the fast-forward push that carries this record.
+    - [ ] Hand the operator the dotfiles steps: =nix flake update agent-harbor= in =~/dotfiles=, commit, =home-switch=, relaunch Agent Harbor.
+      Open: the operator runs these now that BPP-M0 is on =agents=. The commands are the ones in this deliverable.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Nix-Built macOS App
+      summary: The Nix-built app now ships the Tier-1 Background Process at Contents/Library/LoginItems (a new table row says how it is built and signed, and that ah-background links only system libraries so its bundle holds no dylibs); the bullet that listed it as not built is removed.
+      commits: 348767b25
+      approval: pending
+
+*** Verification
+    - test_name: nix build --eval-store auto --store ssh-ng://m3 --print-out-paths .#agent-harbor-macos-app.backgroundApp
+      description: The Background Process bundle builds in Nix: ah-background with the pinned Skia archive, made relocatable, with Info.plist, PkgInfo and icon.
+      status: passing 2026-11-02 on m3 (/nix/store/vn83qkrrbb16fccq7a4c9zzas93lb6j0-agent-harbor-background-app; Contents/MacOS holds ah-background only, 0 dylibs bundled)
+
+    - test_name: nix build --eval-store auto --store ssh-ng://m3 --print-out-paths .#agent-harbor-macos-app
+      description: The Nix macOS app builds with the Background Process at Contents/Library/LoginItems, signed with its own entitlements.
+      status: passing 2026-11-02 on m3 (/nix/store/my5spw9yxq12cw09kjvwiv943w8g8421-agent-harbor-macos-app-0.6.16, copied to m4 with nix copy --from ssh-ng://m3)
+
+    - test_name: bash -c 'N="$APP/Contents/Library/LoginItems/Agent Harbor Background Process.app"; /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" -c "Print :LSUIElement" -c "Print :NSMicrophoneUsageDescription" "$N/Contents/Info.plist" && ! otool -L "$N/Contents/MacOS/ah-background" | tail -n +2 | grep -q /nix/store && codesign --verify --deep --strict "$APP" && codesign -d --entitlements - "$N" | grep -q audio-input && "$N/Contents/MacOS/ah-background" --help'
+      description: Bundle checks on m4 against the copied app ($APP is its Agent Harbor.app): LoginItems Info.plist keys, no /nix/store load command in ah-background, codesign --deep --strict over the whole app, the audio-input entitlement on the nested app, and ah-background --help.
+      status: passing 2026-11-02 on m4 (CFBundleIdentifier com.agentharbor.AgentHarbor.BackgroundProcess, LSUIElement true, NSMicrophoneUsageDescription set; ah-background has 0 /nix/store load commands, 0 LC_RPATH, 0 non-system dylibs and the bundle has no lib/; codesign --verify --deep --strict exit 0 on the app and on the nested app; entitlements show com.apple.security.device.audio-input true; --help and -h exit 0 and print the 81-line usage; re-run by the reviewer on m4 against the same store path with the same results)
+
+    - test_name: bash -c 'cp -R "$APP" "$SCRATCH/" && open -n "$SCRATCH/Agent Harbor.app" && sleep 20 && pgrep -fl ah-background && launchctl print gui/$(id -u)/com.agent-harbor.background'
+      description: Launching the app (a copy outside the store) starts ah-background from the LoginItems bundle and registers its login item (LaunchAgent com.agent-harbor.background). Afterwards the app is quit, `ah-background uninstall` removes the login item and ah-background is stopped.
+      status: passing 2026-11-02 on m4 (ah-background ran from the copy's Contents/Library/LoginItems bundle; ~/Library/LaunchAgents/com.agent-harbor.background.plist pointed at it and launchctl listed the job with last exit code 0; after quitting, ah-background uninstall reported uninstalled and no process, plist or job remained; re-run by the reviewer launching the app straight from its m4 store path: ah-background started from the LoginItems bundle within 2 s, the LaunchAgent pointed at it with last exit code 0, and after quitting the app and ah-background uninstall no process, plist or job remained)
+
+    - test_name: just test-rust-package-focused ah-background
+      description: The whole ah-background crate, including the --help tests (help_flags_select_help_mode, help_wins_over_other_arguments, unknown_arguments_still_error, usage_lists_every_accepted_argument).
+      status: passing 2026-11-02 on m3 (162 tests run, 162 passed, 0 skipped; re-run by the reviewer on m3 in a clone of 92acd8b86 with the BPP-M0 diff applied, with the same result)
+
+    - test_name: cargo clippy --locked -p ah-background --tests --all-targets --all-features --no-deps -- -D warnings
+      description: Clippy for the crate, with and without --all-features; the workspace-wide clippy hook command (.pre-commit-config.yaml id clippy) also passes.
+      status: passing 2026-11-02 on m3 (crate default features: 0; --all-features: 0; the prek clippy hook also passed on af67a53f7, the commit with the Rust change)
+
+    - test_name: python3 -m unittest scripts/test_assemble_macos_app.py
+      description: The macOS app assembly and dylib-closure script tests, including test_system_only_binary_leaves_no_lib_directory.
+      status: passing 2026-11-02 on m4 (26 tests, 1 skipped: test_cdhash_matches_rcodesign, rcodesign not on PATH) and on m3 in the dev shell (26 tests, 0 skipped)
+
+    - test_name: nix eval --raw .#agent-harbor-macos-app-release.backgroundApp.drvPath
+      description: The release variant's Background Process bundle evaluates from a clean, committed tree.
+      status: passing 2026-11-02 at 348767b25 in a clean checkout (/nix/store/ds3sv2hcd23ipsapk0czbg10zb5i4jg7-agent-harbor-background-app-release.drv); the dirty tree is refused, as the release channel requires
+
+*** Implementation Details
+    - Builds ran on m3 through m3's store (=--eval-store auto --store ssh-ng://m3=), evaluated on m4; m4 received only the final app (=nix copy --no-check-sigs --from ssh-ng://m3=). GC roots for the outputs on m3 are under =~/work/bpp-m0/roots=.
+    - The Skia archive pinned in =nix/macos-app.nix= (=skiaBinaries=) was the one skia-bindings 0.87.0 asked for; no hash or name change was needed. =ah-background= links only =/usr/lib= libraries and system frameworks, so =bundle-macos-dylib-closure.sh= had nothing to copy. It created =Contents/MacOS/lib/= anyway and left it empty; it now removes =lib/= when it bundled nothing. That also settles the =Contents/MacOS/lib= codesign risk: there are no nested dylibs in the helper.
+    - =specs/= is part of the Rust source fileset (=nix/packages.nix=, =rootFiles=), so a spec edit rebuilds every Rust derivation. The final paths above were built after the last spec edit, from the uncommitted tree =92acd8b86-dirty=, whose files are those of =348767b25= (the milestone file is outside that fileset; the reviewer re-evaluated both output paths from that dirty tree on m4 and m3 and got the same paths). The flake revision is embedded in the build (=sourceRevision=, =flakeRevision=), so the committed =348767b25= evaluates to different store paths (=/nix/store/14hk2lx57qxilh7hfcky8zkcvwm8k7q0-agent-harbor-macos-app-0.6.16= and =/nix/store/rmjsz732sfkacs671z4n17v3i43d3i3y-agent-harbor-background-app=) that differ only in the recorded revision, and the merge of =agents= that lands BPP-M0 changes them again.
+    - =ah-background --help= / =-h= (=Tier1Mode::Help=, =USAGE=): help wins over every other argument and does not read the environment, so it prints usage and exits 0 even when other arguments or =AH_BACKGROUND_*= variables are invalid, and =install --help= does not change the login item.
+    - The launch test registered =com.agent-harbor.background= in =~/Library/LaunchAgents= pointing at the scratch copy; =ah-background uninstall= removed it. launchd keeps a =com.agent-harbor.background => enabled= override record, as it does for any label that was ever enabled; no plist or job remains.
+
+*** Outstanding Tasks
+    - [ ] Operator: approve the specs/Packaging.md entry under Spec Changes (=approval: pending=).
+    - [ ] Operator: the dotfiles steps in the last deliverable.
+
+*** Key Source Files
+    - nix/macos-app.nix - =skiaBinaries=, =backgroundBinary=, =backgroundApp= and the LoginItems placement and signing in =mkMacosApp=.
+    - scripts/bundle-macos-dylib-closure.sh - Makes a bundle directory's Mach-O files relocatable; now removes an empty =lib/=.
+    - scripts/test_assemble_macos_app.py - Tests for the assembly and closure scripts.
+    - crates/ah-background/src/lib.rs - =Tier1Mode::Help=, =USAGE= and the --help tests.
+    - crates/ah-background/macos/Info.plist.in - The LoginItems bundle's Info.plist.
+    - crates/ah-background/macos/entitlements.plist - The nested app's audio-input entitlement.
+
+** BPP-M1: The DMG path ships it
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: BPP-M0
+   :complexity: small
+   :requires: macos
+   :END:
+
+*** Deliverables
+    - [x] A local DMG build (=just= recipe used by release.yml) contains the LoginItems bundle with its entitlements after the rcodesign re-sign step.
+      Built on m3 in =~/ah/bg-packaging-m0-commit= with =just build-macos-electron-app 0.0.0-dev= (release.yml's "Build Electron App" step, with its env: =CSC_IDENTITY_AUTO_DISCOVERY=false=, =SKIP_CODESIGN=1=). release.yml's "Sign App Bundle", "Create DMG" and the two new check steps then ran verbatim, extracted from the workflow file, with a self-signed Developer ID-profile test certificate (see Implementation Details). The first build had the bundle, with its entitlements after the re-sign, but its =ah-background= could not load. That is fixed (=Justfile=, =scripts/lib/macos-binary-utils.sh=), and the evidence is from the rebuild.
+    - [x] A check in the release workflow fails the build when the bundle or its entitlements are missing.
+      =scripts/check-macos-background-process.py=, run by the new release.yml steps "Check Background Process bundle (app)" (right after "Sign App Bundle") and "Check Background Process bundle (DMG)" (right after "Create DMG"). It checks: the bundle exists; its Info.plist bundle id and executable name; =ah-background= is present and executable and links only system libraries; the signed audio-input entitlement; and =codesign --verify --deep --strict= on the bundle and on the app. Tests: =just test-check-macos-background-process=, which the prek hook =verify-macos-background-process-check= also runs.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: macOS App Bundle Structure; What Goes in the DMG vs. What's Separate; Signing Order; CI (Production); Entitlements
+      summary: The documented Electron app layout now includes Contents/Library/LoginItems/Agent Harbor Background Process.app. The bundle is signed with its own audio-input entitlement (new table), as its own step of the inside-out signing order. The CI section now says that the single rcodesign re-sign gives each nested bundle its entitlements through a scoped --entitlements-xml-file. It also says that scripts/check-macos-background-process.py fails the release workflow, after the re-sign and again on the DMG, unless the bundle, its bundle id and executable, its system-only linkage, its entitlement and codesign --deep --strict all pass. It also states that the macOS CLI recipes build ah-background in a cargo invocation of its own, so that it does not link ONNX Runtime, and that staging deletes the dev shell's /nix/store LC_RPATH from binaries that load nothing through @rpath.
+      commits: 33d9155c5
+      approval: pending
+
+*** Verification
+    - test_name: just test-check-macos-background-process
+      file: Justfile
+      description: 24 tests on real ad-hoc-signed fixture bundles and DMGs. They cover scripts/check-macos-background-process.py: a good app and a good DMG pass, and each of these fails with a message naming the defect: missing bundle, missing or non-executable binary, wrong bundle id, unreadable Info.plist, missing app, no entitlements, other entitlements only, audio-input false, unsigned bundle, a file added after signing, an @rpath/libonnxruntime dependency, a /nix/store LC_RPATH, and a DMG without the bundle. One test runs stage-darwin-cli-binaries.sh on compiled binaries and checks that it drops the dev shell's /nix/store rpath from ah-background but not from ah. Three tests check that release.yml runs the check right after "Sign App Bundle" and right after "Create DMG".
+      status: passing 2026-11-02 on m4 (/usr/bin/python3 3.9: 24 run, 0 skipped) and on m3 in the dev shell (python 3.13: 24 run, 0 skipped); re-run by the reviewer on both hosts with the same results
+      vacuity_guard: The good-layout tests assert, by name in the output, each check that passed (bundle, bundle id, executable, system-only linkage, audio-input, both codesign verifications), so a check that silently stops running fails them.
+      negative_control: Each failing fixture differs from the passing one in one property only. test_layout_failure_skips_signature_checks shows that a layout defect is reported without unrelated signature noise.
+      falsifying_mutation: Each mutation was made in a scratch copy, and each failed the tests named: emptying REQUIRED_ENTITLEMENTS failed 5 tests; skipping the bundle id comparison failed test_wrong_bundle_id_fails; dropping the executable-mode check failed test_non_executable_binary_fails; skipping codesign --verify failed 2 tests; treating every library as a system library failed test_onnxruntime_dependency_fails; ignoring /nix/store rpaths failed test_nix_store_rpath_fails; and removing drop_unused_nix_store_rpaths from fix-macos-nix-refs.sh failed test_staging_drops_unused_store_rpath_only.
+      allowed_mocks: None. codesign, hdiutil, otool, install_name_tool and cc are Apple's real tools. The fixture executables are copies of /usr/bin/true or two-line C programs in place of the real binaries, which the check never runs; the test file header explains why.
+
+    - test_name: just build-macos-electron-app 0.0.0-dev
+      file: Justfile
+      description: release.yml's "Build Electron App" step, with its environment (CSC_IDENTITY_AUTO_DISCOVERY=false, SKIP_CODESIGN=1, no provisioning profiles), builds the unsigned arm64 Agent Harbor.app with Contents/Library/LoginItems/Agent Harbor Background Process.app.
+      status: passing 2026-11-02 on m3 (~/ah/bg-packaging-m0-commit at 2055a1326 plus the BPP-M1 diff, CARGO_TARGET_DIR=~/work/bpp-m0/target; BUILD_EXIT=0; the staged ah-background links only /usr/lib and /System libraries and has no LC_RPATH; the reviewer's re-run of just build-cli-darwin-arm64 with the final diff found both cargo builds fresh and staged the same result, see Implementation Details)
+
+    - test_name: python3 scripts/check-macos-background-process.py AgentHarbor-0.0.0-dev-arm64.dmg
+      description: The release check, which release.yml's two new steps run as nix develop -c python3 ..., on the re-signed app and on the signed DMG that release.yml's own "Sign App Bundle" and "Create DMG" steps made from that build with a self-signed test certificate.
+      status: passing 2026-11-02 on m3 (app and DMG: bundle present, CFBundleIdentifier com.agentharbor.AgentHarbor.BackgroundProcess, ah-background present and executable and linking only system libraries, entitlement com.apple.security.device.audio-input, codesign --verify --deep --strict on the bundle and on the app; DMG sha256 4847ac6055305f017340261fd054a9fc0536182cb8c87d063e264734e1b44c29, 402875333 bytes; re-run by the reviewer on m3 with the final script against the same app and DMG: exit 0, and on the negative-control copy: exit 1 with the missing-entitlement error. The reviewer also checked the nested bundle directly: otool -L lists only /usr/lib and /System/Library paths, there is no LC_RPATH, codesign shows flags=0x10000(runtime) and the audio-input entitlement, and ah-background --help exits 0)
+      negative_control: The same check exits 1 in three cases. On the unsigned app before the re-sign, there are no entitlements and no valid signature. On the first build's app, ah-background links @rpath/libonnxruntime.1.24.4.dylib with an LC_RPATH into /nix/store. On a copy of the second build, re-signed by the same step with the Background Process --entitlements-xml-file line removed, it reports "signature lacks entitlement com.apple.security.device.audio-input (signed entitlements: none)".
+
+    - test_name: python3 -m unittest scripts/test_assemble_macos_app.py
+      description: The Nix macOS app assembly and dylib-closure script tests. They share scripts/lib/macos-binary-utils.sh with the staging change.
+      status: passing 2026-11-02 on m4 (26 run, 1 skipped: test_cdhash_matches_rcodesign, because rcodesign is not on PATH) and on m3 in the dev shell. bash scripts/test-macos-binary-utils.sh also passes on both hosts. Re-run by the reviewer on both hosts with the same results (m3: 26 run, 0 skipped).
+
+    - test_name: prek run --files .github/workflows/release.yml .pre-commit-config.yaml Justfile specs/Packaging.md scripts/check-macos-background-process.py scripts/test_check_macos_background_process.py scripts/stage-darwin-cli-binaries.sh scripts/fix-macos-nix-refs.sh scripts/lib/macos-binary-utils.sh milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: The repository's hooks over every changed and new file, including milestone-lint and the new verify-macos-background-process-check.
+      status: passing 2026-11-02 on m3 in the dev shell (all 32 hooks that match these files, milestone-lint included; the first run failed milestone-lint only on this entry's placeholder status, rerun after it was filled) and on m4 with SKIP=milestone-lint (milestone-lint compiles ah, which m4 does not build); the reviewer's BPP-M1 commits were made on m3 in ~/ah/bg-packaging-m0-commit with every hook running (no SKIP, no --no-verify)
+
+*** Implementation Details
+    - Where things ran: m3, in =~/ah/bg-packaging-m0-commit=, ran both electron builds, the re-sign, the DMG and the checks on them. That is the full workspace cut for BPP-M0, at =2055a1326= (= =origin/agents=) with the m4 diff applied, built with =CARGO_TARGET_DIR=~/work/bpp-m0/target=. Scripts and logs are in =m3:~/work/bpp-m0/m1/= (=release-steps.log=, =negctl-check.log=, =check-first-build.log=), and the build logs are =m3:~/work/bpp-m0/m1-build.log= and =m1-build2.log=. m4, which holds the working copy and is the source of truth, ran only the script tests and the prek hooks that do not compile; milestone-lint ran on m3. Nothing was built into m4's store or target directories.
+    - How the release steps were reproduced: =m3:~/work/bpp-m0/m1/m1-sign.sh= extracts each step's =run:= block from =.github/workflows/release.yml= and runs it with =bash --noprofile --norc -eo pipefail=, as Actions does, with =RUNNER_TEMP= holding =codesign/cert-and-key.pem= and with =GITHUB_ENV= carried between steps. The certificate is self-signed: =rcodesign generate-self-signed-certificate --profile developer-id-application --team-id BPPM1TEST1 --person-name "BPP-M1 Test Signer" --pem-unified-file .../cert-and-key.pem=. rcodesign 0.29 refuses =--for-notarization= with a certificate Apple did not issue. So, in the extracted text only, that one flag is replaced by what its help says it implies: =--code-signature-flags runtime= for the app and, scoped, for the Background Process bundle and the FSKit extension. (The flag also requires a timestamp server, which rcodesign uses by default.) The rest of the step is the workflow's own text, including the three =--entitlements-xml-file= flags. The nested bundle came out with =flags=0x10000(runtime)=, the audio-input entitlement, authority =Developer ID Application: BPP-M1 Test Signer (BPPM1TEST1)= and a timestamp from timestamp.apple.com.
+    - 834cb1666 works as intended. electron-builder.yml's =extraResources= entry and afterPack.cjs put the bundle at =Contents/Library/LoginItems=, and the scoped =--entitlements-xml-file= is what gives it its entitlement. Re-signing without that line leaves the nested bundle signed with no entitlements at all, and the check reports it: =SKIP_CODESIGN=1= means afterPack.cjs never signed the bundle, and rcodesign does not keep a nested bundle's existing entitlements anyway.
+    - Defect found and fixed: in the first build, =ah-background= linked =@rpath/libonnxruntime.1.24.4.dylib= with an =LC_RPATH= into =/nix/store/...-onnxruntime-1.24.4/lib=. In the DMG it would fail to load on any Mac without that store path. It also fails on m3, under the hardened runtime (=dyld: ... mapping process and mapped file (non-platform) have different Team IDs=).
+      - Cause: Cargo unifies the features of every package selected in one build. ah-cli enables ah-semantic-index (fastembed, ort) through ah-server -> ah-rest-server, crates that ah-background also uses. =cargo tree -p ah-background -p ah-cli -i ort-sys= shows the path; with =-p ah-background= alone there is no ort. The Nix-built app builds ah-background alone, which is why BPP-M0 saw only system libraries.
+      - Fix 1: the four =build-cli-darwin-*= recipes build =ah-background= in a cargo invocation of its own.
+      - Fix 2: on macOS the dev shell's =RUSTFLAGS= bake an onnxruntime =LC_RPATH= into every binary (=nix/devshell.nix=). =fix-macos-nix-refs.sh=, which the staging script runs on every staged binary, now calls the new =drop_unused_nix_store_rpaths=. It deletes =/nix/store= rpaths from a binary that loads nothing through =@rpath= and re-signs it ad hoc. =ah= keeps its rpath, which afterPack.cjs replaces with the bundled closure.
+      - Result: the second build's =ah-background= links only =/usr/lib= and =/System= libraries and has no =LC_RPATH=, and =ah-background --help= runs from the mounted DMG (exit 0).
+    - The release check also checks linkage, because that defect passed every other check: the bundle, the bundle id, the entitlement and codesign were all fine. It prefers Apple's tools in =/usr/bin=, because it runs inside =nix develop=, whose =PATH= puts cctools first. A layout failure skips the tool-based checks, so the report names the cause. A target ending in =.dmg= is attached read-only at a private mount point (=-nobrowse -noautoopen=) and is always detached afterwards.
+    - The milestone's pending pointer =release_dmg_background_process_bundle_check= is replaced by =just test-check-macos-background-process= (a Justfile pointer). The tests are Python unittest, and no pointer form resolves a Python test name. The description the old pointer carried is now the release check entry above.
+    - Not done, and not claimed: notarization, stapling and Gatekeeper, which need Apple's certificate and notary credentials; a run of release.yml on the real runner; and an x64 build. =build-cli-darwin-x64= got the same recipe change but was not built.
+    - Related finding for BPP-M2, recorded as [[file:../issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org][issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org]]: =build-cli-windows-x64/arm64= also build =ah-background= in one cargo invocation with =ah-cli --features ah-cli/voice=. The reviewer's =cargo tree= for that invocation shows =ort= (through =ah-voice= and =ah-server -> ah-rest-server -> ah-semantic-index=) and =whisper-rs= (through =ah-voice=) reaching =ah-background=; for =-p ah-background= alone neither does. No Windows binary was built to confirm it. It is referenced here rather than in BPP-M2, which its own agent is editing on home-pc.
+    - Review (2026-11-02, m4 and m3): the m3 build tree's ten changed and new files are byte-identical to m4's. They were last copied to m3 at 21:50, after the 21:36 rebuild, so the reviewer re-ran =just build-cli-darwin-arm64= there with the same =CARGO_TARGET_DIR=: both cargo invocations were already fresh (nothing recompiled), and staging with the current scripts left =ah-background=, =ah-fs-snapshots-daemon= and =llm-api-proxy= with no =LC_RPATH= and only system libraries, =ah= with its one onnxruntime rpath, and =ah-background='s load commands identical to the shipped bundle's. =just build-ai-agents-darwin= (the other =fix-macos-nix-refs.sh= caller in the build) also passed; =codex= and =codex-acp= came out with no =/nix/store= load command or =LC_RPATH= and verify (=claude-code-acp= is a shell script, which the fix skips). Two falsifying mutations were repeated in a scratch copy with the claimed results: dropping the =drop_unused_nix_store_rpaths= call fails =test_staging_drops_unused_store_rpath_only=, and an empty =REQUIRED_ENTITLEMENTS= fails 5 tests. =drop_unused_nix_store_rpaths= extends the existing cleanup rather than working around a defect: the dev shell bakes the onnxruntime rpath on purpose, so that raw dev builds of =ah= load on Nix hosts (=nix/devshell.nix=), and =bundle_onnxruntime_closure= and afterPack.cjs already delete it from the binaries that do use =@rpath=. Before this change =ah-fs-snapshots-daemon= and =llm-api-proxy= also shipped with it.
+
+*** Outstanding Tasks
+    - [ ] Operator: approve the specs/Packaging.md entry under Spec Changes (=approval: pending=).
+    - [ ] Confirm the two new release.yml steps on the next release (or dry run) of the macOS job, with the real Developer ID certificate and =--for-notarization=.
+
+*** Key Source Files
+    - scripts/check-macos-background-process.py - The release check, for an app or a DMG: bundle, bundle id and executable, linkage, audio-input entitlement, codesign --deep --strict.
+    - scripts/test_check_macos_background_process.py - Its tests, the staging test and the release.yml step-order tests.
+    - .github/workflows/release.yml - The steps "Check Background Process bundle (app)" and "Check Background Process bundle (DMG)".
+    - Justfile - The =build-cli-darwin-*= recipes build ah-background on its own; the new =test-check-macos-background-process= recipe.
+    - scripts/lib/macos-binary-utils.sh - =drop_unused_nix_store_rpaths=.
+    - scripts/fix-macos-nix-refs.sh - Calls =drop_unused_nix_store_rpaths= for every binary it is given.
+    - scripts/stage-darwin-cli-binaries.sh - Its error hint shows the split cargo build.
+    - .pre-commit-config.yaml - The hook =verify-macos-background-process-check=.
+
+** BPP-M2a: Restore Linux musl custody-message portability
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Normalize Linux libc ancillary-header lengths for both glibc and musl without changing credentials, pidfd or SCM_RIGHTS handling.
+    - [x] Execute real kernel regression tests proving per-message identity and closure of all passed descriptors, including truncated ancillary data.
+    - [x] Prove the old source fails the focused musl build, the corrected source builds and executes the kernel tests under musl, and all native ah-key-custody package tests pass.
+
+*** Verification
+    - test_name: just test-key-custody-musl
+      file: Justfile
+      description: Build the actual custody crate with the pinned static musl toolchain and run its ancillary_messages integration target against the real kernel.
+      status: passing (home-pc, 2026-11-02; 3 tests passed, 0 ignored)
+      negative_control: The original sys.rs failed this same musl build with five E0308/E0277 errors before the ABI fix (qcrq8cjgc7nk1j8s6wr5a4gq80gjqjgk derivation).
+      vacuity_guard: Real passed socket peers remain open while rights are queued, then all reach EOF after the production receiver closes the installed descriptors. A truncated request also reaches the real broker and is refused NoSenderIdentity.
+      allowed_mocks: None; production crate, pinned musl compiler, Unix sockets, recvmsg, pidfds and broker are real.
+    - test_name: just test-rust-package-focused ah-key-custody
+      file: Justfile
+      description: Run the complete native custody package suite, including its real broker, peer-identity, service and private-keyring tests.
+      status: passing (home-pc, 2026-11-02; 38 tests passed, 0 skipped)
+    - test_name: cargo clippy --locked -p ah-key-custody --tests --all-targets --all-features --no-deps -- -D warnings
+      description: The ABI-portable casts and real syscall tests pass the pinned native Clippy toolchain without lint suppressions.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Interim prerequisite discovered by the real =build-electron-linux-x64=
+      build on home-pc. Its =ah-portable= dependency failed compiling
+      =ah-key-custody/src/linux/sys.rs= for =x86_64-unknown-linux-musl=:
+      =msg_controllen= expects =u32= while =size_of_val= returns =usize=;
+      =cmsg_len= similarly differs from the =usize= buffer/pointer arithmetic.
+      Five E0308/E0277 errors stopped =ah-musl= derivation
+      =2fqwk902xc8dih7522ihzs26d7vcm3lx=. The same source remains on
+      =origin/agents= at =31e67f192=.
+    - Scope is the existing Linux syscall boundary, governed by
+      [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]],
+      Local custody / Linux broker proof of concept: kernel-attached
+      =SCM_CREDENTIALS= and =SCM_PIDFD= identify each message, and unsolicited
+      =SCM_RIGHTS= descriptors are closed. No security-policy or protocol change
+      is intended.
+    - The fixed 256-byte receive buffer is assigned using the destination
+      libc field's type; =cmsg_len= is normalized to =usize= before bounded
+      header subtraction and pointer indexing. The fixed buffer fits both
+      glibc's =size_t= and musl's =socklen_t=. No control-message types,
+      descriptor-close rules or identity checks changed.
+    - The focused Nix check builds the actual package against musl and executes
+      three integration tests: intact per-message identity plus all-rights
+      closure, truncated-control closure plus real broker refusal, and ordinary
+      data without enabled credentials. Truncation may omit =SCM_PIDFD=, so
+      that case requires the broker's existing rejection contract; the intact
+      case still requires credentials, a live correct pidfd and =FD_CLOEXEC=.
+    - Successful musl execution: derivation =7ylld9qmp1z4bzns10g4mc620n4gsj79=,
+      output =plr3h4hgr6dxaczwm2hym5mq9g9xzm29-ah-key-custody-musl-check-static-x86_64-unknown-linux-musl-0.6.16=.
+      The native =just test-rust-package-focused ah-key-custody= command runs
+      all package tests; its probe is Cargo's own =CARGO_BIN_EXE= artifact and
+      requires no unrelated workspace helper pre-build.
+    - The same check evaluates for =aarch64-linux= to a static
+      =aarch64-unknown-linux-musl= derivation. Runtime evidence above is from
+      x86_64 home-pc; no ARM64 execution is claimed.
+
+*** Key Source Files
+    - crates/ah-key-custody/src/linux/sys.rs - Production recvmsg ancillary-header parsing and descriptor cleanup.
+    - crates/ah-key-custody/tests/ancillary_messages.rs - Real socket/pidfd/descriptor-lifetime regression tests.
+    - nix/packages.nix - Focused musl build and kernel-execution check.
+    - Justfile - Reproducible focused musl test entry point.
+
+** BPP-M2b: Keep Linux Slint D-Bus work inside a live runtime
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The Linux production bootstrap owns a bounded Tokio runtime for the native Slint loop without moving UI work off the main thread or changing non-Linux behavior.
+    - [x] A self-contained real-display/private-D-Bus regression fails on the original binary and observes a viewable native window plus appearance-watcher traffic on the fixed binary, with sustained no-panic operation and complete cleanup.
+    - [x] All ah-background package tests and focused checks pass without skipped or weakened required tests; no microphone, speaker or operator desktop/tmux session is used.
+
+*** Verification
+    - test_name: test_linux_preview_drives_real_dbus_watcher_without_runtime_panic
+      file: crates/ah-background/tests/linux_dbus_runtime.rs
+      description: Execute the actual production --preview coding-empty bootstrap against private Xvfb and a real private D-Bus, require a viewable window and real appearance ReadOne traffic, and verify continued operation and cleanup.
+      status: passing (home-pc, 2026-11-02)
+      negative_control: The unchanged-source valid native helper aborts134 in the real Slint watcher with no entered runtime; the identical fixture passes on the fixed production binary.
+      vacuity_guard: xwininfo must observe a viewable Agent Harbor window, dbus-monitor must observe ReadOne for org.freedesktop.appearance/color-scheme, and the process must remain alive without panic afterwards. Cleanup asserts no owned processes remain.
+      allowed_mocks: No GUI/backend/bus/watcher mocks. Existing preview fixture task content submits no tasks; the optional appearance portal is absent, so the real request receives a normal ServiceUnknown reply.
+    - test_name: just test-rust-package-focused ah-background
+      file: Justfile
+      description: Run all Background Process package tests, including the real Linux bootstrap regression; existing audio tests use fixture capture/command implementations and never open hardware.
+      status: passing (home-pc, 2026-11-02; 164 tests passed, 0 skipped, after integrating the Help mode)
+    - test_name: cargo clippy --locked -p ah-background --tests --all-targets --all-features --no-deps -- -D warnings
+      description: The Linux-only bootstrap and independent production-binary regression pass the pinned Clippy toolchain without suppressions.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - The real portable helper exposed a Linux startup panic before tray
+      registration: Slint's =xdg_color_scheme::watch= calls
+      =zbus::Connection::session= on its UI executor, while =ashpd= and
+      =notify-rust= unify zbus 5 onto its Tokio backend. Without an entered
+      runtime, =Task::spawn_blocking= panics with =there is no reactor running=.
+    - Before the fix, the independent private-X11 regression reproduced that
+      same watcher panic using the valid frozen native helper from the BPP-M2
+      build. =crates/ah-background/= and =Cargo.lock= are unchanged between
+      its source revision =17851a55f= and the pre-integration source
+      =f55289d7e=. The baseline
+      aborts before a viewable window or appearance query and cleans up every
+      owned process. This reproduces the failure through the real event loop,
+      not the noninteractive tray-gallery path.
+    - Linux =main= now owns a one-worker Tokio runtime and enters its context
+      while =ah_background::run= drives Slint on the main thread. The enter
+      guard drops before the runtime. Submission and Wayland-portal runtimes
+      retain their existing worker-thread ownership. =run='s public API docs
+      state the ambient-runtime precondition for Linux native GUI callers.
+      Non-Linux code paths and Cargo features are unchanged; the workspace's
+      existing Tokio =full= feature already supplies the required runtime.
+    - Fixed-binary evidence includes a viewable native window and the actual
+      =org.freedesktop.portal.Settings.ReadOne= method with
+      =org.freedesktop.appearance= / =color-scheme= arguments. The fixture
+      requires continued liveness after that asynchronous call. Each run owns
+      its Xvfb, minimal D-Bus, monitor, process groups and tmux socket; retained
+      evidence reports zero remaining owned processes.
+    - The complete package run uses private D-Bus/XDG/tmux state with HOME
+      unchanged, disconnected audio servers and =/dev/snd= hidden. Graphics
+      devices remain available to Xvfb's driver discovery; the actual preview
+      process additionally runs with all physical devices hidden. All 164
+      tests pass, including existing visual capture and fixture-only audio
+      tests, with no ignored or skipped required cases.
+    - Integration with =2055a1326= preserves M0's =Help= mode and adds its
+      four parser/usage tests to the complete package run. The actual merged
+      Linux binary also passes =--help=, =-h=, =install --help= and
+      =uninstall -h= with no display or session bus and with malformed audio
+      and hotkey environment values. Its help output succeeds without
+      creating any files in the private state/configuration directories;
+      physical devices and operator-state writes are blocked for this check.
+
+*** Key Source Files
+    - crates/ah-background/src/main.rs - Linux-only bounded I/O runtime ownership around the native event loop.
+    - crates/ah-background/src/lib.rs - Explicit Linux runtime precondition for library callers.
+    - crates/ah-background/tests/linux_dbus_runtime.rs - Production-binary integration test.
+    - tests/background_linux_dbus_runtime.py - Independent real Xvfb/D-Bus fixture with isolated state, tmux and audio boundaries.
+    - nix/package-sets/tools.nix - xwininfo for the real viewable-window assertion.
+    - Justfile - Explicit regression entry point for an existing production binary.
+
+** BPP-M2c: Keep the Electron Linux x64 portable CLI on the release channel
+   :PROPERTIES:
+   :status: completed
+   :depends_on: BPP-M2a
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Add the release variants needed for the three portable CLI outputs consumed by build-electron-linux-x64, preserving the existing dev variants.
+    - [x] Select those release outputs when the authorized release build selects the release Background Process, so every bundled channel-bearing binary agrees.
+    - [x] Add a channel-integrity regression covering the actual Nix variants and recipe selection, including dirty-tree refusal and unchanged dev selection.
+
+*** Verification
+    - test_name: just test-electron-linux-release-channels
+      file: tests/electron_linux_release_channels.py
+      description: Execute the real portable CLI selector through Just and its Nix wrapper in a genuinely committed snapshot, inspect all three release/dev Cargo derivation closures, and reject old selection, unwritten override, dirty/revisionless sources and hostile platform inputs.
+      status: passing (home-pc, 2026-11-03; all 8 cases passed)
+      vacuity_guard: The selector must evaluate all three expected outputs; Cargo metadata identifies channel-bearing packages and the real recursive derivation closure must contain at least one such build. Every release build must set release with no checkout revision; default and explicit dev select identical derivations.
+      falsifying_mutation: Selecting the old dev outputs makes every release-closure assertion fail; restoring the old unwritten input override makes the clean release recipe fail its committed-source guard.
+      allowed_mocks: None. Git snapshots, the platform checkout/gitlink, Just expansion, selector, authenticated wrapper, Nix evaluation and Cargo dependency/derivation graphs are real. This is evaluation evidence; it does not claim release binaries were built or executed.
+    - test_name: just test-nix-flake-output-contract
+      file: Justfile
+      description: Preserve the existing complete sealed platform-source shim, hostile-input and executable installer-output regressions; update its digest only for the reviewed release branch.
+      status: passing (home-pc, 2026-11-03)
+
+*** Implementation Details
+    - This is a narrow prerequisite from already approved work in
+      [[file:2026-10-24-Local-State-Isolation.milestones.org][Local-State-Isolation milestones]],
+      Introduction decision 2 and DBISO-M1's release-Linux-output deliverable
+      (operator approval, 2026-10-26). Its scope is the Electron x64 payload;
+      Docker and non-Electron distribution pipelines remain in DBISO-M1,
+      which this prerequisite does not complete.
+    - The existing x64 Electron recipe swaps in =ah-portable=,
+      =ah-fs-snapshots-daemon-portable= and =llm-api-proxy-portable=. Their Nix
+      builds use =devChannelEnv=, which a workflow's =AH_BUILD_CHANNEL=release=
+      cannot override. Pairing those with the new correctly selected release
+      helper would mix state channels, contrary to
+      [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]].
+    - This release-only prerequisite is isolated, reviewed and landed before BPP-M2
+      closes; the helper is not changed to dev to mask the existing gap.
+    - Each new portable release output wraps the existing musl Cargo build
+      with the shared =withReleaseChannel= constructor. The existing dev
+      outputs retain their definitions. The x64 installer invokes the shared
+      portable staging recipe before generated Electron build metadata changes
+      the working tree. Its selector uses =-release= for all three binaries
+      only when =AH_BUILD_CHANNEL=release=; the M2 helper stage consumes that
+      same build-channel selection. The native release aggregate is unchanged.
+    - A clean =f0d2fe99f5= checkout exposed the real input-boundary failure:
+      the Just shell's unwritten platform override removes Nix's =self.rev=,
+      causing the existing release guard to refuse the source. The same
+      authenticated =fetchTree= already places the exact locked platform NAR
+      in the store. Keeping the canonical lock after that authentication
+      permits offline release evaluation without changing the lock or inventing
+      a revision. Baseline evidence is retained in
+      =/tmp/bpp-m2c-platform-identity-baseline.log=.
+    - The wrapper's release branch retains every gitlink, checkout-cleanliness,
+      revision, NAR and modification-time check, then uses the original input
+      with =--no-update-lock-file=. Its dev branch is unchanged. Dirty sources
+      and sources without Git revision metadata still fail the original Nix
+      release guard. No release-channel guard is relaxed, and no =self.rev=
+      value is synthesized. The sealed shim digest changes alongside the real
+      recipe/closure regression; all existing hostile-source assertions remain.
+    - =--print-derivations= runs the production selector and Nix evaluation
+      without compiling or replacing CLI files. The normal mode builds the
+      same selected attributes and checks every required executable before
+      copying any of them. Full release installer execution is not claimed
+      by this prerequisite; final Linux artifact qualification stays in M2.
+    - Tests use an independent =git init= snapshot containing current source
+      and the exact platform gitlink/checkout. Only disposable fixture commits
+      use an empty hooks directory, so bad-lock fixtures reach the real Nix
+      guard; product hooks are unchanged. There are no source, tool, compiler
+      or channel stand-ins and no desktop, browser or audio device is opened.
+    - All eight cases passed, including explicitly empty/invalid channel
+      values, in =/tmp/bpp-m2c-channel-tests-complete.log=; individual evidence
+      is retained under
+      =.result/test-logs/electron-linux-release-channels-p7bwfcxn/=. The existing
+      sealed-source/installer contract passed in
+      =/tmp/bpp-m2c-existing-nix-contract.log=. Release evidence is real Nix
+      evaluation and closure inspection, not unrun compilation or execution.
+
+*** Key Source Files
+    - nix/packages.nix - Matching portable release outputs through the existing release-channel constructor.
+    - scripts/stage-electron-linux-portable-cli.sh - Shared x64 portable CLI selector and staging.
+    - scripts/nix-override-shim.sh - Authenticated canonical locked inputs for release invocations.
+    - scripts/nix-env.sh - Documentation of the release input-identity behavior.
+    - tests/electron_linux_release_channels.py - Real recipe, Nix closure and source-refusal regression.
+    - tests/nix_flake_output_contract.py - Reviewed sealed shim digest with existing hostile-source coverage.
+    - Justfile - Installer staging integration and focused regression entry point.
+
+** BPP-M2d: Include Playwright's runtime dependency in the Electron archive
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The shared Electron archive rules include the already-declared playwright-core dependency and unpack its runtime assets alongside Playwright.
+    - [x] A self-contained regression uses real production packaging rules and dependencies, verifies ASAR headers and unpacked bytes, and successfully imports both extracted and unpacked Playwright outside the workspace.
+    - [x] Removing core inclusion or unpacking is rejected by independent archive/import negative controls, without launching a browser or accessing audio hardware.
+
+*** Verification
+    - test_name: just test-electron-playwright-package
+      file: tests/electron_playwright_package_test.cjs
+      description: Real electron-builder directory packaging from production files/asarUnpack rules and the actual workspace dependency graph; inspect core payload/header/integrity and import Playwright through real Node ESM from disposable paths outside the repository.
+      status: passing (home-pc, 2026-11-03; all 3 cases passed)
+      vacuity_guard: Imports resolve core inside the actual extracted or unpacked payload; NODE_PATH and NODE_OPTIONS are removed. Core files must be marked unpacked in the ASAR header and their on-disk SHA-256 must equal the archive integrity metadata.
+      falsifying_mutation: Removing core's inclusion produces a real ERR_MODULE_NOT_FOUND import failure; removing both applicable Playwright unpack rules leaves packed core entries and breaks import from the unpacked payload even when the fully extracted payload still imports.
+      allowed_mocks: No modules, dependencies, packagers, matchers, archive readers or loaders are mocked. Only archive main metadata is redirected to the existing Playwright entry point, avoiding unrelated GUI compilation. Native resource copying and signing belong to the separate full-installer gate.
+
+*** Implementation Details
+    - This blocking prerequisite was discovered by launching the actual
+      intermediate x64 AppImage on home-pc's isolated Sway/Waybar/private-D-Bus
+      desktop. Electron failed before GUI and resident startup with
+      =ERR_MODULE_NOT_FOUND: Cannot find package 'playwright-core'=. It directly
+      blocks the existing [[file:../specs/Agent-Harbor-GUI.md][GUI specification]]'s
+      Native OS Integration requirement that the GUI start the resident helper.
+    - The image's SHA-256 was
+      =6d4190ff2456f1fafca3ac9a830bd137f0d173701a1d119289ebb9ca69b0fce0=.
+      Its real ASAR contained 143 Playwright entries and no core entries;
+      packaged Playwright 1.59.1 declared core 1.59.1. An independent extraction
+      outside the repository reproduced the same real Node ESM import failure.
+      Logs: =.result/test-logs/appimage-background-kg7jqc3e/=,
+      =/tmp/bpp-appimage-playwright-dependencies.log= and
+      =/tmp/bpp-appimage-playwright-import-before.log=. The desktop evidence
+      confirms zero surviving test processes. That intermediate image was not
+      a fully qualified deliverable and is not described as one here.
+    - The existing shared file whitelist excluded node_modules and re-included
+      Playwright alone. The correction includes core and gives it the same
+      unpack treatment as Playwright. No dependency version, macOS-specific
+      bundle/signing rule, browser behavior or feature is changed.
+    - The independent test packages the actual installed workspace dependency
+      graph through electron-builder 25.1.8. It uses an explicit temporary
+      archive-stage configuration containing the production file/unpack rules,
+      so native CLI resources and signing are outside this focused test.
+      The final AppImage GUI/resident acceptance remains in BPP-M2.
+    - The production case packages 510 core entries and successfully imports
+      both the extracted archive and its real unpacked payload. It follows
+      electron-builder's actual nested dependency layout; every regular core
+      file must carry the unpacked ASAR header flag and match the on-disk hash.
+      Removing inclusion yields no core entries and a real missing-module
+      error. Removing both applicable unpack rules leaves packed core files
+      and fails the unpacked import, while the full extraction still imports.
+      Both patterns are removed in that control because the collector nests
+      core beneath Playwright, whose parent unpack rule also applies.
+    - The final regression was also run against the original YAML from
+      =b4634d9142= and failed with the same absent-core import error before the
+      corrected rules were restored. Before-fix evidence:
+      =/tmp/bpp-m2d-final-test-original-rules.log= and
+      =.result/test-logs/electron-playwright-package-5wZQYt/production.log=.
+      All three corrected cases pass in =/tmp/bpp-m2d-package-passing.log= and
+      =.result/test-logs/electron-playwright-package-cXErxW/=. All archive work
+      occurs in disposable temporary directories; retained logs are unique
+      per case. No browser, desktop, audio device or microphone is opened.
+    - Independent review (home-pc, 2026-11-03) repeated all three cases with
+      the same archive counts, successful contained imports and failing
+      negative controls. Logs: =/tmp/bpp-m2d-review-package.log= and
+      =.result/test-logs/electron-playwright-package-QUZJ82/=. Every applicable
+      changed-file hook passed without bypasses, and the current CLI passed
+      =lint --check-tests --check-paths= and =milestone check= for this plan
+      (=/tmp/bpp-m2d-review-hooks.log=,
+      =/tmp/bpp-m2d-review-milestone.log=).
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Shared Playwright dependency inclusion and unpacking.
+    - tests/electron_playwright_package_test.cjs - Real dependency archive and ESM import regression with negative controls.
+    - Justfile - Reproducible focused archive test entry point.
+
+** BPP-M2e: Preserve Linux daemon socket pins under musl
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] Open the daemon's Linux O_PATH inode pin without libc-dependent OpenOptions flag masking, retaining atomic close-on-exec and ownership-aware cleanup.
+    - [x] Real production-path tests verify socket pinning, descriptor flags, unlinked inode lifetime and replacement safety under native glibc and musl.
+    - [x] Prove the original production open fails the musl regression; pass the native ah-server package suite and changed-file gates.
+
+*** Verification
+    - test_name: just test-server-socket-cleanup-musl
+      file: Justfile
+      description: Build the production ah-server package with the pinned static musl toolchain and execute its real-kernel socket cleanup tests.
+      status: passing (home-pc, 2026-11-03; 9 passed, 0 failed, 0 ignored; real x86_64 musl execution)
+      vacuity_guard: All nine lifecycle tests execute, including bind_paths. The guard descriptor must carry O_PATH and FD_CLOEXEC, its unlinked inode must stay alive, and a replacement listener must accept a real connection after the guard drops.
+      falsifying_mutation: Restoring only the original production OpenOptions block from 24b80448af in the Nix sandbox gives 3 passing and 6 failing lifecycle tests; all six failures report ENXIO/os error 6, including both new socket tests and bind_paths. Every test is identical to the passing build, with no mocks or fixture setup failure.
+      allowed_mocks: None; the production guard, compiler, libc, sockets, descriptors and filesystem are real.
+    - test_name: socket_cleanup_pins_real_socket_with_cloexec
+      file: crates/ah-server/src/lifecycle.rs
+      description: A real non-UTF-8 socket pathname opens successfully, the guard owns an O_PATH and FD_CLOEXEC descriptor for that socket, and dropping it removes the original path.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: socket_cleanup_pin_prevents_aba_and_preserves_replacement_socket
+      file: crates/ah-server/src/lifecycle.rs
+      description: After closing and unlinking the original listener, its inode remains pinned with zero links; 64 replacements have distinct identities, and a final replacement accepts a connection after the old guard drops.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: socket_cleanup_reports_path_open_errors
+      file: crates/ah-server/src/lifecycle.rs
+      description: The production open reports missing paths and embedded NULs accurately without opening or deleting the valid NUL-prefix socket.
+      status: passing (native glibc and static musl on home-pc, 2026-11-03)
+    - test_name: just test-rust-package-focused ah-server
+      file: Justfile
+      description: Complete native daemon package suite, including listener lifecycle and readiness integration tests.
+      status: passing (home-pc, 2026-11-03; 193 passed, 1 pre-existing skipped; all 9 lifecycle tests executed)
+    - test_name: prek run --files crates/ah-server/src/lifecycle.rs nix/packages.nix Justfile milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: Every matching changed-file gate, including workspace Clippy, formatting, script checks and milestone lint.
+      status: passing (home-pc, 2026-11-03; exit 0, no hook bypasses)
+
+*** Implementation Details
+    - The actual intermediate AppImage reached native CLI daemon startup but
+      failed while recording cleanup metadata for =ah-home/daemon.sock= with
+      =ENXIO= (os error 6). Evidence:
+      =.result/test-logs/appimage-background-wy2ppm4p/native-cli.log=.
+      The standalone compiler probe and actual syscall trace are in
+      =/tmp/bpp-socket-metadata-probe-final.log= and
+      =/tmp/bpp-socket-metadata-musl-open.strace=.
+    - Rust's =OpenOptions= masks custom flags with =!O_ACCMODE=. Musl includes
+      =O_PATH= in that mask, so the real open became =O_RDONLY|O_CLOEXEC=
+      (plus =O_LARGEFILE=) and cannot open a Unix socket. GNU retained =O_PATH=.
+    - =SocketCleanup::for_bound_path= now calls =libc::open= with
+      =O_PATH|O_CLOEXEC= directly after checked byte-preserving CString
+      conversion. A successful descriptor immediately enters =OwnedFd=;
+      errors preserve errno. The existing metadata comparison, inode pin,
+      birth-time handling and Drop protection are unchanged.
+    - This restores the existing ownership-aware cleanup contract in
+      [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], Daemon identity,
+      sockets, and discovery. No specified behavior changes. BPP-M2's final
+      packaged GUI/resident qualification remains pending.
+    - The byte-path fixture binds on real =/dev/shm= tmpfs. On home-pc,
+      both the home and =/tmp= ZFS datasets have =utf8only= set to =on= and reject
+      a non-UTF-8 socket name with =EILSEQ= (errno 84) before the guard runs.
+      =/tmp/bpp-m2e-byte-path-fixture.log= records the dataset properties and
+      independent real binds: those two filesystems reject the name, and
+      tmpfs accepts it. The byte-preservation assertion is retained.
+    - Each new test keeps its log in =AH_TEST_LOG_DIR= when provided, or in
+      the workspace's =.result/test-logs=, so the native dev shell's temporary
+      directory cleanup cannot erase failure evidence. The complete native
+      package run uses the focused recipe without a filter: these tests do
+      not spawn the unrelated repository helpers that the generic recipe
+      pre-builds. Its tmux namespace and Postgres instance are private.
+    - Native verification: =/tmp/bpp-m2e-native-package-final.log= records
+      193 passing tests across 14 binaries, including all nine lifecycle
+      tests. The one pre-existing ignored test is
+      =a_server_added_while_a_session_runs_is_sent_that_session=, governed by
+      [[file:../issues/2026-11-03-a-server-added-while-a-session-runs-is-never-sent-that-session.org][the existing late-server registration issue]];
+      this change does not alter it. The retained socket-pin log records
+      =F_GETFL= as =0x200000= and =F_GETFD= as =0x1=. The private tmux directory and
+      Postgres process are gone after the successful run.
+    - The corrected musl check built derivation =5vb2w8yv9xcr7qd37wc8nz96xk49k1s3=
+      and output =ygxlzh3y9g05is7aci0rkyqqydlvgjlb-ah-server-socket-cleanup-musl-check-static-x86_64-unknown-linux-musl-0.6.16=.
+      =/tmp/bpp-m2e-musl-corrected-build.log= records nine passing tests,
+      zero failed or ignored, with 113 unrelated unit tests filtered out.
+      Its real static inputs include libseccomp, OpenSSL and ALSA; the
+      lifecycle tests open no audio device or desktop session.
+    - The sandbox-only original-open mutation is derivation
+      =0c0hga9a9bg1c5nrlyyyjgnd2q4nlmqb=. Its six expected ENXIO failures and
+      three passing controls are in =/tmp/bpp-m2e-musl-original-open-build.log=,
+      also preserved as =.result/test-logs/bpp-m2e-original-open/full-build.log=.
+      The failed build is retained under
+      =/nix/var/nix/builds/nix-2509161-4098222341/build=; its raw tempfile logs
+      remain private to the Nix build user, while the complete test failure
+      output is readable in the preserved build log. The live source stayed
+      corrected throughout both runs.
+    - =/tmp/bpp-m2e-source-comparison.log= compares the actual Nix source
+      snapshots with the final source using the pinned rustfmt. The positive
+      build and final source are byte-identical after formatting; the only
+      post-snapshot change was one test-log expression's line wrapping.
+      Within =lifecycle.rs= the mutation differs only in the production
+      opening block, which exactly matches =24b80448af=; every test and all
+      other code in that file are identical.
+    - Changed-file gates passed in =/tmp/bpp-m2e-prek-verified.log=.
+      The current CLI also passed =lint --check-tests --check-paths= for this
+      plan (=/tmp/bpp-m2e-references.log=). No authoritative spec changed.
+    - The current CLI passed the reference and milestone checks and closed
+      BPP-M2e through =ah milestone complete=, with all three gates passing
+      (=/tmp/bpp-m2e-complete.log=). BPP-M2 remains =partially_completed=;
+      its final AppImage GUI/resident qualification is still pending.
+    - Independent review on home-pc (2026-11-03) found no substantive defect
+      in descriptor ownership, atomic close-on-exec, byte-preserving paths,
+      errno conversion or the unchanged non-Linux branches. The reviewer
+      reran the complete native package recipe: 193 passed, the same one
+      pre-existing ignored test, and all nine lifecycle tests executed
+      (=/tmp/bpp-m2e-review-native-package.log=). The private Postgres stopped
+      and the owned tmux namespace was removed afterward. Per-test logs are
+      retained under =.result/test-logs/bpp-m2e-review/=.
+    - The reviewer retrieved both immutable Nix logs independently (positive:
+      nine passed; original-open mutation: six ENXIO failures and three passing
+      controls) and realized the existing positive derivation from cache.
+      =/tmp/bpp-m2e-review-provenance.log= reproduces the formatted source
+      comparison and exact baseline opening block. All 5,863 Rust source
+      files in the two input snapshots match before the mutation's postPatch;
+      the snapshots also differ in generated WebUI assets and a target
+      directory, which do not change the tested lifecycle source. No
+      assertions were weakened, and no ignores or skips were added.
+
+*** Key Source Files
+    - crates/ah-server/src/lifecycle.rs - Production Linux inode pin open and real-kernel regression tests.
+    - nix/packages.nix - Focused static musl production-package regression gate.
+    - Justfile - Reproducible musl test entry point.
+
+** BPP-M2f: Check the root Cargo lock against the committed platform gitlink
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The root lock carries the ah-platform-api to ah-third-party-sinks edge that the committed platform manifests declare, without changing the platform gitlink or flake lock. Upstream eb8fb6e785 restored it on agents; this milestone commits no lock change.
+    - [x] A persistent regression checks the root lock against the platform revision recorded in the product index, not the submodule checkout, so a drifted platform working tree can neither break nor fake the check.
+    - [x] Pass the existing Cargo lock gates, the Cargo registry policy test, the changed-file hooks and the milestone lint; BPP-M2's final AppImage qualification stays pending.
+
+*** Verification
+    - test_name: test_the_committed_platform_dependency_requires_its_lock_edge
+      file: scripts/test_check_cargo_lock.py
+      description: Real root Cargo inputs plus platform archived from the index's gitlink resolve with --locked; removing one declared edge from the disposable snapshot's lock is rejected by real Cargo, and neither the live lock nor the platform checkout changes.
+      status: passing (home-pc, 2026-11-03; 1 of 12 in scripts.test_check_cargo_lock, 0 skipped)
+      vacuity_guard: The archived platform manifest declares the chosen parent-workspace dependency, Cargo's resolve graph contains that edge, the lock stanza holds the edge exactly once before mutation, and the negative arm must fail with Cargo's "--locked was passed" diagnostic rather than any other error.
+      negative_control: With the platform working tree drifted to 158415fc3a (whose ah-platform-api manifest drops the dependency) and the committed lock, the test still passes because it reads the gitlink 009e54c92c, while a direct cargo metadata --locked on that drifted checkout exits 101: the failure mode behind 1d726becb7.
+      falsifying_mutation: In a disposable worktree of HEAD with platform at the committed gitlink, removing only the ah-platform-api to ah-third-party-sinks line from Cargo.lock (the state 1d726becb7 committed) makes the test fail at its positive assertion with Cargo exit 101 and "--locked was passed" (home-pc, 2026-11-03).
+      allowed_mocks: None; Cargo, the tracked manifests and sources, the committed platform objects and the filesystem are real.
+    - test_name: just check-cargo-lock
+      file: Justfile
+      description: Both real Cargo workspaces satisfy the complete graph and all eight supported target filters without changing their lockfiles.
+      status: passing (home-pc, 2026-11-03; exit 0, 18 of 18 metadata checks ok, platform submodule clean at 009e54c92c)
+    - test_name: python3 -m unittest scripts.test_check_cargo_lock
+      description: Existing lock-guard regressions plus the committed-gitlink snapshot regression.
+      status: passing (home-pc, 2026-11-03; 12 passed, 0 skipped, 0 failed)
+    - test_name: just test-cargo-registry-contract
+      file: Justfile
+      description: The Cargo registry policy that CI's "Verify Cargo registry policy" step runs, including the inventory f077db27a5 corrected; it failed in CI run 41651463850 while the lock lacked the edge.
+      status: passing (home-pc, 2026-11-03; exit 0; the dependent test-cargo-registry-failure-artifact-contract and test-cargo-registry-fod-contract recipes also exit 0)
+    - test_name: prek run --files scripts/test_check_cargo_lock.py milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: Every applicable changed-file gate, including the Cargo lock guard regressions and milestone lint.
+      status: passing (home-pc, 2026-11-03; exit 0, no hook bypasses)
+
+*** Implementation Details
+    - 1d726becb7 ("fix(cargo): drop the phantom ah-third-party-sinks edge
+      from the lock") removed the edge after its author's platform
+      submodule had drifted to 158415fc3a while HEAD recorded
+      009e54c92c; =cargo metadata --locked= then failed against the drifted
+      manifests and was read as a stale lock. Upstream eb8fb6e785 reverted it
+      on agents, restoring exactly the one line this milestone had first
+      regenerated. Its message cites the reverted commit as =02447cd5cb=,
+      which names no object in this repository; the commit it reverts is
+      1d726becb7. f077db27a5 then fixed the registry inventory that
+      surfaced the breakage.
+    - The committed platform gitlink is 009e54c92c. Its
+      =crates/ah-platform-api/Cargo.toml= declares
+      =ah-third-party-sinks = { path = "../../../crates/ah-third-party-sinks" }=,
+      so the edge is required. After merging origin/agents (f077db27a5),
+      =Cargo.lock= has no diff against HEAD and this milestone changes only
+      the regression and this record.
+    - The regression copies the tracked root Cargo manifests, lock,
+      =.cargo/= config and Rust sources from the working tree, and archives
+      platform with =git archive= at the index's gitlink. A deliberately
+      staged platform upgrade is therefore checked before commit, while an
+      unrelated submodule HEAD or dirty platform manifest cannot supply the
+      snapshot. It prefers the edge 1d726becb7 removed while that is
+      declared and otherwise uses another declared parent-workspace
+      dependency. Only the snapshot lock is mutated; the test asserts the
+      live lock is byte-identical afterwards.
+    - Review evidence (home-pc, 2026-11-03): the falsifying mutation and the
+      drifted-platform control ran in disposable worktrees (a product
+      worktree of HEAD plus a platform worktree), removed afterwards. The
+      prior session's logs are =/tmp/bpp-m2f-*.log=. No test was skipped or
+      weakened.
+
+*** Key Source Files
+    - scripts/test_check_cargo_lock.py - Real Cargo lock gate tests, including the committed-gitlink regression.
+    - scripts/hooks/check-cargo-lock.py - Existing complete-graph and target-filter lock gate the regression calls.
+
+** BPP-M2: Linux packages ship it
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d, BPP-M2e, BPP-M2f
+   :complexity: medium
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [ ] A portable Linux =ah-background= (with GTK and fontconfig) is built by =build-cli-linux-x64/arm64= and placed by =build-electron-linux-*=. This resolves =TODO(linux-background-package)= in =electron-app/electron-builder.yml=.
+    - [ ] The Nix Linux packages include it. =background-process.ts= finds it in the installed layout.
+    - [ ] The AppImage starts it on a desktop session (home-pc).
+    - [x] Windows: confirm =build-cli-windows-*= picks up =ah-background= when =CARGO_TARGET_DIR= is relocated, and record the result.
+
+*** Verification
+    - test_name: linux_appimage_ships_ah_background
+      description: Linux AppImage/deb/rpm and Nix Linux package contain ah-background and the GUI starts it (home-pc evidence)
+      status: pending
+    - test_name: just test-stage-windows-cli
+      file: Justfile
+      description: Six tests run the production staging script on real files for x64 and arm64, covering relocated and relative Cargo directories with spaces, default same-file outputs, stale destinations, each missing required artifact, and release recipe ordering.
+      status: passing (home-pc, 2026-11-02)
+      vacuity_guard: Each of the five destination files must contain the fresh architecture-specific bytes; missing sources fail before any stale destination is replaced.
+      falsifying_mutation: Removing ah-background.exe from the production artifact list makes the relocated-target test fail for both architectures.
+      allowed_mocks: Fixture payload bytes stand in for PE files because this checks copying and recipe wiring on Linux; the filesystem, subprocess, staging script and just recipe expansion are real.
+    - test_name: just test-windows-ggml-portable
+      file: Justfile
+      description: Existing Windows portable-CPU recipe contract still passes and rejects all six negative mutations after adding staging.
+      status: passing (home-pc, 2026-11-02)
+
+*** Implementation Details
+    - Windows finding (source inspection at =c39d5f7cd=): both
+      =build-cli-windows-x64= and =build-cli-windows-arm64= already compile
+      =ah-background=, but Cargo honors =CARGO_TARGET_DIR= while
+      =electron-app/electron-builder.yml= reads the repository's fixed
+      =target/<triple>/release/ah-background.exe=. There was no staging step,
+      so a relocated build omitted the helper or used a stale prior output.
+    - The two CLI recipes now invoke =scripts/stage-windows-cli-binaries.py=
+      after Cargo succeeds. It stages all five compiled CLI artifacts,
+      including =ah-background.exe= and =ah_sandbox_interpose_shim.dll=,
+      before the existing ONNX Runtime provisioning step. All source files
+      are required even when a destination from an older build exists.
+    - Release evidence: =.github/workflows/release.yml= jobs
+      =build-windows-x64= and =build-windows-arm64= invoke
+      =build-electron-windows-x64= and =build-electron-windows-arm64=;
+      those depend on the corresponding CLI recipes. The regression asks
+      =just --dry-run= to expand both actual build paths and asserts Cargo
+      builds the helper before staging, and staging precedes electron-builder.
+      Both architecture-specific =extraResources= entries already copy the
+      staged helper to =resources/cli/ah-background.exe=.
+    - Windows result: relocated Cargo output now reaches the paths consumed
+      by packaging, verified on home-pc with real staging operations. No
+      Windows host session, native Windows build, installer run or CI run was
+      needed or claimed for this source-and-staging deliverable.
+
+*** Key Source Files
+    - Justfile - Windows CLI staging after Cargo, and focused regression target.
+    - scripts/stage-windows-cli-binaries.py - Required Windows artifact staging from Cargo's effective target directory.
+    - tests/stage_windows_cli_test.py - Real filesystem staging and actual release recipe expansion checks.
+
+*** Outstanding Tasks
+    - [ ] Build and stage the portable Linux helper for x64 and arm64.
+    - [ ] Include the helper in Nix Linux packages and verify installed discovery.
+    - [ ] Build and launch the AppImage on home-pc's desktop; verify the helper and clean up the test's processes and login registration.
+
+** BPP-M3: A missing Background Process is visible
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: BPP-M0
+   :complexity: small
+   :END:
+
+   Blocked on operator approval. The spec text is proposed (deliverable 1). Implementation (deliverable 2) may not start until the operator approves the Spec Changes entry below and settles its Open question. =blocked= keeps the milestone out of =ah implement='s default selection until then.
+
+*** Deliverables
+    - [x] Propose spec text in [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] for what a packaged build shows when =ah-background= is missing or exits: a one-time notification and a diagnostics entry. The operator must approve it before it is implemented.
+      Proposed in § "Background Process Problems (proposed)", marked "☐ Proposed, awaiting operator approval". It is committed as a proposal only (Spec Changes below); nothing is implemented. The section covers:
+      - current behavior: B1–B10, each fact with its source;
+      - scope: packaged builds only, with the layout for each platform;
+      - detection: =missing=, =failed-to-start=, =exited=, a 10 s startup window, and no restart, matching today's code;
+      - a persisted record;
+      - the notification, once for each pair of app version and state, with its exact text;
+      - the diagnostics entry and its fields;
+      - interaction with the login registration;
+      - the tests;
+      - one Decision Needed.
+    - [ ] Implement it once approved, with a test that removes the binary from a packaged layout.
+
+*** Spec Changes
+    - spec: specs/Agent-Harbor-GUI.md
+      sections: Background Process Problems (proposed)
+      summary: Proposes, without implementing, what a packaged GUI does when ah-background is missing, fails to start (spawn error, or non-zero/signal exit within 10 s) or exits later: one notification for each pair of app version and state, with exact text, that never blocks startup; a diagnostics entry (state, expected path, exit code or signal, duration, timestamp, consecutive failures, version, log path, last 20 output lines) from a persisted record that a healthy start clears; output captured to userData/logs/ah-background.log; no GUI restart; exit 0 ("already running" or tray Quit) is healthy; and a main-process test against a fake packaged layout plus a packaged-build check on m4. It asks the operator whether the entry is an interim Help-menu dialog now or a Health page row only.
+      commits: 26221fb28
+      approval: pending
+
+*** Verification
+    - test_name: gui_reports_missing_background_process
+      description: Packaged build with ah-background removed shows the approved notification and diagnostics entry. As proposed (Agent-Harbor-GUI.md § Background Process Problems, Tests), this has two parts. First, a main-process test (electron-app/src/main/__tests__/background-process-problems.test.ts) against fake macOS and resources/cli layouts, spawning real scripts. Second, a packaged-build check on m4 (scripts/check-gui-reports-missing-background-process.sh) that deletes the binary from a copy of the app and asserts the record file and the "[notifications] Notification shown" log line.
+      status: pending
+
+*** Implementation Details
+    - No code has changed. These findings from reading the code shaped the proposal:
+      - =background-process.ts= has no restart logic and no =exit= listener, and spawns with =stdio: 'ignore'=, so the exit status and the output have to be newly captured.
+      - =ah-background= exits 0 when another instance holds its lock, and also on tray Quit. So exit 0 cannot count as a failure, and the GUI's spawn is a cheap probe of whether an instance started at login is running.
+      - Release builds use =panic = "abort"=, so a crash shows up as a signal on Unix.
+      - The GUI has no setting for the Background Process. The onboarding "autostart" is =daemon.autostart=.
+      - The only diagnostics surface is the proposed Health page (GUI plan M9, planned, behind GA8).
+      - The electron-builder builds flip the hardened fuses, which turn off the Node inspector, so Playwright cannot drive them. The Nix-built macOS app does not flip them (=scripts/assemble-macos-app.py=). The required test is therefore a main-process test against a fake layout, plus a script that runs the real packaged app.
+    - The docstring of =getBackgroundProcessBinaryPath= still names =Agent Harbor Launcher.app=. The code uses =Agent Harbor Background Process.app=. Fix it with the implementation.
+
+*** Outstanding Tasks
+    - [ ] Operator: review the committed proposal and approve it or ask for changes (=approval: pending=).
+    - [ ] Operator: decide the Open question (interim Help-menu dialog now, or the Health page only).
+    - [ ] After approval: implement deliverable 2 and the two tests, then set =:status:= to =in_progress=.
+    - [ ] Linux: until BPP-M2 ships the binary, every Linux packaged build will report =missing=. Land the implementation after BPP-M2, or accept that report.

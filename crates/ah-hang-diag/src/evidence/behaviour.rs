@@ -77,6 +77,25 @@ pub enum BehaviourPattern {
 }
 
 impl BehaviourPattern {
+    /// Every pattern, in declaration order: the loop detector's four, then
+    /// the thinking-stall detector's four.
+    ///
+    /// The halt mechanism catalogue ([`crate::halt_mechanisms`]) keys one
+    /// `behaviour.*` entry per variant and proves the two agree. A variant
+    /// added here must be added to this list: `code` is an exhaustive
+    /// `match`, so it does not compile without one, and the catalogue test
+    /// then requires its entry.
+    pub const ALL: &'static [BehaviourPattern] = &[
+        BehaviourPattern::CommandLoop,
+        BehaviourPattern::ReadLoop,
+        BehaviourPattern::TestLoop,
+        BehaviourPattern::Oscillation,
+        BehaviourPattern::CompleteStall,
+        BehaviourPattern::AnalysisParalysis,
+        BehaviourPattern::ResearchLoop,
+        BehaviourPattern::Thrashing,
+    ];
+
     /// The closed-vocabulary code, as the spec's tables spell it.
     #[must_use]
     pub fn code(self) -> &'static str {

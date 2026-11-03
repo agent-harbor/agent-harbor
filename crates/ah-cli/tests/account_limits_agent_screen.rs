@@ -47,6 +47,9 @@
 //!
 //! @spec specs/Account-Limits-Dashboard.md
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -561,6 +564,7 @@ fn read_json(path: &Path) -> Value {
 /// inference endpoints count none, and `refused_requests` names each
 /// refused prompt by host and path template.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() {
     let world = World::new().await;
     for agent in ["claude", "codex", "gemini"] {
@@ -694,6 +698,7 @@ async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() 
 /// key log holds only the command; shown at start, nothing at all; and the
 /// print route's "not logged in" answer is the same verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
     let world = World::new().await;
     let collector = world.collector();
@@ -772,6 +777,7 @@ async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
 /// token valid for an hour launches the agent once, and an agent that tries
 /// to refresh its token anyway is refused by collection mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
     let world = World::new().await;
     let collector = world.collector();
@@ -872,7 +878,9 @@ async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
 /// the throwaway home gone. The agent ran in that throwaway home, not in the
 /// operator's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_agent_screen_run_leaves_no_session_trace() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let world = World::new().await;
     let operator_home = world.dir.path().join("operator-home");
     let seeded: BTreeMap<&str, &str> = BTreeMap::from([
@@ -970,6 +978,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// (`no_collector`, `collectors_disabled`); a hung agent is killed at the
 /// run bound and records a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_paces_and_honours_its_switch() {
     let world = World::new().await;
 
@@ -1072,6 +1081,7 @@ impl Daemon {
 /// refuses that inference request, the provider counts no inference call,
 /// the refusal is recorded, and the run is drift rather than a reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_claude_print_usage_sent_as_a_prompt_reaches_no_model() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1131,6 +1141,7 @@ fn process_runs(pid: i32) -> bool {
 /// run: the proxy died with its pipes and the agent with the proxy, but a
 /// process the agent had started did not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1184,6 +1195,7 @@ async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
 /// queued behind the first on the device's run lock, is held back by the
 /// 15-minute pacing it then sees (AL19 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
     let world = World::new().await;
     let daemon = Daemon::start(&world, world.collector(), screens_only(false)).await;
@@ -1215,6 +1227,7 @@ async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
 /// can be; a recent one, possibly another daemon's live run, is kept (AL19
 /// review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
     let world = World::new().await;
     let collector = world.collector();
@@ -1249,6 +1262,7 @@ async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
 /// capture proxy does not route is refused, which must not be mistaken for
 /// a pass. Every missing precondition is a recorded skip with its reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_real_agents_read_their_screens_against_the_fixture_provider() {
     if std::env::var("AH_TEST_REAL_AGENT_SCREENS").as_deref() != Ok("1") {
         ci_skip_tracker::skip_void!(
@@ -1317,6 +1331,7 @@ impl ah_rest_server::account_limits::scheduler::AccountSource for OnlyClaude {
 /// and only the primary's windows are recorded; at ratio 0 the agent is
 /// never started (negative control). No model is reached either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading() {
     use ah_account_limits::AnthropicOauthUsageCollector;
     use ah_account_limits::exercise::ExerciseOutcome;
@@ -1438,6 +1453,7 @@ async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading()
 /// `status_5xx` and then the screen, and no model is reached. Negative
 /// control: with the primary answering, the agent is never started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_al26_a_failing_usage_api_falls_back_to_the_real_agent_screen() {
     use ah_account_limits::AnthropicOauthUsageCollector;
     use ah_rest_server::account_limits::scheduler::{RefreshTrigger, ScheduledAccount};

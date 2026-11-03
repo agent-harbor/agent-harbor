@@ -67,6 +67,7 @@ pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
 pub mod fleet_feed;
+pub mod fleet_upstream;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -121,21 +122,25 @@ pub mod sandbox_defaults;
 pub mod sandbox_jobs;
 pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
+pub mod screen_archive;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod service_activator;
 pub mod services;
+pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_index;
 pub mod session_lifecycle;
+pub mod session_presence;
 pub(crate) mod session_prompt;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
+pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
@@ -158,6 +163,7 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+pub mod terminal_logs;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]
@@ -179,6 +185,7 @@ pub mod whatsapp_inbound;
 /// definitions: the contract crate's validator with this server's JSON Schema
 /// compiler, contract and limits.
 pub mod workflow_graph;
+pub mod workflow_run;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

@@ -365,6 +365,7 @@ mod tests {
         let event = SessionAwaitingInputEvent {
             request: b"fr-42".to_vec(),
             timestamp: 123,
+            kind: Default::default(),
         };
         let dp = DecisionPoint::from_awaiting_input(&event, "Which DB?", vec![]);
         assert_eq!(dp.situation(), ManagerSituation::AnswerImplementerQuestion);

@@ -1,0 +1,489 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The live recorder's relay health: its terminal output, decoupled from the
+//! event loop, and the footer indications for a degraded relay
+//! (`specs/ah-agent-record.md` § "Relay guarantees").
+//!
+//! The live viewer draws into a [`TerminalOutput`] instead of writing to
+//! stdout: each frame is committed, whole, to a [`QueuedWriter`] whose own
+//! thread writes it to the terminal. The loop therefore never blocks on a
+//! terminal that stops draining; it keeps reading the agent's output,
+//! recording it and forwarding keys. While a frame is still being written
+//! [`LiveRelay::begin_draw`] skips new frames, so they coalesce into one
+//! drawn once the terminal has drained ([`LiveRelay::drained`]); ratatui
+//! diffs against the last frame it handed over, so the skipped ones cost
+//! nothing and the screen catches up with the next.
+//!
+//! [`relay_notice`] turns the two queues (keys held for the agent, frames
+//! held for the terminal) into the footer text, and a watchdog thread paints
+//! "relay stalled Ns" over the footer itself when the loop misses its
+//! heartbeat, since a stalled loop cannot draw.
+
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ah_recorder::queued_writer::{
+    QueuedWriter, QueuedWriterSnapshot, QueuedWriterStatus, WritableWait,
+};
+use tracing::{debug, warn};
+
+/// How long held bytes may wait without progress before the footer says so.
+pub const RELAY_STALL_NOTICE_AFTER: Duration = Duration::from_secs(1);
+/// How long the loop may go without a heartbeat before the watchdog paints
+/// "relay stalled". The loop beats at least every [`RELAY_TICK`].
+pub const RELAY_HEARTBEAT_STALL: Duration = Duration::from_secs(2);
+/// How often the loop re-evaluates the footer notice (and beats).
+pub const RELAY_TICK: Duration = Duration::from_millis(250);
+/// The most terminal output held at once. Frames are skipped while one is
+/// held, so this is only reached by a terminal that drains nothing for a
+/// long time while notices change; a refused frame is redrawn in full later.
+const TERMINAL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The live viewer's terminal: a `Write` that buffers a frame and commits it
+/// to the terminal's queue, whole, on `flush` (ratatui flushes once per
+/// `draw`), or on any other flush: the runtime UI switch's mode changes
+/// (`crate::switchable::WriterModeSwitch`) are written here too, so they land
+/// between frames, in order, and never wait for the terminal.
+pub struct TerminalOutput {
+    frame: Vec<u8>,
+    queue: Arc<Mutex<QueuedWriter>>,
+}
+
+impl Write for TerminalOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.frame.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.frame.is_empty() {
+            return Ok(());
+        }
+        let frame = std::mem::take(&mut self.frame);
+        let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.write_all(&frame)
+    }
+}
+
+/// [`Heartbeat::last_ms`] before the loop's first beat: the watchdog waits for it.
+const NOT_STARTED: u64 = u64::MAX;
+
+/// The terminal queue's destination: an unbuffered duplicate of the process's
+/// stdout, written while holding `std::io::Stdout`'s lock so the process's
+/// other stdout writers (the Ctrl-C handler's terminal cleanup) never land
+/// inside a frame. `QueuedWriter` needs an unbuffered destination;
+/// `Stdout` itself line-buffers.
+struct LockedStdout(std::fs::File);
+
+impl Write for LockedStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _stdout = io::stdout().lock();
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The fallback destination when stdout cannot be duplicated: each write
+/// goes out whole and flushed through `Stdout`.
+struct FlushedStdout;
+
+impl Write for FlushedStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(buf)?;
+        stdout.flush()?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`LockedStdout`], and how to wait for it when the descriptor is
+/// non-blocking; [`FlushedStdout`] when stdout cannot be duplicated.
+fn stdout_destination() -> (Box<dyn Write + Send>, WritableWait) {
+    #[cfg(unix)]
+    let duplicate = {
+        use std::os::fd::AsFd;
+        io::stdout().as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let duplicate = {
+        use std::os::windows::io::AsHandle;
+        io::stdout().as_handle().try_clone_to_owned()
+    };
+    match duplicate {
+        Ok(owned) => {
+            #[cfg(unix)]
+            let wait = match owned.try_clone() {
+                Ok(poll) => WritableWait::Poll(poll),
+                Err(_) => WritableWait::Retry,
+            };
+            #[cfg(windows)]
+            let wait = WritableWait::Retry;
+            (Box::new(LockedStdout(std::fs::File::from(owned))), wait)
+        }
+        Err(error) => {
+            warn!(%error, "could not duplicate stdout; the live view writes through Stdout");
+            (Box::new(FlushedStdout), WritableWait::Retry)
+        }
+    }
+}
+
+/// The time the loop last beat, shared with the watchdog.
+struct Heartbeat {
+    start: Instant,
+    last_ms: AtomicU64,
+    /// The watchdog painted over the footer: the next frame must be full.
+    painted: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl Heartbeat {
+    fn since_last(&self) -> Duration {
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last == NOT_STARTED {
+            return Duration::ZERO;
+        }
+        let now = self.start.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+/// The live viewer's relay bookkeeping. See the module documentation.
+pub struct LiveRelay {
+    output: QueuedWriterStatus,
+    input: Option<QueuedWriterStatus>,
+    heartbeat: Arc<Heartbeat>,
+    notice: Option<String>,
+    drawn_notice: Option<String>,
+    deferred: bool,
+    full_redraw: bool,
+}
+
+impl LiveRelay {
+    /// Queue terminal output to stdout and watch `input` (the agent PTY's
+    /// input queue, when the recorder has one). Returns the relay and the
+    /// writer the live viewer's ratatui backend draws into. Starts the
+    /// heartbeat watchdog.
+    pub fn start(input: Option<QueuedWriterStatus>) -> (Self, TerminalOutput) {
+        let (destination, wait) = stdout_destination();
+        let queue =
+            QueuedWriter::spawn("ah-terminal-out", destination, wait, TERMINAL_OUTPUT_LIMIT);
+        let output = queue.status();
+        let queue = Arc::new(Mutex::new(queue));
+        let heartbeat = Arc::new(Heartbeat {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(NOT_STARTED),
+            painted: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        spawn_watchdog(Arc::clone(&heartbeat), Arc::clone(&queue));
+        let relay = Self {
+            output,
+            input,
+            heartbeat,
+            notice: None,
+            drawn_notice: None,
+            deferred: false,
+            full_redraw: false,
+        };
+        let writer = TerminalOutput {
+            frame: Vec::new(),
+            queue,
+        };
+        (relay, writer)
+    }
+
+    /// The loop is alive. Returns whether the watchdog painted over the
+    /// footer meanwhile, so the next frame must be drawn in full.
+    pub fn beat(&mut self) -> bool {
+        let now = self.heartbeat.start.elapsed().as_millis() as u64;
+        self.heartbeat.last_ms.store(now, Ordering::Relaxed);
+        if self.heartbeat.painted.swap(false, Ordering::Relaxed) {
+            self.full_redraw = true;
+        }
+        self.full_redraw
+    }
+
+    /// Re-evaluate the footer notice. Returns the new notice when it changed.
+    pub fn refresh_notice(&mut self) -> Option<Option<String>> {
+        let notice = relay_notice(
+            self.input.as_ref().map(QueuedWriterStatus::snapshot),
+            Some(self.output.snapshot()),
+        );
+        if notice == self.notice {
+            return None;
+        }
+        debug!(?notice, "live relay footer notice changed");
+        self.notice = notice.clone();
+        Some(notice)
+    }
+
+    /// Whether to draw a frame now: when the terminal has taken the previous
+    /// one, or when the footer notice changed since the last drawn frame (it
+    /// is queued behind the frame still being written, so the terminal shows
+    /// it as soon as it drains anything). Otherwise the frame is deferred
+    /// until [`drained`](Self::drained).
+    pub fn begin_draw(&mut self) -> bool {
+        let draw = self.output.is_idle() || self.notice != self.drawn_notice;
+        self.deferred = !draw;
+        if draw {
+            self.drawn_notice = self.notice.clone();
+        }
+        draw
+    }
+
+    /// Whether the next frame must repaint the whole screen (call
+    /// `Terminal::clear` first): the watchdog painted over it, or a frame was
+    /// refused. Clears the request.
+    pub fn take_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.full_redraw)
+    }
+
+    /// A frame could not be queued (the queue was full): ratatui believes it
+    /// was drawn, so the next frame repaints everything.
+    pub fn frame_refused(&mut self) {
+        self.full_redraw = true;
+    }
+
+    /// Whether a frame was skipped and waits for the terminal to drain.
+    pub fn redraw_deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Notified when the terminal has taken everything queued.
+    pub fn drained(&self) -> Arc<tokio::sync::Notify> {
+        self.output.drained()
+    }
+
+    /// End of the live view: stop the watchdog and give the terminal up to
+    /// `timeout` to take what is queued, so the caller's own direct writes
+    /// (terminal cleanup) land after it. What the terminal has not taken by
+    /// then is dropped: delivered after the cleanup, it would paint a frame
+    /// over the restored terminal.
+    pub fn finish(&self, timeout: Duration) {
+        self.heartbeat.stop.store(true, Ordering::Relaxed);
+        if !self.output.wait_idle(timeout) {
+            warn!(
+                held = self.output.snapshot().held_bytes,
+                "the terminal did not drain the live view's last frames; dropping them"
+            );
+            self.output.abandon("the live view closed before the terminal drained it");
+        }
+    }
+}
+
+impl Drop for LiveRelay {
+    fn drop(&mut self) {
+        self.heartbeat.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Paint "relay stalled Ns" over the footer whenever the loop misses its
+/// heartbeat, once a second. The loop cannot draw while it is stalled; the
+/// bytes go to the terminal through the same queue as its frames.
+fn spawn_watchdog(heartbeat: Arc<Heartbeat>, queue: Arc<Mutex<QueuedWriter>>) {
+    let spawned = thread::Builder::new().name("ah-relay-watchdog".into()).spawn(move || {
+        let mut painted_secs = 0;
+        while !heartbeat.stop.load(Ordering::Relaxed) {
+            thread::sleep(RELAY_TICK);
+            if heartbeat.stop.load(Ordering::Relaxed) {
+                // The live view closed while this thread slept: its loop no
+                // longer beats, and the terminal is no longer its to paint.
+                break;
+            }
+            let since = heartbeat.since_last();
+            if since < RELAY_HEARTBEAT_STALL {
+                painted_secs = 0;
+                continue;
+            }
+            let secs = since.as_secs();
+            if secs == painted_secs {
+                continue;
+            }
+            painted_secs = secs;
+            warn!(
+                stalled_secs = secs,
+                "live recorder loop missed its heartbeat"
+            );
+            let rows = crossterm::terminal::size().map(|(_, rows)| rows).unwrap_or(0);
+            if rows == 0 {
+                continue;
+            }
+            let paint = stalled_footer_paint(rows, secs);
+            let mut queue = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.write_all(&paint).is_ok() {
+                heartbeat.painted.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        warn!(%error, "could not start the live relay watchdog");
+    }
+}
+
+/// The bytes that paint `relay stalled Ns` at the start of the footer row
+/// (`rows`, 1-based) and put the cursor back: DECSC/DECRC save and restore
+/// the cursor, CUP moves it, SGR 30;43 is black on yellow.
+/// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>
+fn stalled_footer_paint(rows: u16, secs: u64) -> Vec<u8> {
+    format!(
+        "\x1b7\x1b[{rows};1H\x1b[0;30;43m {} \x1b[0m\x1b8",
+        relay_stalled_label(secs)
+    )
+    .into_bytes()
+}
+
+/// The watchdog's footer text.
+pub fn relay_stalled_label(secs: u64) -> String {
+    format!("\u{26a0} relay stalled {secs}s")
+}
+
+/// The footer notice for the relay's queues, or `None` while both flow:
+///
+/// - `agent not reading input (N held)` once keys have waited
+///   [`RELAY_STALL_NOTICE_AFTER`] for the agent's PTY, with `, M refused`
+///   when the queue was full and refused some;
+/// - `terminal not draining` once a frame has waited as long for the
+///   terminal.
+///
+/// Both together are joined with ` · `.
+pub fn relay_notice(
+    input: Option<QueuedWriterSnapshot>,
+    output: Option<QueuedWriterSnapshot>,
+) -> Option<String> {
+    let stalled = |snapshot: &QueuedWriterSnapshot| {
+        snapshot.held_bytes > 0
+            && snapshot.stalled_for.is_some_and(|waited| waited >= RELAY_STALL_NOTICE_AFTER)
+    };
+    let mut parts = Vec::new();
+    if let Some(input) = input.filter(|input| stalled(input) || input.refused_bytes > 0) {
+        let mut held = format!("{} held", format_bytes(input.held_bytes as u64));
+        if input.refused_bytes > 0 {
+            held.push_str(&format!(", {} refused", format_bytes(input.refused_bytes)));
+        }
+        parts.push(format!("agent not reading input ({held})"));
+    }
+    if output.as_ref().is_some_and(stalled) {
+        parts.push("terminal not draining".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+}
+
+/// `512 B`, `12.5 KiB`, `3.0 MiB`.
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(held: usize, stalled_ms: Option<u64>, refused: u64) -> QueuedWriterSnapshot {
+        QueuedWriterSnapshot {
+            held_bytes: held,
+            stalled_for: stalled_ms.map(Duration::from_millis),
+            refused_bytes: refused,
+        }
+    }
+
+    #[test]
+    fn no_notice_while_both_queues_flow() {
+        assert_eq!(relay_notice(None, None), None);
+        assert_eq!(
+            relay_notice(Some(snapshot(0, None, 0)), Some(snapshot(0, None, 0))),
+            None
+        );
+        // Held only briefly: an ordinary write in flight.
+        assert_eq!(
+            relay_notice(
+                Some(snapshot(40, Some(200), 0)),
+                Some(snapshot(5000, Some(900), 0))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn held_input_names_how_much() {
+        assert_eq!(
+            relay_notice(Some(snapshot(140 * 1024, Some(1500), 0)), None).as_deref(),
+            Some("agent not reading input (140.0 KiB held)")
+        );
+        assert_eq!(
+            relay_notice(Some(snapshot(1 << 20, Some(300), 2048)), None).as_deref(),
+            Some("agent not reading input (1.0 MiB held, 2.0 KiB refused)"),
+            "refused input is reported whatever the stall time"
+        );
+    }
+
+    #[test]
+    fn an_undrained_terminal_is_reported_with_held_input() {
+        assert_eq!(
+            relay_notice(
+                Some(snapshot(0, None, 0)),
+                Some(snapshot(9000, Some(1000), 0))
+            )
+            .as_deref(),
+            Some("terminal not draining")
+        );
+        assert_eq!(
+            relay_notice(
+                Some(snapshot(12, Some(4000), 0)),
+                Some(snapshot(9000, Some(4000), 0))
+            )
+            .as_deref(),
+            Some("agent not reading input (12 B held) \u{b7} terminal not draining")
+        );
+    }
+
+    #[test]
+    fn the_watchdog_paints_the_footer_row_and_restores_the_cursor() {
+        let paint = String::from_utf8(stalled_footer_paint(40, 3)).unwrap();
+        assert!(paint.starts_with("\x1b7\x1b[40;1H"), "{paint:?}");
+        assert!(paint.contains("relay stalled 3s"), "{paint:?}");
+        assert!(paint.ends_with("\x1b[0m\x1b8"), "{paint:?}");
+    }
+
+    #[test]
+    fn a_frame_is_committed_whole_on_flush() {
+        let queue = QueuedWriter::spawn(
+            "test-terminal-out",
+            Box::new(io::sink()),
+            WritableWait::Retry,
+            1024,
+        );
+        let status = queue.status();
+        let mut output = TerminalOutput {
+            frame: Vec::new(),
+            queue: Arc::new(Mutex::new(queue)),
+        };
+        output.write_all(b"half a frame").unwrap();
+        assert!(
+            status.is_idle(),
+            "nothing is queued before the frame is flushed"
+        );
+        output.write_all(&[b'x'; 2000]).unwrap();
+        let refused = output.flush().expect_err("a frame larger than the queue is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        output.write_all(b"next frame").unwrap();
+        output.flush().expect("a frame that fits is queued");
+    }
+}

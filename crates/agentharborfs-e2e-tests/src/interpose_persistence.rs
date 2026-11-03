@@ -441,18 +441,18 @@ fn interpose_persistent_store_killed_during_writes_and_creation_reopens_consiste
     drop(second);
 }
 
-/// The median of `samples`.
-fn median(mut samples: Vec<Duration>) -> Duration {
-    samples.sort();
-    samples[samples.len() / 2]
+/// What `rounds` snapshot creations, and branch creations from them, cost.
+#[derive(Debug)]
+struct CreationCost {
+    /// The cheapest snapshot and branch creation: the cost of the operation
+    /// itself. Load on the host only ever adds to a sample, so the minimum is
+    /// the figure that can be compared across trees.
+    fastest: (Duration, Duration),
+    /// The median of each, reported as evidence only.
+    median: (Duration, Duration),
 }
 
-fn delta(before: (i64, i64), after: (i64, i64)) -> (i64, i64) {
-    (after.0 - before.0, after.1 - before.1)
-}
-
-/// Time `rounds` snapshot creations and branch creations from them.
-fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> (Duration, Duration) {
+fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> CreationCost {
     let mut snapshots = Vec::new();
     let mut branches = Vec::new();
     for _ in 0..rounds {
@@ -463,7 +463,16 @@ fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> (Duration, 
         client.branch_create(&snapshot.id, None).expect("branch_create");
         branches.push(started.elapsed());
     }
-    (median(snapshots), median(branches))
+    snapshots.sort();
+    branches.sort();
+    CreationCost {
+        fastest: (snapshots[0], branches[0]),
+        median: (snapshots[rounds / 2], branches[rounds / 2]),
+    }
+}
+
+fn delta(before: (i64, i64), after: (i64, i64)) -> (i64, i64) {
+    (after.0 - before.0, after.1 - before.1)
 }
 
 /// The rows of a store's metadata (`meta.sqlite`, layout in
@@ -487,27 +496,42 @@ fn store_rows(store: &Path) -> (i64, i64) {
 }
 
 /// § Testing 3, over interpose: snapshot and branch creation through the
-/// daemon cost the same with 20 files in the branch as with 20 000. The
-/// store does not grow with the tree either: a creation adds a scope row and
-/// copies no object version (a snapshot takes over the branch's delta, a
-/// branch starts with an empty one), so the timed creations add the same
-/// rows to the store's metadata for both trees.
+/// daemon cost the same with 20 files in the branch as with 2 000 and 20 000.
+/// The store does not grow with the tree either: a creation adds a scope row
+/// and copies no object version (a snapshot takes over the branch's delta, a
+/// branch starts with an empty one), so the timed creations add the same rows
+/// to the store's metadata for every tree. The row counts are the exact half of
+/// the check; the timing half is what would catch an O(n) step that writes
+/// nothing, such as a walk of the tree.
+///
+/// The timing compares the FASTEST of `ROUNDS` creations, not the median. On
+/// the shared host a creation's wall time is bimodal: about 1.5-2 ms when the
+/// daemon runs undisturbed, and 20-100 ms when it is descheduled or its
+/// commit's fsync waits behind other I/O. Measured 2026-10-28 on hms at load
+/// 110-160 (agent-harbor `49397b6fd`, 9 rounds per point): the median at 20
+/// files ranged from 5 to 27 ms between three runs a few seconds apart, and
+/// at 20 000 files from 4 to 21 ms, while the fastest sample was 1.4-1.8 ms at
+/// every size. The median is noise from the host; the 1.7 ms -> 23 ms
+/// "growth" this test once reported, and passed only through a 3x + 100 ms
+/// slack, was that noise. The minimum is not, so the bound can be tight: 2x
+/// plus 5 ms. Positive control, same host and day: a walk of the branch's
+/// object table added to snapshot creation made the fastest 20 000-file
+/// snapshot 27 ms against 1.8 ms at 20 files, which this bound rejects and the
+/// old one accepted.
 ///
 /// The tree is written through the branch view (one FUSE create per file):
 /// what is measured is the creation, and a shell under the shim would take
-/// minutes to make 20 000 files on a loaded host. The timing bound is loose
-/// (3x plus 100 ms) because the host is shared; the row counts are exact.
-/// Writing the tree takes over a minute on a loaded host, so nextest gives
-/// this test its own slow-timeout (`.config/nextest.toml`, which says why).
+/// minutes to make 20 000 files on a loaded host. Writing the tree takes over a
+/// minute on a loaded host, so nextest gives this test its own slow-timeout
+/// (`.config/nextest.toml`, which says why).
 #[test]
 fn interpose_persistent_store_snapshot_and_branch_creation_is_o1() {
     let _lock = guard();
     if fuse_unavailable("interpose_persistent_store_snapshot_and_branch_creation_is_o1") {
         return;
     }
-    const SMALL: usize = 20;
-    const LARGE: usize = 20_000;
-    const ROUNDS: usize = 7;
+    const SIZES: [usize; 3] = [20, 2_000, 20_000];
+    const ROUNDS: usize = 15;
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
@@ -525,48 +549,60 @@ fn interpose_persistent_store_snapshot_and_branch_creation_is_o1() {
     };
     let mut client = daemon.client();
 
-    populate(0, SMALL);
-    // One creation commits what the tree's writes left dirty; the timed
-    // ones then measure creation alone.
-    time_creation(&mut client, 1);
-    let small_before = store_rows(&store);
-    let (small_snapshot, small_branch) = time_creation(&mut client, ROUNDS);
-    let small_rows = delta(small_before, store_rows(&store));
+    let mut measured = Vec::new();
+    let mut written = 0;
+    for files in SIZES {
+        populate(written, files);
+        written = files;
+        // One creation commits what the tree's writes left dirty; the timed
+        // ones then measure creation alone.
+        time_creation(&mut client, 1);
+        let before = store_rows(&store);
+        let cost = time_creation(&mut client, ROUNDS);
+        let rows = delta(before, store_rows(&store));
+        measured.push((files, cost, rows));
+    }
 
-    populate(SMALL, LARGE);
-    time_creation(&mut client, 1);
-    let large_before = store_rows(&store);
-    let (large_snapshot, large_branch) = time_creation(&mut client, ROUNDS);
-    let large_rows = delta(large_before, store_rows(&store));
-
-    let evidence = format!(
-        "snapshot {small_snapshot:?} -> {large_snapshot:?}, branch {small_branch:?} -> \
-         {large_branch:?}, (object, scope) rows added {small_rows:?} -> {large_rows:?} \
-         ({SMALL} -> {LARGE} files, {ROUNDS} rounds)"
-    );
+    let evidence = measured
+        .iter()
+        .map(|(files, cost, rows)| {
+            format!(
+                "{files} files: fastest snapshot {:?} branch {:?}, median snapshot {:?} \
+                 branch {:?}, (object, scope) rows added {rows:?}",
+                cost.fastest.0, cost.fastest.1, cost.median.0, cost.median.1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let evidence = format!("{evidence} ({ROUNDS} rounds each)");
     let _ = writeln!(std::io::stdout(), "creation cost: {evidence}");
-    let bound = |small: Duration| small * 3 + Duration::from_millis(100);
-    assert!(
-        large_snapshot <= bound(small_snapshot),
-        "snapshot creation grew with the tree: {evidence}"
-    );
-    assert!(
-        large_branch <= bound(small_branch),
-        "branch creation grew with the tree: {evidence}"
-    );
-    assert_eq!(
-        large_rows, small_rows,
-        "creation added metadata that grows with the tree: {evidence}"
-    );
-    assert_eq!(
-        large_rows.1,
-        2 * ROUNDS as i64,
-        "one scope per snapshot and per branch: {evidence}"
-    );
-    assert!(
-        large_rows.0 <= ROUNDS as i64,
-        "creation copied object versions: {evidence}"
-    );
+    let bound = |small: Duration| small * 2 + Duration::from_millis(5);
+    let (_, smallest, small_rows) = &measured[0];
+    for (files, cost, rows) in &measured[1..] {
+        assert!(
+            cost.fastest.0 <= bound(smallest.fastest.0),
+            "snapshot creation grew with the tree at {files} files: {evidence}"
+        );
+        assert!(
+            cost.fastest.1 <= bound(smallest.fastest.1),
+            "branch creation grew with the tree at {files} files: {evidence}"
+        );
+        assert_eq!(
+            rows, small_rows,
+            "creation added metadata that grows with the tree: {evidence}"
+        );
+    }
+    for (_, _, rows) in &measured {
+        assert_eq!(
+            rows.1,
+            2 * ROUNDS as i64,
+            "one scope per snapshot and per branch: {evidence}"
+        );
+        assert!(
+            rows.0 <= ROUNDS as i64,
+            "creation copied object versions: {evidence}"
+        );
+    }
     drop(daemon);
 }
 

@@ -91,6 +91,17 @@ impl AccountHealthMonitor {
         self.lock().is_unhealthy(&ah_account_limits::account_id(agent, name))
     }
 
+    /// Every record, by account id (`<agent>:<name>`), for the admin
+    /// surface's status and metrics (`crate::remote::observability`).
+    pub fn records(&self) -> Vec<AccountHealthRecord> {
+        self.lock().records().cloned().collect()
+    }
+
+    /// Whether a second-channel check is installed.
+    pub fn has_second_channel(&self) -> bool {
+        self.inner.second_channel.get().is_some()
+    }
+
     /// The record of `name` of `agent`, if it has one.
     pub fn record(&self, agent: AgentSoftware, name: &str) -> Option<AccountHealthRecord> {
         self.lock().record(&ah_account_limits::account_id(agent, name)).cloned()

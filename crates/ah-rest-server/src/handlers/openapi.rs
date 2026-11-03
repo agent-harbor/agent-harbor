@@ -170,6 +170,8 @@ use utoipa::OpenApi;
             ah_rest_api_contract::SessionCacheWarmthEvent,
             ah_rest_api_contract::SessionLlmTrafficEvent,
             ah_rest_api_contract::SessionLlmTrafficCapReachedEvent,
+            ah_rest_api_contract::SessionProxySilenceEvent,
+            ah_rest_api_contract::SessionInvestigationVerdictEvent,
             ah_domain_types::OperatingSystem,
             ah_rest_api_contract::SwitchOsRequest,
             ah_rest_api_contract::SwitchOsFence,

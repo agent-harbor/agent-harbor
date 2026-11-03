@@ -552,7 +552,7 @@ Each verification entry MUST have core identification and status properties, and
 
 ### Verification Pointer Forms
 
-A `test_name` is one of exactly four forms. The form is decided by the value
+A `test_name` is one of exactly six forms. The form is decided by the value
 itself, in the order listed; there is no other classification rule, and in
 particular **the presence of whitespace in a `test_name` carries no meaning**.
 
@@ -623,12 +623,38 @@ affordance for authors, not part of the pointer syntax.
    field and `ah lint --status-gate`, not this check, are what assert that a
    test actually runs and passes.
 
-4. **Rust pointer.** Otherwise: `test_name` is a Rust test function name and
+4. **C# pointer.** `file` names a `.cs` file. `test_name` is the name of a
+   test method declared in that file: an NUnit `[Test]`/`[TestCase]`, xUnit
+   `[Fact]`/`[Theory]` or MSTest `[TestMethod]` method, all of which are
+   ordinary methods. It must appear as a declaration, its return type
+   (`void`, `Task` or `ValueTask`, optionally generic such as `Task<int>`)
+   followed by `<name>(`; a call site does not resolve, and the attribute is
+   not required (as `#[test]` is not for form 6). A `.`-qualified prefix
+   (`Namespace.Class.Method`, as `dotnet test --filter` spells it) is
+   accepted; only the final segment is matched. A display name
+   (`DisplayName =`, `TestName =`) is not a pointer: name the method. The
+   scan is lexical, as form 3's is: a declaration inside a comment still
+   resolves. Two kinds of test method are not resolvable, because their
+   return type is not one of those named: an NUnit test that returns a
+   value for `ExpectedResult`, and one whose generic return type contains
+   parentheses (a tuple, `Task<(int, string)>`). Point at either with a
+   command pointer (form 1).
+
+5. **Shell pointer.** `file` names a `.sh` or `.bash` file. `test_name` is a
+   function the script defines, in either syntax bash accepts: `<name>()`
+   (whitespace allowed before the parentheses) or `function <name>` (with or
+   without `()`), at the start of a line after optional indentation. A name
+   that appears only in a comment, or only as a command, does not resolve.
+   A script that is itself one test, with no function per check, is pointed
+   at with a command pointer (form 1), such as `bash harness/run-eval.sh`; a
+   `file` given with it is validated for existence.
+
+6. **Rust pointer.** Otherwise: `test_name` is a Rust test function name and
    must appear in `file` as `fn <name>(` or `async fn <name>(`. A `::`-path
    prefix (e.g. `spec::tests::test_thing`) is accepted; only the final segment
    is matched against the function definition.
 
-Forms 2–4 are all _test pointers_: `file` is mandatory for them once `status`
+Forms 2–6 are all _test pointers_: `file` is mandatory for them once `status`
 is non-`pending` and test-existence checking is enabled, and the linter fails
 if the named test cannot be found in the named file. Only form 1 waives `file`.
 
@@ -652,6 +678,9 @@ Test names must be:
    - `just` for Justfile targets (e.g., `just test-fuse-basic-ops`)
    - TypeScript/JavaScript pointers take **no** prefix: the pointer is the
      `it()`/`describe()` title verbatim, so that the linter can find it.
+   - C# and shell pointers are the method or function name as declared, in
+     the convention of the file's own test suite (C# methods are commonly
+     PascalCase).
 
 **Examples:**
 
@@ -1002,7 +1031,7 @@ structure and vocabulary only. Rules 1 and 2 below therefore describe
 `--check-tests` behaviour; rules 3–5 apply always.
 
 1. For test pointers (see [Verification Pointer Forms](#verification-pointer-forms),
-   forms 2–4) with `status: passing` or `status: failing`:
+   forms 2–6) with `status: passing` or `status: failing`:
    - `file` property MUST be present
    - `file` MUST name exactly one path, and that path MUST exist in the repository
    - `test_name` MUST resolve within the specified `file`, per that pointer's form

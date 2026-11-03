@@ -50,6 +50,9 @@
 //! Every fixture value is invented; the test log records commands and
 //! outcomes with the login address replaced by `<redacted>`.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
 mod inbound_email_support;
 #[path = "../../ah-rest-server/tests/login_mailboxes_support/mod.rs"]
@@ -433,7 +436,9 @@ async fn sign_in_with_sealed_totp(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_seals_a_passkey_and_a_totp_seed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-passkey-and-totp");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -552,7 +557,9 @@ async fn test_enroll_command_seals_a_passkey_and_a_totp_seed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_failed_ceremony_keeps_the_intent() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-failed-ceremony");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -668,7 +675,9 @@ async fn test_enroll_command_failed_ceremony_keeps_the_intent() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_email_enrollment_mints_an_inbound_address() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("email-enrollment-mints-an-inbound-address");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -768,7 +777,9 @@ async fn test_email_enrollment_mints_an_inbound_address() {
 /// mailbox: the server's `login-mailbox-exists` refusal fails the command,
 /// and the intent stays for the operator (who rotates instead).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_email_enrollment_of_an_account_with_a_mailbox_is_refused() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("email-enrollment-existing-mailbox");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -819,7 +830,9 @@ async fn test_email_enrollment_of_an_account_with_a_mailbox_is_refused() {
 /// anything runs when the consent page to drive is not named: no real
 /// provider's page is built in, and nothing is half-done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refuses_an_intent_with_a_token_mint() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-token-mint");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -1018,7 +1031,9 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
 /// in the vault. The mock provider issued exactly that token (SHA-256), saw
 /// one approval for the signed-in account and one probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enrollment_completion_mints_a_setup_token() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enrollment-completion-mints-a-setup-token");
     let home = ClientHome::new();
     home.init_vault();
@@ -1150,7 +1165,9 @@ async fn test_enrollment_completion_mints_a_setup_token() {
 /// runs it holds the lock itself (covered by the successful mint test, which
 /// asserts the lock file is gone afterwards).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refuses_a_profile_another_process_holds() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-profile-lock");
     let home = ClientHome::new();
     home.init_vault();
@@ -1230,7 +1247,9 @@ async fn test_enroll_command_refuses_a_profile_another_process_holds() {
 /// A mint the provider refuses seals nothing and keeps the token factor
 /// pending for a retry: the REST status says `failed`, the intent stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refused_mint_keeps_the_token_factor() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-refused-mint");
     let home = ClientHome::new();
     home.init_vault();
@@ -1320,7 +1339,9 @@ async fn test_enroll_command_refused_mint_keeps_the_token_factor() {
 /// password flow, so the test hands the captured session token to the
 /// production store with `ah credentials mint --from-stdin`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_scenario_two_enrolled_factors_sign_in_and_reach_the_agent_launch() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("scenario-two-enroll-then-sign-in");
     let home = ClientHome::new();
     home.init_vault();

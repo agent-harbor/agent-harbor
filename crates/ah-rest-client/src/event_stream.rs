@@ -55,8 +55,11 @@ pub enum SseItem {
 
 /// Incremental `text/event-stream` decoder: feed it body chunks, get back the
 /// events and comments they complete.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseDecoder {
+    /// The largest line or event accepted ([`MAX_SSE_EVENT_BYTES`] unless set
+    /// with [`SseDecoder::with_max_bytes`]).
+    max_bytes: usize,
     /// Bytes of the current, not yet terminated line.
     line: Vec<u8>,
     /// The previous chunk ended in CR, so a leading LF of the next chunk is
@@ -68,13 +71,34 @@ pub struct SseDecoder {
     id: Option<String>,
 }
 
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_SSE_EVENT_BYTES)
+    }
+}
+
 impl SseDecoder {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A decoder that accepts lines and events of up to `max_bytes`, for a
+    /// stream whose events may be larger than [`MAX_SSE_EVENT_BYTES`] (the
+    /// account limits snapshot of a whole fleet, milestone AL40).
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            line: Vec::new(),
+            pending_cr: false,
+            event: None,
+            data: String::new(),
+            has_data: false,
+            id: None,
+        }
+    }
+
     /// Decode `chunk`, returning every item it completes. Fails when a line or
-    /// an event exceeds [`MAX_SSE_EVENT_BYTES`].
+    /// an event exceeds the decoder's limit ([`MAX_SSE_EVENT_BYTES`] by default).
     pub fn push(&mut self, chunk: &[u8]) -> RestClientResult<Vec<SseItem>> {
         let mut items = Vec::new();
         for &byte in chunk {
@@ -91,7 +115,7 @@ impl SseDecoder {
                     self.finish_line(&mut items)?;
                 }
                 other => {
-                    if self.line.len() >= MAX_SSE_EVENT_BYTES {
+                    if self.line.len() >= self.max_bytes {
                         return Err(RestClientError::Sse(
                             "event stream line exceeds the size limit".to_string(),
                         ));
@@ -137,7 +161,7 @@ impl SseDecoder {
                 }
                 self.data.push_str(value);
                 self.has_data = true;
-                if self.data.len() > MAX_SSE_EVENT_BYTES {
+                if self.data.len() > self.max_bytes {
                     return Err(RestClientError::Sse(
                         "event stream event exceeds the size limit".to_string(),
                     ));

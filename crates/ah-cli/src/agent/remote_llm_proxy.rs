@@ -56,6 +56,7 @@ use ah_domain_types::AgentSoftware;
 pub use ah_tui::record::{RECORD_LLM_PROXY_ENV, RecordedLlmProxy};
 use anyhow::Context as _;
 
+use crate::connect_retry::ConnectRetry;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
@@ -102,6 +103,11 @@ pub struct RemoteLlmProxyLaunch {
     /// address.
     #[cfg(target_os = "linux")]
     linux_sandbox_route: std::sync::OnceLock<LinuxSandboxRoute>,
+    /// The launch's one budget for retrying transient connection and name
+    /// resolution failures, drawn from by every call to the server and the
+    /// proxy and by the proxy host's lookup (decision Q103), so the latency
+    /// the retries add to the launch stays bounded.
+    connect_retry: ConnectRetry,
 }
 
 impl RemoteLlmProxyLaunch {
@@ -121,6 +127,23 @@ impl RemoteLlmProxyLaunch {
     /// to (`None` when it joined a session opened elsewhere).
     pub fn selected_account(&self) -> Option<&str> {
         self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
+
+    /// The OpenCode provider whose models the session must run (decision
+    /// Q106): the provider of the placeholder login of the capture session
+    /// this launch opened, or of the one it joins (as [`prepare_relay`] will
+    /// find it). Every OpenCode account carries one, a provider API key
+    /// included (Q106 as amended on 2026-11-02). `None` when the launch
+    /// serves another agent, when the session carries a login OpenCode
+    /// cannot use, or before a session is opened.
+    pub fn opencode_session_provider(&self) -> Option<String> {
+        if self.served_agent != AgentSoftware::Opencode || self.bridge.is_some() {
+            return None;
+        }
+        session_opencode_provider(
+            self.proxy.url.origin(),
+            self.opened.clone().or_else(joined_capture_session),
+        )
     }
 
     /// The agent whose provider traffic the launch carries, and whose
@@ -262,8 +285,19 @@ impl RemoteLlmProxyLaunch {
         }
         let url = &self.proxy.url;
         let addresses: Vec<std::net::IpAddr> = if names_a_host(url) {
-            tokio::net::lookup_host((url.bare_host(), url.port()))
+            // A busy resolver (an mDNS responder answering `EBUSY` for a
+            // `.local` name) is retried within the launch's budget (Q103).
+            self.connect_retry
+                .run(
+                    &format!("resolve {}", url.bare_host()),
+                    || tokio::net::lookup_host((url.bare_host(), url.port())),
+                    crate::connect_retry::transient_lookup_failure,
+                )
                 .await
+                .map_err(|failed| {
+                    let note = failed.note();
+                    anyhow::anyhow!("{}{note}", failed.error)
+                })
                 .with_context(|| {
                     format!(
                         "resolve the remote LLM proxy's host {} on this host, to route the \
@@ -665,6 +699,7 @@ pub fn resolve_for_launch(
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
+        connect_retry: ConnectRetry::new(),
     }))
 }
 
@@ -728,7 +763,8 @@ pub async fn open_capture_session(
         return Ok(Some(launch));
     }
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
     match client.prepare(&params).await {
         Ok(prepared) => {
             let issued = prepared.capture_session;
@@ -1204,6 +1240,17 @@ async fn credential_shim_for_launch(
     }
 }
 
+/// The OpenCode provider of `session`'s placeholder login (decision Q106),
+/// when `session` is a capture session on the proxy at `url` (the check
+/// [`prepare_relay`] makes before joining it) and its descriptor names a
+/// login OpenCode uses. A malformed descriptor names none here;
+/// [`prepare_relay`] refuses it when the relay is prepared.
+fn session_opencode_provider(url: &str, session: Option<RecordedLlmProxy>) -> Option<String> {
+    let session = session.filter(|session| session.url == url)?;
+    let descriptor: PlaceholderDescriptor = serde_json::from_value(session.placeholder?).ok()?;
+    descriptor.opencode_provider().map(str::to_string)
+}
+
 /// Obtain the verified CA, the device token and a capture session for
 /// `launch` — or join `joined`, a capture session the recorded launcher
 /// opened for the same proxy.
@@ -1213,7 +1260,8 @@ async fn prepare_relay(
     joined: Option<RecordedLlmProxy>,
 ) -> anyhow::Result<PreparedRelay> {
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
     let url = launch.proxy.url.origin().to_string();
     let failed = |error: crate::llm_proxy_client::RemoteProxyClientError| {
         anyhow::anyhow!(
@@ -1702,6 +1750,22 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .filter(|host| ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host))
         .collect()
 }
+
+/// Decision Q104: a remote-mode Claude Code does not update itself.
+/// `DISABLE_AUTOUPDATER=1` is Claude Code's documented switch
+/// (<https://code.claude.com/docs/en/settings#environment-variables>; read
+/// from the bundle of 2.1.312, where it outranks `autoUpdates` in
+/// `~/.claude.json`, which a native install ignores when
+/// `autoUpdatesProtectedForNative` is set). It is set in the launch's
+/// environment only, never in the user's settings. The proxy's handling of a
+/// Claude Code session (its placeholder logins, the path allowlist, the
+/// credential-switching strategy, which is measured per version) is known for
+/// the versions it was read from and measured on; an update the agent
+/// installs mid-session, or for the next session, moves it to a version
+/// nobody checked, outside the fleet's pin. Updating stays the operator's
+/// decision (`claude update`, the package manager, the fleet pin).
+pub(crate) const CLAUDE_AUTOUPDATER_DISABLED: (&str, Option<&str>) =
+    ("DISABLE_AUTOUPDATER", Some("1"));
 
 /// The variables every remote-mode Claude Code launch removes besides the
 /// credential variables (decision Q44, read from Claude Code 2.1.300): each
@@ -2212,6 +2276,9 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // proxy or off the account it serves.
     if agent == AgentSoftware::Claude {
         overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        // Decision Q104: the session keeps the version it was launched at
+        // (`CLAUDE_AUTOUPDATER_DISABLED`).
+        overrides.push(CLAUDE_AUTOUPDATER_DISABLED);
     }
     // cursor-agent (decision Q45): its endpoint variables would take it
     // around the proxy, and its credential store is the in-memory one, so it
@@ -2293,6 +2360,79 @@ mod tests {
             allow_plain_http: false,
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
+        }
+    }
+
+    /// Q106: the provider a remote-mode OpenCode's model is chosen for comes
+    /// from the placeholder login of the capture session the launch opened
+    /// or joins on the same proxy: `openai` for a held ChatGPT (Codex) login,
+    /// `xai` for a held SuperGrok (grok) login, the gateway of a Zen key;
+    /// none for a session on another proxy, without a descriptor or with one
+    /// OpenCode cannot use.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_provider_follows_the_sessions_placeholder_login() {
+        let url = "https://proxy.example.com:18443";
+        let session = |url: &str, placeholder: Option<serde_json::Value>| {
+            Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-1".to_string(),
+                placeholder,
+            })
+        };
+        let codex = serde_json::json!({"shape": "codex-chatgpt", "account_id": "acct"});
+        let grok = serde_json::json!({
+            "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "fake"
+        });
+        let zen = serde_json::json!({"shape": "opencode-key", "provider": "opencode"});
+        let agy = serde_json::json!({"shape": "agy-google", "auth_method": "consumer"});
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(codex.clone()))).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(grok))).as_deref(),
+            Some("xai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(zen))).as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(agy))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, session(url, None)), None);
+        assert_eq!(
+            session_opencode_provider(url, session("https://other.example.com", Some(codex))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, None), None);
+    }
+
+    /// Decision Q106 as amended: a session on an OpenCode account that is a
+    /// provider API key names that provider through its `opencode-key`
+    /// descriptor, so `remote_proxy_model` pins `<provider>/<built-in model>`
+    /// as it does for a held ChatGPT login (`ah_agents::opencode_model_for_provider`
+    /// has a built-in model for each of these providers; the real-OpenCode run is
+    /// `e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_provider_follows_an_api_key_accounts_session() {
+        let url = "https://proxy.example.com:18443";
+        for provider in ah_credentials::opencode_login::PROVIDER_KEY_PROVIDERS {
+            let session = Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-key".to_string(),
+                placeholder: Some(
+                    serde_json::json!({"shape": "opencode-key", "provider": provider}),
+                ),
+            });
+            assert_eq!(
+                session_opencode_provider(url, session).as_deref(),
+                Some(provider),
+                "{provider}"
+            );
         }
     }
 
@@ -2531,6 +2671,7 @@ mod tests {
     /// naming the bridge and `ah <agent>`; other guests are left to the guest
     /// checks.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_acp_client_is_refused_in_a_guest() {
         let bridge = acp_bridge::resolve(Some("codex-acp")).expect("bridge");
         let refusal = refuse_bridge_in_guest(true, Some(&bridge)).expect_err("guest").to_string();
@@ -2546,6 +2687,7 @@ mod tests {
     /// ACP client's environment with the session home as `HOME`, as
     /// `ah tui acp-client --session-home` runs it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_bridged_agent_view_has_the_session_home() {
         let mut prepared = std::process::Command::new("ah");
         prepared
@@ -2835,6 +2977,34 @@ mod tests {
             !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
             "only cursor-agent's launch selects its credential store"
         );
+    }
+
+    /// Decision Q104: a remote-mode Claude Code launch disables Claude Code's
+    /// auto-updater in its own environment (the last word, so an exported
+    /// `DISABLE_AUTOUPDATER=0` cannot turn it back on), and no other agent's
+    /// launch sets Claude Code's variable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_remote_launch_disables_the_auto_updater() {
+        let overrides = agent_environment_overrides(AgentSoftware::Claude);
+        let last = overrides
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "DISABLE_AUTOUPDATER")
+            .expect("DISABLE_AUTOUPDATER is set");
+        assert_eq!(last.1, Some("1"));
+        for agent in [
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+        ] {
+            assert!(
+                !agent_environment_overrides(agent)
+                    .iter()
+                    .any(|(name, _)| *name == "DISABLE_AUTOUPDATER"),
+                "{agent:?}"
+            );
+        }
     }
 
     /// G9 (decisions Q53-Q55): a remote Goose launch carries the placeholder
@@ -3366,6 +3536,7 @@ mod tests {
         /// share the agent's view of its files) the shim runs, rooted at
         /// the session's `GOOSE_PATH_ROOT`.
         #[test]
+        #[serial_test::parallel(env)]
         fn goose_on_a_chatgpt_login_runs_a_shim_where_its_relay_runs() {
             let descriptor = chatgpt();
             for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
@@ -3391,6 +3562,7 @@ mod tests {
         /// either (Q2 of the shim spec is open for Windows as a whole); the
         /// agent whose shim would run on Linux is substituted.
         #[test]
+        #[serial_test::parallel(env)]
         fn a_windows_host_falls_back_to_substitution() {
             let descriptor = chatgpt();
             let goose = login(
@@ -3420,6 +3592,7 @@ mod tests {
         /// the session is substituted, before the agent is even asked its
         /// version.
         #[test]
+        #[serial_test::parallel(env)]
         fn another_sandbox_falls_back_to_substitution() {
             let descriptor = chatgpt();
             let goose = login(
@@ -3449,6 +3622,7 @@ mod tests {
         /// to a rewritten `auth.json`, so it runs no shim (M6) and no `503`
         /// is spent on a switch it would not see.
         #[test]
+        #[serial_test::parallel(env)]
         fn opencode_with_its_login_in_the_environment_is_substituted() {
             let descriptor = chatgpt();
             let delivered = shim_login(
@@ -3472,6 +3646,7 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn agents_and_versions_without_a_native_login_plan_are_substituted() {
             let descriptor = chatgpt();
             let file = || login(&descriptor, LoginDelivery::NativeFile, ConfigRoot::Home);
@@ -3593,6 +3768,7 @@ mod tests {
         /// placeholder into (Claude Code's secure-storage directory, grok's
         /// `GROK_HOME`), for their measured versions.
         #[test]
+        #[serial_test::parallel(env)]
         fn claude_code_and_grok_run_a_shim_for_m1_prime_on_linux() {
             for (agent, descriptor, version, layout) in [
                 (
@@ -3658,6 +3834,7 @@ mod tests {
         /// sandbox whose shim placement is not settled, and for versions
         /// outside the measured ranges: those sessions are substituted.
         #[test]
+        #[serial_test::parallel(env)]
         fn m1_prime_is_substituted_off_linux_and_outside_the_measured_versions() {
             for (agent, descriptor, version, layout) in [
                 (
@@ -3708,7 +3885,7 @@ mod tests {
                 (
                     AgentSoftware::Claude,
                     claude(),
-                    "2.1.312",
+                    "2.1.317",
                     ConfigRoot::ClaudeSecureStorage,
                 ),
                 (AgentSoftware::Grok, grok(), "1.0.70", ConfigRoot::GrokHome),
@@ -3733,6 +3910,7 @@ mod tests {
         /// Goose's login lives in the session `GOOSE_PATH_ROOT` the launch
         /// wrote; without one there is no root to write.
         #[test]
+        #[serial_test::parallel(env)]
         fn goose_is_rooted_at_its_session_path_root() {
             let descriptor = chatgpt();
             let home = held_placeholder::PlaceholderHome {

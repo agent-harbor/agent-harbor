@@ -180,7 +180,24 @@ pub fn get_worktree_suffix() -> Option<String> {
 /// enrollment daemon (owned by `ah-enroll`, and removed with its
 /// `RuntimeDirectory` when that service stops), and a socket whose directory
 /// another account owns fails the client's trust check.
-#[cfg(target_os = "linux")]
+///
+/// # Why this is defined on every platform
+///
+/// Only Linux ever *resolves* this path (see [`DaemonPaths::socket_path`] and
+/// `select_linux_production_socket`, which stay `#[cfg(target_os = "linux")]`
+/// because they implement Linux-only behaviour). Recognising the path is a
+/// different question from resolving it: the test-harness guard
+/// ([`crate::test_harness::is_machine_wide_snapshots_socket`]) must answer
+/// "is this socket the machine-wide daemon's?" the same way on every platform,
+/// because a socket path can arrive from anywhere — an
+/// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` inherited from a Linux-shaped CI
+/// environment, a recorded session being replayed, a developer copying a
+/// command from a Linux host. Gating the *constant* on Linux therefore gates
+/// the *refusal* on Linux, which is fail-open: the predicate would answer
+/// `false` on macOS for the one socket it exists to reject. Naming a `/run`
+/// path that does not exist on macOS or Windows costs nothing and fails
+/// closed — the socket is refused, and a refusal of a path no local daemon
+/// listens on can only reject a mistake.
 pub const LINUX_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 
 /// Choose the production Linux socket from its two candidates.

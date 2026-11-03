@@ -5,6 +5,13 @@
 
 ## Client side
 
+> ☐ **To be replaced.** How the agent's traffic reaches the proxy (the device
+> relay and `HTTPS_PROXY`, steps 3-5 below) is replaced by the local capture
+> listener with the remote proxy as its upstream
+> ([Unified-Capture-Path.md](Unified-Capture-Path.md), UCP-AREQ1). The rest of
+> this section (the token, the CA, the capture session, the placeholders)
+> describes what runs today.
+
 ```toml
 [llm-proxy]
 url = "https://proxy.example.internal:18443"
@@ -475,6 +482,190 @@ and the created pipe passing the owner-only check; `cmd.exe` unable to read
 the pipe once the relay has; and a pipe that grants Everyone access refused
 by the relay.
 
+## The relay's tunnel log (decision Q104)
+
+_Decision Q104 (2026-10-29; Q103 is taken by a change pending elsewhere)._
+
+**Why.** An agent learns that a tunnel was refused, never by which hop or why.
+Claude Code 2.1.312 reports any non-`200` answer to its `CONNECT` as
+`Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused
+the tunnel: check its credentials and that it allows this host`, after retrying
+(measured with `claude -p` and a stand-in proxy answering every `CONNECT`
+`502`: about 50 `CONNECT`s to `api.anthropic.com` over three minutes before
+that message; a `403` is retried the same way). OpenCode 1.19.4 behaves differently: it retries a `CONNECT` `502` nine times over 66 s and a `403` once, failing within 5 s, which is why the proxy answers its own policy refusals `403` since decision Q111 ([Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)). Before Q104 the device relay, which answers most of those
+refusals itself, logged them only on its stderr, which in an interactive
+session is the agent's terminal and is drawn over by the agent's screen, and
+it did not log the most frequent ones at all (a target it could not dial from
+the device, a proxy it could not reach). The fleet report behind Q104 (an
+interactive `ai --ah-lite --no-tmux claude` that never got a reply, with no
+`/v1/messages` in the proxy host's log) could therefore not say which tunnel
+was refused.
+
+**Rule.** Every request the relay answers is recorded once, on the relay, with
+its method, its target (a `CONNECT`'s `host:port`; any other request's scheme
+and authority, without user information, path or query), the host, the route (`remote_proxy`, `device` or `none`),
+the status the agent was answered and, for a refusal, the reason code and a
+detail:
+
+| Refusal                                                             | Status              | Code                                                                                          |
+| ------------------------------------------------------------------- | ------------------- | --------------------------------------------------------------------------------------------- |
+| A non-provider target the device cannot reach (dial, timeout)       | `502`               | `remote_relay_tunnel_failed` (detail: the dial error)                                         |
+| The remote proxy cannot be reached, or closes before answering      | `502`               | `remote_relay_proxy_unreachable`                                                              |
+| The remote proxy's name does not resolve, and no last address works | `502`               | `remote_relay_proxy_lookup_failed` (Q112)                                                     |
+| The remote proxy's certificate is not the verified CA's             | `502`               | `remote_relay_proxy_tls_failed`                                                               |
+| A refusal of the remote proxy, passed on verbatim                   | proxy's             | the proxy's JSON `error` (`remote_proxy_capture_session_rejected`, …)                         |
+| Not `CONNECT`; a malformed head or target; a guest without its key  | `405`, `400`, `407` | `remote_relay_connect_only`, `remote_relay_bad_request`, `remote_relay_guest_access_required` |
+
+Where it is recorded:
+
+- `relay-tunnels.jsonl` in the launch's output directory
+  (`$AH_REQUEST_CAPTURE_OUT_DIR`, else
+  `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`; owner-only, its
+  path is in `launcher.json` as `tunnel_log`): one JSON line per request,
+  `{"time", "method", "target", "host", "route", "outcome": "refused" |
+"tunnelled", "status", "code", "detail"}`. Opened tunnels are recorded too,
+  so the file also says which hosts the agent reached and how. On Unix the
+  file is opened without following a symbolic link, must be a regular file of
+  the user with one link, and is made `0600` in a directory made `0700` (a
+  directory of another user is refused, and the relay runs without the
+  file). The file is bounded: past 4 MiB it records refusals only, and past
+  8 MiB one `{"outcome": "log_full"}` line and nothing more; the `tracing`
+  log and the end-of-session line still count every refusal (the tally keeps
+  at most 256 distinct host and code pairs, the rest counted as one).
+- The relay's `tracing` log (`warn` for a refusal, `device relay: refused a
+request`; `debug` for an opened tunnel).
+- Once the agent has exited, when the terminal is the operator's again, one
+  line on the relay's stderr names what it refused:
+  `[llm-api-proxy] device relay: refused N request(s) the agent made: <host>
+(<code>) xK, …; every tunnel is logged in <path>`.
+
+Nothing recorded is secret: a target is a host and a port, a refusal of the
+proxy is recorded by its status and code (the proxy never echoes the token),
+and neither the device token nor the capture session id, nor any header,
+query or body, is written. Every field is cut to 256 characters with control
+and non-ASCII characters replaced by `?`, since the `tracing` log and the
+end-of-session line reach a terminal. The relay
+sees no path inside a tunnel: the remote proxy logs the paths it refuses
+(`remote_proxy_path_refused`, with host, method and path), and since Q104 it
+also logs, with the target and a code, the `CONNECT` refusals it answered
+without a line before: a target outside its routes
+(`remote_proxy_connect_unrouted`, now a JSON body), a malformed target
+(`remote_proxy_connect_bad_target`), an auth host its CA does not permit
+(`remote_proxy_ca_rotation_required`) and a request naming no capture session
+(`remote_proxy_capture_session_required`).
+
+**What the fleet reports show, read with this rule.** 🚧 The cause is not
+established. Two reports, both Claude Code 2.1.312 under `ai --ah-lite`:
+
+- Linux, interactive (`--no-tmux`): `ERR_PROXY_TUNNEL`, retried; the proxy
+  host logged the capture session issued, the two path refusals above
+  (answered `403` inside an open tunnel, not tunnel refusals) and no
+  `/v1/messages`. One-shot `-p` on Linux answers.
+- macOS, one-shot (`-p hi`, pin 52c70a86, proxy trust reported OK): no
+  output until killed at 300 s; the proxy host logged `issued capture
+session … agent=claude` and nothing after it. Codex on the same device
+  answers through the same relay and proxy, so the device's path to the
+  proxy works for Codex.
+
+Every `CONNECT` refusal the remote proxy can give for `api.anthropic.com` once
+a capture session is issued was already logged on the proxy host, and the
+reports have none, so whatever stopped Claude Code happened on the device: a
+refusal the relay answered itself (which the pin's relay did not log), or no
+tunnel request reaching the relay at all. Open hypotheses, none favoured:
+
+- something in how Claude Code 2.1.312 opens its tunnels or uses the proxy
+  variables, which Codex does not share;
+- how it reads its credentials (on macOS the Keychain before the file), so
+  that it waits or fails before its first model request;
+- the session's projection of its login or settings (the placeholder, the
+  subscription type, the connector configuration);
+- the relay's own refusals: `remote_relay_proxy_unreachable` (the relay
+  opens a connection to the proxy per tunnel, and without the sandbox
+  resolves the proxy's name each time) or `remote_relay_tunnel_failed` for a
+  non-provider host Claude Code waits on. _Confirmed for the first one on
+  2026-10-31 and 2026-11-02 by the tunnel logs of fleet sessions: a device's
+  `.local` lookups failing for seconds at a time. Addressed by Q112
+  ([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112))._
+
+The same composition with the real Claude Code 2.1.312 and 2.1.300, on a
+held claude.ai login and on a setup token, completes its turn through the
+real relay and proxy on Linux here (§ Tests); it was not run on macOS. The
+next occurrence is identified by `relay-tunnels.jsonl` (every request the
+relay answered, or its absence if Claude Code never reached the relay) and
+the relay's end-of-session line on stderr.
+
+**Tests.** `crates/llm-api-proxy/tests/device_relay.rs`
+`device_relay_logs_every_refused_tunnel_with_its_host_and_reason` runs the
+real relay and `serve-remote` with the probe agent: a target the device cannot
+reach is refused `502` and logged with its host, route, code and dial error, a
+refusal of the proxy (an unknown capture session) is logged with the proxy's
+code (and on the proxy), the provider tunnel is logged as opened, neither the
+token nor the capture session reaches the file, and the relay names each
+refusal on its stderr once the agent exits. Before Q104 the file did not
+exist. `serve_remote.rs` `serve_remote_refuses_unrouted_connect_without_dialing`
+checks the proxy's line for an unrouted target; `relay_log::tests` the file,
+its mode and the summary line.
+
+## Claude Code keeps the version it was launched at (decision Q104)
+
+A remote-mode Claude Code launch sets `DISABLE_AUTOUPDATER=1` in the agent's
+environment, as the last word over anything the operator exported. It is
+Claude Code's documented switch
+([settings, environment variables](https://code.claude.com/docs/en/settings#environment-variables));
+read from the bundle of 2.1.312, it outranks `autoUpdates: false` in
+`~/.claude.json`, which a native install ignores when
+`autoUpdatesProtectedForNative` is set. Nothing is written to the user's
+settings. `DISABLE_UPDATES`, which also disables `claude update`, is not set:
+updating stays possible, by the operator.
+
+_Rationale._ What the proxy does for a Claude Code session rests on the
+versions it was read from and measured on: the placeholder logins (Q40, Q99),
+the path allowlist (Q42), the credential-switching strategy, which is chosen
+per measured version
+([3rd-Party-Agents/Claude-Code.md § Credential switching](3rd-Party-Agents/Claude-Code.md#credential-switching)).
+An update Claude Code installs itself, during a session or for the next one,
+takes the device off the fleet's pinned version to one nobody checked: in the
+fleet report the device's Claude Code updated itself from the pinned 2.1.300
+to 2.1.312, whose new requests the allowlist refused. Which version runs is
+the fleet's decision (its pin, the package manager, `claude update`), not the
+agent's. Devcontainer and VM guests get the same variable (Q65's payload is
+built from the same overrides).
+
+_Which launches._ Only a launch of Claude Code in remote mode: `[llm-proxy]
+url` is set and `claude` is not in `direct-agents` (Q5, Q31). `ai --ah-lite`
+runs `ah claude …`, so on a device in remote mode it is covered; the device
+of the fleet report was (the proxy host issued its capture session). A local
+launch, `ai --ah-lite` on a device without a remote proxy among them, does
+not set the variable, and Claude Code may update itself there as before. 🚧
+Open: whether local launches should set it too is the operator's decision
+(nothing in a local launch rests on a measured Claude Code version the way
+the proxy does, but the fleet pin applies to them as well).
+
+**Tests.** `remote_llm_proxy::tests::claude_remote_launch_disables_the_auto_updater`;
+`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+`e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated`
+checks the stand-in agent's environment (the device's own environment does
+not set it); and the real Claude Code below runs with it although the
+environment given to `ah` does not set it.
+
+**The real Claude Code.** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+`e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal`
+runs the real Claude Code TUI through `ah claude --no-sandbox --working-copy
+in-place --fs-snapshots disable --home-isolation host` (the `ai --ah-lite`
+composition) in a private tmux pane, without the switches that turn its
+non-essential traffic, telemetry and auto-updater off, on the proxy host's
+held claude.ai login and on its setup token: each turn is answered through
+the proxy with the account's credential, none of the claude.ai connector
+requests of Q104 is refused (`POST /api/artifacts/mcp`, `GET
+/mcp-registry/v0/servers` and `GET /api/frame/contract/latest` are
+forwarded), every provider tunnel is in the tunnel log as opened and the only
+refusals there are the hosts the test seam keeps off the network
+(`downloads.claude.ai`, `github.com`, `raw.githubusercontent.com` with
+2.1.312), each with its host and code, and Claude Code ran with
+`DISABLE_AUTOUPDATER=1`. Run with Claude Code 2.1.312 and 2.1.300 in a
+private network namespace; before Q104 it failed on the refused
+`/api/artifacts/mcp`.
+
 ## Failure behaviour
 
 An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
@@ -482,6 +673,13 @@ launch with a diagnostic. There is no silent fallback to direct provider
 access. A fallback would send traffic around the user's chosen controls.
 The only direct launches in remote mode are the configured ones of
 § Which agents remote mode applies to (Q31), each announced on stderr.
+
+A call that fails while connecting is first repeated within a bounded
+budget ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+Once the agent runs, each tunnel the relay opens to the proxy is repeated in
+the same way within a budget of its own, and a failed lookup falls back to the
+proxy's last working address
+([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112)).
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a
@@ -509,6 +707,216 @@ launch fails before the agent starts only when no proxy-host account
 satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
 RLP-AREQ6,
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
+
+### Transient connection failures (decision Q103)
+
+Before its agent starts, a launch in remote mode makes a handful of network
+calls: the server's proxy registration and, when the device holds no usable
+token, a device-token registration (`/api/v1/llm-proxy/...` on the Agent
+Harbor server); the proxy's CA certificate when the cached one is stale, and
+the capture session (`/.well-known/agent-harbor/...` on the proxy); and, for
+the Linux namespace sandbox, the lookup of the proxy's host name (Q93). A
+call that fails **while connecting** is repeated before the launch is
+refused:
+
+- **Repeated:** a connection refused, reset or timed out while connecting,
+  an unreachable host or network, and a failed name resolution (including a
+  resolver that answers `EBUSY` or `EAI_AGAIN` for a `.local` name). These
+  fail before the request is sent, so repeating a `POST` cannot open a second
+  capture session or issue a second token. A name that does not resolve is
+  repeated too: an mDNS responder that is busy can answer "no such name", so
+  the device cannot tell a transient lookup failure from a permanent one.
+- **Never repeated:** a TLS failure (an untrusted or mismatched certificate,
+  a handshake the peer did not complete), every answer from the server or
+  the proxy whatever its status (a refusal, a revoked token, `4xx`, `5xx`),
+  and every failure after the request was sent.
+
+The delays are 250 ms, 500 ms, 1 s and 2 s, **3.75 s in all, for the whole
+launch**: every call of one launch draws from the same budget, so a launch
+whose server or proxy is really down fails within a few seconds of the
+failures themselves, however many calls it makes. Each retry is logged
+(`warn`, naming the endpoint, the attempt and the failure); nothing extra is
+printed on stderr, because a retry that succeeds changes nothing the user
+sees. When the budget is spent, the launch fails with the diagnostic of
+§ Failure behaviour, which adds how often it retried, for example
+`the Agent Harbor server <url> is unreachable: <failure> (retried 4 times
+over 3.75 s as a transient connection failure)`.
+
+_Rationale._ On a fleet, a `.local` lookup or a listener can be unavailable
+for a moment, and a one-shot launch that refuses at once fails a run that
+an immediate retry would have served. A short, bounded retry keeps the
+refusal for a server or proxy that is really down, with the same diagnostic,
+and does not repeat anything a retry could apply twice or that a retry
+cannot fix. No flag, configuration key or environment variable is added.
+
+### Transient failures while the agent runs (decision Q112)
+
+Q103 covers the calls a launch makes before its agent starts. Once the agent
+runs, the device relay opens a new connection to the remote proxy for every
+provider `CONNECT`, and unless the launcher gave it an address
+(`--remote-proxy-dial`, the sandboxed launch of Q93) it looks up the proxy's
+host name for each one. Before Q112 a single failed lookup or refused
+connection was answered `502` (`remote_relay_proxy_unreachable`) at once.
+Claude Code reports that as `ERR_PROXY_TUNNEL`; a burst of them uses up its
+own retries and ends the turn.
+
+That is what the fleet saw. On 2026-10-31 a Claude Code session on xps-nixos
+(Wi-Fi, `--no-sandbox`) had 94 refusals in 14 minutes. During the same
+period, 3 of 40 lookups of the proxy's `.local` name on that device answered
+"no such name", while TCP connections and TLS handshakes to the proxy
+completed. On 2026-11-02 sessions on nixos-ci-bare-001 and xps-nixos stopped
+with `ERR_PROXY_TUNNEL` while the proxy on macbook-2012 was up, with no
+restarts and no warnings. On xps-nixos the device's mDNS was failing after a
+system redeploy. The proxy was never the cause: no refusal in those windows is
+an answer of the proxy.
+
+**Why a long-running relay stays broken while a new launch works.** On a
+NixOS device, a Nix-built program such as the relay resolves names through
+`nscd`. It cannot load the host's mDNS module itself, so in-process it fails
+every `.local` lookup with `EBUSY` (`Device or resource busy (os error 16)`),
+while DNS names still resolve. After one failed or timed-out exchange with
+`nscd`, glibc stops asking `nscd` for that process's next 100 host lookups
+(`NSS_NSCD_RETRY`) and resolves them in-process. The count covers every host
+lookup the process makes, including those for the non-provider targets it
+tunnels from the device. So a single moment of
+`nscd` trouble costs a long-running relay about 100 failed tunnels in a row,
+while a process started meanwhile still asks `nscd` and resolves the name.
+
+The tunnel logs of the device's relays show exactly this, before and after
+the move of the proxy to macbook-2012:
+
+- every long run of `remote_relay_proxy_unreachable` spans 100 to 104 tunnel
+  log lines, or a multiple of 100 when the next attempt to use `nscd` failed
+  too;
+- runs in different relays start in the same second;
+- the device's `nscd` (`nsncd`, 8 workers) logged "timed out waiting for an
+  available worker" and restarted twice in the same hours.
+
+Hiding `nscd` from a process on that device reproduces the lookup failure:
+the `.local` name fails with `EBUSY`, and the `home.arpa` name of the same
+proxy resolves. Repeating the lookup within a few seconds cannot help here,
+because the next 100 lookups all fail; the remembered address below can.
+
+**Rule.** For each provider `CONNECT`, the relay reaches the proxy as follows:
+
+1. **It looks the name up.** When the launcher gave an address
+   (`--remote-proxy-dial`), there is no lookup, and that address is used.
+   Otherwise it tries each address the lookup returns, in order, with the
+   remembered address (below) first when it is among them. A lookup that has
+   not answered after 5 s counts as failed: an overloaded `nscd` can hold a
+   lookup for that long while the agent waits on its `CONNECT`.
+2. **It remembers the address that worked.** A connection whose TLS
+   handshake completed against the verified CA records the address it was
+   made to. When a later lookup fails (an error, or no address), the relay
+   dials the remembered address instead. The handshake still verifies the
+   URL's host against the verified CA, so this changes only the route, never
+   what is trusted, as in Q93. A lookup that succeeds is always used, so a
+   proxy that moved to a new address is followed. Every completed handshake
+   replaces the remembered address. Until one has completed, there is
+   nothing to fall back to.
+3. **It repeats a transient failure.** A lookup that failed (other than by
+   timing out) with no remembered address to fall back to, or a connection
+   that failed with one of Q103's transient I/O errors (refused, reset,
+   aborted, not connected, an unreachable host or network, an address not
+   available, a busy resource, an interrupted call), is repeated
+   after 250 ms, 500 ms, 1 s and 2 s (Q103's schedule). The budget belongs to
+   **each tunnel**: a session runs for hours and opens thousands of tunnels,
+   and one shared budget would be spent by the first blip. Each tunnel still
+   adds at most 3.75 s, plus the time of its attempts, before it is refused.
+4. **It repeats nothing else.** These are never repeated: a TLS failure (a
+   certificate that is not the verified CA's stays untrusted, and a handshake
+   the peer did not complete counts as one, as in Q103); a lookup that timed
+   out; a connection or handshake that timed out, since it has already waited
+   30 s, longer than the whole budget, and an attempt in which any of the
+   looked-up addresses timed out; and every failure after the relay sent its
+   `CONNECT` to
+   the proxy, including every answer of the proxy, as in Q103. The agent's
+   bytes are held until the tunnel is open, so a repeated dial never sends
+   anything twice.
+
+When the budget is spent, the tunnel is refused `502`, and the code says
+which step failed:
+
+| Failure                                                       | Code                               | Detail                                                                                                                                                          |
+| ------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The lookup failed, and no remembered address could be reached | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
+| The connection failed or timed out                            | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note                                                                                      |
+| The handshake timed out                                       | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`                                                                                         |
+
+The retry note is `(retried N times over S s as a transient connection
+failure)`, as in Q103. It is left out when the tunnel was not retried. Each
+retry is logged at `warn` (the proxy, the attempt, the failure and the next
+delay). A dial that falls back to the remembered address logs it at `warn`.
+A tunnel that opens after retries logs it at `info`. As in Q103, nothing
+extra is printed while the agent runs, because a retry that succeeds changes
+nothing the user sees. The tunnel log and the end-of-session line (Q104)
+name the final refusals.
+
+The same dial serves the credential shim's link (`ShimLink`, which has its own
+reconnect back-off on top) and a guest relay (RLP-AREQ5).
+
+**Recovery.** The relay never needs a restart to recover:
+
+- While lookups fail, every tunnel goes to the remembered address at once,
+  without spending its retry budget. The ~100-lookup stretch of glibc's
+  in-process fallback therefore costs no tunnel.
+- When the proxy really moved and its old address refuses, the tunnel is
+  repeated within its budget. A lookup that works again is used at once,
+  and the next completed handshake remembers the new address.
+- Only a relay that has never completed a handshake has no address to fall
+  back to. A relay starts with `nscd` in use, so its first lookup is the
+  ordinary one.
+
+_Rationale._ The proxy's address rarely changes, while a device's name
+service fails for seconds or, through glibc's fallback, for a hundred lookups
+at a time (a busy mDNS responder, an overloaded `nscd`, a Wi-Fi reconnect, a
+redeploy that restarts the responder). The remembered address removes the
+dependency on the name service for every tunnel. The retry covers the
+moments when no address works, such as a reconnect or a restarted listener.
+
+- **Pinning the address for the whole session** (resolving once, as Q93 does
+  for the sandbox) was rejected. A proxy that moves to a new address would
+  then break every tunnel until the session is relaunched, whereas a lookup
+  that succeeds always wins here.
+- **A longer budget** was rejected. The agent retries on its own, and a proxy
+  that is really down must still be refused within seconds, so that the
+  agent's error and the tunnel log say so.
+- No flag, configuration key or environment variable is added.
+
+**Tests.**
+
+- `crates/llm-api-proxy/tests/device_relay.rs`
+  `device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment` runs
+  the real relay and `serve-remote` with the probe agent. The proxy's port
+  refuses connections until about a second after the relay starts, then
+  forwards to the proxy. The probe's provider request is served, the tunnel
+  log records it as opened, and the relay's log shows the retries. Before
+  Q112 the request was refused `502` (`remote_relay_proxy_unreachable`).
+- The dial's unit tests in `crates/llm-api-proxy/src/remote/relay_dial.rs`
+  run against real loopback listeners, with a scripted
+  lookup standing in for a resolver that fails on demand, which the system
+  resolver cannot be made to do:
+  - a failed lookup falls back to the remembered address;
+  - a lookup that fails for 150 dials in a row (glibc's fallback stretch)
+    costs none of them: each goes to the remembered address on its first
+    attempt, with no retry, and the dial follows the name as soon as it
+    resolves again;
+  - a successful lookup replaces the remembered address, and the remembered
+    address is tried first when a lookup returns it among several;
+  - a lookup that never answers falls back to the remembered address within
+    the lookup timeout, and without one is refused at once, not repeated;
+  - a timeout among an attempt's addresses is never repeated, in either
+    order;
+  - a failed lookup with no remembered address is repeated, then refused
+    with `remote_relay_proxy_lookup_failed` and the retry note;
+  - a refused connection is repeated within the tunnel's own budget;
+  - TLS failures and timeouts are classified as never repeated.
+- `crates/llm-api-proxy/src/remote/relay.rs`
+  `dial_remembers_only_an_address_that_completed_a_verified_handshake` runs
+  the relay's own dial against two loopback TLS listeners: an impostor with
+  another CA's `localhost` certificate is refused and not remembered, the
+  verified proxy is remembered, and a later failed lookup reaches it at that
+  address with the handshake verified again.
 
 ## 🚧 Devcontainer and VM guests
 
@@ -659,7 +1067,7 @@ into a failure instead of a recorded skip.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q97) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q104) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
   every agent the proxy has no account for failed its launch, so remote mode
@@ -796,3 +1204,108 @@ ah-guest:<key>`, required on every request (`407`
   pass a handle list, so the handle would be inheritable by every process
   `ah` starts meanwhile, and each launch substrate (no sandbox, the job
   object) would need a handle list of its own.
+
+- **A refused tunnel nobody could name; connector paths; a self-updating
+  Claude Code.** An interactive `ai --ah-lite --no-tmux claude` on a fleet
+  device never got a reply: Claude Code 2.1.312 (updated by itself from the
+  pinned 2.1.300) retried `ERR_PROXY_TUNNEL` while the proxy host's log held
+  only the refusals of `POST api.anthropic.com/api/artifacts/mcp` and `GET
+/mcp-registry/v0/servers` and no `/v1/messages`.
+
+  _Resolved (Q104, 2026-10-29; Q103 is taken by a change pending elsewhere):_
+  1. every request the device relay answers is logged on the relay, with its
+     method, target, host, route, status and, for a refusal, its code: in
+     `relay-tunnels.jsonl` of the launch's directory, in its `tracing` log,
+     and in one line on its stderr once the agent has exited; the remote proxy
+     logs, with the target and a code, the `CONNECT` refusals it did not log
+     before
+     ([§ The relay's tunnel log](#the-relays-tunnel-log-decision-q104));
+  2. the claude.ai connector requests Claude Code 2.1.312 makes on a
+     subscription are on `api.anthropic.com`'s allowlist, each exactly:
+     `GET|POST|DELETE /api/artifacts/mcp`, `GET /api/frame/contract/latest`,
+     `GET /mcp-registry/v0/servers` and `GET
+/api/oauth/organizations/*/referral/eligibility`
+     ([LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote));
+  3. a remote-mode Claude Code launch sets `DISABLE_AUTOUPDATER=1`, so the
+     session keeps the version it was launched at
+     ([§ Claude Code keeps the version it was launched at](#claude-code-keeps-the-version-it-was-launched-at-decision-q104)).
+
+  Answering the connector requests locally with empty answers was rejected:
+  the precedents forward a subscription's own connector traffic (`GET
+/v1/mcp_servers`, ChatGPT's `POST /backend-api/ps/mcp`), and an empty
+  `claude-artifacts` server would make Claude Code's artifacts fail in a way
+  that names neither the proxy nor the rule. None of the four mints or
+  reveals a credential or changes the account's keys, members or billing. A
+  new `ah` flag was not needed. Every proxy-side refusal for that host was
+  already logged and the reports have none, so what stopped Claude Code
+  happened on the device; which device-side cause it was (a relay refusal,
+  Claude Code's own tunnels or credentials, the session's projection) is not
+  known from the reports
+  ([§ The relay's tunnel log](#the-relays-tunnel-log-decision-q104), 🚧
+  fleet confirmation pending).
+
+  **The cause of the refused tunnel is not established, and this decision
+  does not claim to fix it.** It was not reproduced: the same composition
+  with the real Claude Code 2.1.312 completes its turn here on Linux (the
+  macOS one-shot hang was not run). The allowlist
+  change removes the two refusals the proxy host did log, which were not
+  tunnel refusals (they are answered `403` inside an open tunnel), and the
+  tunnel log exists so that the next occurrence names its hop, host and code.
+
+  The `GET /mcp-registry/v0/servers` request carries no credential from
+  Claude Code; the proxy presents the account's credential on it as on every
+  allowed request (it replaces the agent's credential headers whatever they
+  were). That is harmless: it goes to `api.anthropic.com`, the issuer of the
+  credential, for a public read, and the answer reveals nothing of the
+  account.
+
+  🚧 Open for the operator: `POST /api/artifacts/mcp` lets a device's
+  session create, update and delete claude.ai artifacts (Claude Pages and
+  Docs) in the held account. That is account data, not a credential, the
+  account's keys, its members or its billing, which is what Q42 keeps from a
+  device, and it is what the session's own user does with the account; but
+  it is a write into the held account that the allowlist did not admit
+  before, and whether a device may make it is the operator's decision.
+
+- **A server or proxy unreachable for a moment.** A one-shot launch was
+  refused at once when the server or the proxy could not be reached, or the
+  proxy's `.local` name did not resolve, although an immediate retry
+  succeeded (3 of 35 launches in one fleet run; one resolver answered
+  `EBUSY`).
+
+  _Resolved (Q103, 2026-10-29):_ a call that fails while connecting (refused,
+  reset, timed out, unreachable, or a failed name resolution) is repeated
+  after 250 ms, 500 ms, 1 s and 2 s, a budget the launch's calls share
+  (3.75 s in all); TLS failures, answers and failures after the request was
+  sent are not. Each retry is logged; the refusal, when the budget is spent,
+  says how often it retried
+  ([§ Transient connection failures](#transient-connection-failures-decision-q103)).
+  No flag is added. A per-call budget was rejected: a launch makes up to five
+  calls, so its added latency would not be bounded by one budget.
+
+- **A session stopped by a device's name service.** Q103 ended at the
+  agent's start. The relay looked up the proxy's name and opened a new
+  connection for every provider tunnel, and refused the tunnel at once when
+  either step failed. Claude Code sessions on xps-nixos (2026-10-31: 94
+  refusals in 14 minutes, while 3 of 40 `.local` lookups on the device
+  failed) and on nixos-ci-bare-001 and xps-nixos (2026-11-02) stopped with
+  `ERR_PROXY_TUNNEL` while the proxy was healthy. A long-running relay stayed
+  broken for about 100 tunnels at a time while new launches worked: after one
+  failed exchange with `nscd`, glibc resolves a process's next 100 lookups
+  in-process, where a Nix-built relay cannot resolve a `.local` name.
+
+  _Resolved (Q112, 2026-11-02):_ the relay remembers the address of its last
+  completed handshake with the proxy and dials it when a lookup fails; the
+  handshake still verifies the URL's host. A lookup that succeeds is always
+  used, with the remembered address first among its addresses, and a lookup
+  that takes over 5 s counts as failed. A failed lookup with no working
+  remembered address (unless it timed out), and a refused,
+  reset or unreachable connection, are repeated after 250 ms, 500 ms, 1 s and
+  2 s, with a budget for each tunnel. TLS failures, timeouts and everything
+  after the `CONNECT` is sent are not repeated. A failed lookup is refused as
+  `remote_relay_proxy_lookup_failed`, and both refusals carry the error and
+  the retry note
+  ([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112)).
+  No flag is added. Pinning the address for the session was rejected (it
+  cannot follow a proxy that moves), and so was one budget for the whole
+  relay (the first blip of a long session would spend it).

@@ -264,8 +264,12 @@ impl Spawner for ProductionSpawner {
                  signalling readiness will surface as a timeout instead of promptly"
             );
         }
-        // Safe to drop now: `watch_child` kept its own duplicate of the handle,
-        // and the child is detached so dropping neither kills nor waits for it.
+        // Safe to drop now: `watch_child` kept its own duplicate of the handle.
+        // Dropping the detached handle neither kills the daemon nor waits for
+        // it here; it hands the daemon to a reaper thread, so a daemon that
+        // exits — during initialisation, which the retry loop below respawns,
+        // or hours later — does not stay a zombie of this launcher
+        // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
         drop(child);
         Ok(Some(waiter))
     }
@@ -511,7 +515,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                         "daemon exited during initialisation before signalling readiness \
                          after {attempt} attempt(s) (PID file {}){}",
                         opts.pid_file_path.display(),
-                        daemon_log_excerpt(&opts.spawn_args)
+                        daemon_log_excerpt(&opts.spawn_args, DaemonFate::Exited)
                     ));
                 }
                 ReadinessOutcome::TimedOut(timeout) => {
@@ -520,7 +524,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                          (PID file {}){}",
                         timeout,
                         opts.pid_file_path.display(),
-                        daemon_log_excerpt(&opts.spawn_args)
+                        daemon_log_excerpt(&opts.spawn_args, DaemonFate::ReadinessTimedOut)
                     ));
                 }
             },
@@ -550,21 +554,50 @@ const MAX_SPAWN_ATTEMPTS: u32 = 5;
 /// Quote a bounded tail so the reason travels with the error.
 const DAEMON_LOG_EXCERPT_BYTES: u64 = 4096;
 
+/// Why the client stopped waiting for the spawned daemon, as far as the client
+/// actually knows. It decides how an empty log is described.
+///
+/// `ReadinessTimedOut` deliberately claims nothing about liveness: the deadline
+/// passing proves only that neither the ready byte nor readiness-pipe EOF
+/// arrived. The daemon may be wedged in initialisation (seen under rr, blocked
+/// on its own migration `flock`), or it may have died while a helper it started
+/// still holds the pipe's write end. Saying "exited" sent readers looking for a
+/// crash that had not happened; saying "still running" would be the same
+/// mistake the other way round.
+///
+/// Whichever variant applies, the log is opened in append mode and shared
+/// across retries and earlier runs, so a non-empty excerpt may be an earlier
+/// daemon's last words.
+#[derive(Clone, Copy)]
+enum DaemonFate {
+    /// The readiness pipe reached EOF: every holder of its write end, the
+    /// daemon included, is gone.
+    Exited,
+    /// The readiness deadline passed with neither a ready byte nor EOF.
+    ReadinessTimedOut,
+}
+
 /// Render the tail of the spawned daemon's log as a suffix for an error
 /// message, or say why there is nothing to quote.
 ///
 /// Every outcome is a message, never an error: this runs on a path that is
 /// already failing, and a diagnostic that can itself fail would replace the
 /// real cause with its own.
-fn daemon_log_excerpt(spawn_args: &[OsString]) -> String {
+fn daemon_log_excerpt(spawn_args: &[OsString], fate: DaemonFate) -> String {
     let Some(path) = crate::spawn::daemon_log_file_from_args(spawn_args) else {
         return String::new();
     };
     match read_file_tail(&path, DAEMON_LOG_EXCERPT_BYTES) {
-        Ok(tail) if tail.trim().is_empty() => format!(
-            "; the daemon wrote nothing to its log {} before exiting",
-            path.display()
-        ),
+        Ok(tail) if tail.trim().is_empty() => match fate {
+            DaemonFate::Exited => format!(
+                "; the daemon wrote nothing to its log {} before exiting",
+                path.display()
+            ),
+            DaemonFate::ReadinessTimedOut => format!(
+                "; the daemon wrote nothing to its log {} before the readiness timeout",
+                path.display()
+            ),
+        },
         Ok(tail) => format!(
             "; last {} byte(s) of daemon log {}:\n{}",
             tail.len(),
@@ -1155,7 +1188,7 @@ mod tests {
         )
         .unwrap();
 
-        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log));
+        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log), DaemonFate::Exited);
 
         assert!(
             excerpt.contains("binding IPC listener failed"),
@@ -1183,7 +1216,7 @@ mod tests {
         );
         std::fs::write(&log, &contents).unwrap();
 
-        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log));
+        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log), DaemonFate::Exited);
 
         assert!(
             excerpt.contains("LATEST-LINE"),
@@ -1245,7 +1278,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let missing = dir.path().join("never-written.log");
-        let missing_excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&missing));
+        let missing_excerpt =
+            daemon_log_excerpt(&spawn_args_with_log_file(&missing), DaemonFate::Exited);
         assert!(
             missing_excerpt.contains("unreadable"),
             "a missing log must be reported, not swallowed, got: {missing_excerpt}"
@@ -1253,16 +1287,47 @@ mod tests {
 
         let empty = dir.path().join("empty.log");
         std::fs::write(&empty, "").unwrap();
-        let empty_excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&empty));
+        let empty_excerpt =
+            daemon_log_excerpt(&spawn_args_with_log_file(&empty), DaemonFate::Exited);
         assert!(
             empty_excerpt.contains("wrote nothing"),
             "an empty log is itself a finding and must be stated, got: {empty_excerpt}"
         );
 
         assert_eq!(
-            daemon_log_excerpt(&[OsString::from("ah"), OsString::from("server")]),
+            daemon_log_excerpt(
+                &[OsString::from("ah"), OsString::from("server")],
+                DaemonFate::Exited
+            ),
             "",
             "a spawn without --log-file must add no suffix at all"
+        );
+    }
+
+    /// The two fates word an empty log differently, and the timed-out wording
+    /// asserts nothing the client did not observe. The call-site mapping is
+    /// covered end to end by `ensure_daemon_timeout_does_not_claim_the_daemon_exited`
+    /// in `tests/readiness_handshake.rs`.
+    #[test]
+    fn daemon_log_excerpt_words_an_empty_log_by_fate() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        let args = spawn_args_with_log_file(&empty);
+
+        assert_eq!(
+            daemon_log_excerpt(&args, DaemonFate::ReadinessTimedOut),
+            format!(
+                "; the daemon wrote nothing to its log {} before the readiness timeout",
+                empty.display()
+            )
+        );
+        assert_eq!(
+            daemon_log_excerpt(&args, DaemonFate::Exited),
+            format!(
+                "; the daemon wrote nothing to its log {} before exiting",
+                empty.display()
+            )
         );
     }
 

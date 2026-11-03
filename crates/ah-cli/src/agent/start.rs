@@ -4,6 +4,7 @@
 //! Agent start command implementation
 
 use crate::agent::launch_wait::LaunchWait;
+use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -2783,12 +2784,42 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
     ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
 }
 
+/// Whether an isolated-working-copy launch is about to run with no isolated
+/// workspace, which would execute the agent in place in the operator's source
+/// tree.
+///
+/// `settle_launch_workspace` yields no prepared (and no handed-over) workspace
+/// only for launches that legitimately run where they are: an explicit
+/// `--working-copy in-place`, a remote sandbox that prepares its own workspace,
+/// a launch that entered an inherited branch view, or a cwd that is itself an
+/// Agent Harbor isolated workspace. When none of those hold but an isolated
+/// working copy was requested, running here would silently fall back to
+/// in-place in the canonical checkout — which the `--working-copy` contract
+/// forbids ("isolated / cow-overlay / worktree never fall back to in-place").
+/// This is the last-moment invariant that turns that into a refusal instead.
+fn isolated_launch_lacks_its_workspace(
+    has_prepared_workspace: bool,
+    has_handed_over_workspace: bool,
+    working_copy: WorkingCopyMode,
+    skips_host_prep_for_remote: bool,
+    cwd_is_isolated: bool,
+    cwd_in_entered_branch: bool,
+) -> bool {
+    !has_prepared_workspace
+        && !has_handed_over_workspace
+        && working_copy != WorkingCopyMode::InPlace
+        && !skips_host_prep_for_remote
+        && !cwd_is_isolated
+        && !cwd_in_entered_branch
+}
+
 /// Controls whether Agent Harbor runs third-party agents with an isolated HOME.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum HomeIsolationMode {
     /// Use an Agent Harbor managed HOME under AH_HOME.
     Isolated,
-    /// Use the caller's normal HOME and skip isolated-home preparation.
+    /// Use the caller's own HOME and the agent's own login there; a stored
+    /// account is projected without writing that HOME.
     Host,
 }
 
@@ -3019,16 +3050,36 @@ pub struct AgentStartArgs {
     #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: WorkingCopyMode,
 
-    /// Filesystem snapshot provider to use
+    /// Filesystem snapshot provider.
+    ///
+    /// Selects the provider that prepares an isolated working copy (`auto`,
+    /// the default, picks the best one). Naming a provider (`zfs`, `btrfs`,
+    /// `git`, `agentharborfs`, …) also turns on continuous snapshots — one after
+    /// every file-changing tool call — which are otherwise off; `auto` does
+    /// not, and `disable` turns all snapshotting off. The `fs-snapshots`
+    /// configuration key opts in the same way when this flag is `auto`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
+
+    /// Orchestrator override of the continuous-snapshot decision (`on`/`off`),
+    /// for callers that pass `--fs-snapshots` only to choose how a workspace is
+    /// prepared (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+    /// snapshots are opt-in").
+    #[arg(
+        long = "continuous-snapshots",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide = true
+    )]
+    pub continuous_snapshots: Option<bool>,
 
     /// Controls whether third-party agents run with an Agent Harbor managed HOME.
     ///
     /// `isolated` copies/projects credentials into an AH-owned HOME and may
     /// write agent setup files there. `host` preserves the caller's HOME and
     /// skips isolated-home preparation; requested MCP/skill configuration may
-    /// still be applied to the native agent configuration.
+    /// still be applied to the native agent configuration. A stored account
+    /// with `host` is projected without writing that HOME, in unsandboxed
+    /// launches only.
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
@@ -3479,6 +3530,14 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub remote_llm_proxy: Option<crate::agent::remote_llm_proxy::RemoteLlmProxyLaunch>,
 
+    /// The launch's `--description` (`specs/CLI/session.md`, "Which
+    /// description"), from the launcher that built these arguments
+    /// (`ah code`, `ah acp client`, an unrecorded `ah <agent>`), for the
+    /// session row this launch registers itself
+    /// ([`Self::settle_local_session_priority`]). Not an `ah agent start` flag.
+    #[arg(skip)]
+    pub description: Option<String>,
+
     /// The arguments a direct launcher received after `--`
     /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
     /// and in order (`specs/CLI/direct-launchers.md`).
@@ -3572,7 +3631,7 @@ pub struct AgentStartArgs {
 /// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
 /// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
 /// See: DS-167 — nested daemon tests hijacked a dogfood campaign REST server.
-const INTERNAL_ENV_VARS: &[&str] = &[
+pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_DAEMON_CONTROL_SOCK",
     "AH_DAEMON_DB_PATH",
     "AH_DAEMON_PID_FILE",
@@ -4402,6 +4461,17 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// The provider this launch snapshots continuously with (one snapshot after
+    /// every file-changing tool call), or `None` — the default — when it does
+    /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
+    pub(crate) fn continuous_snapshot_provider(&self) -> Option<FsSnapshotsType> {
+        crate::continuous_snapshots::launch_continuous_provider(
+            self.fs_snapshots,
+            crate::continuous_snapshots::configured_fs_snapshots(),
+            self.continuous_snapshots,
+        )
+    }
+
     fn custom_llm_api_capture_backend(&self, agent_software: AgentSoftware) -> Option<&str> {
         matches!(agent_software, AgentSoftware::AntiGravity)
             .then_some(self.llm_api.as_deref())
@@ -4918,6 +4988,22 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        // Decision Q108: the local proxy's device CA is read now, before
+        // anything is prepared for the agent. A launch of an agent that needs
+        // it and cannot have it (agy, after an upgrade nobody approved yet)
+        // is refused at once with the cause and the repair, instead of
+        // failing TLS against a per-session CA after it started.
+        let device_ca = if capture_requested {
+            match crate::agent_launchers::DeviceCaHandoff::read_for_launch(agent_software) {
+                Ok(device_ca) => device_ca,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            }
+        } else {
+            None
+        };
         let codex_capture = capture_requested
             && matches!(
                 agent_software,
@@ -5042,6 +5128,18 @@ impl AgentStartArgs {
                  the session runs without request capture"
             );
             return Ok((prepared, false));
+        };
+        // RLP-AREQ2 and decision Q108: the device CA read above, its key
+        // handed to the wrapper on a pipe in the wrapper's output directory.
+        let proxy_args = match &device_ca {
+            Some(device_ca) => crate::agent_launchers::with_device_ca_args(
+                proxy_args,
+                device_ca.wrapper_args(&crate::agent_launchers::request_capture_out_dir(
+                    agent_software,
+                    &session_id,
+                ))?,
+            ),
+            None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
         // session's traffic passes, so it carries the monitor bootstrap.
@@ -7254,6 +7352,7 @@ impl AgentStartArgs {
             agent: Some(self.agent),
             branch: self.branch.clone(),
             priority: resolved.level,
+            description: self.description.clone(),
         };
         Ok(crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
@@ -7354,7 +7453,13 @@ impl AgentStartArgs {
         // policy. Omitting explicitly requested controls would run untrusted
         // agent work with the remote host's authority instead. Refuse before
         // creating any task until these settings can be faithfully forwarded.
+        // `--read-only-workspace` and a non-default `--sandbox-mode` are
+        // listed too: a per-agent launcher with a server target drops its
+        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandbox`
+        // alone no longer catches them there.
         if self.sandbox
+            || self.read_only_workspace
+            || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
             || self.allow_containers.is_some()
@@ -8062,9 +8167,46 @@ impl AgentStartArgs {
         // ends (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"). Every
         // path below that runs the agent removes it itself; this guard
         // removes it when `run` returns before that, on an error between the
-        // preparation and the agent's exit. Nothing else would: unlike a ZFS
-        // clone, a Git worktree has no owner-liveness reaper.
+        // preparation and the agent's exit, and registers it for the stop
+        // path, which ends the process without returning here
+        // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
+        // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        hold_before_spawn_for_tests().await;
+
+        // Invariant: an isolated working-copy request must never silently run in
+        // place in the operator's source tree. If no isolated (or handed-over)
+        // workspace was prepared and this launch is not one of the legitimate
+        // run-here cases, refuse rather than execute the agent against the
+        // canonical checkout. See `isolated_launch_lacks_its_workspace`.
+        {
+            let effective_cwd = match &self.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir().context("Failed to get current directory")?,
+            };
+            let cwd_in_entered_branch =
+                crate::branch_context::inherited_branch_view().is_some_and(|view| {
+                    path_is_inside_entered_branch(&effective_cwd, view.visible_path())
+                });
+            if isolated_launch_lacks_its_workspace(
+                prepared_workspace.is_some(),
+                handed_over_workspace.is_some(),
+                self.working_copy,
+                self.skips_host_workspace_prep_for_remote_sandbox(),
+                is_already_isolated_workspace(&effective_cwd),
+                cwd_in_entered_branch,
+            ) {
+                anyhow::bail!(
+                    "refusing to run an isolated working copy (--working-copy {}) in place at \
+                     {}: no isolated workspace was prepared and this path is not an Agent Harbor \
+                     isolated view, so the agent would run in the source tree. Fix the snapshot \
+                     provider so a branch can be created (see `ah branch create`), or pass \
+                     --working-copy in-place to run here deliberately.",
+                    self.working_copy.as_str(),
+                    effective_cwd.display(),
+                );
+            }
+        }
 
         // Remote LLM proxy (milestone M5), decided before any account is
         // resolved, a continuation's re-binding below included: in remote
@@ -11234,9 +11376,8 @@ impl AgentStartArgs {
     /// alias from a pinned ID that contains it (`sonnet` is inside
     /// `claude-sonnet-4-5-20250929`). The mappings therefore name no target
     /// model and every request keeps the model it asked for: an explicit model
-    /// outranks the quality-first policy, and the policy is applied when the
-    /// agent is launched, not by the proxy (specs/Configuration.md §
-    /// Quality-first model defaults).
+    /// is never replaced, and any model is chosen when the agent is launched,
+    /// not by the proxy (specs/Model-Selection.md).
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
         use ah_domain_types::model_defaults::identifiers;
         let provider = provider_kind.name();
@@ -12195,6 +12336,30 @@ impl AgentStartArgs {
         }
     }
 
+    /// The only model Agent Harbor names without being asked
+    /// (`specs/Model-Selection.md` §"Exception: remote-proxy OpenCode").
+    ///
+    /// A remote-mode OpenCode whose capture session already carries the
+    /// selected account's login runs a model of that login's provider
+    /// (decision Q106): the proxy presents the account on that provider's
+    /// hosts only, and OpenCode's own default on a fresh configuration is an
+    /// OpenCode Zen model, which the proxy refuses. Every other launch gets
+    /// `None`, so the agent chooses its own model.
+    fn remote_proxy_model(
+        &self,
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> Option<String> {
+        if agent != AgentSoftware::Opencode {
+            return None;
+        }
+        let provider = self
+            .remote_llm_proxy
+            .as_ref()
+            .and_then(super::remote_llm_proxy::RemoteLlmProxyLaunch::opencode_session_provider)?;
+        ah_agents::opencode_model_for_provider(config, &provider)
+    }
+
     /// Build AgentLaunchConfig from command line arguments
     ///
     /// If resolved_credentials contains an Account, credentials are copied from
@@ -12752,10 +12917,8 @@ impl AgentStartArgs {
         let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
         if config.passthrough_selects_model(agent_software) {
             // A model chosen after `--` is the operator's word to the agent
-            // itself, so Agent Harbor adds no `--model` of its own: neither the
-            // policy default (`specs/Configuration.md` §"Quality-first model
-            // defaults" — native choices are not displaced) nor an explicit one,
-            // which would put two conflicting model arguments on one argv.
+            // itself, so Agent Harbor adds no `--model` of its own, which would
+            // put two conflicting model arguments on one argv.
             if let Some(explicit) = explicit_model {
                 tracing::warn!(
                     agent = ?agent_software,
@@ -12765,17 +12928,36 @@ impl AgentStartArgs {
                 );
             }
         } else if let Some(model) =
-            explicit_model.or_else(|| ah_agents::native_policy_model(agent_software, &config))
+            explicit_model.or_else(|| self.remote_proxy_model(agent_software, &config))
         {
+            // Without an explicit request no `--model` is added and the agent
+            // chooses its own default (specs/Model-Selection.md); the one
+            // exception is `remote_proxy_model`.
             config = config.model(model);
         }
 
-        // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentHarborFS daemon,
-        // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
-        // fires but no snapshot provider is configured.
+        // Continuous snapshots are opt-in (`specs/FS-Snapshots/
+        // FS-Snapshots-Overview.md` § "Continuous snapshots are opt-in"). The
+        // turn-boundary hooks (`--activity …`) only notify the recorder and
+        // are always installed; the per-tool-call snapshot hook only when this
+        // launch opted in, and it names its provider so it needs no other
+        // signal. The agent is told the decision either way, so a snapshot
+        // hook an older build left in a settings file takes nothing under a
+        // launch that did not opt in. stderr is suppressed so a provider that
+        // is unavailable does not pollute the agent's terminal.
+        let continuous = self.continuous_snapshot_provider();
+        config = config.env(
+            crate::continuous_snapshots::CONTINUOUS_SNAPSHOTS_ENV,
+            crate::continuous_snapshots::env_value(continuous),
+        );
         if let Ok(ah_path) = ah_full_path() {
-            config = config.snapshot_cmd(format!("{} agent fs snapshot 2>/dev/null", ah_path));
+            config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            if let Some(provider) = continuous {
+                config = config.snapshot_cmd(format!(
+                    "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",
+                    provider.as_config_str()
+                ));
+            }
         }
 
         // Configure MCP servers
@@ -12965,6 +13147,17 @@ impl AgentStartArgs {
             host_home_projection::mirror_host_home_for_agy(&projected.home, &config.home_dir)
                 .await?;
         }
+        if account.agent == AgentSoftware::Codex && self.host_home_codex_uses_projection_home() {
+            // Codex reads its settings and hooks from the `CODEX_HOME` that
+            // holds its login, so the projection's `.codex` links the
+            // caller's (decision Q109). The caller's own `CODEX_HOME` when it
+            // names one, as a host-home launch without an account would use.
+            let host_codex_home = std::env::var_os("CODEX_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.home_dir.join(".codex"));
+            host_home_projection::link_host_codex_config(&projected.home, &host_codex_home)?;
+        }
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
@@ -13061,6 +13254,14 @@ impl AgentStartArgs {
         config
     }
 
+    /// Whether a host-home Codex launch with a stored account runs with the
+    /// projection home's `CODEX_HOME`: unless it is routed to a custom
+    /// endpoint (`--llm-api`, `--llm-api-proxy-url`), where the adapter
+    /// keeps an API-key home of its own.
+    fn host_home_codex_uses_projection_home(&self) -> bool {
+        self.llm_api.is_none() && self.llm_api_proxy_url.is_none()
+    }
+
     /// The host-home half of [`Self::apply_projected_account_env`].
     fn apply_host_home_config_dirs(
         &self,
@@ -13097,14 +13298,16 @@ impl AgentStartArgs {
                 );
             }
             AgentSoftware::Codex => {
-                // A `CODEX_HOME` holding only the account's `auth.json` makes
-                // it Codex's sole login, ChatGPT or API key alike. A launch
+                // A `CODEX_HOME` whose only own entry is the account's
+                // `auth.json` (every other entry links the caller's, decision
+                // Q109) makes it Codex's sole login, ChatGPT or API key alike,
+                // under the caller's settings and hooks. A launch
                 // routed to a custom endpoint (`--llm-api`,
                 // `--llm-api-proxy-url`) needs API-key auth against that
                 // endpoint instead, which the Codex adapter arranges in a
                 // home of its own; the account then travels as the key
                 // (above) or through the proxy.
-                if self.llm_api.is_none() && self.llm_api_proxy_url.is_none() {
+                if self.host_home_codex_uses_projection_home() {
                     config = config.env(
                         "CODEX_HOME",
                         home.join(".codex").to_string_lossy().to_string(),
@@ -15227,7 +15430,11 @@ impl AgentStartArgs {
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
         session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
-        session.set_initial_model_is_policy(
+        // Only an explicit request selects a model; otherwise the bridge keeps
+        // the agent's own default (specs/Model-Selection.md). The one model
+        // Agent Harbor pins itself (`remote_proxy_model`) is not a request, so a
+        // bridge without model selection may keep its own.
+        session.set_initial_model_is_pinned(
             [
                 &self.model,
                 &self.claude_model,
@@ -15248,11 +15455,7 @@ impl AgentStartArgs {
             config
                 .model
                 .clone()
-                .filter(|model| !model.trim().is_empty() && model != "default")
-                .or_else(|| {
-                    ah_domain_types::model_defaults::acp_agent(&acp_command)
-                        .and_then(|agent| ah_agents::native_policy_model(agent, &config))
-                }),
+                .filter(|model| !model.trim().is_empty() && model != "default"),
         );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
@@ -15346,7 +15549,7 @@ impl AgentStartArgs {
                 SessionEvent::WorkspacePrepared {
                     working_dir: ws.exec_path.clone(),
                     working_copy: working_copy.to_string(),
-                    provider,
+                    provider: provider.clone(),
                     ts: chrono::Utc::now(),
                 },
             ));
@@ -15354,6 +15557,30 @@ impl AgentStartArgs {
                 "Emitted WorkspacePrepared event for branch path: {}",
                 ws.exec_path.display()
             );
+
+            // Record the resolved provider (and, for a bound clone, its dataset)
+            // onto the session row. `register_launch` wrote the row before this
+            // clone existed and set a provider only for a `--branch` launch, so
+            // without this an auto/isolated launch read back as `in_place` and a
+            // safe isolated run could not be told from one editing the host
+            // checkout. See `crate::run_sessions::RunSessions::record_workspace`
+            // and issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
+            let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
+            let recorded_provider = if is_in_place {
+                "in_place".to_string()
+            } else {
+                provider.clone()
+            };
+            let clone_dataset = if is_in_place {
+                None
+            } else {
+                crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
+            };
+            if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
+                let bound =
+                    clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
+                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+            }
         }
 
         // Attach the forwarding sink
@@ -17182,9 +17409,12 @@ impl AgentStartArgs {
                 Ok(Box::new(KubeVirtOrchestrator::new(cfg)))
             }
             "nomad-job" => {
+                use crate::agent::cloud_vm_session_launcher::{
+                    NOMAD_DEFAULT_ADDR, configured_nomad_addr,
+                };
                 use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
-                let addr = std::env::var("NOMAD_ADDR")
-                    .unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+                let addr =
+                    configured_nomad_addr().unwrap_or_else(|| NOMAD_DEFAULT_ADDR.to_string());
                 let mut cfg = NomadConfig::new(addr);
                 cfg.token = std::env::var("NOMAD_TOKEN").ok();
                 cfg.datacenter = std::env::var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());
@@ -17901,60 +18131,52 @@ async fn cleanup_prepared_workspace_with(
         "successfully cleaned up workspace: {}",
         workspace.exec_path.display()
     );
+    super::launch_worktree::forget_removed_worktree(workspace);
     Ok(())
 }
 
-/// Whether `workspace` is a Git worktree the launch prepared for itself (as
-/// opposed to a reused branch worktree, which outlives the session).
-fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
-    workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Git
-        && (workspace.cleanup_token.starts_with("git:worktree:")
-            || workspace.cleanup_token.starts_with("git:branch:"))
-}
+/// `AH_TEST_HOLD_BEFORE_SPAWN_UNTIL`: a debug-build-only seam for the test of
+/// a stop signal that arrives after the launch prepared its workspace and
+/// before it spawned its agent
+/// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). Every launch
+/// has that window — its credentials, Extras, sandbox and desktop session are
+/// prepared in it — but in a test launch it lasts milliseconds, too short for
+/// a test to land a signal in reliably. Set to a path, the launch notes that
+/// it holds (it creates `<path>.held`) and then waits for `<path>` to exist,
+/// polling it asynchronously so that the stop-signal watcher's task runs
+/// meanwhile, as in production; a test that never releases it still ends,
+/// after [`HOLD_BEFORE_SPAWN_BOUND`]. A release build never reads it.
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_ENV: &str = "AH_TEST_HOLD_BEFORE_SPAWN_UNTIL";
 
-/// Removes a Git worktree the launch prepared if it is still there when the
-/// guard drops: `AgentStartArgs::run` returned (an error after preparation)
-/// without reaching the cleanup of the path that runs the agent. A path that
-/// already removed it leaves nothing to do; `process::exit` and `exec` skip
-/// the guard, and those paths remove the worktree themselves (or, for `exec`,
-/// are not taken with one).
-struct GitWorktreeRemovedOnReturn {
-    worktree: Option<(String, PathBuf)>,
-}
+/// See [`HOLD_BEFORE_SPAWN_ENV`].
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_SPAWN_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
-impl GitWorktreeRemovedOnReturn {
-    fn new(workspace: Option<&PreparedWorkspace>) -> Self {
-        Self {
-            worktree: workspace
-                .filter(|workspace| is_launch_owned_git_worktree(workspace))
-                .map(|workspace| (workspace.cleanup_token.clone(), workspace.exec_path.clone())),
-        }
-    }
-}
-
-impl Drop for GitWorktreeRemovedOnReturn {
-    fn drop(&mut self) {
-        let Some((token, path)) = self.worktree.take() else {
+/// Hold the launch between its workspace's preparation and its agent's spawn
+/// when a test asks for it ([`HOLD_BEFORE_SPAWN_ENV`]); nothing otherwise.
+async fn hold_before_spawn_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(release) = std::env::var_os(HOLD_BEFORE_SPAWN_ENV) else {
             return;
         };
-        if !path.exists() {
-            return;
+        let release = PathBuf::from(release);
+        let held = {
+            let mut held = release.clone().into_os_string();
+            held.push(".held");
+            PathBuf::from(held)
+        };
+        if let Err(error) = std::fs::write(&held, b"") {
+            tracing::warn!(%error, marker = %held.display(), "could not mark the test hold");
         }
-        // The same removal `ah agent fs workspace cleanup` runs for a `git:`
-        // token (`git worktree remove --force`, then `git worktree prune`).
-        match ah_fs_snapshots::FsSnapshotProvider::cleanup(
-            &ah_fs_snapshots::GitProvider::new(),
-            &token,
-        ) {
-            Ok(()) => tracing::info!(
-                worktree = %path.display(),
-                "removed the launch's Git worktree after an early return"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                worktree = %path.display(),
-                "could not remove the launch's Git worktree after an early return"
-            ),
+        tracing::warn!(
+            release = %release.display(),
+            "holding the launch before its agent is spawned, for a test ({HOLD_BEFORE_SPAWN_ENV})"
+        );
+        let deadline = tokio::time::Instant::now() + HOLD_BEFORE_SPAWN_BOUND;
+        while !release.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }

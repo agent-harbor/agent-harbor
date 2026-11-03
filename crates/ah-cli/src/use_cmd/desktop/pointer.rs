@@ -356,9 +356,9 @@ pub(crate) fn build_click_with_modifiers_payload(
     })
 }
 
-/// Emit a success result for a local-session pointer action.
-#[cfg(target_os = "macos")]
-fn report_local_pointer_ok(command: &str, json: bool, summary: &str) -> Result<()> {
+/// Emit a success result for a local-session pointer action. Platform-neutral:
+/// the daemon-routed path (`daemon_input`) reports through it on every platform.
+pub(crate) fn report_local_pointer_ok(command: &str, json: bool, summary: &str) -> Result<()> {
     use ah_domain_types::desktop_protocol::DesktopResult;
 
     if json {
@@ -386,6 +386,27 @@ impl ClickArgs {
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_click(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon performs the click under Agent Harbor's
+        // grant; this process only asks.
+        if super::daemon_input::routed() {
+            let button = match self.button {
+                MouseButton::Right => "right",
+                MouseButton::Left => "left",
+                MouseButton::Middle | MouseButton::Double => anyhow::bail!(
+                    "the local macOS pointer provider supports left and right clicks; \
+                     `{:?}` is not implemented",
+                    self.button
+                ),
+            };
+            let message = super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Click {
+                x: self.x,
+                y: self.y,
+                button: button.to_string(),
+                app: self.app.clone(),
+            })
+            .await?;
+            return report_local_pointer_ok("desktop_click", self.json, &message);
         }
         #[cfg(target_os = "macos")]
         {
@@ -656,6 +677,25 @@ impl ScrollArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_scroll(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon scrolls. The vertical-only restriction
+        // is the same one the local macOS provider always had.
+        if super::daemon_input::routed() {
+            let delta = match self.direction {
+                ScrollDirection::Up => self.amount,
+                ScrollDirection::Down => -self.amount,
+                ScrollDirection::Left | ScrollDirection::Right => anyhow::bail!(
+                    "the local macOS pointer provider implements vertical scrolling only"
+                ),
+            };
+            let message = super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Scroll {
+                x: self.x,
+                y: self.y,
+                delta_y: delta as i32,
+                app: self.app.clone(),
+            })
+            .await?;
+            return report_local_pointer_ok("desktop_scroll", self.json, &message);
+        }
         #[cfg(target_os = "macos")]
         {
             // CGEvent scroll deltas are positive-up; the CLI's Down/Right
@@ -824,6 +864,18 @@ impl DragArgs {
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_drag(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon drags under Agent Harbor's grant.
+        if super::daemon_input::routed() {
+            let from = parse_coordinate_pair(&self.from)?;
+            let to = parse_coordinate_pair(&self.to)?;
+            let message = super::daemon_input::perform(ah_core::desktop_input::DesktopOp::Drag {
+                from,
+                to,
+                app: self.app.clone(),
+            })
+            .await?;
+            return report_local_pointer_ok("desktop_drag", self.json, &message);
         }
         #[cfg(target_os = "macos")]
         {

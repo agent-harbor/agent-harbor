@@ -47,6 +47,8 @@ use tokio_rustls::{
         ServerConfig,
         crypto::aws_lc_rs,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
     },
 };
 use tokio_tungstenite::{
@@ -816,7 +818,88 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
-                llm_traffic: None,
+                monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            },
+        })
+    }
+
+    /// Build an interceptor whose TLS listener signs leaf certificates with
+    /// whichever of `cas` the connection's upstream host falls under, rather
+    /// than one CA for every routed host (decision Q113, "per-host CA
+    /// selection"; `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+    /// selection).
+    ///
+    /// `cas` is `(cert_pem, key_pem)` pairs, highest priority first. For each
+    /// one, this issues a leaf naming exactly the routed hosts that CA's
+    /// **own** name-constraints extension permits (not a caller-supplied
+    /// list of hosts: a narrowly-scoped CA can never be made to sign outside
+    /// what its certificate already permits). A routed host that no `ca`
+    /// permits gets no certificate from this constructor; the TLS handshake
+    /// for it fails closed rather than silently falling back to an
+    /// unconstrained CA. A caller that wants a catch-all for hosts no named
+    /// CA covers supplies one — unconstrained or otherwise — as `cas`'s last
+    /// entry explicitly.
+    ///
+    /// Unlike [`Self::from_config_with_ca`], which signs one certificate
+    /// naming every routed host under one CA, this resolves the certificate
+    /// per connection by the TLS ClientHello's SNI, because two CAs can never
+    /// share one certificate.
+    pub(crate) fn from_config_with_cas(
+        config: TlsMitmConfig,
+        cas: &[(String, String)],
+    ) -> Result<Self> {
+        if config.routes.is_empty() {
+            bail!("raw TLS MITM requires at least one route");
+        }
+
+        let subject_names =
+            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        let tls_config = multi_ca_server_config(&subject_names, cas, config.enable_http2)?;
+
+        let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
+        // See the identical comment in `from_config_with_ca`.
+        let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
+            Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
+                resolved.dir().to_path_buf(),
+            )?)),
+            None => None,
+        };
+
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(tls_config)),
+            context: MitmProxyContext {
+                routes: Arc::new(
+                    config
+                        .routes
+                        .into_iter()
+                        .map(|(host, route)| (normalize_host(&host), route))
+                        .collect(),
+                ),
+                http_client,
+                capture_tx: config.capture_tx,
+                event_tx: config.event_tx,
+                request_shield_runtime: config.request_shield_runtime,
+                response_rehydrator: config.response_rehydrator,
+                shield_event_tx: config.shield_event_tx,
+                pattern_event_tx: config.pattern_event_tx,
+                expected_tools: Arc::new(Mutex::new(HashMap::new())),
+                completed_tools: Arc::new(Mutex::new(HashSet::new())),
+                consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
+                allowlist: config.allowlist,
+                plaintext_recorder,
+                credential_broker: config.credential_broker,
+                request_record_tee: config.request_record_tee,
+                cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
+                account_cache: config.account_cache,
+                notification_injector: config.notification_injector,
+                recorded_notes: None,
+                monitor_bootstrap: config.monitor_bootstrap,
+                pin_upstream_origin: false,
+                tunnel_host: None,
+                upstream_hooks: None,
+                collection_mode: config.collection_mode,
+                overload_policy: crate::overload::OverloadPolicy::default(),
+                monitors: crate::traffic_capture::ExchangeMonitors::default(),
             },
         })
     }
@@ -836,13 +919,14 @@ impl MitmInterceptor {
         self
     }
 
-    /// Capture the session's full LLM traffic into `capture` (HD-AREQ5).
+    /// Observe every exchange of this listener with `monitors` (the AHR
+    /// traffic capture, HD-AREQ5, and the session-silence watch, HD-AREQ2).
     #[must_use]
-    pub(crate) fn with_llm_traffic_capture(
+    pub(crate) fn with_exchange_monitors(
         mut self,
-        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+        monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
-        self.context.llm_traffic = Some(capture);
+        self.context.monitors = monitors;
         self
     }
 
@@ -943,6 +1027,25 @@ impl TlsMitmProxy {
         })
     }
 
+    /// [`Self::bind_with_ca`], but resolving the leaf certificate per
+    /// connection among several CAs instead of signing every routed host
+    /// under one (decision Q113, "per-host CA selection"; see
+    /// [`MitmInterceptor::from_config_with_cas`]).
+    pub async fn bind_with_cas(config: TlsMitmConfig, cas: &[(String, String)]) -> Result<Self> {
+        let listen_addr = config.listen_addr;
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config_with_cas(config, cas)?;
+        let listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("bind MITM listener {}", listen_addr))?;
+
+        Ok(Self {
+            listener,
+            interceptor,
+            task_tracker,
+        })
+    }
+
     /// Return the actual local address. This is useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
@@ -969,16 +1072,17 @@ impl TlsMitmProxy {
         self
     }
 
-    /// Publish every exchange of this listener, redacted, as LLM traffic for
-    /// the session's AHR file (`specs/Halt-Discovery.md` § "LLM traffic
-    /// capture in AHR"). Needs the notification socket's event channel; without
-    /// one there is nobody to publish to and nothing is captured.
+    /// Observe every exchange of this listener: publish it, redacted, as LLM
+    /// traffic for the session's AHR file (`specs/Halt-Discovery.md` § "LLM
+    /// traffic capture in AHR"), and/or watch the session for silence
+    /// (§ "Session silence detection"). Both need the notification socket's
+    /// event channel; without one there is nobody to publish to.
     #[must_use]
-    pub fn with_llm_traffic_capture(
+    pub fn with_exchange_monitors(
         mut self,
-        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+        monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
-        self.interceptor = self.interceptor.with_llm_traffic_capture(capture);
+        self.interceptor = self.interceptor.with_exchange_monitors(monitors);
         self
     }
 
@@ -1281,10 +1385,12 @@ struct MitmProxyContext {
     /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
     /// absorption").
     overload_policy: crate::overload::OverloadPolicy,
-    /// The session's full LLM traffic capture (HD-AREQ5,
-    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). `None` unless
-    /// `[monitoring] record-llm-traffic-in-ahr` is on for a trusted session.
-    llm_traffic: Option<Arc<crate::traffic_capture::LlmTrafficCapture>>,
+    /// What observes every exchange of this listener: the session's full LLM
+    /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
+    /// and the session-silence watch (HD-AREQ2,
+    /// `[anti_halting.proxy_silence]`). Two independent opt-ins, so the
+    /// monitors may hold either, both or neither.
+    monitors: crate::traffic_capture::ExchangeMonitors,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -2377,10 +2483,11 @@ async fn observe_upstream_status(
     }
 }
 
-/// Open the AHR traffic capture of one exchange (HD-AREQ5), when the session
-/// captures its LLM traffic and a recorder can be told. `body` is the request
-/// as it goes upstream, after the proxy's own request stages (a shielded body
-/// is captured shielded).
+/// Open the observation of one exchange — the AHR traffic capture (HD-AREQ5)
+/// and the session-silence watch (HD-AREQ2) — when either is on for this
+/// session and a recorder can be told. `body` is the request as it goes
+/// upstream, after the proxy's own request stages (a shielded body is
+/// captured shielded).
 #[allow(clippy::too_many_arguments)]
 fn begin_traffic_exchange(
     context: &MitmProxyContext,
@@ -2391,10 +2498,9 @@ fn begin_traffic_exchange(
     inference: bool,
     headers: &[(String, String)],
     body: &[u8],
-) -> Option<crate::traffic_capture::TrafficExchange> {
-    let capture = context.llm_traffic.as_ref()?;
+) -> Option<crate::traffic_capture::ObservedExchange> {
     let tx = context.event_tx.as_ref()?;
-    capture.begin(
+    context.monitors.begin(
         tx,
         crate::traffic_capture::ExchangeStart {
             transport,
@@ -2410,7 +2516,7 @@ fn begin_traffic_exchange(
 
 /// The response head of a reqwest response, for the traffic capture.
 fn traffic_response_head(
-    traffic: &mut Option<crate::traffic_capture::TrafficExchange>,
+    traffic: &mut Option<crate::traffic_capture::ObservedExchange>,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) {
@@ -2441,6 +2547,120 @@ fn request_host_matches_tunnel(context: &MitmProxyContext, origin_host: &str) ->
         .tunnel_host
         .as_deref()
         .is_none_or(|tunnel_host| tunnel_host == origin_host)
+}
+
+/// A TLS certificate resolver that picks its answer by the ClientHello's
+/// SNI, among certified keys already bound to the host sets their own CAs
+/// permit (decision Q113, "per-host CA selection").
+///
+/// [`Self::resolve`] returns `None` — aborting the handshake — for an SNI
+/// matching no entry, so a host none of the configured CAs permits fails
+/// closed rather than falling through to any of them.
+struct MultiCaCertResolver {
+    /// `(hosts this entry's CA permits, its certified leaf key)`, in the
+    /// priority order [`multi_ca_server_config`] built them in.
+    entries: Vec<(HashSet<String>, Arc<CertifiedKey>)>,
+}
+
+impl std::fmt::Debug for MultiCaCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiCaCertResolver")
+            .field(
+                "hosts",
+                &self.entries.iter().map(|(hosts, _)| hosts).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for MultiCaCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let host = normalize_host(client_hello.server_name()?);
+        self.entries
+            .iter()
+            .find(|(hosts, _)| hosts.contains(&host))
+            .map(|(_, key)| Arc::clone(key))
+    }
+}
+
+/// Build a TLS server config that resolves its leaf certificate per
+/// connection by SNI among `cas`, instead of signing one certificate for
+/// every one of `subject_names` under a single CA (decision Q113, "per-host
+/// CA selection"; `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+/// selection).
+///
+/// `cas` is `(cert_pem, key_pem)`, highest priority first. For each one this
+/// reads its own name-constraints extension ([`crate::remote::ca::inspect`])
+/// and issues a leaf naming exactly the subset of `subject_names` it
+/// permits and no earlier entry already claimed — so the first CA in order
+/// that permits a host signs for it, exactly like
+/// [`crate::remote::state::dns_name_permitted`] is used elsewhere to pick a
+/// CA for a host. A CA that permits none of `subject_names` contributes no
+/// certificate. A `subject_names` entry no `cas` permits gets no certificate
+/// from this config at all: [`MultiCaCertResolver::resolve`] then returns
+/// `None` for it and the handshake fails closed — never falling back to an
+/// unconstrained or wider CA. A caller that wants a catch-all adds it to
+/// `cas` explicitly, as the last entry.
+fn multi_ca_server_config(
+    subject_names: &[String],
+    cas: &[(String, String)],
+    enable_http2: bool,
+) -> Result<ServerConfig> {
+    if cas.is_empty() {
+        bail!("multi-CA MITM requires at least one CA");
+    }
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut entries: Vec<(HashSet<String>, Arc<CertifiedKey>)> = Vec::new();
+    for (cert_pem, key_pem) in cas {
+        let inspected = crate::remote::ca::inspect(cert_pem).context("inspect MITM CA")?;
+        let constraints = inspected
+            .name_constraints
+            .as_ref()
+            .map(|extension| extension.constraints.clone())
+            .unwrap_or_default();
+        let hosts: Vec<String> = subject_names
+            .iter()
+            .filter(|host| {
+                !covered.contains(*host)
+                    && crate::remote::state::dns_name_permitted(&constraints, host)
+            })
+            .cloned()
+            .collect();
+        if hosts.is_empty() {
+            continue;
+        }
+        let leaf = issue_server_certificate(cert_pem, key_pem, &hosts)
+            .context("issue MITM listener certificate")?;
+        let ca_der = first_pem_cert_der(cert_pem).context("decode CA cert PEM")?;
+        let certified_key = CertifiedKey::from_der(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            &provider,
+        )
+        .context("build MITM leaf certified key")?;
+        covered.extend(hosts.iter().cloned());
+        entries.push((hosts.into_iter().collect(), Arc::new(certified_key)));
+    }
+    if entries.is_empty() {
+        bail!("none of the configured CAs permit any routed host");
+    }
+
+    let mut tls_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .context("configure MITM TLS protocol versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(MultiCaCertResolver { entries }));
+    // Same ALPN policy as the single-CA config.
+    tls_config.alpn_protocols = if enable_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(tls_config)
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -2791,7 +3011,9 @@ where
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
-            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -3154,7 +3376,9 @@ async fn handle_h2_request(
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
-            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -3375,7 +3599,7 @@ where
     let mut ws_waited = std::time::Duration::ZERO;
     // HD-AREQ5: the turn in flight, captured as one exchange (its
     // `response.create` and the server frames up to its terminal event).
-    let mut ws_traffic: Option<crate::traffic_capture::TrafficExchange> = None;
+    let mut ws_traffic: Option<crate::traffic_capture::ObservedExchange> = None;
 
     'relay: loop {
         tokio::select! {
@@ -3617,7 +3841,7 @@ where
                                 Some(&context.cost_capture),
                                 ws_traffic
                                     .as_ref()
-                                    .map(crate::traffic_capture::TrafficExchange::exchange_id),
+                                    .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
                             );
                             // One `response.completed` is one served turn: ledger
                             // it as a 200 exchange of this socket.
@@ -4536,7 +4760,7 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
-    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -4624,7 +4848,7 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
-    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -7853,7 +8077,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8093,7 +8317,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -10537,7 +10761,7 @@ data: [DONE]
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         }
     }
 

@@ -1265,3 +1265,23 @@
    =/proc= question on the host, like the disk floor in
    [[file:2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org][the cargo-target note]],
    and not a change to this crate.
+
+* 2026-11-01: the PTY-source guard names a new unregistered source
+
+  =cargo nextest run -p cargo-test-catalog --test nextest_resource_config_tests=
+  (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=) fails one test, 70 of 71
+  passing, on =agents= at cbab8c05a3 plus a change that touches neither the guard nor the
+  file it names (the account-limits campaign's =PrivateDaemon= watchdog):
+
+  #+begin_example
+  detected_pty_test_sources_are_accounted_for_by_resource_group
+  found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES (or
+  PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may be missing nextest resource control:
+  crates/ah-cli/tests/modified_migration_launch.rs
+  #+end_example
+
+  The source was added by f3bffacd7f (=test(local-db): reproduce the modified-migration
+  launch failures as known failures=, 2026-10-31) and is unchanged since; the guard is a
+  static scan of the tree, so the result on =origin/agents= is the same. Same class as the
+  2026-10-20 list above; not registered here, for the reason given there (a registration
+  needs its own measured budget).

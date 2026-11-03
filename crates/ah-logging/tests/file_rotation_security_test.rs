@@ -288,6 +288,12 @@ fn refuses_symlink_log_path_without_touching_target() {
     if output.status.success() {
         context.fail("initialization unexpectedly accepted a symlink log path");
     }
+    // The refusal is the writer's own, not an `O_NOFOLLOW` failure from
+    // opening the link as if it were a regular file.
+    let expected = format!("refusing symlink log path {}", context.log_path.display());
+    if !String::from_utf8_lossy(&output.stderr).contains(&expected) {
+        context.fail(format!("refusal does not read {expected:?}"));
+    }
     if !matches!(fs::read(&target), Ok(content) if content == b"target-content")
         || mode(&target) != 0o644
     {
@@ -295,6 +301,19 @@ fn refuses_symlink_log_path_without_touching_target() {
     }
 }
 
+/// Asserts the writer's refusal names `link` and the log-directory remedy.
+#[cfg(unix)]
+fn assert_names_untrusted_link(context: &TestContext, output: &Output, link: &Path) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let link = link.to_string_lossy();
+    if !stderr.contains(&*link) || !stderr.contains("--log-dir") {
+        context.fail(format!("refusal does not name {link} and the remedy"));
+    }
+}
+
+/// A symlinked log parent is refused when its target is writable by other
+/// users (a trusted link is followed; see the unit tests in
+/// `file_logging.rs`), and the refusal leaves the target untouched.
 #[cfg(unix)]
 #[test]
 fn refuses_symlink_parent_without_touching_target_directory() {
@@ -303,6 +322,8 @@ fn refuses_symlink_parent_without_touching_target_directory() {
     let mut context = TestContext::new("symlink-parent");
     let target_directory = context.root.join("redirected-directory");
     fs::create_dir(&target_directory).expect("create parent symlink target directory");
+    fs::set_permissions(&target_directory, fs::Permissions::from_mode(0o777))
+        .expect("make the link target world-writable");
     let target = target_directory.join("application.log");
     fs::write(&target, b"target-content").expect("seed redirected log target");
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
@@ -316,6 +337,7 @@ fn refuses_symlink_parent_without_touching_target_directory() {
     if output.status.success() {
         context.fail("initialization unexpectedly accepted a symlink log parent");
     }
+    assert_names_untrusted_link(&context, &output, &linked_parent);
     if !matches!(fs::read(&target), Ok(content) if content == b"target-content")
         || mode(&target) != 0o644
         || target_directory.join("application.log.lock").exists()
@@ -324,15 +346,21 @@ fn refuses_symlink_parent_without_touching_target_directory() {
     }
 }
 
+/// An untrusted symlinked ancestor (here: a link in a directory other users
+/// can write) is refused before any directory is created through it.
 #[cfg(unix)]
 #[test]
 fn refuses_symlink_ancestor_without_creating_redirected_directories() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let mut context = TestContext::new("symlink-ancestor");
     let target_directory = context.root.join("redirected-ancestor");
     fs::create_dir(&target_directory).expect("create ancestor symlink target directory");
-    let linked_ancestor = context.root.join("linked-ancestor");
+    let shared = context.root.join("shared");
+    fs::create_dir(&shared).expect("create the link's directory");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777))
+        .expect("make the link's directory world-writable");
+    let linked_ancestor = shared.join("linked-ancestor");
     symlink(&target_directory, &linked_ancestor).expect("create log ancestor symlink");
     context.log_path = linked_ancestor.join("missing-parent/application.log");
 
@@ -341,6 +369,7 @@ fn refuses_symlink_ancestor_without_creating_redirected_directories() {
     if output.status.success() {
         context.fail("initialization unexpectedly accepted a symlink log ancestor");
     }
+    assert_names_untrusted_link(&context, &output, &linked_ancestor);
     if target_directory.join("missing-parent").exists() {
         context.fail("log initialization created a directory through a symlink ancestor");
     }

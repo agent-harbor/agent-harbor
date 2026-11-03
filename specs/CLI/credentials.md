@@ -1,4 +1,4 @@
-<!-- cspell:ignore credstatus -->
+<!-- cspell:ignore credstatus underutilization -->
 
 # AH CLI: Credential Management
 
@@ -604,7 +604,63 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
+### ah account-limits
+
+`ah account-limits` is the same view as `ah credentials status` under a verb of its own
+(`specs/Account-Limits-Dashboard.md` § CLI; milestone AL34). "What are my
+limits" is its own question, and `ah credentials status` answers it as a second
+job beside a credential's health.
+
+```text
+ah account-limits [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Every account's usage-limit windows, reset times and availability. Takes
+  exactly the options `ah credentials status` takes, with the same defaults,
+  and renders through the same code, so the table, the single-account view and
+  the --json shape are identical. Never prints a secret.
+
+  Reads the local daemon's account-limits REST API, with the same
+  daemon-start, GUI-token and offline-fallback behaviour as
+  `ah credentials status` (below). Milestone AL33 makes the fleet hub the
+  source this pulls from, so that the view is every reporting device's
+  readings rather than this machine's; the verb itself does not change.
+
+OPTIONS
+  The options of `ah credentials status`: [ACCOUNT], --provider, --agent,
+  --sort, --json, --watch, --refresh, --timeout-seconds, and --history with
+  --since, --scope and --limit.
+```
+
+Whether `ah credentials status` keeps its limits table once this verb exists is
+open (AL34's manual step); until it is settled both are served, from one
+implementation.
+
+⚠ Since AL42 (operator decision of 2026-10-30; implemented) the verb reads the
+fleet view from the hub, with a marked local fallback, takes the hub options,
+and prints the WebUI dashboard's dense table in the WebUI's default order; the
+block above is AL34's. Its full command surface is
+[account-limits.md](account-limits.md).
+
 ### ah credentials status
+
+> ⚠ **Implemented (AL42, operator decision of 2026-10-30).** The fleet view has its
+> own read verb, [`ah account-limits`](account-limits.md), with the WebUI
+> dashboard's columns and order. This command stays the credential-centric view
+> (badges, `--refresh`, `--history`), and both read the **hub** first: from
+> AL42 a plain read goes to the hub with the catalog entry's credential, the
+> daemon's `?view=local` routes (when it runs; never started for a read) or its
+> database read-only become the marked local fallback (stderr line, exit status
+> 3), and the command takes `--hub <NAME>`, `--local`, `--no-fallback` and
+> `--hub-timeout <DURATION>` with the meanings of
+> [account-limits.md § Hub selection and the local copy](account-limits.md#hub-selection-and-the-local-copy).
+> `--refresh` still asks the local daemon and reads the hub once the refreshed
+> rows reached it (Account-Limits-Dashboard.md § CLI, "Transport from AL42").
+> With no hub configured the daemon path below is unchanged, marked `local_only`
+> ("This device's data only (no hub configured)"). The exit statuses are those of
+> [account-limits.md § Exit status](account-limits.md#exit-status). The AL16 sync
+> line on stderr becomes the view line ("Fleet view from hub hub-a", or the
+> fallback line).
 
 ```text
 ah credentials status [ACCOUNT] [OPTIONS]
@@ -632,7 +688,26 @@ OPTIONS
   --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
   --agent <A>                   Filter by agent (claude, codex, ...)
   --sort <availability|provider>
-                                Order of the accounts (default: provider)
+                                Order of the accounts (default: provider).
+                                provider: grouped by limit provider; within
+                                one, weekly-depleted accounts by their weekly
+                                reset, soonest first (none stated last), then
+                                5h-depleted ones by their 5-hour reset, then
+                                the rest by weekly remaining share, most
+                                first (no weekly reading last); ties by
+                                account id (AL45, operator request 2026-11-02;
+                                Account-Limits-Dashboard.md § "Pacing and the
+                                underutilization score")
+  --hub <NAME>                  The hub, a [servers.<name>] catalog name
+                                (default: credentials.account-limits.sync-server);
+                                a URL is refused (exit status 2). AL42
+  --local                       Read this device's local copy instead of the hub
+                                (exit status 0). AL42
+  --no-fallback                 Never read the local copy: when the hub cannot be
+                                read, print nothing and exit 4. AL42
+  --hub-timeout <DURATION>      How long to wait for the hub before the fallback
+                                (default: credentials.account-limits.hub-timeout,
+                                3s; 1s to 60s). AL42
   --json                        Machine-readable output: the REST list shape
                                 ({now_ms, accounts}). With --watch, one JSON
                                 object per line (NDJSON): {"event": <name>,
@@ -1075,7 +1150,7 @@ DESCRIPTION
 ### ah credentials reauth / refresh
 
 ```text
-ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
+ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--allow-kind-change] [--claude-bin <PATH>] [--json]
 ah credentials refresh <ACCOUNT> [--mode <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--passphrase <P>] [--vault-passphrase <P>] [--remote --executor <ID>] [--executor-url <URL>]
 
 DESCRIPTION
@@ -1085,12 +1160,22 @@ DESCRIPTION
   For a login held by the remote LLM proxy on this host, the holder record is kept, its
   recorded refresh failure is cleared, the status is set back to `active`, and any refresh
   journal of the replaced login is removed under the credential-file lock.
+  The credential kind is preserved: a Claude account holding a setup token
+  (`long-lived-issued-token`) is re-minted as a setup token through the `ah credentials mint
+  --provider claude` code path, keeping its name, id and shared tier. Turning it into a regular
+  login (`rotating-token`) needs `--allow-kind-change` (`--method web` is refused without it,
+  naming the kind and how to re-mint). The registry kind and the stored payload agree after
+  every outcome; a failed, cancelled or token-less mint or login leaves the credential file and
+  the registry entry unchanged. No token is printed.
 
 OPTIONS
   --passphrase <P>              Passphrase for encrypted accounts.
   --method <native|web>         Re-authentication workflow (default: native).
   --browser-profile <PROFILE>   Agent Browser Profile for `--method web` (default: default).
   --timeout-seconds <SECONDS>   Login timeout in seconds (default: 1800).
+  --allow-kind-change           Replace a Claude setup token with a regular Claude login (a
+                                rotating, executor-scoped credential). Warns on stderr first.
+  --claude-bin <PATH>           Claude Code binary for the setup-token mint and the Claude login.
 
 EXAMPLES
   ah credentials reauth codex-work --method web --browser-profile work-chatgpt

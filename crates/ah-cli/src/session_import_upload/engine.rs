@@ -88,6 +88,10 @@ pub struct UploadOptions<'a> {
     /// The session that continued this one (a Claude Code `continued-in`
     /// record), for the server's `continues_from` link.
     pub continued_in_native_session_id: Option<String>,
+    /// The Agent Harbor session of the parent, when Agent Harbor recorded it
+    /// (the recorder's ledger lists the parent's native id), for the
+    /// server's `parent_session_ids` link (`parent_session_id`).
+    pub parent_session_id: Option<String>,
     /// The run's upload rate limit.
     pub(crate) limiter: Option<&'a RateLimiter>,
     pub hooks: &'a dyn UploadHooks,
@@ -100,6 +104,7 @@ impl<'a> UploadOptions<'a> {
             device_id: None,
             known_native_len: None,
             continued_in_native_session_id: None,
+            parent_session_id: None,
             limiter: None,
             hooks,
         }
@@ -252,6 +257,11 @@ fn registration_request(
             ParentRelation::SubAgent => ImportParentRelation::SubAgent,
             ParentRelation::Fork => ImportParentRelation::Fork,
         }),
+        // Only beside the native id, as the server requires.
+        parent_session_id: options
+            .parent_session_id
+            .clone()
+            .filter(|_| provenance.parent_native_session_id.is_some()),
         continued_in_native_session_id: options.continued_in_native_session_id.clone(),
         converter_version: provenance.converter_version,
         native_len: converted.covered.len(),
@@ -425,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn batches_respect_both_limits_and_keep_a_large_frame_alone() {
         let frames: Vec<ImportFrame> = (1..=600).map(|seq| frame(seq, 10)).collect();
         let refs: Vec<&ImportFrame> = frames.iter().collect();
@@ -439,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn conflicts_are_told_apart_by_their_bodies() {
         let conflict = |detail: &str| UploadError::Refused {
             what: "registration",

@@ -251,6 +251,24 @@ for each session file:
     by whichever registers second (`ImportedSessions::resolve_links`). A
     session with the same parent id from another origin node or agent is not
     linked.
+  - A parent that Agent Harbor recorded is never imported (Exclusions,
+    below), so no imported session resolves the link. Its sub-agents and
+    forks are imported all the same, linked to the session that recorded
+    it: the import looks the parent's native id up in the recorder's
+    ledger, which names that session, and the registration carries its id
+    as `parent_session_id` beside `parent_native_session_id`. The server
+    sets `parent_session_ids` to it when that session exists in the
+    caller's tenant, whatever kind of session it is (a direct session its
+    host's daemon registered, a placed one, a recorded one). An id the
+    tenant does not hold (the recording never reached this server, or it
+    is another tenant's) does not refuse the registration: the session is
+    imported without that link, and the server logs it. A link
+    `resolve_links` makes to an imported parent of the same native id is
+    then replaced by the named one, at every registration that names it.
+    The recorded parent receives none of the sub-agent's events: the link
+    is made only in `parent_session_ids`, which registers no fan-out, and
+    an imported sub-agent's upload publishes to its own subscribers alone
+    (below).
   - No sub-agent's events are projected into an imported session's
     recording. The server projects a live sub-session's events into its
     parent: it wraps each in a `SubAgent` event and appends it to the
@@ -676,8 +694,13 @@ for each session file:
       `native_session_id`, the canonical `native_path`, the AH
       `session_id` and `recorded_at`. Each line is written in one append,
       under an advisory lock. The import skips a session whose
-      `(agent, native_session_id)` or canonical path is listed there. The
-      path rule applies to a session that is a file of its own; a shared
+      `(agent, native_session_id)` or canonical path is listed there.
+      Only the listed session itself is left out: its sub-agents' and
+      forks' transcripts (a Claude Code `<id>/subagents/agent-<id>.jsonl`,
+      whose own native id is the file stem and is not listed) are files
+      the recorder does not follow, and are imported linked to the AH `session_id` of the
+      listed parent's line (the last line that lists it), as "Sub-agents
+      and forks" above describes. The path rule applies to a session that is a file of its own; a shared
       SQLite store (Goose, OpenCode) is listed by its database's path,
       which holds the user's own sessions too, so its sessions are matched
       by id only. `agent` is the import's agent name (`claude-code`,

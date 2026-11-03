@@ -413,7 +413,13 @@ pub fn apply_non_interactive_launch_with(
 }
 
 /// CI/CD environment variable names to check.
-const CI_ENV_VARS: &[&str] = &[
+///
+/// Public because it is the **only** list: a test that needs to neutralise
+/// CI detection (so that an "this launch is attended" assertion means what
+/// it says on a CI host) must iterate this, never a copy. A copy silently
+/// stops covering whichever CI system is added here next, and the test that
+/// depends on it passes on the author's machine and fails on that CI.
+pub const CI_ENV_VARS: &[&str] = &[
     "CI",
     "CONTINUOUS_INTEGRATION",
     "GITHUB_ACTIONS",

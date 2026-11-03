@@ -181,6 +181,7 @@ impl RemoteRestTaskDispatcher for FakeRemoteRestTaskDispatcher {
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
+            origins: Vec::new(),
         })
     }
 

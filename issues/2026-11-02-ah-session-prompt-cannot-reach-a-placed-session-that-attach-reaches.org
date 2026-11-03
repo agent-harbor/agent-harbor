@@ -1,0 +1,58 @@
+#+TITLE: =ah session prompt --server= cannot deliver to a running session placed on an enrolled executor ("no recorder connection available"), while =ah session attach --server= reaches the same session's terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 477ee4e7d (agents, debug build)
+  :area: POST /api/v1/sessions/{id}/prompt on a single-user hub, ah session prompt, prompt relay to executor-placed sessions
+  :END:
+
+* Observed
+
+  A session placed on an enrolled executor through a single-user hub,
+  =status: running=, its agent alive under the recorder's PTY. Through the
+  same hub, within the same minute:
+
+  #+begin_example
+  $ ah session prompt a088f08e-… --server lab --message="Operator note: second prompt"
+  Error: the prompt was not delivered to session a088f08e-8293-49da-accf-732344b7a8b3: structured_prompt_unavailable (structured prompt delivery is unavailable for session a088f08e-…: no live prompt subscriber; terminal delivery also failed: no recorder connection available for session a088f08e-…); delivery state rejected
+
+  $ ah session attach --server lab a088f08e-…      # in a private tmux pane
+  FAKE-AGENT argv: --print --permission-mode bypassPermissions
+  FAKE-AGENT stdin: …/agent-harbor-prompts/ad37c54b-….prompt stdout: /dev/pts/16
+  …
+  #+end_example
+
+  Attach is relayed over the executor's enrollment channel to the
+  recorder's PTY. Prompt delivery looks for a recorder connection on the hub
+  itself, finds none, and refuses. A manager can therefore watch and type
+  into a fleet session, but cannot steer it with the command meant for
+  steering.
+
+* Expected
+
+  Self-Hosted-Fleet.md §3.5: every session command, =prompt= included,
+  works with =--server= for sessions on any executor. CLI/session.md
+  § =ah session participants= and § =ah session logs=: "Through a server, a
+  direct session's … are asked of the machine running it". CLI/session.md
+  § =ah session prompt=: the message reaches the session over the same
+  channel whether the session started empty or not. A prompt to a placed
+  session is relayed to the machine running it, as attach is. When the agent
+  cannot take input (a single-turn run), the refusal says that, not that
+  no recorder is connected.
+
+* Evidence
+
+  The loopback lab of
+  issues/2026-11-02-a-placed-agent-inherits-the-executor-daemons-ah-session-id.org.
+  The stand-in agent here had already stopped reading (a single-turn run,
+  issues/2026-11-02-a-session-placed-on-an-executor-always-runs-the-agent-non-interactively.org),
+  but the refusal is about routing ("no recorder connection available"),
+  not about the agent. Commands as above. Found through dotfiles
+  =fleet-campaign send --hub=, which runs exactly that =ah session prompt=.
+
+* Related
+
+  issues/2026-11-02-ah-session-logs-of-a-placed-session-omit-its-terminal-output.org
+  (the other read path that fails to reach the executor).

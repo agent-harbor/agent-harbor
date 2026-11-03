@@ -130,6 +130,7 @@ use super::selection::{
     BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
     candidate_order, replay_bound,
 };
+use super::switch_coordinator::SwitchReason;
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
     LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
@@ -1043,18 +1044,65 @@ impl InjectionError {
         }
     }
 
-    /// The HTTP status the refusal is answered with: `503` for a held or
-    /// Google login that cannot be refreshed now, or a Cursor key that
-    /// cannot be exchanged now (with [`InjectionError::retry_after_secs`]),
-    /// `502` for everything else.
+    /// The HTTP status the refusal is answered with (decision Q111,
+    /// `specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions):
+    ///
+    /// - `403 Forbidden` for a refusal the proxy decides from the proxy
+    ///   host's own registry and configuration, before any upstream contact
+    ///   ([`Self::is_final_policy_refusal`]). It is final: retrying changes
+    ///   nothing until an operator acts on the proxy host, and an agent
+    ///   that takes a `502` for a bad hop and retries it (OpenCode 1.19.4:
+    ///   nine `CONNECT`s over 66 s) gives up on a `403` at once (two
+    ///   `CONNECT`s in 5 s). RFC 9110 §15.5.4: "understood the request but
+    ///   refuses to fulfill it".
+    /// - `503 Service Unavailable` with [`InjectionError::retry_after_secs`]
+    ///   for a held or Google login that cannot be refreshed now, or a
+    ///   Cursor key that cannot be exchanged now: transient.
+    /// - `502 Bad Gateway` for a provider's verdict on the account's
+    ///   credential, which the proxy relays rather than decides (a refresh
+    ///   rejected, reuse detected, a Cursor key rejected or login expired),
+    ///   and for the proxy host's own store being unreadable, which a retry
+    ///   may find cured.
     pub fn http_status(&self) -> u16 {
         match self {
             Self::HeldRefreshUnavailable { .. }
             | Self::GoogleRefreshUnavailable { .. }
             | Self::CursorExchangeUnavailable { .. } => 503,
-            Self::PolicyRefused { .. } => 403,
+            _ if self.is_final_policy_refusal() => 403,
+            Self::HeldNeedsLogin { .. }
+            | Self::HeldReuseDetected { .. }
+            | Self::GoogleNeedsLogin { .. }
+            | Self::CursorKeyRejected { .. }
+            | Self::CursorLoginExpired { .. }
+            | Self::CredentialStoreUnavailable => 502,
+            // Every final kind is matched above; the arm keeps the mapping
+            // exhaustive if a variant is added without a classification.
             _ => 502,
         }
+    }
+
+    /// Whether this refusal is the proxy's own policy decision, made from
+    /// the proxy host's registry and configuration with nothing asked of a
+    /// provider (decision Q111): no account, an unknown, inactive, locked or
+    /// unsupported one, a rotating login this host does not hold or whose
+    /// secret is missing here, a provider the proxy does not route, a host
+    /// the account does not serve, a host without an injection rule, and a
+    /// repository policy that admits no account.
+    pub fn is_final_policy_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::NoAccount { .. }
+                | Self::AccountNotFound { .. }
+                | Self::AccountInactive { .. }
+                | Self::AccountLocked { .. }
+                | Self::RotatingCredentialUnsupported { .. }
+                | Self::HeldCredentialMissing { .. }
+                | Self::UnsupportedCredential { .. }
+                | Self::ProviderNotRouted { .. }
+                | Self::HostNotServed { .. }
+                | Self::NoInjectionRule { .. }
+                | Self::PolicyRefused { .. }
+        )
     }
 
     /// Whether another account may be tried after this refusal when the
@@ -2077,15 +2125,23 @@ fn amp_placeholder(
 /// The placeholder a device's OpenCode runs with for an OpenCode account
 /// presented as `provider` to `audience` (`specs/Remote-LLM-Proxy-Coverage.md`
 /// G5): its gateway's entry for a Zen or Go key, the Copilot entry for the
-/// Copilot login. A provider key needs none: the device's OpenCode is given
-/// the placeholder API key of every provider, as for every agent.
+/// Copilot login, and the provider's entry (`openai`, `anthropic`; a
+/// `google` key is refused earlier as `remote_proxy_provider_not_routed`)
+/// for a provider API key, so the device's OpenCode runs with that
+/// provider's entry alone and its model policy knows the provider (decision
+/// Q106 as amended on 2026-11-02). Before the amendment a provider key sent
+/// no descriptor: the device's OpenCode was given the placeholder API key of
+/// every provider, chose its model from its environment and configuration,
+/// and a Zen choice was refused on `opencode.ai`.
 fn opencode_placeholder(
     agent: AgentSoftware,
     provider: ProviderKind,
     audience: CredentialAudience,
     payload: &serde_json::Value,
 ) -> Option<PlaceholderDescriptor> {
-    use ah_credentials::opencode_login::{COPILOT_PROVIDER, stored_gateway};
+    use ah_credentials::opencode_login::{
+        COPILOT_PROVIDER, PROVIDER_KEY_PROVIDERS, stored_gateway,
+    };
     if agent != AgentSoftware::Opencode {
         return None;
     }
@@ -2098,6 +2154,13 @@ fn opencode_placeholder(
                 })
         }
         (CredentialAudience::Provider(ProviderKind::GitHub), _) => COPILOT_PROVIDER,
+        // The proxy's provider names are OpenCode's provider ids for the
+        // keys an OpenCode account may hold (`opencode_provider_key_info`).
+        (CredentialAudience::Provider(kind), _)
+            if PROVIDER_KEY_PROVIDERS.contains(&kind.name()) =>
+        {
+            kind.name()
+        }
         _ => return None,
     };
     Some(PlaceholderDescriptor::OpencodeKey {
@@ -2306,6 +2369,9 @@ pub(crate) struct RemoteAccounts {
     /// it), else by substitution (ACS-AREQ1,
     /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
     pub(crate) coordinator: super::switch_coordinator::SwitchCoordinator,
+    /// What the admin surface reports of the exchanges served
+    /// (`super::observability`).
+    pub(crate) traffic: super::observability::TrafficCounters,
 }
 
 impl RemoteAccounts {
@@ -2700,8 +2766,10 @@ impl ConnectionInjection {
 
     /// Move the session from `from` to the account of `credential`: the
     /// durable binding, the AH session's affinity record, this connection's
-    /// credential and the `account_switched` event (decision Q37).
-    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: &str) {
+    /// credential and the `account_switched` event (decision Q37), counted
+    /// by the switch coordinator (`specs/Remote-LLM-Proxy.md` § Switching
+    /// counters).
+    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: SwitchReason) {
         let to = credential.account_name().to_string();
         self.session.rebind(&to, SelectionReason::Switched);
         self.accounts.sessions.record_affinity(
@@ -2710,7 +2778,8 @@ impl ConnectionInjection {
             &to,
         );
         self.set_credential(credential);
-        let mut line = self.event("account_switched", &to, reason);
+        self.accounts.coordinator.record_switch(self.session.agent(), reason);
+        let mut line = self.event("account_switched", &to, reason.as_str());
         line.from_account = Some(from.to_string());
         self.session.record_event(&line);
     }
@@ -2730,6 +2799,7 @@ impl ConnectionInjection {
         use super::switch_coordinator::SwitchAnswer;
         let coordinator = &self.accounts.coordinator;
         if !coordinator.has_shim(self.session.id()) {
+            coordinator.substitute_without_shim(self.session.agent());
             return None;
         }
         // A held login's placeholder is known once its current credential
@@ -2866,7 +2936,11 @@ impl ConnectionInjection {
                         to = %alternate.credential.account_name(),
                         "the session's account is unhealthy; switched before sending"
                     );
-                    self.switch_to(alternate.credential.clone(), &account, "account_unhealthy");
+                    self.switch_to(
+                        alternate.credential.clone(),
+                        &account,
+                        SwitchReason::AccountUnhealthy,
+                    );
                     alternate.credential
                 }
                 None => current,
@@ -2907,7 +2981,11 @@ impl ConnectionInjection {
                     to = %alternate.credential.account_name(),
                     "the session's account is known to be limited; switched before sending"
                 );
-                self.switch_to(alternate.credential.clone(), &account, "known_limited");
+                self.switch_to(
+                    alternate.credential.clone(),
+                    &account,
+                    SwitchReason::KnownLimited,
+                );
                 alternate.credential
             }
             None => current,
@@ -3120,10 +3198,12 @@ impl ConnectionInjection {
                         // Decision Q95: only an unhealthy account's 401 gets
                         // here (a suspect one's was detoured above).
                         ah_domain_types::AccountLineageReason::AuthFailure if status == 401 => {
-                            "account_unhealthy"
+                            SwitchReason::AccountUnhealthy
                         }
-                        ah_domain_types::AccountLineageReason::AuthFailure => "auth_failure",
-                        _ => "rate_limit",
+                        ah_domain_types::AccountLineageReason::AuthFailure => {
+                            SwitchReason::AuthFailure
+                        }
+                        _ => SwitchReason::RateLimit,
                     },
                 );
                 // ACS-AREQ1: the coordinator decides how the new account
@@ -3364,6 +3444,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+        self.accounts.traffic.record_exchange(capture);
         self.session
             .record_exchange(capture, self.attempt_credential(detour).account_name());
     }
@@ -4028,10 +4109,16 @@ mod tests {
                 applied.contains(&("content-type".to_string(), "application/json".to_string()))
             );
         }
-        // A provider key of an OpenCode account keeps its provider's shape.
+        // A provider key of an OpenCode account keeps its provider's shape,
+        // and names the provider in its descriptor (Q106 as amended).
         let anthropic = serde_json::json!({ "anthropic": { "type": "api", "key": "fake-a" } });
         let credential = credential_from_payload(&account, &anthropic).expect("anthropic");
-        assert!(credential.placeholder().is_none());
+        assert_eq!(
+            credential.placeholder(),
+            Some(&PlaceholderDescriptor::OpencodeKey {
+                provider: "anthropic".into()
+            })
+        );
         assert_eq!(
             credential.apply(&headers(&[("authorization", "Bearer x")])),
             headers(&[("x-api-key", "fake-a")])
@@ -4085,6 +4172,7 @@ mod tests {
             sessions: sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: SwitchCoordinator::default(),
+            traffic: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -4168,5 +4256,215 @@ mod tests {
             events_text()
         );
         assert!(!events_text().contains("fake-upstream-key"));
+    }
+    /// Decision Q111: every refusal the proxy decides from its own registry
+    /// is a final `403`; the transient kinds keep `503` with `Retry-After`,
+    /// and a provider's verdict on the account's credential (and the store
+    /// being unreadable) keeps `502`. Every variant is listed, so a new one
+    /// must be classified here.
+    #[test]
+    fn policy_refusals_are_final_403_and_provider_verdicts_stay_502() {
+        let account = || "acct".to_string();
+        let message = || "why".to_string();
+        let expected: Vec<(InjectionError, u16)> = vec![
+            (
+                InjectionError::NoAccount {
+                    agent: "codex".into(),
+                },
+                403,
+            ),
+            (
+                InjectionError::AccountNotFound {
+                    agent: "codex".into(),
+                    account: account(),
+                },
+                403,
+            ),
+            (InjectionError::AccountInactive { account: account() }, 403),
+            (InjectionError::AccountLocked { account: account() }, 403),
+            (
+                InjectionError::RotatingCredentialUnsupported { account: account() },
+                403,
+            ),
+            (
+                InjectionError::HeldCredentialMissing { account: account() },
+                403,
+            ),
+            (
+                InjectionError::UnsupportedCredential { account: account() },
+                403,
+            ),
+            (
+                InjectionError::ProviderNotRouted {
+                    account: account(),
+                    provider: "openai",
+                },
+                403,
+            ),
+            (
+                InjectionError::HostNotServed {
+                    account: account(),
+                    host: "opencode.ai".into(),
+                },
+                403,
+            ),
+            (
+                InjectionError::NoInjectionRule {
+                    host: "x.test".into(),
+                },
+                403,
+            ),
+            (InjectionError::PolicyRefused { message: message() }, 403),
+            (InjectionError::CredentialStoreUnavailable, 502),
+            (
+                InjectionError::HeldNeedsLogin {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::HeldReuseDetected {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::GoogleNeedsLogin {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::CursorKeyRejected {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::CursorLoginExpired {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::HeldRefreshUnavailable {
+                    account: account(),
+                    retry_after_secs: 7,
+                    message: message(),
+                },
+                503,
+            ),
+            (
+                InjectionError::GoogleRefreshUnavailable {
+                    account: account(),
+                    retry_after_secs: 7,
+                    message: message(),
+                },
+                503,
+            ),
+            (
+                InjectionError::CursorExchangeUnavailable {
+                    account: account(),
+                    retry_after_secs: 7,
+                    message: message(),
+                },
+                503,
+            ),
+        ];
+        for (error, status) in &expected {
+            assert_eq!(error.http_status(), *status, "{} ({error})", error.code());
+            assert_eq!(
+                error.is_final_policy_refusal(),
+                *status == 403,
+                "{} is final exactly when it is a 403",
+                error.code()
+            );
+            assert_eq!(
+                error.retry_after_secs().is_some(),
+                *status == 503,
+                "{} carries Retry-After exactly when it is a 503",
+                error.code()
+            );
+        }
+        // The list names every variant once (the discriminants are distinct).
+        let codes: std::collections::BTreeSet<&str> =
+            expected.iter().map(|(error, _)| error.code()).collect();
+        assert_eq!(codes.len(), expected.len());
+    }
+
+    /// Decision Q106 as amended: an OpenCode account that is a provider API
+    /// key carries an `opencode-key` descriptor naming the key's provider,
+    /// and the key is presented on that provider's hosts, never on the
+    /// gateway. A Zen key keeps the gateway's descriptor. A Google key is
+    /// not served to OpenCode at all (the remote proxy routes no Google host
+    /// for it, `remote_proxy_provider_not_routed`, as before), so no
+    /// descriptor question arises for it.
+    #[test]
+    fn opencode_provider_key_account_carries_a_descriptor_naming_its_provider() {
+        let mut google = Account::new("google-key".to_string(), AgentSoftware::Opencode);
+        google.status = AccountStatus::Active;
+        assert!(matches!(
+            credential_from_payload(
+                &google,
+                &serde_json::json!({ "google": { "type": "api", "key": "AIza-fake" } })
+            ),
+            Err(InjectionError::ProviderNotRouted {
+                provider: "google",
+                ..
+            })
+        ));
+        for (payload, provider_id, served, not_served) in [
+            (
+                serde_json::json!({ "openai": { "type": "api", "key": "sk-fake-openai" } }),
+                "openai",
+                "api.openai.com",
+                OPENCODE_GATEWAY_HOST,
+            ),
+            (
+                serde_json::json!({ "anthropic": { "type": "api", "key": "sk-ant-fake" } }),
+                "anthropic",
+                "api.anthropic.com",
+                "api.openai.com",
+            ),
+            (
+                serde_json::json!({ "opencode": { "type": "api", "key": "fake-zen" } }),
+                "opencode",
+                OPENCODE_GATEWAY_HOST,
+                "api.openai.com",
+            ),
+        ] {
+            let mut account = Account::new(format!("{provider_id}-key"), AgentSoftware::Opencode);
+            account.status = AccountStatus::Active;
+            let credential = credential_from_payload(&account, &payload).expect("credential");
+            assert_eq!(
+                credential.placeholder(),
+                Some(&PlaceholderDescriptor::OpencodeKey {
+                    provider: provider_id.into()
+                }),
+                "{provider_id}"
+            );
+            assert_eq!(
+                credential.placeholder().and_then(|d| d.opencode_provider()),
+                Some(provider_id)
+            );
+            assert!(
+                credential.serves_host(served),
+                "{provider_id} serves {served}"
+            );
+            assert!(
+                !credential.serves_host(not_served),
+                "{provider_id} does not serve {not_served}"
+            );
+            credential
+                .placeholder()
+                .expect("descriptor")
+                .validate_for(AgentSoftware::Opencode)
+                .expect("a served provider id validates on the device");
+        }
     }
 }

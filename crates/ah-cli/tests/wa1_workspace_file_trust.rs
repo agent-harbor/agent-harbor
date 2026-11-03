@@ -28,6 +28,9 @@
 //! file and the local enrollment record), set once at the start of each test;
 //! nextest runs every test in its own process.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use ah_cli::config::{ConfigResult, WorkspaceResolution, load_config_in_workspace};
 use ah_config_types::policy_floor::{
     ConfigScopeTier, SecurityCriticalKey, SecurityValue, SessionPolicy,
@@ -151,7 +154,9 @@ fn resolve(
 /// answering `Configured` for `WorkspaceFile` and `Provenance::trust_tier` ignoring
 /// the loaded layer — accepts the keys at the unenrolled revision.
 #[test]
+#[serial_test::serial(env)]
 fn test_workspace_file_scope_trust_tier() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("test_workspace_file_scope_trust_tier");
     let fixture = WorkspaceFixture::builder().build().expect("fixture");
     let ah_home = fixture.base.join("ah-home");
@@ -354,7 +359,9 @@ fn reported_trust(show: &str) -> String {
 /// slice-1 seam) leaves the enrolled revision untrusted, which turns the
 /// "after enrollment" state red.
 #[test]
+#[serial_test::serial(env)]
 fn test_workspace_file_trust_follows_real_enrollment() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("test_workspace_file_trust_follows_real_enrollment");
     let fixture = WorkspaceFixture::builder().build().expect("fixture");
     let home = fixture.base.join("home");

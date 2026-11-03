@@ -172,8 +172,9 @@ pub(crate) fn summarize_zfs(
         + leaks.unregistered.reclaimable_now;
     if reclaimable > 0 {
         leaks.remediation.push(format!(
-            "{reclaimable} object(s) are destroyed by the `ah` daemon's leak GC on its next pass \
-             (every {}); if no `ah` daemon runs on this host, start one",
+            "{reclaimable} object(s) are destroyed by the next leak GC pass: the `ah` daemon's \
+             (every {}); retained snapshots also by the one run after the next retained \
+             snapshot this user takes",
             human_duration(crate::leak_sweeper::interval())
         ));
     }
@@ -413,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_zfs_summary_counts_ages_and_sizes_each_leak_class() {
         let outcome = SweepOutcome {
             plan: Plan {
@@ -563,6 +565,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nothing_leaked_says_so() {
         let report = LeaksReport {
             zfs: ZfsLeaks {
@@ -580,6 +583,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn orphaned_sandboxes_are_reported_with_their_namespace_inits_and_how_to_end_them() {
         use sandbox_core::orphans::{OrphanedSandbox, ProcessEntry};
         let entry = |pid, comm: &str| ProcessEntry {

@@ -1397,6 +1397,8 @@ fn fenced_execute_operation(
                 cwd: cwd.display().to_string(),
                 timeout_seconds: Some(120),
                 sandbox: None,
+                credential_env: Vec::new(),
+                credential_reference: None,
             },
         ),
     }

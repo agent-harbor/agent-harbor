@@ -1,0 +1,58 @@
+#+TITLE: The daemon's background credential sync never starts against a self-hosted server that authenticates with an API key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-30
+  :observed_in: agent-harbor @ 4e048126e79
+  :area: specs/Self-Hosted-Fleet.md § 3.6.2, crates/ah-cli/src/daemon/vault_sync_startup.rs, crates/ah-cli/src/daemon/runtime.rs
+  :END:
+
+* Observed
+
+  Found while writing =e2e_pulled_account_launches_with_host_home= (Host-Home
+  Launch Composition HL10). =specs/Self-Hosted-Fleet.md= § 3.6.2 says the
+  daemon's background pass materializes pulled accounts "so a pulled account
+  launches with =ah agent start --account= with no =pull=". The pass itself
+  does (=sync::run_background_pass=, exercised by the HL10 test and by
+  =test_background_pass_materializes_retries_and_applies_tombstones=), but the
+  live daemon starts it only from =vault_sync_startup::start_if_enrolled=,
+  whose gate (=vault_sync_gate=) needs:
+
+  - the daemon's configured =remote_server= to be an =http(s)= URL, and
+  - a platform session (=SessionStore=, written by =ah login=) for that URL,
+    whose bearer token the pass sends as =Authorization: Bearer=.
+
+  A single-user =ah server= — the self-hosted relay of the Self-Hosted-Fleet
+  vault and enrollment flows — is registered with
+  =ah servers add <name> <url> --api-key-file <file>= and authenticates
+  =Authorization: ApiKey <key>=; it issues no =ah login= session. On such a
+  host the gate returns =None= and the daemon never syncs, so an account
+  pushed from another device reaches this host's registry only by
+  =ah credentials pull= (or =device enroll=, which pulls once).
+
+* Expected
+
+  Either the background pass also binds to a catalog server with an API key
+  (the transport has =VaultSyncTransport::from_url_api_key= for exactly this
+  server), or § 3.6.2 states that background sync needs a platform login and
+  that a self-hosted, API-key server is synced only by =pull=.
+
+* Evidence
+
+  - =crates/ah-cli/src/daemon/runtime.rs=: the daemon calls
+    =start_if_enrolled(&credentials_dir, server)= only for an =http(s)=
+    =remote_server=.
+  - =crates/ah-cli/src/daemon/vault_sync_startup.rs=: =vault_sync_gate=
+    returns =None= without a =SessionStore= entry for that server, and
+    =production_sync_pass= builds its transport with
+    =VaultSyncTransport::from_url(server, bearer)=.
+  - =crates/ah-rest-server/src/auth.rs=: a single-user server configured
+    with an API key accepts =ApiKey <key>=; =Bearer= carries a session JWT.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL10.
+  - crates/ah-cli/tests/fleet_credentials_m7.rs,
+    =e2e_pulled_account_launches_with_host_home= (calls the pass directly
+    for this reason).

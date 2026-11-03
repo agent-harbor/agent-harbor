@@ -17,7 +17,9 @@
 //! * [`freshness`]: staleness, presumed resets ([`classify_freshness`]),
 //!   [`availability`] and the availability sort;
 //! * [`pacing`]: the 5-hour underutilization score, the ideal-burn marker
-//!   and the nearest reset, the dashboard's default order (AL28);
+//!   and the nearest reset, the dashboard's default order (AL28), the ETA
+//!   to a limit at the current burn rate (AL44), and the depleted groups
+//!   and the by-provider order (AL45);
 //! * [`headers`]: the provider limit-header table ([`parse_limit_headers`]),
 //!   shared by the proxy's passive recorder and the credential switcher's
 //!   fault classifier (milestone AL2);
@@ -67,8 +69,10 @@ pub mod browser_pages;
 pub mod collector;
 pub mod coverage;
 pub mod exercise;
+pub mod five_hour_limit;
 pub mod freshness;
 pub mod headers;
+pub mod key_check;
 pub mod load;
 pub mod merge;
 pub mod model;
@@ -84,14 +88,18 @@ pub use api_collectors::{
     ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
     DEEPSEEK_BALANCE, DeepSeekBalanceCollector, GITHUB_COPILOT_COPILOT_INTERNAL_USER,
     GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA, GithubCopilotUserCollector,
-    GoogleCodeAssistQuotaCollector, MOONSHOT_BALANCE, MoonshotBalanceCollector,
-    OPENAI_CHATGPT_WHAM_USAGE, OPENROUTER_KEY, OpenRouterKeyCollector, ZAI_QUOTA_LIMIT,
-    ZaiQuotaLimitCollector,
+    GoogleCodeAssistQuotaCollector, MINIMAX_REMAINS, MOONSHOT_BALANCE, MinimaxRemainsCollector,
+    MoonshotBalanceCollector, OPENAI_CHATGPT_WHAM_USAGE, OPENROUTER_KEY, OpenRouterKeyCollector,
+    ZAI_QUOTA_LIMIT, ZaiQuotaLimitCollector,
 };
 pub use breakage::{Breakage, DriftDetail};
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
     CollectedLimits, CollectorId, CollectorRank, HttpStatusClass, RefusedRequest,
+};
+pub use key_check::{
+    AnthropicCompatibleKeyCheck, KIMI_CODE_BASE_URL, KIMI_CODE_KEY_CHECK, KeyVerdict,
+    KimiCodeKeyCheckCollector, verdict_for_status,
 };
 pub use probe::{ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector};
 pub use schedule::{
@@ -105,8 +113,15 @@ pub use bodies::{
     parse_anthropic_limit_resets, parse_anthropic_oauth_usage, parse_chatgpt_reset_credits,
     parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
     parse_copilot_plan, parse_deepseek_balance, parse_gemini_retrieve_user_quota,
-    parse_moonshot_balance, parse_openrouter_key, parse_usage_body, parse_zai_plan,
-    parse_zai_quota_limit, read_usage_reading,
+    parse_minimax_remains, parse_moonshot_balance, parse_openrouter_key, parse_usage_body,
+    parse_zai_plan, parse_zai_quota_limit, read_usage_reading,
+};
+pub use five_hour_limit::{
+    ClaudePlanTier, FIVE_HOUR_LIMIT_API_SCOPE, FIVE_HOUR_LIMIT_PAGE_SCOPE,
+    FIVE_HOUR_LIMIT_SCOPE_PREFIX, FiveHourEvidence, FiveHourLimit, FiveHourLimitState,
+    FiveHourMarker, FiveHourReading, FiveHourSignal, FiveHourUnknownReason, FiveHourVerdict,
+    five_hour_limit_state, five_hour_marker_observation, is_five_hour_limit_marker,
+    is_five_hour_limit_marker_str, is_header_reading, verified,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
@@ -136,6 +151,9 @@ pub use model::{
     is_reset_credits_window, limit_provider_for,
 };
 pub use pacing::{
-    MIN_PACING_ELAPSED_MS, Pacing, PacingState, PacingWindow, expected_fraction, is_depleted,
-    nearest_reset_at_ms, pacing, pacing_order, window_length_ms,
+    DepletedGroup, DepletionKey, LimitEta, LimitEtaState, LimitEtas, MIN_PACING_ELAPSED_MS, Pacing,
+    PacingBasis, PacingState, PacingWindow, binding_windows, depleted_order, depletion_key,
+    depletion_key_with, expected_fraction, is_depleted, limit_eta, limit_etas, limit_etas_with,
+    nearest_reset_at_ms, pacing, pacing_order, pacing_with, provider_member_order,
+    window_length_ms,
 };

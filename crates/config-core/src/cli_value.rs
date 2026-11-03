@@ -442,6 +442,7 @@ mod tests {
     /// The walker follows `$ref`, every combinator, nested `properties` and a
     /// map's `additionalProperties`, and reads `type`, `enum` and `const`.
     #[test]
+    #[serial_test::parallel(env)]
     fn key_shape_in_follows_refs_combinators_and_maps() {
         let schema = json!({
             "type": "object",
@@ -499,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn toml_literal_reads_only_single_non_string_literals() {
         assert_eq!(toml_literal("67108864"), Some(json!(67108864)));
         assert_eq!(toml_literal("64_000"), Some(json!(64000)));
@@ -517,6 +519,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interpret_prefers_the_typed_literal_and_falls_back_to_a_string() {
         let set = |types: &[ValueType]| types.iter().copied().collect::<BTreeSet<_>>();
         let int = set(&[ValueType::Integer]);
@@ -545,6 +548,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn errors_name_the_key_and_the_types_but_not_the_value() {
         let error = CliValueError::WrongType {
             key: "k".to_owned(),
@@ -574,6 +578,7 @@ mod tests {
     /// values (gathered across one-value `oneOf` branches and `const`s), a
     /// type with its bounds, a pattern, a length — and `null` never.
     #[test]
+    #[serial_test::parallel(env)]
     fn describe_accepted_in_reads_enums_types_and_bounds_from_the_schema() {
         let schema = json!({
             "type": "object",
@@ -641,6 +646,7 @@ mod tests {
     /// Over the real schema, every refusal — wrong type, enum, range — names
     /// the key and what it accepts, and the value appears nowhere in it.
     #[test]
+    #[serial_test::parallel(env)]
     fn refusals_over_the_real_schema_never_quote_the_value() {
         const SECRET: &str = "ghp_SECRETTOKEN123";
         let cases: [(&str, &str, &str); 5] = [

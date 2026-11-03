@@ -182,6 +182,115 @@
           }
         }
       },
+      "AccountCredentialFactsUpload": {
+        "type": "object",
+        "description": "One credential-facts row of a batch (milestone AL39): the fields of\n[`AccountCredentialFacts`] without `device_id`, which the hub takes from\nthe sender's credential, with the account and the observation id the\nfacts' merge key compares. Kinds, times, a plan name and factor labels\nonly: never a token, cookie or seed.",
+        "required": [
+          "account_id",
+          "observation_id",
+          "signed_in",
+          "observed_at_ms",
+          "source"
+        ],
+        "properties": {
+          "access_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "OAuth access-token expiry (Unix milliseconds)."
+          },
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "credential_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`static-key`, `long-lived-issued-token`, `rotating-token` or\n`browser-session`."
+          },
+          "factors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCredentialFactor"
+            },
+            "description": "Enrolled factors: kinds and labels, never a seed."
+          },
+          "issued_token_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Long-lived issued token expiry."
+          },
+          "last_verified_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last verification time."
+          },
+          "last_verify_result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`success`, `expired`, `invalid`, `error` or `skipped`."
+          },
+          "observation_id": {
+            "type": "string",
+            "description": "The facts' ULID (26 Crockford base-32 characters): with\n`observed_at_ms` and `source`, what decides which of two facts rows of\none device is the latest, so a replay is stored once."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the facts were observed, as the sender stored them (Unix\nmilliseconds). Stored as sent: facts are compared only with facts of\nthe same device, on that device's clock (§ Merge rule)."
+          },
+          "plan_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider plan (`max`, `pro`, …)."
+          },
+          "refresh_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Refresh-token expiry, when the provider states one."
+          },
+          "refresh_urgency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`."
+          },
+          "session_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Earliest relevant cookie expiry of the browser session."
+          },
+          "signed_in": {
+            "type": "string",
+            "description": "`signed_in`, `signed_out`, `invalid` or `unknown`."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where they came from (`credential_metadata`, a collector's source, …)."
+          }
+        }
+      },
       "AccountCredentialSummary": {
         "type": "object",
         "description": "One account's credentials at a glance (milestone AL4b;\n`specs/Account-Limits-Dashboard.md` § \"Credential summary\"): the coding\nagent's credential, the soft browser session and the hard factors, in the\nterms of `specs/Credential-Automation.md` § \"The Soft and Hard Credential\nModel\". Computed by [`AccountCredentialSummary::of`] from the account's\n[`AccountCredentialFacts`], so the CLI, the WebUI and any REST client name\na credential the same way. Holds kinds, labels, device ids and\ntimestamps only: never a token, cookie or seed.",
@@ -254,6 +363,17 @@
             "format": "int64",
             "description": "The server time of the event (Unix milliseconds)."
           },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPlan",
+                "description": "The account's plan tier after the change (AL48), for an `anthropic`\naccount; omitted otherwise and by a server that predates it."
+              }
+            ]
+          },
           "plan_tier": {
             "type": [
               "string",
@@ -264,12 +384,102 @@
           "signed_in": {
             "type": "string",
             "description": "The account's signed-in state after the change."
+          },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "The account's subscription view after the change (AL31); omitted by a\nserver that predates it."
+              }
+            ]
+          }
+        }
+      },
+      "AccountFiveHourEvidence": {
+        "type": "object",
+        "description": "The evidence behind an [`AccountFiveHourLimit`] (milestone AL48).",
+        "required": [
+          "signal",
+          "verdict",
+          "source",
+          "observed_at_ms",
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was observed (Unix milliseconds)."
+          },
+          "signal": {
+            "type": "string",
+            "description": "`usage_api` (the usage API body), `usage_page` (the Settings > Usage\npage's \"Current session\" bar) or `window` (a 5-hour reading)."
+          },
+          "source": {
+            "type": "string",
+            "description": "The observation's source (`provider_api`, `proxy_body`,\n`browser_page`, …)."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The endpoint path or page, with no identifier."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "What it said: `present` or `absent`."
+          }
+        }
+      },
+      "AccountFiveHourLimit": {
+        "type": "object",
+        "description": "An account's 5-hour limit (milestone AL48; `specs/Account-Limits-Dashboard.md`\n§ \"Accounts with no 5-hour limit\"): whether the provider enforces one,\nderived by `ah_account_limits::five_hour_limit_state` from the account's\n5-hour-limit markers and its 5-hour window when the server reads them.\nAbsent is not 0 %, not 100 % and not a stale reading.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "evidence": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourEvidence",
+                "description": "The evidence that decided the state, its provenance and as-of time;\nomitted when nothing did."
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `unknown`: `no_evidence`, or `signals_disagree` (the usage API\nand the usage page disagree; never read as absent)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`present`, `absent` or `unknown` ([`five_hour_limit_state`])."
+          },
+          "verified": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the account is verified: `true` when its 5-hour limit is\nabsent, `false` for an Ultra account with a 5-hour limit (its\ntemporary cap), `null` when the evidence cannot say (Pro, Max, or no\nevidence)."
           }
         }
       },
       "AccountLastRefresh": {
         "type": "object",
-        "description": "The record of an account's refresh (milestone AL26): which paths it\ntried, in order, and which one served. Kept in the device daemon's\nmemory: a restart forgets it, and a server never has one.",
+        "description": "The record of an account's refresh (milestone AL26): which paths it\ntried, in order, and which one served. Kept in the device daemon's\nmemory: a restart forgets it. A hub has the records its devices pushed\n(milestone AL39, [`AccountLimitsDeviceStatus`]).",
         "required": [
           "finished_at_ms",
           "trigger",
@@ -285,6 +495,13 @@
               "$ref": "#/components/schemas/AccountRefreshAttempt"
             },
             "description": "The paths passed over, then the paths called, in order."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device whose refresh this was (milestone AL39): a daemon fills its\nown, and the hub serves the newest record of any device, with its\ndevice. Omitted by a server that predates it, and in a pushed\n`device_status`."
           },
           "fell_back": {
             "type": "boolean",
@@ -343,6 +560,13 @@
           "collector": {
             "type": "string",
             "description": "The collector's name."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device whose collector this row is (milestone AL39;\n`specs/Account-Limits-Dashboard.md` § \"Push: every collection point\nto the hub\", \"Device-local fields gain a device\"). A daemon fills its\nown; the hub serves every device's rows, each with its device.\nOmitted by a server that predates it, and in a pushed\n`device_status`, whose device the hub takes from the credential."
           },
           "disagrees_with": {
             "type": [
@@ -405,6 +629,55 @@
           }
         }
       },
+      "AccountLimitEta": {
+        "type": "object",
+        "description": "One window's ETA to its limit (milestone AL44): with `u` its used share\nand the window opened at `reset_at - length`, the burn since then reaches\nthe limit at `start + max(now - start, 1 min) / u`.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `exhausts_at`, the projected exhaustion; for `limited`, the reset\nthe limit holds until; `null` otherwise (and for a `limited` window\nwith no reset time). Unix milliseconds."
+          },
+          "state": {
+            "type": "string",
+            "description": "`exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`\n([`limit_eta_state`]); a client reads a state it does not know as\n`unknown`."
+          }
+        }
+      },
+      "AccountLimitEtas": {
+        "type": "object",
+        "description": "The ETAs of an account's account-wide `rolling_5h` and `weekly` windows\n(milestone AL44), what the dashboard shows beside each bar.",
+        "properties": {
+          "rolling_5h": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEta",
+                "description": "The account-wide `rolling_5h` window's; omitted without one."
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEta",
+                "description": "The account-wide `weekly` window's; omitted without one."
+              }
+            ]
+          }
+        }
+      },
       "AccountLimitHistory": {
         "type": "object",
         "description": "`GET /account-limits/{account_id}/history` (milestone AL18).",
@@ -446,6 +719,17 @@
           "truncated": {
             "type": "boolean",
             "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`."
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40); omitted only by a server\nthat predates it."
+              }
+            ]
           },
           "window_kind": {
             "type": "string",
@@ -737,6 +1021,13 @@
           "clock_skew_ms"
         ],
         "properties": {
+          "accepted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The optional members of the batch the hub stored ([`batch_member`]:\n`facts`, `roster`, `device_status`; milestone AL39). A hub older than\nAL39 ignores the members and names none, which a device reports as\n`sync_status.reason` `hub_partial`. Empty, and left out, for a batch\nthat carried none."
+          },
           "acked_through_seq": {
             "type": "integer",
             "format": "int64",
@@ -751,12 +1042,30 @@
       },
       "AccountLimitObservationsBatch": {
         "type": "object",
-        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
+        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15), and from a\ndevice daemon or an executor its credential facts, and from a device\ndaemon its roster and device status (milestone AL39).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
         "required": [
           "sent_at_ms",
           "observations"
         ],
         "properties": {
+          "device_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsDeviceStatus",
+                "description": "The device daemon's collector state, in-flight refreshes and refresh\nrecords (milestone AL39), sent when they change. The hub keeps the\nlatest of each device, no history. Only a device daemon's credential\nsends one."
+              }
+            ]
+          },
+          "facts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCredentialFactsUpload"
+            },
+            "description": "The sender's own credential facts the hub has not acknowledged, at\nmost [`ACCOUNT_LIMIT_FACTS_MAX_BATCH`] (milestone AL39;\n`specs/Account-Limits-Dashboard.md` § \"Push: every collection point to\nthe hub\"). Each is stored as the latest facts of its account on the\nsender's device (taken from the credential) unless the stored facts\nwin the facts' merge key, so a replay is a no-op. A device daemon and\nan enrolled executor send them; a proxy's batch carrying any is\nrefused. Empty, and left out, otherwise."
+          },
           "observations": {
             "type": "array",
             "items": {
@@ -770,6 +1079,17 @@
               "$ref": "#/components/schemas/AccountLimitObservationUpload"
             },
             "description": "The sender's own latest rows that a repeated reading refreshed without\na history row (deduplication keeps an unchanged reading out of history\nfor ten minutes), so they have no `local_seq` of their own and are not\namong `observations` (milestone AL16 review). Their times are already\non the server's clock: the sender corrected them by the skew the\nserver acknowledged, so the server stores them as they are, by the\nmerge key and in the latest row only. Each element's `local_seq` is\nthat of the sender's newest history row of the window (at least 1),\ninformational only; `reset_basis` is `absolute`. At most\n[`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`]; empty, and left out, for\nevery sender but a synchronizing device."
+          },
+          "roster": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsRoster",
+                "description": "The device daemon's registry accounts (milestone AL39): sent whole\nwhen they changed since the hub last acknowledged them and at least\nevery ten minutes. The hub keeps the latest roster of each device and\nlists the union. Only a device daemon's credential sends one."
+              }
+            ]
           },
           "sent_at_ms": {
             "type": "integer",
@@ -1079,6 +1399,17 @@
             "$ref": "#/components/schemas/AccountAvailability",
             "description": "The account's availability after the change."
           },
+          "five_hour_limit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourLimit",
+                "description": "The account's 5-hour limit after the change (milestone AL48), for an\n`anthropic` account; omitted otherwise and by a server that predates\nit. A change of the 5-hour-limit state is sent as an event for one of\nthe account's windows carrying it."
+              }
+            ]
+          },
           "now_ms": {
             "type": "integer",
             "format": "int64",
@@ -1151,6 +1482,17 @@
             },
             "description": "Credential facts, one entry per device."
           },
+          "five_hour_limit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountFiveHourLimit",
+                "description": "The account's 5-hour limit (milestone AL48;\n`specs/Account-Limits-Dashboard.md` § \"Accounts with no 5-hour\nlimit\"): `absent` for a verified Ultra account, whose superseded\n`rolling_5h` window is then left out of `windows`, `pacing` and\n`limit_eta`. Served for `anthropic` accounts; omitted for the others\nand by a server that predates it, which a client reads as `unknown`."
+              }
+            ]
+          },
           "last_fallback": {
             "oneOf": [
               {
@@ -1170,6 +1512,17 @@
               {
                 "$ref": "#/components/schemas/AccountLastRefresh",
                 "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
+          "limit_eta": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitEtas",
+                "description": "When the account-wide `rolling_5h` and `weekly` windows run out at the\ncurrent burn rate (milestone AL44; `specs/Account-Limits-Dashboard.md`\n§ \"Pacing and the underutilization score\", \"The ETA to a limit\"),\ncomputed by `ah_account_limits::limit_etas` over `windows` at the\nresponse's `now_ms`, beside `pacing` and from the same inputs. Omitted\nonly by a server that predates it; a client then evaluates the same\nrule over `windows`."
               }
             ]
           },
@@ -1193,6 +1546,17 @@
               {
                 "$ref": "#/components/schemas/AccountPacing",
                 "description": "The account's pacing (milestone AL28, AL-WEBUI-SORT;\n`specs/Account-Limits-Dashboard.md` § \"Pacing and the underutilization\nscore\"): the 5-hour underutilization score the dashboard sorts by\ndefault, its inputs and the nearest reset, computed by\n`ah_account_limits::pacing` over `windows` at the response's `now_ms`.\nOmitted only by a server that predates it; a client then evaluates the\nsame rule over `windows`."
+              }
+            ]
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPlan",
+                "description": "The plan tier after the 2026-10-30 rename (milestone AL48): Pro, Max\nor Ultra. Served for `anthropic` accounts; omitted otherwise."
               }
             ]
           },
@@ -1229,6 +1593,17 @@
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
           },
+          "subscription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountSubscriptionView",
+                "description": "`plan_tier` read by the subscription model (AL31); absent for a\nprovider without a modelled subscription family, and from a server\nthat predates it."
+              }
+            ]
+          },
           "vault_credentials": {
             "type": "array",
             "items": {
@@ -1236,12 +1611,148 @@
             },
             "description": "The credentials minted in the account, as the vault records them and\nas `ah credentials list --json` shows them under `credentials`\n(`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,\ndecision Q90). Named `vault_credentials` here because `credentials`\nalready carries the per-device credential facts. Omitted when the\nserver reads no registry, or the account has none."
           },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40): set on the one-account\nanswer (`GET /account-limits/{account_id}`) only; an account inside a\nlist leaves it to the list's `view`."
+              }
+            ]
+          },
           "windows": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/AccountLimitWindow"
             },
             "description": "The latest state of each window, by kind and scope."
+          }
+        }
+      },
+      "AccountLimitsDeviceCollector": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AccountLimitCollector",
+            "description": "The row, as a daemon's list serves it."
+          },
+          {
+            "type": "object",
+            "required": [
+              "account_id"
+            ],
+            "properties": {
+              "account_id": {
+                "type": "string",
+                "description": "`<agent>:<name>`."
+              }
+            }
+          }
+        ],
+        "description": "One collector row of a [`AccountLimitsDeviceStatus`]."
+      },
+      "AccountLimitsDeviceRefreshRecord": {
+        "type": "object",
+        "description": "One account's refresh records in a [`AccountLimitsDeviceStatus`].",
+        "required": [
+          "account_id",
+          "last_refresh"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "last_fallback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "Its most recent refresh that fell back, if any."
+              }
+            ]
+          },
+          "last_refresh": {
+            "$ref": "#/components/schemas/AccountLastRefresh",
+            "description": "The account's last refresh on the device."
+          }
+        }
+      },
+      "AccountLimitsDeviceRefreshing": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AccountRefreshing",
+            "description": "The refresh, as a daemon's list serves it."
+          },
+          {
+            "type": "object",
+            "required": [
+              "account_id"
+            ],
+            "properties": {
+              "account_id": {
+                "type": "string",
+                "description": "`<agent>:<name>`."
+              }
+            }
+          }
+        ],
+        "description": "One in-flight refresh of a [`AccountLimitsDeviceStatus`]."
+      },
+      "AccountLimitsDeviceStatus": {
+        "type": "object",
+        "description": "A device daemon's collector state, in-flight refreshes and refresh\nrecords (milestone AL39), each entry naming its account. The hub stores\nthe latest per device and serves each entry with the device's id.",
+        "properties": {
+          "collectors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitsDeviceCollector"
+            },
+            "description": "The device's `collectors[]` rows."
+          },
+          "last_refresh": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitsDeviceRefreshRecord"
+            },
+            "description": "The device's last refresh (and last fallback) of each account."
+          },
+          "refreshing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitsDeviceRefreshing"
+            },
+            "description": "The device's refreshes in flight. The hub serves them only while the\ndevice restates them: an entry not restated for two minutes is not\nserved."
+          }
+        }
+      },
+      "AccountLimitsDeviceStatusUpdated": {
+        "type": "object",
+        "description": "SSE `device_status_updated` (milestone AL39): a device's collector\nstate, in-flight refreshes or refresh records changed on the hub. A\nclient re-reads those accounts.",
+        "required": [
+          "device_id",
+          "accounts",
+          "now_ms"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The accounts whose entries changed."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The device whose status changed."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
           }
         }
       },
@@ -1273,6 +1784,17 @@
               {
                 "$ref": "#/components/schemas/AccountLimitsSyncStatus",
                 "description": "The device daemon's synchronization with its server (milestone AL16);\nomitted by a server, by the CLI's offline reading, and by a daemon\nthat predates AL16."
+              }
+            ]
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsView",
+                "description": "Where the answer comes from (milestone AL40): the hub, or a marked\nlocal copy. Omitted only by a server that predates it; a client then\nreads the answer as `local`."
               }
             ]
           }
@@ -1407,6 +1929,35 @@
             "format": "int32",
             "description": "Windows recorded.",
             "minimum": 0
+          }
+        }
+      },
+      "AccountLimitsRefreshPushed": {
+        "type": "object",
+        "description": "SSE `refresh_pushed` (milestone AL40): after a manual refresh, the device\ndaemon woke its sync worker, and the push that carried the refresh's rows\nwas acknowledged by the hub (`acked: true`) or failed (`false`). Sent only\nby a daemon with a hub configured; the refreshed reading then arrives as\nthe hub's `window_updated`.",
+        "required": [
+          "refresh_id",
+          "account_id",
+          "acked",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "acked": {
+            "type": "boolean",
+            "description": "Whether the hub acknowledged the push."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The daemon's time of the event (Unix milliseconds)."
+          },
+          "refresh_id": {
+            "type": "string",
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
           }
         }
       },
@@ -1567,6 +2118,53 @@
           }
         }
       },
+      "AccountLimitsRoster": {
+        "type": "object",
+        "description": "A device daemon's registry accounts (milestone AL39): names and agents\nonly, never a credential.",
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitsRosterAccount"
+            },
+            "description": "At most [`ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS`] accounts."
+          }
+        }
+      },
+      "AccountLimitsRosterAccount": {
+        "type": "object",
+        "description": "One registry account of a [`AccountLimitsRoster`].",
+        "required": [
+          "account_id",
+          "agent",
+          "name"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent's canonical spelling (`claude`, `codex`, …)."
+          },
+          "created_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the account was added to the device's registry (Unix\nmilliseconds), when known."
+          },
+          "name": {
+            "type": "string",
+            "description": "The registry name."
+          }
+        }
+      },
       "AccountLimitsSort": {
         "type": "string",
         "description": "How the list is ordered.",
@@ -1595,7 +2193,7 @@
               "string",
               "null"
             ],
-            "description": "Why, from a fixed vocabulary: `unreachable` (no connection),\n`refused` (an HTTP error status), `device_identity_required`,\n`not_configured` (the name is not in the catalog). Never response\ntext."
+            "description": "Why, from a fixed vocabulary: `unreachable` (no connection),\n`refused` (an HTTP error status), `device_identity_required`,\n`not_configured` (the name is not in the catalog); with `connected`,\n`hub_partial` (milestone AL39: the server stores this device's windows\nbut none of its credential facts, roster or device status, because it\npredates them). Never response text."
           },
           "server": {
             "type": [
@@ -1654,6 +2252,69 @@
           }
         }
       },
+      "AccountLimitsView": {
+        "type": "object",
+        "description": "Where an account limits answer comes from (milestone AL40;\n`specs/Account-Limits-Dashboard.md` § \"The `view` object\"). Every list,\none-account answer, history answer and SSE `snapshot` carries one, and the\nstream sends it as a `view` event whenever it changes. It names the hub by\nits catalog name, never by its URL or credential.",
+        "required": [
+          "origin"
+        ],
+        "properties": {
+          "as_of_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`hub`: the hub's `now_ms`. Otherwise the last time the local copy\nmerged the hub's rows, or `null` when it never has (Unix\nmilliseconds)."
+          },
+          "hub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The hub's `[servers.<name>]` catalog name, when one is configured."
+          },
+          "hub_unreachable_since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`local_fallback`: the first failure of the current outage (Unix\nmilliseconds)."
+          },
+          "origin": {
+            "type": "string",
+            "description": "[`view_origin`]: `hub`, `local_fallback`, `local` or `local_only`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "[`view_reason`], for every origin but `hub`."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "[`view_scope`], for `local_fallback` and `local`."
+          }
+        }
+      },
+      "AccountLimitsViewQuery": {
+        "type": "object",
+        "description": "`?view=` of the account limits read routes (milestone AL40). `local` asks\na device daemon for its local copy instead of the hub's view; it is\nhandled by the daemon and never forwarded to the hub. Any other value is\nrefused (`400`).",
+        "properties": {
+          "view": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`local`: this device's local copy, marked `local`."
+          }
+        }
+      },
       "AccountPacing": {
         "type": "object",
         "description": "An account's pacing as of the response (milestone AL28, AL-WEBUI-SORT;\n`specs/Account-Limits-Dashboard.md` § \"Pacing and the underutilization\nscore\"): how its use of the rolling 5-hour limit compares with linear\npacing, the order the dashboard lists accounts in by default (most\nunderutilized first). Computed by `ah_account_limits::pacing` from the\naccount's `windows` as served. Account selection is pointed at the same\nrule for its 5-hour pacing input; nothing here changes selection.",
@@ -1661,6 +2322,13 @@
           "state"
         ],
         "properties": {
+          "basis": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window `score`, `used_fraction` and `expected_fraction` are\ncomputed on (milestone AL48): `weekly` for an account with no 5-hour\nlimit ([`AccountFiveHourLimit`], state `absent`), whose weekly window\nis the sole binding; omitted, or `rolling_5h`, otherwise. A server\nthat predates AL48 omits it."
+          },
           "depleted_window": {
             "type": [
               "string",
@@ -1706,6 +2374,33 @@
           }
         }
       },
+      "AccountPlan": {
+        "type": "object",
+        "description": "An account's plan tier after Anthropic's 2026-10-30 rename (milestone\nAL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.",
+        "required": [
+          "tier"
+        ],
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label surfaces show: `Pro`, `Max`, `Ultra`; for an unknown tier\n`Max or Ultra` (the bare `max` that spans both Max plans) or the plan\nas stated; `null` with no plan."
+          },
+          "raw_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plan string it was read from (`plan_tier`)."
+          },
+          "tier": {
+            "type": "string",
+            "description": "`pro`, `max`, `ultra` or `unknown` (`ah_account_limits::ClaudePlanTier`)."
+          }
+        }
+      },
       "AccountPortability": {
         "type": "string",
         "description": "How an account's credential can reach another executor, per the\nportability model of `specs/Credential-Automation.md` (§ Credential Kinds\nand Multi-Executor Sync Strategy).",
@@ -1716,6 +2411,67 @@
           "target_executor_lineage",
           "host_bound"
         ]
+      },
+      "AccountProbeView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The provider accepted the key.",
+            "required": [
+              "windows",
+              "limitsKnown",
+              "status"
+            ],
+            "properties": {
+              "limitsKnown": {
+                "type": "boolean",
+                "description": "Whether any of them carries a known reading."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "verified"
+                ]
+              },
+              "windows": {
+                "type": "integer",
+                "description": "Limit windows the check read.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stored without a check; the first use verifies it.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unverified"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The same key was already stored under the label; nothing changed.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unchanged"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How the submitted key was checked."
       },
       "AccountRefreshAttempt": {
         "type": "object",
@@ -1766,6 +2522,13 @@
               "null"
             ],
             "description": "The collector it runs, once it runs one (a manual refresh waiting\nfor its turn names none)."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device that runs it (milestone AL39): a daemon fills its own, and\nthe hub serves the newest refresh any device restated, with its\ndevice. Omitted by a server that predates it, and in a pushed\n`device_status`."
           },
           "started_at_ms": {
             "type": "integer",
@@ -1830,6 +2593,40 @@
               "null"
             ],
             "description": "The windows a reset clears, as the provider names them\n(`five_hour`, `five_hour,seven_day`); `null` when it does not say."
+          }
+        }
+      },
+      "AccountSubscriptionView": {
+        "type": "object",
+        "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
+        "required": [
+          "family"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "description": "The subscription family (`grok`, `cursor`, `google`, `moonshot` — the\nKimi API Platform — `zai`, `minimax`)."
+          },
+          "raw_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier exactly as the provider stated it; kept even when unknown."
+          },
+          "surfaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The surfaces this one subscription entitles (`grok`, `cursor`), when\nobserved; empty until the subscriptions adapter reads them."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
           }
         }
       },
@@ -3500,6 +4297,14 @@
           "optional"
         ]
       },
+      "AttachmentRole": {
+        "type": "string",
+        "description": "What a terminal attached to a session may do\n(`Session-Sharing.md` § Roster, presence, and authority).",
+        "enum": [
+          "viewer",
+          "driver"
+        ]
+      },
       "AutoAnswerCategory": {
         "type": "string",
         "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set — with\none deliberate exception, [`SafetyPrompts`](Self::SafetyPrompts), which\n`All` does **not** include ([`safety_prompts_enabled`]).\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
@@ -3776,6 +4581,15 @@
           }
         }
       },
+      "AwaitingInputKind": {
+        "type": "string",
+        "description": "Why a session awaits input (Live-Upgrades.md § Safe checkpoint).\n\n`TurnEnded` is the agent's own turn-finished signal (its hook, notify or\nrollout record). `QuestionPending` is a question or permission prompt the\nagent is blocked on, which the checkpoint detector counts as a pending tool\nexecution (OD-19). `Unknown` is a park whose producer names no kind; a\ncheckpoint never reads it as a turn end.",
+        "enum": [
+          "turn_ended",
+          "question_pending",
+          "unknown"
+        ]
+      },
       "BatchFailure": {
         "type": "object",
         "description": "One failed entry in a batch resolve.",
@@ -3982,6 +4796,24 @@
           "taskId": {
             "type": "string",
             "description": "The task."
+          }
+        }
+      },
+      "BoundClone": {
+        "type": "object",
+        "description": "A namespaced home clone bound over a session's workspace path\n([`WorkspaceInfo::bound_clone`]).",
+        "required": [
+          "clonePath",
+          "dataset"
+        ],
+        "properties": {
+          "clonePath": {
+            "type": "string",
+            "description": "The snapshot clone's own path (its dataset mountpoint / clone root),\nbefore it is bound over the canonical workspace path."
+          },
+          "dataset": {
+            "type": "string",
+            "description": "The underlying dataset identifier (e.g. the ZFS\n`zfs_root/root/home-ah_branch_branch-<id>` dataset), parsed from the\nprovider's clone path/cleanup token. Empty when it could not be parsed."
           }
         }
       },
@@ -5238,6 +6070,94 @@
           }
         }
       },
+      "CreateAccountRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts`: add an account with a key-shaped onboarding method\n(`specs/Account-Onboarding.md` §\"REST: key submission\", milestone OB5).\n\n`fields` carries the method's declared fields by name, the secret ones\nincluded. The server never echoes, logs or returns a field value, and the\n`Debug` form of this type prints field names only.",
+        "required": [
+          "provider"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "description": "The method's fields by name (`api_key`, `group_id`, `token`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account label; the provider key when absent."
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The method (`api_key`, or `setup_token` for Claude); the provider's\npreferred one when absent. `setup_token` stores a token pasted into the\n`token` field and never starts the provider CLI: a request without a\ntoken answers 400 and names `ah accounts add`."
+          },
+          "probe": {
+            "type": "boolean",
+            "description": "Whether to check the key with the provider before storing it (default\ntrue; false stores it unverified)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider (`kimi`, `kimi-platform`, `zai`, `minimax`; aliases as the\ndescriptor accepts)."
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Whether a different key already stored under the label may be replaced."
+          }
+        }
+      },
+      "CreateAccountResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/accounts` response. It never contains a field value.",
+        "required": [
+          "label",
+          "provider",
+          "accountId",
+          "method",
+          "credentialKind",
+          "probe",
+          "changed"
+        ],
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The registry id (`opencode:<label>` for a key, `claude:<label>` for a\nsetup token)."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether anything was written."
+          },
+          "credentialKind": {
+            "type": "string",
+            "description": "The credential kind stored (`static-key`, or `long-lived-issued-token`\nfor a setup token)."
+          },
+          "label": {
+            "type": "string",
+            "description": "The account label."
+          },
+          "method": {
+            "type": "string",
+            "description": "The method used (`api_key` or `setup_token`)."
+          },
+          "probe": {
+            "$ref": "#/components/schemas/AccountProbeView",
+            "description": "How the key was checked."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key."
+          }
+        }
+      },
       "CreateAgentHarborFsBranchRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/branches`.",
@@ -6184,6 +7104,13 @@
           },
           "links": {
             "$ref": "#/components/schemas/TaskLinks"
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionOrigin"
+            },
+            "description": "Where each session runs, for a task a daemon created on one of its\nconnected servers (Self-Hosted-Fleet M14): that server's catalog name\nand the executor it placed the session on. Empty for a task this\nserver runs or places itself, whose clients already know the server."
           },
           "phase": {
             "type": [
@@ -7576,6 +8503,10 @@
                 "$ref": "#/components/schemas/OverlayInfo"
               }
             ]
+          },
+          "sessionRoot": {
+            "$ref": "#/components/schemas/SessionRootReport",
+            "description": "Whether the account this executor runs agent sessions as can become\nroot (Executor-Enrollment.md §3.1.1, the `session.root_access`\nfeature): an informational exposure label that no placement rule\nreads. `access` is `\"unknown\"` when the executor does not report it\n(one that predates the label, or a row with no advertised features)."
           },
           "snapshotCapabilities": {
             "type": "array",
@@ -10140,6 +11071,10 @@
               "$ref": "#/components/schemas/SessionFsSnapshot"
             }
           },
+          "snapshotsDisabled": {
+            "type": "boolean",
+            "description": "The session runs with filesystem snapshots disabled\n(`--fs-snapshots disable`), so it takes none: what an empty list means."
+          },
           "total": {
             "type": "integer",
             "minimum": 0
@@ -10804,7 +11739,7 @@
       },
       "LoginCapabilitiesResponse": {
         "type": "object",
-        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.",
+        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2, and\n`specs/Account-Onboarding.md` for `onboardingMethods`.",
         "required": [
           "provider",
           "displayName",
@@ -10843,9 +11778,61 @@
             ],
             "description": "Plain-language notice shown when a grant is unavailable (e.g. Google/DBSC)."
           },
+          "onboardingMethods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingMethod"
+            },
+            "description": "The ways to add an account, most preferred first. Absent from an older\nserver; a client reads absence as an empty list."
+          },
           "provider": {
             "type": "string",
             "description": "The provider these capabilities describe."
+          }
+        }
+      },
+      "LoginProviderSummary": {
+        "type": "object",
+        "description": "One provider an account can be added for, as the Add-account picker lists\nit (`GET /api/v1/login-capabilities`; `specs/Account-Onboarding.md` OB6).",
+        "required": [
+          "provider",
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "description": "Human display name."
+          },
+          "preferredMethod": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OnboardingMethodKind",
+                "description": "The kind of the provider's preferred onboarding method."
+              }
+            ]
+          },
+          "provider": {
+            "type": "string",
+            "description": "The canonical provider key (`claude`, `minimax`, …)."
+          }
+        }
+      },
+      "LoginProvidersResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/login-capabilities`: every provider the server can onboard,\nin catalog order, so no front end hard-codes the list.",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LoginProviderSummary"
+            },
+            "description": "The providers."
           }
         }
       },
@@ -11583,6 +12570,124 @@
           }
         ],
         "description": "Node.js interpreter selection for API requests.\n\nWhen using the `agent-harbor` task executor, a Node.js runtime is required\nto execute the TypeScript loop driver.\n\n- `auto`: Automatically detect the best available interpreter (Electron > node)\n- `electron`: Use the Electron binary bundled with the GUI application\n- Custom path: Use a specific Node.js executable at the given path"
+      },
+      "OnboardingCredentialKind": {
+        "type": "string",
+        "description": "The credential kind an onboarding method produces. Mirrors\n`ah_credentials::CredentialKind` (same kebab-case spelling); the contract\ncrate does not depend on `ah-credentials`, so the server maps between them.",
+        "enum": [
+          "static-key",
+          "long-lived-issued-token",
+          "rotating-token",
+          "browser-session"
+        ]
+      },
+      "OnboardingCustody": {
+        "type": "string",
+        "description": "Where a sealed credential lives. Derived from the credential kind\n(`ah_credentials::CredentialKind::scope`), never chosen independently.",
+        "enum": [
+          "shared",
+          "executor-scoped"
+        ]
+      },
+      "OnboardingField": {
+        "type": "object",
+        "description": "One input an onboarding method collects.",
+        "required": [
+          "name",
+          "label",
+          "required",
+          "secret"
+        ],
+        "properties": {
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the user finds this value on the provider's dashboard."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human label."
+          },
+          "name": {
+            "type": "string",
+            "description": "Stable field name, sent back in the submission (`api_key`, `group_id`)."
+          },
+          "pattern": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional client-side sanity pattern. Advisory only: the probe is the\nreal check."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Whether the submission must carry a non-blank value."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Whether the value is a secret: read without echo, never rendered,\nlogged or returned."
+          }
+        }
+      },
+      "OnboardingMethod": {
+        "type": "object",
+        "description": "One way to add an account for a provider.",
+        "required": [
+          "kind",
+          "credentialKind",
+          "custody",
+          "label"
+        ],
+        "properties": {
+          "credentialKind": {
+            "$ref": "#/components/schemas/OnboardingCredentialKind",
+            "description": "The credential kind this method produces."
+          },
+          "custody": {
+            "$ref": "#/components/schemas/OnboardingCustody",
+            "description": "Where the credential is sealed; derived from `credential_kind`."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingField"
+            },
+            "description": "The inputs to collect, in display order. Empty for flow-driven methods\n(`cli_login`, `browser_session`)."
+          },
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page that mints the credential; the target of re-mint and upgrade\nguidance."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OnboardingMethodKind",
+            "description": "How the credential is obtained."
+          },
+          "label": {
+            "type": "string",
+            "description": "What the provider's dashboard calls the credential."
+          },
+          "preferred": {
+            "type": "boolean",
+            "description": "Whether front ends default to this method. Exactly one per provider."
+          }
+        }
+      },
+      "OnboardingMethodKind": {
+        "type": "string",
+        "description": "How an onboarding method obtains a credential\n(`specs/Account-Onboarding.md` §\"The descriptor extension\").\n\nA kind this build does not know deserializes as\n[`OnboardingMethodKind::Unsupported`], so an older client renders \"not\nsupported by this version\" rather than failing to parse the descriptor.",
+        "enum": [
+          "api_key",
+          "setup_token",
+          "oauth_device",
+          "cli_login",
+          "browser_session",
+          "unsupported"
+        ]
       },
       "OpenIdePreference": {
         "type": "string",
@@ -14113,6 +15218,13 @@
                 "format": "date-time",
                 "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
               },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The one-line label the operator gave the launch (`--description`,\n`specs/CLI/session.md`), shown by `ah session list` and `show`. For a\nsession another machine registered it is what identifies the session\nin place of the working directory this server never learns\n(`specs/Auto-Daemonization.md` AD-AREQ6)."
+              },
               "ended_at": {
                 "type": [
                   "string",
@@ -14234,6 +15346,13 @@
               },
               "vcs": {
                 "$ref": "#/components/schemas/VcsInfo"
+              },
+              "withheld": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The fields this server does not know because the machine running the\nsession withholds them ([`SESSION_WITHHELD_WORKSPACE`],\n[`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld\nfield is empty (`workspace.mountPath`, `task.prompt`) or `null`\n(`vcs`), never a placeholder; clients show it as withheld. Strings\nrather than an enum so a client reads a server that withholds more."
               },
               "workspace": {
                 "$ref": "#/components/schemas/WorkspaceInfo"
@@ -14499,6 +15618,36 @@
           }
         }
       },
+      "SessionAttachment": {
+        "type": "object",
+        "description": "One terminal attached to a session right now: live presence, never a\nrecorded roster transition, so attaching announces nothing to the agent.",
+        "required": [
+          "attachment_id",
+          "role",
+          "connected_at"
+        ],
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "description": "Stable for as long as the attachment lasts."
+          },
+          "connected_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "launch_terminal": {
+            "type": "boolean",
+            "description": "The terminal the session was launched from, in the foreground: the\nowner's own."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "Relayed by a server the session's machine is connected to, rather than\nattached on that machine."
+          },
+          "role": {
+            "$ref": "#/components/schemas/AttachmentRole"
+          }
+        }
+      },
       "SessionAwaitingInputEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the session requested input and parked, going\n`Dormant` waiting on a human/Manager reply.\n\nCarries the opening request (e.g. the feedback-request id) so consumers can\ncorrelate the wait with the request that opened it.",
@@ -14507,6 +15656,10 @@
           "timestamp"
         ],
         "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "What the wait is for (LU-M5). Readers decide on this field, never on\n`request`, which is a producer's label. `Unknown` for events written\nbefore the field existed."
+          },
           "request": {
             "type": "array",
             "items": {
@@ -16432,6 +17585,52 @@
               }
             ],
             "description": "The session's LLM traffic capture reached its size cap and stopped."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxySilenceEvent",
+                "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_silence"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The LLM proxy saw no request from this session for the configured\nsilence threshold, or new traffic closed the incident that said so\n(HD-AREQ2, `specs/Halt-Discovery.md` § \"Session silence detection\").\nAppended after every earlier variant so their SSZ union indices are\nunchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionInvestigationVerdictEvent",
+                "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "investigation_verdict"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An investigating agent session reached its verdict on why this\nsession went silent (HD-AREQ3/HD-AREQ4, `specs/Halt-Discovery.md` §\n\"Investigation of silent sessions\"). Appended after every earlier\nvariant so their SSZ union indices are unchanged."
           }
         ]
       },
@@ -17090,6 +18289,98 @@
           }
         }
       },
+      "SessionInvestigationVerdictEvent": {
+        "type": "object",
+        "description": "An investigating agent's verdict on a silent session (HD-AREQ3,\n`specs/Halt-Discovery.md` § \"Investigation of silent sessions\" →\nVerdict), recorded in the **stalled** session's AHR file and delivered\nwith its incident.\n\nEvery field is from a closed vocabulary or is substrate-computed. The\ninvestigator's reasoning is deliberately absent: it is an agent's prose,\nassembled from the stalled session's own content, and belongs in the\nissue file and in the investigating session's own recording — not in a\nfield the notification channel labels `trust: substrate`. `issue` is the\none agent-chosen string here, and it is the **file name only**, accepted\nonly in the `YYYY-MM-DD-<kebab-slug>.org` shape\n(`ah-lib/specs/Issue-Files.md`), so it carries no path and no prose.",
+        "required": [
+          "incidentId",
+          "verdict",
+          "mechanism",
+          "detector",
+          "missingEvidence",
+          "issue",
+          "investigationSessionId",
+          "durationMs",
+          "timestamp"
+        ],
+        "properties": {
+          "detector": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The detector that should have caught `mechanism`, read from the\ncatalogue rather than from the investigator. Empty otherwise. UTF-8."
+          },
+          "durationMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the investigation ran, ms.",
+            "minimum": 0
+          },
+          "incidentId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The silence incident this verdict answers: the same id its\n[`SessionProxySilenceEvent`] carries, so the two join. UTF-8."
+          },
+          "investigationSessionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The investigating session's own id, so a reader can open its\nrecording and see how it reached this. UTF-8.\n\nRead by `ah agent silence-verdict` from its own `AH_SESSION_ID`. It\nis therefore the investigation's **claim** about itself rather than a\nfact the substrate measured — the launcher mints the id inside the\nlaunch and the recorder never sees it — and an agent that writes\n`verdict.json` itself chooses it outright.\n\nThe bound shape is what makes that harmless, and the bound is the\n*recorded* one, not merely \"a safe path component\": the recorder\naccepts at most 128 bytes of lower-case ASCII, digits, `-` and `_`\n(`ah_tui::silence_investigation::is_investigation_session_id`). So it\ncan carry neither a path, nor prose, nor a control sequence, and the\nworst a wrong value can do is point at another recording the same\nreader may already open."
+          },
+          "issue": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The issue file the investigation filed or appended to, as a bare\n`YYYY-MM-DD-<slug>.org` name; empty when none was. UTF-8."
+          },
+          "mechanism": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The catalogued mechanism id (`specs/Halt-Mechanisms.md`), empty\nunless the verdict is `known`. UTF-8."
+          },
+          "missingEvidence": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "What an `inconclusive` verdict was missing: values of\n[`INVESTIGATION_MISSING_EVIDENCE`], comma-separated. Empty\notherwise. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "verdict": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "One of [`INVESTIGATION_VERDICTS`]. UTF-8."
+          }
+        }
+      },
       "SessionLeadershipMigratedEvent": {
         "type": "object",
         "description": "Session-leadership-migration event: the session's authoritative (\"leader\")\nexecution was handed off from one executor to another (typically a different\nOS) via `ah agent command switch-os`.\n\nEmitted by the server after it has provisioned the target-OS executor and\nretired the source lease (see\n`specs/Session-Leadership-Migration.md` step 7). It records the\nsource/target executors, the target OS, and the flushed-sequence\nhigh-water-mark the server held when it confirmed the switch — so the UI and\nanalytics can show the handoff and the session graph stays coherent across\nthe OS boundary.",
@@ -17735,6 +19026,31 @@
           }
         }
       },
+      "SessionOrigin": {
+        "type": "object",
+        "description": "Where a session created through the daemon runs: the connected server it\nwas created on and the executor that server placed it on\n(`CreateTaskResponse::origins`). The same origin the daemon's index of\nremote sessions reports once the server's lifecycle feed lists the session\n(Self-Hosted-Fleet M13).",
+        "required": [
+          "sessionId",
+          "server"
+        ],
+        "properties": {
+          "executorId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled executor it runs on; `None` while the server has not\nplaced it, or when it runs on the server itself."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` catalog name."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session's id on that server."
+          }
+        }
+      },
       "SessionParticipantEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a **roster transition** for a session participant\n(Multi-Participant-Sessions M0). Emitted when a participant joins (first\ndelivery or drive-grant open), is refreshed active, goes idle, or leaves.\n\nThe durable session roster is reconstructable purely by folding these events\nover the recorded stream (see [`SessionRoster::from_events`]), so a resumed\nor OS-migrated session restores the same roster. Fields are flat\nbyte-string / scalar values so the SSZ union stays a flat list, while the\nJSON surface round-trips the structured [`Participant`].",
@@ -17835,18 +19151,25 @@
       },
       "SessionParticipantsResponse": {
         "type": "object",
-        "description": "Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.",
+        "description": "Response body for `GET /api/v1/sessions/{id}/participants` — the live roster\nand who is attached.",
         "required": [
           "session_id",
           "participants"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAttachment"
+            },
+            "description": "The terminals attached to the session while this was answered."
+          },
           "participants": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/RosterEntry"
             },
-            "description": "The reconstructed roster entries."
+            "description": "The reconstructed roster entries; the Owner is always among them."
           },
           "session_id": {
             "type": "string",
@@ -18165,6 +19488,99 @@
           }
         }
       },
+      "SessionProxySilenceEvent": {
+        "type": "object",
+        "description": "A session-silence incident the LLM proxy raised or closed (HD-AREQ2,\n`specs/Halt-Discovery.md` § \"Session silence detection\").\n\nThe proxy saw no LLM request from the session for\n`[anti_halting.proxy_silence] threshold` and classified the silence by how\nthe session's last exchange ended. One incident is recorded per silent\nperiod: an `opened` event when the threshold passes, and a `closed` one\nwhen new traffic arrives.",
+        "required": [
+          "incidentId",
+          "state",
+          "class",
+          "exchangeId",
+          "detail",
+          "linkedInterventionId",
+          "silentMs",
+          "thresholdMs",
+          "timestamp"
+        ],
+        "properties": {
+          "class": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The silence class: `awaiting_upstream`, `awaiting_tool`,\n`error_returned` or `turn_ended`. UTF-8."
+          },
+          "detail": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A short description of that exchange\n(`METHOD <endpoint family> -> status`), every part of it drawn from a\nclosed vocabulary rather than copied from the request: the agent\nchooses its own request path, and this field is read by an\ninvestigating agent. UTF-8."
+          },
+          "exchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session's last exchange when the incident was raised: the\n`exchangeId` of its captured traffic, when the session captures any.\nEmpty when there was none. UTF-8."
+          },
+          "incidentId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The incident; the `opened` and `closed` events share it. UTF-8."
+          },
+          "linkedInterventionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+          },
+          "silentMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the session had been silent when the incident was raised, ms.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`PROXY_SILENCE_STATE_OPENED`] or [`PROXY_SILENCE_STATE_CLOSED`].\nUTF-8."
+          },
+          "thresholdMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`[anti_halting.proxy_silence] threshold`, ms.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "unattended": {
+            "type": "boolean",
+            "description": "Whether the session was unattended: no human had typed into it since\nthe turn ended."
+          }
+        }
+      },
       "SessionRateLimitWaitCompletedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
@@ -18347,6 +19763,46 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionRootAccess": {
+        "type": "string",
+        "description": "Can the session account become root (or Administrator) without a\ncredential it does not hold?",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
+      "SessionRootReport": {
+        "type": "object",
+        "description": "What an executor reports about its session account's root access.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SessionRootAccess",
+            "description": "The verdict."
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session account the probe examined, when one was resolved."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The probe's one-line explanation of its verdict."
+          },
+          "via": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the account gains root, when it can (`sudo`, `doas`, `uid0`,\n`administrators`)."
           }
         }
       },
@@ -21828,6 +23284,17 @@
           "mountPath"
         ],
         "properties": {
+          "boundClone": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BoundClone",
+                "description": "The namespaced home clone this session's agent runs inside, when\nisolation is via a clone of `/home` mounted over the canonical workspace\npath (`--home-isolation`/`--working-copy auto` resolving to a snapshot\nprovider). Present only when a clone was actually bound: its absence,\ntogether with `snapshot_provider == UNRECORDED_PROVIDER`, is what tells\nan operator a run's isolation was never recorded rather than confirmed\nin-place. See `specs/CLI/README.md` (\"Session Workspace Recording\") and\n`specs/CLI/session.md`."
+              }
+            ]
+          },
           "devcontainerDetails": {
             "oneOf": [
               {

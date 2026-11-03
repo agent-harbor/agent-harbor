@@ -104,7 +104,9 @@ fn environment() -> Result<(String, String), String> {
         .ok()
         .filter(|socket| !socket.is_empty())
         .ok_or("AH_FS_SNAPSHOTS_DAEMON_SOCKET is not set")?;
-    if socket.starts_with("/run/agentharborfsd/") {
+    if ah_domain_types::test_harness::is_machine_wide_snapshots_socket(std::path::Path::new(
+        &socket,
+    )) {
         return Err(format!(
             "refusing the machine-wide snapshots daemon socket {socket}"
         ));

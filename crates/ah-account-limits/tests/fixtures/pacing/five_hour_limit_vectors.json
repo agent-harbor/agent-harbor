@@ -1,0 +1,814 @@
+{
+  "description": "Shared vectors of accounts with no 5-hour limit (specs/Account-Limits-Dashboard.md § Accounts with no 5-hour limit (AL48, operator 2026-11-03); milestone AL48). 'vectors' are read by crates/ah-account-limits/src/pacing.rs (pacing_with, limit_etas_with, depletion_key_with, ClaudePlanTier), crates/ah-account-limits-hub/src/dense.rs (the orders and the 5h cell of the terminal surfaces) and webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts (pacingOf, limitEtaOf, depletionKeyOf, compareAccounts and the 5h cell), so the Rust and TypeScript rules move in lockstep. Each account carries its served five_hour_limit (null: a server that predates AL48, read as unknown) and its windows as served at now_ms, the superseded 5-hour row of an absent account included (as a hub that predates AL48 would serve it), so that leaving it out is what is checked. expected.underutilization is the default order; expected.provider the single provider group's order. 'derivation' is the Rust rule five_hour_limit_state over the latest markers and the newest 5-hour reading (clients read the served state and never derive it). Invented data only.",
+  "now_ms": 1792584000000,
+  "vectors": [
+    {
+      "name": "verified Ultra, unverified Ultra, Max, Pro, unknown tier, a verified weekly-depleted account, disagreeing signals, a verified account without a weekly reading, and a 5h-depleted Max, and a verified account whose superseded 5-hour row reads depleted",
+      "accounts": [
+        {
+          "account_id": "claude:ultra-verified",
+          "limit_provider": "anthropic",
+          "plan_tier": "max_20x",
+          "five_hour_limit": {
+            "state": "absent",
+            "verified": true
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 90,
+              "status": "ok",
+              "reset_at_ms": 1792591200000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 10,
+              "status": "ok",
+              "reset_at_ms": 1793016000000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 0.35,
+              "used_fraction": 0.1,
+              "expected_fraction": 0.2857142857142857,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1793016000000,
+              "basis": "weekly"
+            },
+            "limit_eta": {
+              "rolling_5h": null,
+              "weekly": {
+                "state": "not_before_reset",
+                "at_ms": null
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 90,
+            "plan": {
+              "tier": "ultra",
+              "label": "Ultra"
+            },
+            "verified": true,
+            "five_hour_cell": "no_cap"
+          }
+        },
+        {
+          "account_id": "claude:ultra-unverified",
+          "limit_provider": "anthropic",
+          "plan_tier": "default_claude_max_20x",
+          "five_hour_limit": {
+            "state": "present",
+            "verified": false
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 40,
+              "status": "ok",
+              "reset_at_ms": 1792594800000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 20,
+              "status": "ok",
+              "reset_at_ms": 1793102400000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 1.0,
+              "used_fraction": 0.4,
+              "expected_fraction": 0.4,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1792594800000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "not_before_reset",
+                "at_ms": null
+              },
+              "weekly": {
+                "state": "exhausts_at",
+                "at_ms": 1792929600000
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 80,
+            "plan": {
+              "tier": "ultra",
+              "label": "Ultra"
+            },
+            "verified": false,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:max",
+          "limit_provider": "anthropic",
+          "plan_tier": "max_5x",
+          "five_hour_limit": {
+            "state": "present",
+            "verified": null
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 20,
+              "status": "ok",
+              "reset_at_ms": 1792593000000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 50,
+              "status": "ok",
+              "reset_at_ms": 1792929600000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 0.4,
+              "used_fraction": 0.2,
+              "expected_fraction": 0.5,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1792593000000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "not_before_reset",
+                "at_ms": null
+              },
+              "weekly": {
+                "state": "exhausts_at",
+                "at_ms": 1792843200000
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 50,
+            "plan": {
+              "tier": "max",
+              "label": "Max"
+            },
+            "verified": null,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:pro",
+          "limit_provider": "anthropic",
+          "plan_tier": "pro",
+          "five_hour_limit": {
+            "state": "present",
+            "verified": null
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 10,
+              "status": "ok",
+              "reset_at_ms": 1792598400000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 10,
+              "status": "ok",
+              "reset_at_ms": 1793102400000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 0.5,
+              "used_fraction": 0.1,
+              "expected_fraction": 0.2,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1792598400000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "not_before_reset",
+                "at_ms": null
+              },
+              "weekly": {
+                "state": "not_before_reset",
+                "at_ms": null
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 90,
+            "plan": {
+              "tier": "pro",
+              "label": "Pro"
+            },
+            "verified": null,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:unknown-tier",
+          "limit_provider": "anthropic",
+          "plan_tier": "max",
+          "five_hour_limit": null,
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 0,
+              "status": "ok",
+              "reset_at_ms": 1792587600000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 5,
+              "status": "ok",
+              "reset_at_ms": 1793102400000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 0.0,
+              "used_fraction": 0.0,
+              "expected_fraction": 0.8,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1792587600000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "idle",
+                "at_ms": null
+              },
+              "weekly": {
+                "state": "not_before_reset",
+                "at_ms": null
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 95,
+            "plan": {
+              "tier": "unknown",
+              "label": "Max or Ultra"
+            },
+            "verified": null,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:verified-weekly-out",
+          "limit_provider": "anthropic",
+          "plan_tier": "max_20x",
+          "five_hour_limit": {
+            "state": "absent",
+            "verified": true
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 100,
+              "status": "limited",
+              "reset_at_ms": 1792587600000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 100,
+              "status": "limited",
+              "reset_at_ms": 1792756800000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "depleted",
+              "score": null,
+              "used_fraction": 1.0,
+              "expected_fraction": 0.7142857142857143,
+              "depleted_window": "weekly",
+              "nearest_reset_at_ms": 1792756800000,
+              "basis": "weekly"
+            },
+            "limit_eta": {
+              "rolling_5h": null,
+              "weekly": {
+                "state": "limited",
+                "at_ms": 1792756800000
+              }
+            },
+            "depleted_group": "weekly",
+            "weekly_remaining_percent": 0,
+            "plan": {
+              "tier": "ultra",
+              "label": "Ultra"
+            },
+            "verified": true,
+            "five_hour_cell": "no_cap"
+          }
+        },
+        {
+          "account_id": "claude:signals-disagree",
+          "limit_provider": "anthropic",
+          "plan_tier": "ultra",
+          "five_hour_limit": {
+            "state": "unknown",
+            "reason": "signals_disagree",
+            "verified": null
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 60,
+              "status": "ok",
+              "reset_at_ms": 1792593000000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 30,
+              "status": "ok",
+              "reset_at_ms": 1793016000000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 1.2,
+              "used_fraction": 0.6,
+              "expected_fraction": 0.5,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1792593000000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "exhausts_at",
+                "at_ms": 1792590000000
+              },
+              "weekly": {
+                "state": "exhausts_at",
+                "at_ms": 1792987200000
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 70,
+            "plan": {
+              "tier": "ultra",
+              "label": "Ultra"
+            },
+            "verified": null,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:verified-no-weekly",
+          "limit_provider": "anthropic",
+          "plan_tier": null,
+          "five_hour_limit": {
+            "state": "absent",
+            "verified": true
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 30,
+              "status": "ok",
+              "reset_at_ms": 1792587600000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "unknown",
+              "score": null,
+              "used_fraction": null,
+              "expected_fraction": null,
+              "depleted_window": null,
+              "nearest_reset_at_ms": null,
+              "basis": "weekly"
+            },
+            "limit_eta": {
+              "rolling_5h": null,
+              "weekly": null
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": null,
+            "plan": {
+              "tier": "unknown",
+              "label": null
+            },
+            "verified": true,
+            "five_hour_cell": "no_cap"
+          }
+        },
+        {
+          "account_id": "claude:max-5h-out",
+          "limit_provider": "anthropic",
+          "plan_tier": "default_claude_max_5x",
+          "five_hour_limit": {
+            "state": "present",
+            "verified": null
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 100,
+              "status": "limited",
+              "reset_at_ms": 1792585800000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 40,
+              "status": "ok",
+              "reset_at_ms": 1792843200000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "depleted",
+              "score": null,
+              "used_fraction": 1.0,
+              "expected_fraction": 0.9,
+              "depleted_window": "rolling_5h",
+              "nearest_reset_at_ms": 1792585800000,
+              "basis": "rolling_5h"
+            },
+            "limit_eta": {
+              "rolling_5h": {
+                "state": "limited",
+                "at_ms": 1792585800000
+              },
+              "weekly": {
+                "state": "not_before_reset",
+                "at_ms": null
+              }
+            },
+            "depleted_group": "five_hour",
+            "weekly_remaining_percent": 60,
+            "plan": {
+              "tier": "max",
+              "label": "Max"
+            },
+            "verified": null,
+            "five_hour_cell": "bar"
+          }
+        },
+        {
+          "account_id": "claude:verified-5h-stale-out",
+          "limit_provider": "anthropic",
+          "plan_tier": "max_20x",
+          "five_hour_limit": {
+            "state": "absent",
+            "verified": true
+          },
+          "windows": [
+            {
+              "window_kind": "rolling_5h",
+              "scope": "",
+              "used_percent": 100,
+              "status": "limited",
+              "reset_at_ms": 1792587600000,
+              "window_seconds": 18000,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            },
+            {
+              "window_kind": "weekly",
+              "scope": "",
+              "used_percent": 20,
+              "status": "ok",
+              "reset_at_ms": 1793016000000,
+              "window_seconds": 604800,
+              "observed_at_ms": 1792583940000,
+              "freshness": "fresh"
+            }
+          ],
+          "expected": {
+            "pacing": {
+              "state": "paced",
+              "score": 0.7,
+              "used_fraction": 0.2,
+              "expected_fraction": 0.2857142857142857,
+              "depleted_window": null,
+              "nearest_reset_at_ms": 1793016000000,
+              "basis": "weekly"
+            },
+            "limit_eta": {
+              "rolling_5h": null,
+              "weekly": {
+                "state": "not_before_reset",
+                "at_ms": null
+              }
+            },
+            "depleted_group": null,
+            "weekly_remaining_percent": 80,
+            "plan": {
+              "tier": "ultra",
+              "label": "Ultra"
+            },
+            "verified": true,
+            "five_hour_cell": "no_cap"
+          }
+        }
+      ],
+      "expected": {
+        "underutilization": [
+          "claude:unknown-tier",
+          "claude:ultra-verified",
+          "claude:max",
+          "claude:pro",
+          "claude:verified-5h-stale-out",
+          "claude:ultra-unverified",
+          "claude:signals-disagree",
+          "claude:verified-no-weekly",
+          "claude:verified-weekly-out",
+          "claude:max-5h-out"
+        ],
+        "provider": [
+          {
+            "limit_provider": "anthropic",
+            "accounts": [
+              "claude:verified-weekly-out",
+              "claude:max-5h-out",
+              "claude:unknown-tier",
+              "claude:pro",
+              "claude:ultra-verified",
+              "claude:ultra-unverified",
+              "claude:verified-5h-stale-out",
+              "claude:signals-disagree",
+              "claude:max",
+              "claude:verified-no-weekly"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "derivation": [
+    {
+      "name": "no evidence",
+      "api": null,
+      "page": null,
+      "five_hour_window_observed_at_ms": null,
+      "expected": {
+        "state": "unknown",
+        "reason": "no_evidence",
+        "decided_by": null
+      }
+    },
+    {
+      "name": "a 5-hour window and no marker",
+      "api": null,
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
+    },
+    {
+      "name": "usage API says absent after the last 5-hour reading",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792584000000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792580400000,
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "a 5-hour reading after the absent verdict flips it back",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
+    },
+    {
+      "name": "the page alone says absent",
+      "api": null,
+      "page": {
+        "verdict": "absent",
+        "observed_at_ms": 1792584000000
+      },
+      "five_hour_window_observed_at_ms": 1792580400000,
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_page"
+      }
+    },
+    {
+      "name": "signals disagree: a newer page without the bar against a present API",
+      "api": {
+        "verdict": "present",
+        "observed_at_ms": 1792580400000
+      },
+      "page": {
+        "verdict": "absent",
+        "observed_at_ms": 1792584000000
+      },
+      "five_hour_window_observed_at_ms": 1792580400000,
+      "expected": {
+        "state": "unknown",
+        "reason": "signals_disagree",
+        "decided_by": null
+      }
+    },
+    {
+      "name": "the usage API decides when it is not older",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792584000000
+      },
+      "page": {
+        "verdict": "present",
+        "observed_at_ms": 1792580400000
+      },
+      "five_hour_window_observed_at_ms": 1792580400000,
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "the bar reappears on a newer page",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": {
+        "verdict": "present",
+        "observed_at_ms": 1792584000000
+      },
+      "five_hour_window_observed_at_ms": null,
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "usage_page"
+      }
+    },
+    {
+      "name": "both say absent; the newer decides",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": {
+        "verdict": "absent",
+        "observed_at_ms": 1792584000000
+      },
+      "five_hour_window_observed_at_ms": 1792576800000,
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_page"
+      }
+    },
+    {
+      "name": "a header 5-hour reading after the usage API's absent verdict does not flip it (Open Question 25)",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "ok",
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "a verification probe's header reading does not flip it either",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "provider_api",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "warning",
+      "expected": {
+        "state": "absent",
+        "reason": null,
+        "decided_by": "usage_api"
+      }
+    },
+    {
+      "name": "a header reading that the 5-hour window is limited flips it back",
+      "api": {
+        "verdict": "absent",
+        "observed_at_ms": 1792580400000
+      },
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "limited",
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
+    },
+    {
+      "name": "a header 5-hour reading with no marker is present",
+      "api": null,
+      "page": null,
+      "five_hour_window_observed_at_ms": 1792584000000,
+      "five_hour_window_source": "proxy_header",
+      "five_hour_window_source_detail": "anthropic-ratelimit-unified",
+      "five_hour_window_status": "ok",
+      "expected": {
+        "state": "present",
+        "reason": null,
+        "decided_by": "window"
+      }
+    }
+  ]
+}
