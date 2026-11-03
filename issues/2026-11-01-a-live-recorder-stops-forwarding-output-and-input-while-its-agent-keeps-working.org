@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-03, 4e63773b2e)
   :recorded: 2026-11-01
   :observed_in: fleet build 0.6.16 (agent-harbor 4ee2688b), `ai --ah-lite claude` on a host at load ~200 on 32 cores
   :area: crates/ah-tui/src/record.rs (live viewer loop, PTY reader and writer), the recorder's session-event forwarding to the daemon
@@ -134,7 +134,7 @@
   to be read. The PTY event channel is unbounded, but with the loop no
   longer blocking on the terminal its consumer never stalls on it.
 
-* Fix
+* Fix (4e63773b2e)
 
   - `ah_recorder::queued_writer::QueuedWriter`: a `Write` that accepts each
     write whole into a bounded, ordered queue and returns at once; a thread
