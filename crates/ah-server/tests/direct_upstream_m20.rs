@@ -231,6 +231,7 @@ fn pool_with_servers(servers: &[(&str, &str)]) -> ServerConnectionPool {
             (
                 name.to_string(),
                 ServerEntry {
+                    fallback_urls: Vec::new(),
                     url: url.to_string(),
                     auth_mode: ServerAuthMode::Header,
                     api_key: None,

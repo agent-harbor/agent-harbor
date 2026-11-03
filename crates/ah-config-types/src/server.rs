@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// How the local daemon authenticates to a connected server
 /// (`[servers.<name>] auth_mode`). See `specs/Remote-Mode.md` §3.1.
@@ -45,6 +46,11 @@ impl ServerAuthMode {
 pub struct ServerEntry {
     /// Base URL of the remote Agent Harbor server.
     pub url: String,
+    /// Further addresses of the same hub, tried in order after [`Self::url`]
+    /// (Self-Hosted-Fleet.md §3.10). Empty for a single-address entry. Every
+    /// address must share `url`'s scheme, port and path ([`Self::validate`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_urls: Vec<String>,
     /// How the daemon authenticates to this server.
     #[serde(alias = "auth-mode")]
     pub auth_mode: ServerAuthMode,
@@ -103,6 +109,14 @@ impl ServerEntry {
                     .to_string(),
             );
         }
+        let primary = address_shape(url)?;
+        for address in &self.fallback_urls {
+            if address_shape(address.trim())? != primary {
+                return Err(format!(
+                    "fallback url '{address}' must share the scheme, port and path of url '{url}' (Self-Hosted-Fleet.md §3.10)"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -133,6 +147,193 @@ impl ServerEntry {
             }
         }
         Ok(self.api_key.clone().filter(|key| !key.trim().is_empty()))
+    }
+}
+
+/// Default cap on one attempt at one address (Self-Hosted-Fleet.md §3.10, OQ-SF2).
+pub const DEFAULT_ADDRESS_ATTEMPT_CAP: Duration = Duration::from_millis(1000);
+
+/// Default interval after which `url` is re-probed while a fallback serves
+/// (Self-Hosted-Fleet.md §3.10, OQ-SF1).
+pub const DEFAULT_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Why a request through a multi-address entry ended without an answer
+/// (Self-Hosted-Fleet.md §3.10, "Typed outcome").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFailure {
+    /// The caller's deadline ran out before an address answered.
+    DeadlineExhausted,
+    /// Every address refused at the transport level, or with 421, before the
+    /// deadline ran out.
+    AllAddressesRefused,
+}
+
+/// The parts of an address that every address of one entry must share.
+#[derive(Debug, PartialEq, Eq)]
+struct AddressShape {
+    scheme: String,
+    port: u16,
+    path: String,
+}
+
+fn address_shape(address: &str) -> Result<AddressShape, String> {
+    let not_http = || format!("server url '{address}' must start with http:// or https://");
+    let (scheme, rest) = address.split_once("://").ok_or_else(not_http)?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err(not_http()),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (
+            host,
+            port.parse::<u16>()
+                .map_err(|_| format!("server url '{address}' has an invalid port"))?,
+        ),
+        _ => (authority, default_port),
+    };
+    if host.is_empty() {
+        return Err(format!("server url '{address}' has no host"));
+    }
+    Ok(AddressShape {
+        scheme,
+        port,
+        path: path.trim_end_matches('/').to_string(),
+    })
+}
+
+/// Which address of a multi-address entry the next request tries first, and
+/// the re-probe clock of a fallback (Self-Hosted-Fleet.md §3.10, "Stickiness
+/// and re-probe"). Keep one per entry and share it across requests.
+#[derive(Debug, Clone)]
+pub struct AddressSelector {
+    addresses: Vec<String>,
+    /// Index of the address that last answered; `0` is `url`.
+    sticky: usize,
+    /// When a fallback began serving after the primary failed; `None` while
+    /// `url` serves.
+    fallback_since: Option<Instant>,
+    reprobe_after: Duration,
+    attempt_cap: Duration,
+}
+
+impl AddressSelector {
+    /// A selector over the entry's addresses, with the default re-probe
+    /// interval and per-address cap.
+    pub fn new(entry: &ServerEntry) -> Self {
+        Self {
+            addresses: entry.addresses().map(str::to_string).collect(),
+            sticky: 0,
+            fallback_since: None,
+            reprobe_after: DEFAULT_REPROBE_INTERVAL,
+            attempt_cap: DEFAULT_ADDRESS_ATTEMPT_CAP,
+        }
+    }
+
+    /// Replace the re-probe interval (OQ-SF1).
+    pub fn with_reprobe_interval(mut self, interval: Duration) -> Self {
+        self.reprobe_after = interval;
+        self
+    }
+
+    /// Replace the per-address attempt cap (OQ-SF2).
+    pub fn with_attempt_cap(mut self, cap: Duration) -> Self {
+        self.attempt_cap = cap;
+        self
+    }
+
+    /// Start one request's walk. `deadline` is the caller's whole budget; it,
+    /// not the per-address cap, is the binding limit.
+    pub fn begin(&mut self, deadline: Instant, now: Instant) -> AddressRun<'_> {
+        let count = self.addresses.len();
+        let reprobe_due = self
+            .fallback_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.reprobe_after);
+        let order = if self.sticky == 0 || reprobe_due {
+            (0..count).collect()
+        } else {
+            std::iter::once(self.sticky)
+                .chain((0..count).filter(|&index| index != self.sticky))
+                .collect()
+        };
+        AddressRun {
+            selector: self,
+            order,
+            position: 0,
+            deadline,
+            primary_failed: false,
+        }
+    }
+}
+
+/// One request's walk through a multi-address entry's addresses.
+///
+/// The caller drives it: [`Self::next`] gives the next address and the timeout
+/// for its attempt; the caller reports [`Self::refused`] for a transport
+/// failure or a `421`, and [`Self::answered`] ends the walk with the address
+/// that served. Any other HTTP response is an answer, returned as is.
+#[derive(Debug)]
+pub struct AddressRun<'a> {
+    selector: &'a mut AddressSelector,
+    order: Vec<usize>,
+    position: usize,
+    deadline: Instant,
+    primary_failed: bool,
+}
+
+impl AddressRun<'_> {
+    /// The next address to try, its index, and the timeout for its attempt
+    /// (the smaller of the remaining deadline and the per-address cap). Ends
+    /// with [`AddressFailure::DeadlineExhausted`] or
+    /// [`AddressFailure::AllAddressesRefused`], which are different outcomes.
+    pub fn next(&mut self, now: Instant) -> Result<(usize, String, Duration), AddressFailure> {
+        let remaining = self.deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(AddressFailure::DeadlineExhausted);
+        }
+        let Some(&index) = self.order.get(self.position) else {
+            return Err(AddressFailure::AllAddressesRefused);
+        };
+        self.position += 1;
+        let address = self.selector.addresses[index].clone();
+        Ok((index, address, remaining.min(self.selector.attempt_cap)))
+    }
+
+    /// The attempt at `index` failed at the transport level or got a `421`.
+    /// A refused sticky fallback gives the order back to `url`.
+    pub fn refused(&mut self, index: usize) {
+        if index == 0 {
+            self.primary_failed = true;
+        }
+        if index == self.selector.sticky {
+            self.selector.sticky = 0;
+            self.selector.fallback_since = None;
+        }
+    }
+
+    /// The attempt at `index` got an answer. That address becomes sticky. A
+    /// fallback that answers after `url` failed starts (or restarts) its
+    /// re-probe clock at `now`.
+    pub fn answered(self, index: usize, now: Instant) {
+        let selector = self.selector;
+        selector.sticky = index;
+        if index == 0 {
+            selector.fallback_since = None;
+        } else if self.primary_failed || selector.fallback_since.is_none() {
+            selector.fallback_since = Some(now);
+        }
+    }
+}
+
+impl ServerEntry {
+    /// Every address of this entry, `url` first, then `fallback_urls` in order.
+    pub fn addresses(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.url.as_str()).chain(self.fallback_urls.iter().map(String::as_str))
     }
 }
 
@@ -253,6 +454,7 @@ mod api_key_resolution_tests {
         let key_file = dir.path().join("empty.apikey");
         std::fs::write(&key_file, "\n").unwrap();
         let mut parsed = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("inline".into()),
@@ -273,6 +475,7 @@ mod api_key_resolution_tests {
     #[test]
     fn missing_key_file_is_an_error_naming_the_file() {
         let parsed = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("inline-secret".into()),
@@ -305,6 +508,7 @@ mod api_key_resolution_tests {
     #[test]
     fn header_mode_ignores_key_file() {
         let parsed = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::Header,
             api_key: None,
@@ -313,5 +517,198 @@ mod api_key_resolution_tests {
             enabled: true,
         };
         assert_eq!(parsed.resolve_api_key().unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod address_fallback_tests {
+    use super::*;
+
+    fn entry(url: &str, fallbacks: &[&str]) -> ServerEntry {
+        ServerEntry {
+            url: url.to_string(),
+            fallback_urls: fallbacks.iter().map(|a| a.to_string()).collect(),
+            auth_mode: ServerAuthMode::Header,
+            api_key: None,
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn fallbacks_sharing_scheme_port_and_path_validate() {
+        let e = entry(
+            "http://macbook-2012.home.arpa:39030/",
+            &["http://10.100.0.19:39030", "http://100.83.29.229:39030"],
+        );
+        assert!(e.validate().is_ok());
+    }
+
+    #[test]
+    fn fallback_with_another_scheme_is_refused() {
+        let e = entry(
+            "http://macbook-2012.home.arpa:39030",
+            &["https://100.83.29.229:39030"],
+        );
+        assert!(e.validate().unwrap_err().contains("must share the scheme, port and path"));
+    }
+
+    #[test]
+    fn fallback_with_another_port_or_path_is_refused() {
+        let port = entry(
+            "http://hub.home.arpa:39030",
+            &["http://100.83.29.229:39031"],
+        );
+        assert!(port.validate().is_err());
+        let path = entry(
+            "http://hub.home.arpa:39030/api",
+            &["http://100.83.29.229:39030"],
+        );
+        assert!(path.validate().is_err());
+    }
+
+    #[test]
+    fn default_port_is_compared_as_a_port() {
+        let implicit = entry("http://hub.home.arpa", &["http://100.83.29.229:80"]);
+        assert!(implicit.validate().is_ok());
+    }
+
+    #[test]
+    fn addresses_are_url_then_fallbacks_in_order() {
+        let e = entry("http://a.home.arpa:1", &["http://b:1", "http://c:1"]);
+        let all: Vec<&str> = e.addresses().collect();
+        assert_eq!(all, ["http://a.home.arpa:1", "http://b:1", "http://c:1"]);
+    }
+
+    #[test]
+    fn walk_tries_url_then_fallbacks_and_reports_all_refused() {
+        let e = entry("http://a:1", &["http://b:1", "http://c:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let mut order = Vec::new();
+        while let Ok((index, _, _)) = run.next(t0) {
+            order.push(index);
+            run.refused(index);
+        }
+        assert_eq!(order, vec![0, 1, 2]);
+        // The walk ended on the list, not the deadline.
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        for _ in 0..3 {
+            let (index, _, _) = run.next(t0).unwrap();
+            run.refused(index);
+        }
+        assert_eq!(run.next(t0), Err(AddressFailure::AllAddressesRefused));
+    }
+
+    #[test]
+    fn exhausted_deadline_is_a_distinct_typed_outcome() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let late = t0 + Duration::from_secs(3);
+        assert_eq!(run.next(late), Err(AddressFailure::DeadlineExhausted));
+    }
+
+    #[test]
+    fn attempt_timeout_is_the_smaller_of_remaining_budget_and_cap() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (_, _, timeout) = run.next(t0).unwrap();
+        assert_eq!(timeout, DEFAULT_ADDRESS_ATTEMPT_CAP);
+        let mut near = AddressSelector::new(&e);
+        let mut run = near.begin(t0 + Duration::from_millis(300), t0);
+        let (_, _, timeout) = run.next(t0).unwrap();
+        assert_eq!(timeout, Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_fallback_that_answers_becomes_sticky_and_is_tried_first() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        let mut again = sel.begin(t0 + Duration::from_secs(3), t0);
+        assert_eq!(again.next(t0).unwrap().0, 1);
+    }
+
+    #[test]
+    fn primary_is_reprobed_after_the_interval_and_returns_when_it_answers() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e).with_reprobe_interval(Duration::from_secs(60));
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        // Before the interval: the fallback is tried first.
+        let before = t0 + Duration::from_secs(30);
+        assert_eq!(
+            sel.begin(before + Duration::from_secs(3), before).next(before).unwrap().0,
+            1
+        );
+        // After the interval: url is tried first, and answers.
+        let after = t0 + Duration::from_secs(61);
+        let mut run = sel.begin(after + Duration::from_secs(3), after);
+        assert_eq!(run.next(after).unwrap().0, 0);
+        run.answered(0, after);
+        assert_eq!(
+            sel.begin(after + Duration::from_secs(3), after).next(after).unwrap().0,
+            0
+        );
+    }
+
+    #[test]
+    fn a_failed_reprobe_keeps_the_fallback_and_restarts_the_clock() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e).with_reprobe_interval(Duration::from_secs(60));
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        // The re-probe at 61 s fails; the fallback answers and the clock restarts.
+        let at61 = t0 + Duration::from_secs(61);
+        let mut run = sel.begin(at61 + Duration::from_secs(3), at61);
+        let (primary, _, _) = run.next(at61).unwrap();
+        assert_eq!(primary, 0);
+        run.refused(0);
+        let (fallback, _, _) = run.next(at61).unwrap();
+        run.answered(fallback, at61);
+        // At 90 s (29 s after the restart) the fallback is still tried first.
+        let at90 = t0 + Duration::from_secs(90);
+        assert_eq!(
+            sel.begin(at90 + Duration::from_secs(3), at90).next(at90).unwrap().0,
+            1
+        );
+    }
+
+    #[test]
+    fn refused_sticky_fallback_gives_the_order_back_to_url() {
+        let e = entry("http://a:1", &["http://b:1"]);
+        let t0 = Instant::now();
+        let mut sel = AddressSelector::new(&e);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        let (primary, _, _) = run.next(t0).unwrap();
+        run.refused(primary);
+        let (fallback, _, _) = run.next(t0).unwrap();
+        run.answered(fallback, t0);
+        let mut run = sel.begin(t0 + Duration::from_secs(3), t0);
+        assert_eq!(run.next(t0).unwrap().0, 1);
+        run.refused(1);
+        assert_eq!(
+            sel.begin(t0 + Duration::from_secs(3), t0).next(t0).unwrap().0,
+            0
+        );
     }
 }

@@ -1297,6 +1297,7 @@ mod tests {
     #[test]
     fn the_catalog_only_resolver_carries_key_and_attribution_without_rendering_them() {
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "http://127.0.0.1:1".to_string(),
             auth_mode: ah_config_types::server::ServerAuthMode::ApiKey,
             api_key: Some("catalog-secret".to_string()),
@@ -1316,6 +1317,7 @@ mod tests {
     #[test]
     fn status_serializes_with_snake_case_states() {
         let entry = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "http://127.0.0.1:1".to_string(),
             auth_mode: ah_config_types::server::ServerAuthMode::Header,
             api_key: None,

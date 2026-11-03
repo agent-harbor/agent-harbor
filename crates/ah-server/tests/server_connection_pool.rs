@@ -311,6 +311,7 @@ impl Upstream {
 
 fn entry(url: &str, key: &str) -> ServerEntry {
     ServerEntry {
+        fallback_urls: Vec::new(),
         url: url.to_string(),
         auth_mode: ServerAuthMode::ApiKey,
         api_key: Some(key.to_string()),

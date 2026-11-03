@@ -115,6 +115,7 @@ impl ServersArgs {
                     api_key.is_some() || api_key_file.is_some(),
                 )?;
                 let entry = ServerEntry {
+                    fallback_urls: Vec::new(),
                     url,
                     auth_mode,
                     api_key,
@@ -850,6 +851,7 @@ mod tests {
 
     fn api_key_entry(url: &str, key: &str) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some(key.to_string()),
@@ -1037,6 +1039,7 @@ mod tests {
             &path,
             "home-lab",
             ServerEntry {
+                fallback_urls: Vec::new(),
                 url: "http://192.168.1.100:4000".to_string(),
                 auth_mode: ServerAuthMode::Header,
                 api_key: None,
@@ -1157,6 +1160,7 @@ mod tests {
 
     fn key_file_entry(url: &str, key_file: &Path) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: None,
@@ -1361,6 +1365,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let header = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::Header,
             api_key: None,
