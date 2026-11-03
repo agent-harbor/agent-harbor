@@ -746,3 +746,41 @@
    forwarded and honoured (v0.2.10), the step is bounded so a failure arrives
    diagnosably, the diagnostic prints the witness capture, and the bound is
    now large enough that the clock is not what the shards report.
+
+** Run 41657925477: the step passes, once (2026-11-04)
+
+   With the bound at 60 minutes, *shard 3/3 passed =Set up the Reprobuild dev
+   environment=* in 51.4 minutes. That is the first time this step has
+   succeeded, and it settles what the bound was costing: the step was never
+   hanging, it was under-budgeted.
+
+   3/3 then went five steps further than any Windows shard in this file's
+   history:
+
+   | step                                           | outcome   |
+   |------------------------------------------------+-----------|
+   | Set up the Reprobuild dev environment          | success   |
+   | The pinned repro CLI is the one that will run  | success   |
+   | Ensure sibling repos are junctioned            | success   |
+   | Install JS dependencies                        | success   |
+   | Install Playwright browsers                    | cancelled |
+
+   The cancellation is the matrix's, not the shard's: 1/3 and 2/3 had failed,
+   so this job was cancelled while installing Playwright browsers. Nothing it
+   ran failed.
+
+   So the step's 51.4 minutes divide into the two halves the previous section
+   measured separately: ~22 minutes of uncached preparation (=ready in
+   1344.4s= in this run, against 1275.3s in the last) and ~29 minutes of
+   witness. 30 minutes never had room for either half, and the witness's empty
+   =.out= was a step killed mid-work rather than a =runquotad= hang -- the
+   hypothesis this file has carried since October can be set aside for the
+   shard that got the time it needed.
+
+   1/3 and 2/3 stopped at 60.1 minutes in the same run. Two shards racing each
+   other need more than the ~51 minutes the least contended one took, so the
+   bound is 90 minutes now (150 of the 240-minute job budget still left for
+   the tests). The expectation to check next run: all three clear the step, and
+   the shards then fail where the Strawberry Perl gap puts them -- compiling
+   =openssl-sys= under =ah-local-db= -- which is a runner-image action and the
+   next thing in the way.
