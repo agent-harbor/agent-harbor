@@ -330,6 +330,12 @@ members = [
   # termination signals
   "crates/ah-test-process-tree",
   "crates/ah-test-scenarios",
+  # TPWI M29 unit D2: the two parent-side sinks a third-party grant session must
+  # not reach in plaintext — the AHR event stream and the LLM request capture.
+  # A PARENT crate for the same reason `ah-transparency-log` below is one: the
+  # dependency direction is platform -> parent, and `ah-platform-api`'s release
+  # harness drives these writers through their real production surfaces.
+  "crates/ah-third-party-sinks",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
   # because the dependency direction is platform -> parent; `ah-platform-api`
@@ -631,6 +637,7 @@ ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
+ah-third-party-sinks = { path = "./crates/ah-third-party-sinks" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
