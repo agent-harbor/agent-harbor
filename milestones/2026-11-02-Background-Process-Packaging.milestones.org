@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d are landed; home-pc: land BPP-M2e's independently reviewed musl daemon socket-pin prerequisite, then resume BPP-M2 final AppImage qualification. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :next_steps: BPP-M3 deliverable 1 is drafted: specs/Agent-Harbor-GUI.md § "Background Process Problems (proposed)", awaiting operator approval (BPP-M3 Spec Changes, approval: pending), committed on agents as a proposal only. Operator: review it, approve or amend the section, and decide its Open question (interim Help-menu dialog now, recommended, or wait for the Health page of GUI plan M9). Only then implement deliverable 2. BPP-M3 stays blocked until that approval. BPP-M1 is on agents (reviewed and committed on m3; see its Implementation Details). Operator: approve the specs/Packaging.md amendments in BPP-M0's and BPP-M1's Spec Changes (approval: pending), and run the dotfiles steps in BPP-M0's last deliverable. The next run of release.yml's macOS job confirms BPP-M1's two new steps with the real Developer ID certificate (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); home-pc: resume BPP-M2 final AppImage qualification, checking that =git submodule status platform= is clean before trusting any Cargo lock result. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
   :last_updated: 2026-11-03
   :current_milestone: BPP-M3
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app, and the Nix-built macOS app that home-manager installs now carries that bundle: BPP-M0 built `.#agent-harbor-macos-app` (with `backgroundApp`) on m3 and verified it on m4 (Info.plist keys, no /nix/store load commands, codesign --deep --strict, audio-input entitlement, `ah-background --help`, launch starts ah-background and registers its login item). BPP-M0 is merged into agents; it stays partially_completed until the operator approves its Packaging.md amendment and runs the dotfiles update. BPP-M1 (merged into agents; partially_completed until its Packaging.md amendment is approved and a real release run confirms it): the DMG path ships the bundle with its entitlements after the rcodesign re-sign (built on m3 with a test identity), ah-background no longer links ONNX Runtime from /nix/store there, and release.yml now fails a build whose app or DMG lacks a working bundle.
@@ -672,10 +672,83 @@
     - nix/packages.nix - Focused static musl production-package regression gate.
     - Justfile - Reproducible musl test entry point.
 
+** BPP-M2f: Check the root Cargo lock against the committed platform gitlink
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :requires: linux
+   :END:
+
+*** Deliverables
+    - [x] The root lock carries the ah-platform-api to ah-third-party-sinks edge that the committed platform manifests declare, without changing the platform gitlink or flake lock. Upstream eb8fb6e785 restored it on agents; this milestone commits no lock change.
+    - [x] A persistent regression checks the root lock against the platform revision recorded in the product index, not the submodule checkout, so a drifted platform working tree can neither break nor fake the check.
+    - [x] Pass the existing Cargo lock gates, the Cargo registry policy test, the changed-file hooks and the milestone lint; BPP-M2's final AppImage qualification stays pending.
+
+*** Verification
+    - test_name: test_the_committed_platform_dependency_requires_its_lock_edge
+      file: scripts/test_check_cargo_lock.py
+      description: Real root Cargo inputs plus platform archived from the index's gitlink resolve with --locked; removing one declared edge from the disposable snapshot's lock is rejected by real Cargo, and neither the live lock nor the platform checkout changes.
+      status: passing (home-pc, 2026-11-03; 1 of 12 in scripts.test_check_cargo_lock, 0 skipped)
+      vacuity_guard: The archived platform manifest declares the chosen parent-workspace dependency, Cargo's resolve graph contains that edge, the lock stanza holds the edge exactly once before mutation, and the negative arm must fail with Cargo's "--locked was passed" diagnostic rather than any other error.
+      negative_control: With the platform working tree drifted to 158415fc3a (whose ah-platform-api manifest drops the dependency) and the committed lock, the test still passes because it reads the gitlink 009e54c92c, while a direct cargo metadata --locked on that drifted checkout exits 101: the failure mode behind 1d726becb7.
+      falsifying_mutation: In a disposable worktree of HEAD with platform at the committed gitlink, removing only the ah-platform-api to ah-third-party-sinks line from Cargo.lock (the state 1d726becb7 committed) makes the test fail at its positive assertion with Cargo exit 101 and "--locked was passed" (home-pc, 2026-11-03).
+      allowed_mocks: None; Cargo, the tracked manifests and sources, the committed platform objects and the filesystem are real.
+    - test_name: just check-cargo-lock
+      file: Justfile
+      description: Both real Cargo workspaces satisfy the complete graph and all eight supported target filters without changing their lockfiles.
+      status: passing (home-pc, 2026-11-03; exit 0, 18 of 18 metadata checks ok, platform submodule clean at 009e54c92c)
+    - test_name: python3 -m unittest scripts.test_check_cargo_lock
+      description: Existing lock-guard regressions plus the committed-gitlink snapshot regression.
+      status: passing (home-pc, 2026-11-03; 12 passed, 0 skipped, 0 failed)
+    - test_name: just test-cargo-registry-contract
+      file: Justfile
+      description: The Cargo registry policy that CI's "Verify Cargo registry policy" step runs, including the inventory f077db27a5 corrected; it failed in CI run 41651463850 while the lock lacked the edge.
+      status: passing (home-pc, 2026-11-03; exit 0; the dependent test-cargo-registry-failure-artifact-contract and test-cargo-registry-fod-contract recipes also exit 0)
+    - test_name: prek run --files scripts/test_check_cargo_lock.py milestones/2026-11-02-Background-Process-Packaging.milestones.org
+      description: Every applicable changed-file gate, including the Cargo lock guard regressions and milestone lint.
+      status: passing (home-pc, 2026-11-03; exit 0, no hook bypasses)
+
+*** Implementation Details
+    - 1d726becb7 ("fix(cargo): drop the phantom ah-third-party-sinks edge
+      from the lock") removed the edge after its author's platform
+      submodule had drifted to 158415fc3a while HEAD recorded
+      009e54c92c; =cargo metadata --locked= then failed against the drifted
+      manifests and was read as a stale lock. Upstream eb8fb6e785 reverted it
+      on agents, restoring exactly the one line this milestone had first
+      regenerated. Its message cites the reverted commit as =02447cd5cb=,
+      which names no object in this repository; the commit it reverts is
+      1d726becb7. f077db27a5 then fixed the registry inventory that
+      surfaced the breakage.
+    - The committed platform gitlink is 009e54c92c. Its
+      =crates/ah-platform-api/Cargo.toml= declares
+      =ah-third-party-sinks = { path = "../../../crates/ah-third-party-sinks" }=,
+      so the edge is required. After merging origin/agents (f077db27a5),
+      =Cargo.lock= has no diff against HEAD and this milestone changes only
+      the regression and this record.
+    - The regression copies the tracked root Cargo manifests, lock,
+      =.cargo/= config and Rust sources from the working tree, and archives
+      platform with =git archive= at the index's gitlink. A deliberately
+      staged platform upgrade is therefore checked before commit, while an
+      unrelated submodule HEAD or dirty platform manifest cannot supply the
+      snapshot. It prefers the edge 1d726becb7 removed while that is
+      declared and otherwise uses another declared parent-workspace
+      dependency. Only the snapshot lock is mutated; the test asserts the
+      live lock is byte-identical afterwards.
+    - Review evidence (home-pc, 2026-11-03): the falsifying mutation and the
+      drifted-platform control ran in disposable worktrees (a product
+      worktree of HEAD plus a platform worktree), removed afterwards. The
+      prior session's logs are =/tmp/bpp-m2f-*.log=. No test was skipped or
+      weakened.
+
+*** Key Source Files
+    - scripts/test_check_cargo_lock.py - Real Cargo lock gate tests, including the committed-gitlink regression.
+    - scripts/hooks/check-cargo-lock.py - Existing complete-graph and target-filter lock gate the regression calls.
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: partially_completed
-   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d, BPP-M2e
+   :depends_on: BPP-M2a, BPP-M2b, BPP-M2c, BPP-M2d, BPP-M2e, BPP-M2f
    :complexity: medium
    :requires: linux
    :END:
