@@ -57,6 +57,11 @@
      their build be visible somewhere (for example in the hub's record of
      each session), so a stale one is noticed?
 
+  Making the daemon and its build visible is D6 in
+  specs/Fleet-Observability.md § 7: whether a registration carries the
+  daemon's version, commit and =daemon_instance= (primary, or the worktree
+  suffix). Decisions 1 and 2 stay here.
+
 * Evidence
 
   - L3: =find ~/.local/share/agent-harbor -maxdepth 3 -name '<id>*'= finds
