@@ -72,11 +72,12 @@ fn append_to(path: &std::path::Path) -> Result<std::process::Stdio> {
 /// against a daemon that could not start piled up tens of thousands of them
 /// (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
 ///
-/// This wrapper makes reaping the default: dropping it hands a child that has
-/// not been reaped yet to a dedicated thread that waits for it. Dropping it
-/// therefore neither kills the child nor blocks the caller, and the child's
-/// life stays independent of the launcher's: the thread only waits, and it
-/// dies with the launcher, whose exit re-parents the child as before.
+/// It is the shared [`ah_proc_contain::ReapOnDrop`], so reaping is the
+/// default: dropping it hands a child that has not been reaped yet to a
+/// dedicated thread that waits for it. Dropping it therefore neither kills the
+/// child nor blocks the caller, and the child's life stays independent of the
+/// launcher's: the thread only waits, and it dies with the launcher, whose exit
+/// re-parents the child as before.
 ///
 /// It dereferences to the [`std::process::Child`], so a caller that wants the
 /// exit status itself (`try_wait`, `wait`) or the handle
@@ -85,84 +86,11 @@ fn append_to(path: &std::path::Path) -> Result<std::process::Stdio> {
 /// thread owns the pid: a raw `waitpid` on it elsewhere in the process races
 /// the thread and may find it already reaped (`ECHILD`).
 ///
-/// The alternative, a double fork that makes the daemon a child of `init`
-/// instead, was not taken: it would hand back the pid of the intermediate
-/// process rather than the daemon's, and a detached `ah review` needs the real
-/// child to tell a run that died at start-up from one that is running. Nor was
-/// a `SIGCHLD` handler calling `waitpid(-1)`: it would reap every child of the
-/// process, including the agent and tool children whose exit statuses other
-/// code (`std` and Tokio `Child` handles) waits for.
-#[derive(Debug)]
-pub struct DetachedChild {
-    /// Always `Some` until [`Drop`] takes it.
-    child: Option<std::process::Child>,
-}
-
-impl DetachedChild {
-    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
-    fn new(child: std::process::Child) -> Self {
-        Self { child: Some(child) }
-    }
-}
-
-impl std::ops::Deref for DetachedChild {
-    type Target = std::process::Child;
-
-    fn deref(&self) -> &Self::Target {
-        self.child.as_ref().expect("DetachedChild holds its child until dropped")
-    }
-}
-
-impl std::ops::DerefMut for DetachedChild {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.child.as_mut().expect("DetachedChild holds its child until dropped")
-    }
-}
-
-/// Stack for a reaper thread, which only calls `waitpid` and, on failure, logs
-/// one line. Far below the 2 MiB default because a launcher may hold one per
-/// child that is still running.
-#[cfg(unix)]
-const REAPER_THREAD_STACK_BYTES: usize = 256 * 1024;
-
-#[cfg(unix)]
-impl Drop for DetachedChild {
-    fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let pid = child.id();
-        match child.try_wait() {
-            // Exited and reaped now, or reaped earlier by the caller (std keeps
-            // the status, so this is not a second `waitpid`).
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            // Not ours to wait for any more (`ECHILD`): nothing is left to reap.
-            Err(error) => {
-                tracing::debug!(pid, %error, "detached child cannot be polled; not reaping it");
-                return;
-            }
-        }
-        let reaper = std::thread::Builder::new()
-            .name(format!("ah-reap-{pid}"))
-            .stack_size(REAPER_THREAD_STACK_BYTES)
-            .spawn(move || {
-                if let Err(error) = child.wait() {
-                    tracing::debug!(pid, %error, "waiting for a detached child failed");
-                }
-            });
-        if let Err(error) = reaper {
-            // The child keeps running; only its exit status is lost, and it
-            // stays a zombie from its exit until this process exits.
-            tracing::warn!(
-                pid,
-                %error,
-                "could not start a thread to reap a detached child; it will remain a \
-                 zombie after it exits until this process exits"
-            );
-        }
-    }
-}
+/// A double fork, which would make the daemon a child of `init` instead, was
+/// not taken: it would hand back the pid of the intermediate process rather
+/// than the daemon's, and a detached `ah review` needs the real child to tell a
+/// run that died at start-up from one that is running.
+pub type DetachedChild = ah_proc_contain::ReapOnDrop;
 
 /// Spawn a detached child with the daemon stdio convention.
 ///

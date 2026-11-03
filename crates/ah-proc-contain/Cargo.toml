@@ -20,6 +20,8 @@ tokio = ["dep:tokio"]
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true }
+# `reap_on_drop` logs on every Unix target, not only the two with containers.
+tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -32,7 +34,6 @@ tokio = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal", "user"] }
-tracing = { workspace = true }
 
 # `process_tree`'s namespace test skips (recorded) where unprivileged user
 # namespaces cannot be created.
@@ -46,7 +47,6 @@ ci-skip-tracker = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 sysinfo = { workspace = true }
-tracing = { workspace = true }
 
 # Windows containment is a private, anonymous kill-on-close Job Object plus a
 # separately published query-only classifier Job (see `src/windows.rs`).

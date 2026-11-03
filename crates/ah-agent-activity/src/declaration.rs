@@ -1,0 +1,206 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The per-agent live-upgrade declarations (Live-Upgrades.md § Per-agent
+//! declarations, LU-AREQ10). One declaration per agent, in one place, with the
+//! fields the spec lists. Anything no test has measured is `Unmeasured`, never
+//! `false`: a conservative reader must not take an absence for a fact.
+
+use crate::tracker::Observability;
+
+/// A fact about an agent that a lab run measured, or that nothing has measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measured<T> {
+    Measured(T),
+    Unmeasured,
+}
+
+/// What an agent does by itself after a resume, measured per agent and version
+/// (`resume_behavior` and `rearm` of the declaration, OD-17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeBehavior {
+    /// It starts a turn by itself after a stop at a checkpoint.
+    pub turn_after_checkpoint: bool,
+    /// It starts a turn by itself after a stop in the middle of a turn.
+    pub turn_after_midturn: bool,
+    /// It re-arms the background processes it started before the stop.
+    pub rearms_background: bool,
+}
+
+/// One agent's live-upgrade declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveUpgradeDeclaration {
+    pub agent: &'static str,
+    /// The resume argv, with `{id}` for the native session id.
+    pub resume_argv: &'static str,
+    /// The screen pattern of the idle input prompt; empty when nothing has measured it.
+    pub idle_prompt: &'static str,
+    /// The agent's own turn-finished signal, if it has one.
+    pub turn_end_report: Option<&'static str>,
+    /// How the agent reports sub-agents, if it does at all.
+    pub sub_agent_report: Option<&'static str>,
+    /// Where the agent keeps background tasks, monitors and schedules.
+    pub background_store: &'static str,
+    /// How its watchers appear in the process tree.
+    pub watcher_classes: &'static str,
+    /// Which activity classes the runner can observe for this agent.
+    pub observability: Observability,
+    pub resume_behavior: Measured<ResumeBehavior>,
+    /// The versions the declaration was verified on, by which test.
+    pub tested_versions: &'static [&'static str],
+    /// Anything else, with the versions it was seen on.
+    pub quirks: &'static str,
+}
+
+impl LiveUpgradeDeclaration {
+    /// Whether `version` is one the declaration was verified on.
+    pub fn is_tested(&self, version: &str) -> bool {
+        self.tested_versions.contains(&version)
+    }
+}
+
+/// The declarations of the agents the spec names, with the resume behaviour the
+/// lab measured on 2026-11-03 (`/home/zahary/.cache/lu-m5-lab/results-*.md`).
+pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
+    LiveUpgradeDeclaration {
+        agent: "claude-code",
+        resume_argv: "claude --resume {id}",
+        idle_prompt: "❯ ",
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: Some("SubagentStop hook"),
+        background_store: "background shells are relay keepers reparented to the supervisor",
+        watcher_classes: "a non-relayed child shell of claude is a Monitor",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: true,
+            watchers: true,
+            background: true,
+            schedules: false,
+            queued_input: true,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["2.1.312"],
+        quirks: "the harness blocks a standalone `sleep` in tool calls",
+    },
+    LiveUpgradeDeclaration {
+        agent: "codex",
+        resume_argv: "codex resume {id}",
+        idle_prompt: "",
+        turn_end_report: Some("notify agent-turn-complete"),
+        sub_agent_report: None,
+        background_store: "unknown beyond the process tree (app-server daemon outlives the TUI)",
+        watcher_classes: "unobserved: the app-server daemon's children are not classified",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["0.165.0"],
+        quirks: "the app-server daemon survives every TUI exit, including /exit",
+    },
+    LiveUpgradeDeclaration {
+        agent: "grok",
+        resume_argv: "grok --resume {id}",
+        idle_prompt: "",
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.0.70"],
+        quirks: "a resumed interrupted turn is shown as failed, with committed tool results kept",
+    },
+    LiveUpgradeDeclaration {
+        agent: "opencode",
+        resume_argv: "opencode --session {id}",
+        idle_prompt: "",
+        turn_end_report: Some("root session.status idle (AH plugin)"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.19.4"],
+        quirks: "the resumed TUI shows the stale tool part with a spinner",
+    },
+    LiveUpgradeDeclaration {
+        agent: "agy",
+        resume_argv: "agy --conversation={id}",
+        idle_prompt: "",
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Unmeasured,
+        tested_versions: &[],
+        quirks: "measurement blocked: sqlite stores fail under the ZFS lab home, and the scripted shell call is not executed",
+    },
+    LiveUpgradeDeclaration {
+        agent: "amp",
+        resume_argv: "amp threads continue {id}",
+        idle_prompt: "",
+        turn_end_report: None,
+        sub_agent_report: None,
+        background_store: "unknown",
+        watcher_classes: "unknown",
+        observability: Observability {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Unmeasured,
+        tested_versions: &[],
+        quirks: "no turn-finished signal; measurement blocked: the lab mock does not serve amp's thread wire",
+    },
+];
+
+/// The declaration of `agent`, if the spec names it.
+pub fn declaration_for(agent: &str) -> Option<&'static LiveUpgradeDeclaration> {
+    DECLARATIONS.iter().find(|declaration| declaration.agent == agent)
+}

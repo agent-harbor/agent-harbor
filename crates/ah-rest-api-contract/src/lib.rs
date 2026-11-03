@@ -178,6 +178,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionStartedEvent,
             SessionAwaitingInputEvent,
             SessionAwaitingInputKindEvent,
+            SessionActivityObservationEvent,
             AwaitingInputKind,
             SessionResumedEvent,
             SessionEndedEvent,

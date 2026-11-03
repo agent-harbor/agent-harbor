@@ -126,6 +126,8 @@ Replay Pipeline:
 
 4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
 
+   The native view keeps the text attributes the agent draws with as well as its colors: bold (SGR 1), dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7) reach the viewer's terminal on the cells the agent set them on, and nowhere else. Dim matters in particular: Claude Code draws its empty-prompt placeholder (`Try "..."`) and its post-turn suggestion dim, and without the attribute they cannot be told from text the user typed. The recorder's vt100 parser does not track blink (SGR 5), hidden (SGR 8) or strikethrough (SGR 9), so those are not reproduced. The viewer's own dimming of the lines after a selected moment's branch point (§6.0.1) is applied on top of the agent's attributes.
+
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
@@ -1205,7 +1207,14 @@ converts to in-memory indices when it reads a line's content. The window may
 start no earlier than the oldest held line (`Home` lands there) and ends at the
 newest line. Selecting a moment whose line has dropped off the top lands the
 window on the oldest held line; the inline task entry is not drawn there,
-because the line it would sit on is gone. Reaching the cap therefore only discards the oldest lines: the
+because the line it would sit on is gone. Such a jump never lands silently:
+the status row shows "this moment's output is no longer held; showing the
+oldest line kept" at its left edge, in the warning style of the relay notice
+and after it, separated by a middle dot, when both are up. The notice is
+transient, like the exit confirmation: the next key clears it, wherever
+that key goes (a viewer command, the instruction overlay and its `Esc`, or the
+agent), as does a wheel scroll; the next moment jump shows it again only if
+that moment has dropped off too. Reaching the cap therefore only discards the oldest lines: the
 viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
 

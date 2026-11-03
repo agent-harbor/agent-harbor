@@ -24,6 +24,8 @@
 //! - [`bounded_output`]: [`bounded_output::output_within`], a time-limited
 //!   [`std::process::Command::output`] for probes such as `<tool> --version`
 //!   that kills the probe's whole process group when it does not answer.
+//! - [`reap_on_drop`]: [`ReapOnDrop`], the child handle a long-lived process
+//!   drops to let a helper go without leaving it a zombie once it exits.
 //!
 //! # Containment Tiers
 //!
@@ -183,6 +185,7 @@
 pub mod bounded_output;
 pub mod error;
 pub mod id;
+pub mod reap_on_drop;
 pub mod tier;
 pub mod timeout;
 pub mod traits;
@@ -212,6 +215,7 @@ pub use macos::{ProcessTreeContainedProcess, ProcessTreeContainer};
 // Re-export commonly used types for convenience
 pub use error::ContainError;
 pub use id::ContainerId;
+pub use reap_on_drop::ReapOnDrop;
 pub use tier::ContainmentTier;
 pub use timeout::{Deadline, join_within};
 pub use traits::{ContainedProcess, ProcessContainer};

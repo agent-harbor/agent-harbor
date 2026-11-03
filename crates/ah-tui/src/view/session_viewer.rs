@@ -16,6 +16,7 @@ use crate::view_model::session_viewer_model::{
     SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
+use ah_plugin_protocol::compositor::cell_modifiers;
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
@@ -90,19 +91,10 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             let bg = cell.bgcolor();
             cell_style = cell_style.bg(map_vt100_bg_color(bg, default_bg));
 
-            // Text modifiers
-            if cell.bold() {
-                cell_style = cell_style.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic() {
-                cell_style = cell_style.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline() {
-                cell_style = cell_style.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse() {
-                cell_style = cell_style.add_modifier(Modifier::REVERSED);
-            }
+            // Text attributes, dim included: Claude Code draws its prompt
+            // placeholder and post-turn suggestion dim, and without it they
+            // read as text the user typed.
+            cell_style = cell_style.add_modifier(cell_modifiers(cell));
 
             // If style changed, flush current text as a span
             if cell_style != current_style && !current_text.is_empty() {
@@ -843,10 +835,21 @@ fn render_status_bar(
     }
 
     // The live recorder's relay notice, while its relay is degraded, takes
-    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+    // the left edge (`specs/ah-agent-record.md` § "Relay guarantees"), and so
+    // does the dropped-moment notice after a jump landed on the oldest held
+    // line (§7.7). When both are up they are joined with ` · `, as the relay
+    // joins its own two notices.
+    let notices: Vec<&str> = [
+        view_model.relay_notice.as_deref(),
+        view_model.moment_notice(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut area = area;
-    if let Some(notice) = view_model.relay_notice.as_deref() {
-        area = crate::view::status_bar::render_relay_notice(frame, area, notice, theme);
+    if !notices.is_empty() {
+        let notice = notices.join(" \u{b7} ");
+        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme);
     }
 
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable

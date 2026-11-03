@@ -602,6 +602,17 @@ impl RestClient {
         Ok(Self::new(base_url, auth))
     }
 
+    /// This client aimed at `base_url`, another address of the same server
+    /// (Self-Hosted-Fleet.md §3.10). The credential, its renewal hook and the
+    /// HTTP settings carry over, so one renewal serves every address. The
+    /// caller is responsible for `base_url` naming the same server.
+    pub fn with_base_url(&self, base_url: &str) -> RestClientResult<Self> {
+        Ok(Self {
+            base_url: Url::parse(base_url)?,
+            ..self.clone()
+        })
+    }
+
     /// Get the base URL
     pub fn base_url(&self) -> &Url {
         &self.base_url

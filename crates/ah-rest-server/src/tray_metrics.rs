@@ -546,7 +546,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::LlmTrafficCapReached(_)
         | SessionEvent::ProxySilence(_)
         | SessionEvent::InvestigationVerdict(_)
-        | SessionEvent::SessionAwaitingInputKind(_) => 0,
+        | SessionEvent::SessionAwaitingInputKind(_)
+        | SessionEvent::SessionActivityObservation(_) => 0,
     }
 }
 

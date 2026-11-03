@@ -1,0 +1,43 @@
+#+TITLE: The Electron type check fails on two possibly-null indexes in chat-history-gemini.test.ts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor e9a3f3637 (clean worktree); the file is unchanged on agents @ 920d89043 since d7c0afbc0
+  :area: electron-app/src/main/browser-automation/adapters/__tests__/chat-history-gemini.test.ts ("follows later pages (older exchanges) and tolerates junk")
+  :END:
+
+* Observed
+
+  =just electron-type-check= (=tsc --noEmit= in =electron-app=) exits non-zero
+  with exactly two errors, both in a test file:
+
+  #+begin_example
+  src/main/browser-automation/adapters/__tests__/chat-history-gemini.test.ts(218,21): error TS2531: Object is possibly 'null'.
+  src/main/browser-automation/adapters/__tests__/chat-history-gemini.test.ts(219,21): error TS2531: Object is possibly 'null'.
+  #+end_example
+
+  The lines index the fixture =PAGE= (=[[PAGE[0][0]], 'token', null]=),
+  whose inferred element type includes =null=. Milestones have noted the two
+  errors as "pre-existing" since at least 2026-10-23
+  (2026-10-21-Account-Limits-Dashboard), but no issue records them, and a
+  failing type check hides any new error behind a non-zero exit.
+
+* Expected
+
+  Not specified. Proposed: =just electron-type-check= is the Electron type
+  gate the milestones run, and it should pass on the mainline: type =PAGE= explicitly (or assert the elements non-null in the
+  test) so =tsc --noEmit= is clean.
+
+* Evidence
+
+  On m4, a =git worktree= of e9a3f3637 with the main checkout's
+  =node_modules= linked in: =../node_modules/.bin/tsc --noEmit= in
+  =electron-app= prints the two lines above and nothing else. The
+  bg-packaging change set (BPP-M3) gives the same two errors.
+
+* Related
+
+  issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org
+  (the other standing Electron gate failure).
