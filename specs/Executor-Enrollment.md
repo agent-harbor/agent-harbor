@@ -863,7 +863,8 @@ platform-provisioned host, and only the platform makes an executor one:
      "Managed executors" above), the Windows rule (D6), and the session
      deadline (D5): the maximum session lifetime is the server's
      `max_session_lifetime_secs` (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS
-     fleet-hub module's `maxSessionLifetime`), 24 hours by default; the cloud
+     fleet-hub module's `maxSessionLifetime`), 24 hours by default and at most
+     366 days (a larger setting is capped); the cloud
      launcher records it on the `session_instance` lease (`expires_at`), the
      token and the issuance carry it, and the reaper ends the lease and
      revokes the session's SVIDs past it

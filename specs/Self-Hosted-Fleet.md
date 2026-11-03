@@ -157,7 +157,7 @@ and listener binding, and an API key read from a file.
   `gatewayUrl`, `rest.*`, `fleet.listen`, `apiKeyFile`, `apiKeyFiles`,
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
-  `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default) and
+  `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
   `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
   which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).

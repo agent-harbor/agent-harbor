@@ -1062,6 +1062,14 @@ fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
 /// (`AH_MAX_SESSION_LIFETIME_SECS`).
 pub const DEFAULT_MAX_SESSION_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
+/// The longest maximum session lifetime a deployment may configure, in
+/// seconds: 366 days (Executor-Enrollment §3.1.1, K2, decision D5). A larger
+/// setting is capped here. A session instance that runs for more than a year
+/// is no longer bounded in any useful sense, and a lifetime large enough to
+/// put the deadline past the year 9999 would leave a deadline that does not
+/// render as an ISO-8601 timestamp, which the reaper cannot read back.
+pub const MAX_SESSION_LIFETIME_CEILING_SECS: u64 = 366 * 24 * 60 * 60;
+
 /// Render a Unix time as a lease timestamp: ISO-8601 UTC with milliseconds,
 /// the form `created_at` and `db_now` use, so the two compare and parse alike.
 pub fn unix_to_lease_timestamp(unix_secs: i64) -> String {

@@ -256,7 +256,9 @@ pub struct PlatformConfig {
     /// (the NixOS fleet-hub module's `maxSessionLifetime`).
     ///
     /// An `Option` for the reason [`Self::self_enroll_mints_per_minute`] is
-    /// one: a derived `0` would end every session at its start.
+    /// one: a derived `0` would end every session at its start. A setting
+    /// above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366 days) is
+    /// capped there ([`Self::max_session_lifetime_secs()`]).
     pub max_session_lifetime_secs: Option<u64>,
 }
 
@@ -320,7 +322,16 @@ impl PlatformConfig {
         }
         if let Ok(value) = std::env::var(MAX_SESSION_LIFETIME_ENV) {
             match parse_max_session_lifetime(&value) {
-                Some(secs) => self.max_session_lifetime_secs = Some(secs),
+                Some(secs) => {
+                    if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                        tracing::warn!(
+                            value = secs,
+                            ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                            "{MAX_SESSION_LIFETIME_ENV} is above the ceiling; capping it there"
+                        );
+                    }
+                    self.max_session_lifetime_secs = Some(secs);
+                }
                 None => tracing::warn!(
                     value = %value,
                     "{MAX_SESSION_LIFETIME_ENV} is not a positive number of seconds; ignoring it"
@@ -337,10 +348,14 @@ impl PlatformConfig {
 
     /// The effective maximum session lifetime in seconds
     /// ([`Self::max_session_lifetime_secs`]; 24 hours by default). A
-    /// configured `0` is not a lifetime and reads as the default.
+    /// configured `0` is not a lifetime and reads as the default, and a
+    /// setting above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366
+    /// days) is capped there, so no setting turns the deadline off or pushes
+    /// it past what the reaper can read back.
     pub fn max_session_lifetime_secs(&self) -> u64 {
         self.max_session_lifetime_secs
             .filter(|secs| *secs > 0)
+            .map(|secs| secs.min(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS))
             .unwrap_or(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS)
     }
 }
@@ -2533,6 +2548,13 @@ impl ServerConfig {
         }
 
         if let Some(secs) = toml.platform.max_session_lifetime_secs {
+            if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                tracing::warn!(
+                    value = secs,
+                    ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                    "platform.max_session_lifetime_secs is above the ceiling; capping it there"
+                );
+            }
             config.platform.max_session_lifetime_secs = Some(secs);
         }
 
@@ -2579,6 +2601,61 @@ pub enum ConfigError {
 #[cfg(test)]
 mod toml_tests {
     use super::*;
+
+    /// Executor-Enrollment §3.1.1, K2, decision D5 (K2b review): no
+    /// configured maximum session lifetime switches the deadline off. A
+    /// setting above the ceiling is capped at it, so the deadline a launch
+    /// derives from it still renders as a lease timestamp the reaper parses
+    /// back to the same instant; a lifetime within the ceiling, and the
+    /// default, are kept as they are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable() {
+        let mut log = super::tests::TestLog::new(
+            "a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable",
+        );
+        let now = chrono::Utc::now().timestamp();
+        for configured in [u64::MAX, i64::MAX as u64, 10_000 * 365 * 24 * 60 * 60] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: Some(configured),
+                ..Default::default()
+            };
+            let lifetime = config.max_session_lifetime_secs();
+            assert_eq!(
+                lifetime,
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                "a configured {configured} s is capped"
+            );
+            let deadline = crate::handlers::vm_sessions::session_deadline_from(now, lifetime);
+            let stamp = ah_local_db::unix_to_lease_timestamp(deadline);
+            let parsed = chrono::DateTime::parse_from_rfc3339(&stamp)
+                .unwrap_or_else(|error| panic!("the reaper cannot read {stamp:?}: {error}"));
+            assert_eq!(parsed.timestamp(), deadline, "{stamp}");
+            log.record(&format!(
+                "configured {configured} s -> {lifetime} s, deadline {stamp}"
+            ));
+        }
+        for (configured, effective) in [
+            (Some(3_600), 3_600),
+            (
+                Some(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS),
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+            ),
+            (Some(0), ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+            (None, ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+        ] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.max_session_lifetime_secs(),
+                effective,
+                "{configured:?}"
+            );
+        }
+        log.record("in-range, ceiling, zero and unset lifetimes read as expected");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

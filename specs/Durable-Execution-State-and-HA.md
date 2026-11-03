@@ -400,7 +400,8 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   A `session_instance` lease has a hard deadline, `expires_at`: its start plus
   the maximum session lifetime, the server's `max_session_lifetime_secs`
   (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS fleet-hub module's
-  `maxSessionLifetime`), 24 hours by default. `/vm-sessions/launch` fixes the
+  `maxSessionLifetime`), 24 hours by default and capped at 366 days.
+  `/vm-sessions/launch` fixes the
   deadline once; the cloud launcher records it on the lease, the VM's
   bootstrap token carries it, and the session-scoped SVID's `not_after` is the
   earlier of its one-hour lifetime and that deadline; no renewal reaches past

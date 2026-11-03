@@ -199,7 +199,8 @@ in
     };
 
     maxSessionLifetime = lib.mkOption {
-      type = lib.types.ints.positive;
+      # 1 s .. 366 days (`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`).
+      type = lib.types.ints.between 1 31622400;
       default = 86400;
       example = 43200;
       description = ''
@@ -208,7 +209,7 @@ in
         decision D5). A per-session VM's instance lease ends at its launch plus
         this, its session-scoped SVID never outlives that deadline, and the
         reaper terminates the lease and revokes the session's SVIDs past it.
-        Defaults to 24 hours.
+        Defaults to 24 hours; at most 366 days.
       '';
     };
 
