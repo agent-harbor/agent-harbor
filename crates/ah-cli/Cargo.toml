@@ -708,6 +708,9 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
+# GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
+# test-support null task manager, for the thin client to talk to.
+ah-server = { workspace = true, features = ["test-support"] }
 # `e2e_import_resolves_names_emails_and_unlocks_the_keystore_once` encrypts the
 # fixture cookies the way Chromium's `v10` OSCrypt does (AES-128-CBC under a
 # PBKDF2-HMAC-SHA1 Safe Storage key), on every OS.
