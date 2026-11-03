@@ -615,4 +615,57 @@ describe('SessionCard ViewModel Tests', () => {
     // responsibility. See SessionStatusDisplay.ts and SessionCardView.stories.tsx
     // for visual testing of these mappings.
   });
+
+  // ---------------------------------------------------------------------------
+  // Origin of a fleet session (Self-Hosted-Fleet M15)
+  // ---------------------------------------------------------------------------
+  describe('Fleet session origin', () => {
+    it('reads the server and executor labels a daemon lists a fleet session with', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({
+            labels: { 'agentHarbor.server': 'hub', 'agentHarbor.executorId': 'exec-a' },
+          }),
+        }),
+      );
+      expect(vm.origin).toEqual({
+        sessionId: 'test-session-1',
+        server: 'hub',
+        executorId: 'exec-a',
+      });
+      expect(vm.viewProps.origin).toEqual(vm.origin);
+    });
+
+    it('has no origin for a session of this machine, and no executor until placed', () => {
+      const local = new SessionCardVM(createTestConfig());
+      expect(local.origin).toBeUndefined();
+      expect('origin' in local.viewProps).toBe(false);
+
+      const unplaced = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({ labels: { 'agentHarbor.server': ' hub ' } }),
+        }),
+      );
+      expect(unplaced.origin).toEqual({ sessionId: 'test-session-1', server: 'hub' });
+      const blank = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({ labels: { 'agentHarbor.server': '  ' } }),
+        }),
+      );
+      expect(blank.origin).toBeUndefined();
+    });
+
+    it('titles a fleet session the lifecycle index lists without a prompt by its server', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({ prompt: '', labels: { 'agentHarbor.server': 'hub' } }),
+        }),
+      );
+      expect(vm.truncatedPrompt).toBe('Session on hub');
+      const local = new SessionCardVM(
+        createTestConfig({ session: createTestSession({ prompt: '' }) }),
+      );
+      expect(local.truncatedPrompt).toBe('');
+    });
+  });
 });

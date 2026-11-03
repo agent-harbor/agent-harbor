@@ -2492,6 +2492,24 @@ test-shf-m14-webui-e2e *args: webui-build-libs webui-build-csr
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=shf-m14/playwright.config.ts "$@"
 
+# Self-Hosted-Fleet M15 browser tests: fleet sessions in the local WebUI —
+# the merged session list with origin badges, and the terminal panel driving
+# a session on a hub's enrolled executor through the workstation daemon
+# (interactive and watch-only). The same real processes as M14
+# (shf-m14/fleet-harness.ts); builds the `ah` binary, the WebUI libraries and
+# the CSR WebUI first. Runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-shf-m15-webui-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=shf-m15/playwright.config.ts "$@"
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:

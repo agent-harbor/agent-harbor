@@ -147,6 +147,28 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 {props.failureReason}
               </span>
             </Show>
+            {/* Origin badge: a fleet session's server and executor (M15) */}
+            <Show when={props.origin}>
+              {origin => (
+                <>
+                  <span
+                    data-testid="session-origin"
+                    data-server={origin().server}
+                    data-executor={origin().executorId ?? ''}
+                    class="rounded border border-brand/40 px-1 text-brand truncate"
+                    title={`Runs on the connected server ${origin().server}${
+                      origin().executorId ? `, executor ${origin().executorId}` : ''
+                    }`}
+                  >
+                    {origin().server}
+                    <Show when={origin().executorId}>
+                      {executor => <span class="text-secondary"> / {executor()}</span>}
+                    </Show>
+                  </span>
+                  <span class="text-muted mx-1">·</span>
+                </>
+              )}
+            </Show>
             {/* Repo badge */}
             <span class="text-secondary truncate">{props.repoName}</span>
             <span class="text-muted mx-1">·</span>
