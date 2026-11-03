@@ -251,7 +251,7 @@ monthly_spend_usd = "${options.monthly_spend_cap_usd}"
 
 [workspace_template.escalation]
 default = ["founder_owner"]
-"requirements.approve" = ["founder_owner"]
+"requirements.change" = ["founder_owner"]
 "publication.approve" = ["founder_owner"]
 "spend.approve" = ["founder_owner"]
 "legal.approve" = ["founder_owner"]
@@ -269,7 +269,9 @@ prompt = "Synthesize all commits, spec updates, milestone transitions, financial
 #### Manifest Schema and Validation Rules
 
 _Amended 2026-11-03 during milestone M1 (the schema is implemented in
-`crates/ah-extensions/src/schema.rs`); the example above stays illustrative._
+`crates/ah-extensions/src/schema.rs`); the example above stays illustrative.
+Amended 2026-11-04 during interim milestone M1.5: category validation is
+against the closed vocabulary rather than shape-only._
 
 `[workspace_template]` is a closed schema (`deny_unknown_fields` at every
 level). `autonomy_mode` is required; everything else defaults to empty.
@@ -293,12 +295,12 @@ or installed template that violates it is reported and never listed as usable:
   slash), any component named `.git`, and repeated paths are rejected.
 - Role, schedule and trigger IDs are unique within their kind. `owner_role` and
   every role named in `escalation` must be a declared role.
-- Escalation keys and role `grants` must have the shape of a request category
-  (`<noun>.<verb>`; a grant may also be `"*"` and an escalation key may also be
-  `default`). Whether a category belongs to the closed `RequestCategory`
-  vocabulary of [Organizational Context](Organizational-Context.md) is checked
-  by `ah-org-context` when the template's `[org]` blocks are applied to a
-  workspace, not at manifest validation.
+- Escalation keys and role `grants` must be members of the closed
+  `RequestCategory` vocabulary of [Organizational Context](Organizational-Context.md#request-categories)
+  (a grant may also be `"*"` and an escalation key may also be `default`).
+  An unknown category such as `requirements.approve` or `release.approve` is
+  rejected at manifest validation, so a template that `ah-org-context` would
+  refuse when its `[org]` blocks are applied never loads.
 - A `cron` is a five-field cron expression or an `@alias`.
 - `${options.<key>}` may appear in `practice_options` values, role
   `monthly_spend_usd` and schedule `cron`, and must name a declared
@@ -316,13 +318,15 @@ Extension of the same name shadows a built-in, even when the installed copy is
 not itself a template; an unreadable manifest is returned as a problem line,
 never dropped.
 
-> **Known gap (open):** this document and
-> [Department SaaS Connectors](Department-SaaS-Connectors.md) use the
-> categories `requirements.approve`, `legal.approve` and `release.approve`,
-> which are not in the `RequestCategory` table of Organizational Context.
-> Applying a template that routes them would be refused by `ah-org-context`.
-> The vocabulary must be settled before M2 ships the built-in templates; see
-> `issues/2026-11-03-request-category-vocabulary-lacks-legal-requirements-release-approve.org`.
+> **Vocabulary (resolved 2026-11-04, human-approved):** the categories a
+> template may route are exactly the closed `RequestCategory` set of
+> [Organizational Context](Organizational-Context.md#request-categories),
+> which includes `legal.approve` (legal sign-off: contracts, MSAs/DPAs,
+> compliance filings). Earlier drafts of this document used
+> `requirements.approve` and `release.approve`; those are **not** categories.
+> Requirements authority is `requirements.change`, and approving a release is
+> `publication.approve` (Organizational Context defines it as covering
+> releases).
 
 ### The Six Built-In Workspace Templates
 
@@ -333,8 +337,8 @@ Agent Harbor ships six built-in Workspace Templates under
 | Template ID              | Autonomy Mode      | Target Operator                                                          | Directories Scaffolded                                                                                                        | Roles & Escalation Chains                                                                                                          | Persistent Oracles & Recurring Heartbeats                                                                                                                                              |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `solo-full-company`      | `department-owner` | Solo founder or 2–5 person company running all departments               | `specs/`, `milestones/`, `issues/`, `departments/marketing/`, `departments/finance/`, `departments/legal/`                    | `founder_owner` (`*`), optional `engineering_owner`, `marketing_owner`, `finance_legal_owner`; category-routed escalation          | `@coordinator`, `@spec-index`; `daily-cross-department-briefing` (`0 8 * * *`), `weekly-unit-economics-audit` (`0 9 * * 1`), `weekly-marketing-ops-cycle` (`0 10 * * 1`)               |
-| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | `specs/`, `milestones/`, `issues/`, `specs/evidence/`                                                                         | `engineering_owner` (`requirements.approve`, `task.create`, `task.steer`, `release.approve`, `spend.approve`)                      | `@coordinator`, `@spec-index`; `continuous-branch-promotion` (`*/15 * * * *`), `daily-engineering-digest` (`0 8 * * 1-5`), `nightly-test-debt-sweep` (`0 2 * * *`)                     |
-| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | `specs/Marketing/`, `departments/marketing/battlecards/`, `departments/marketing/campaigns/`, `departments/marketing/outbox/` | `marketing_owner` (`publication.approve`, `task.create`, `task.steer`, `requirements.approve`)                                     | `@coordinator`, `@spec-index`; `daily-channel-monitor-and-draft` (`0 7 * * *`), `weekly-seo-geo-llms-audit` (`0 9 * * 2`), `competitor-matrix-refresh` (`0 6 * * 4`)                   |
+| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | `specs/`, `milestones/`, `issues/`, `specs/evidence/`                                                                         | `engineering_owner` (`requirements.change`, `task.create`, `task.steer`, `publication.approve`, `spend.approve`)                   | `@coordinator`, `@spec-index`; `continuous-branch-promotion` (`*/15 * * * *`), `daily-engineering-digest` (`0 8 * * 1-5`), `nightly-test-debt-sweep` (`0 2 * * *`)                     |
+| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | `specs/Marketing/`, `departments/marketing/battlecards/`, `departments/marketing/campaigns/`, `departments/marketing/outbox/` | `marketing_owner` (`publication.approve`, `task.create`, `task.steer`, `requirements.change`)                                      | `@coordinator`, `@spec-index`; `daily-channel-monitor-and-draft` (`0 7 * * *`), `weekly-seo-geo-llms-audit` (`0 9 * * 2`), `competitor-matrix-refresh` (`0 6 * * 4`)                   |
 | `finance-and-legal`      | `department-owner` | Single owner governing unit economics, vendor ledgers, MSAs & compliance | `departments/finance/inbox/`, `departments/finance/ledgers/`, `departments/legal/msas/`, `departments/legal/compliance/`      | `finance_legal_owner` (`spend.approve`, `legal.approve`, `task.create`, `task.steer`)                                              | `@coordinator`, `@spec-index`; `daily-ledger-and-token-reconciliation` (`0 6 * * *`), `weekly-msa-dpa-redline-triage` (`0 8 * * 1`), `monthly-close-and-compliance-pack` (`0 7 1 * *`) |
 | `zero-human-company`     | `zero-human`       | Unattended autonomous company or business unit                           | Same full-company skeleton as `solo-full-company` plus `departments/governance/circuit-breakers/`                             | `autonomous_governor` (3-vendor oracle consensus for routine work) escalating to `human_trustee` only on circuit-breaker trips     | `@coordinator`, `@spec-index`; `autonomous-goal-dispatch` (`*/30 * * * *`), `hourly-spend-and-policy-watchdog` (`0 * * * *`), `daily-trustee-audit-digest` (`0 8 * * *`)               |
 | `zero-human-maintainer`  | `zero-human`       | Autonomous open-source or internal repository maintenance                | `specs/`, `milestones/`, `issues/`, `departments/governance/triage/`                                                          | `autonomous_maintainer` (3-vendor review gate + CoW sandbox verification) escalating to `human_maintainer` on security/budget trip | `@coordinator`, `@spec-index`; `issue-and-pr-webhook-triage` (trigger binding + `*/20 * * * *` fallback sweep), `daily-dependency-and-security-audit` (`0 4 * * *`)                    |
@@ -504,7 +508,7 @@ in `crates/ah-rest-api-contract/src/org.rs`) that deterministically joins:
   - `people`: person ID, display name, bound roles, communication channel badges,
     and effective spend envelope (`OrgContext::spend_envelope(person_id)`).
   - `escalation_chains`: ordered role and person chains per `RequestCategory`
-    (`requirements.approve`, `publication.approve`, `spend.approve`,
+    (`requirements.change`, `publication.approve`, `spend.approve`,
     `legal.approve`, `default`) via `OrgContext::escalation_chain` and
     `OrgContext::escalation_people`.
 - Persistent oracle sessions (`@coordinator`, `@spec-index`) and the workspace
@@ -568,7 +572,7 @@ Key interactive capabilities of the WebUI Org-Chart & Heartbeat View:
    pending approval proposals waiting on that role.
 2. **Escalation Path Highlighter:** Selecting a request category filter
    (`publication.approve`, `spend.approve`, `legal.approve`,
-   `requirements.approve`) highlights the exact deterministic fallback chain
+   `requirements.change`) highlights the exact deterministic fallback chain
    across role nodes (`OrgContext::escalation_chain(category)`).
 3. **Heartbeat Timeline & Run Drill-Down:** Each recurring schedule or webhook
    trigger displays a live health badge (`Healthy`, `Running`, `Misfired`,
