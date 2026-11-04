@@ -130,6 +130,17 @@ refer to the canonical term and include the legacy name in parentheses.
   (three rows in the active task card).
 - **Notes**: This is **not** a full card; it is a summary line only.
 
+**Input Command**
+
+- **Definition**: A named command typed into an Agent Harbor input box (the
+  launcher, the WebUI composer, the TUI task entry, or another front-end) that
+  returns results or suggestions while the user is still typing, such as
+  `/search` (`/s`) and `/search-chats` (`/sc`). Built in or contributed by an
+  extension. See [Input-Commands.md](Input-Commands.md).
+- **Notes**: Not a workflow token (a `/` token expanded by the workflow system)
+  and not a prompt sigil's launch option; how the launcher separates them is an
+  open decision in Input-Commands.md.
+
 **Hero Card**
 
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.
