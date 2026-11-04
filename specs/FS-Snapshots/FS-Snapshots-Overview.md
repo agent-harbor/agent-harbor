@@ -409,16 +409,18 @@ During development, different git worktrees may contain incompatible modificatio
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
 - Linux mount: `/run/user/{uid}/agentharborfs-{workspace-id}`
-- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
 
-A `release` build never inserts the workspace identifier
-([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)).
-In dev mode it still skips the Linux system socket, so it uses the
-user-started daemon's socket.
+A `release` build resolves these paths as if `AH_DEV_MODE` were unset
+([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
+no workspace identifier, and the production socket above. `AH_DEV_MODE` still
+sets the daemon's `--unrestricted` default in both channels, but only for a
+daemon serving a per-user socket: on the Linux or macOS system-wide socket it
+opens nothing, and only an explicit `--unrestricted` does.
 
 #### Tests never reach a real dataset
 
