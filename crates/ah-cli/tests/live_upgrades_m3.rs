@@ -176,6 +176,8 @@ impl Fixture {
             ("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key".to_string()),
             ("AH_CLAUDE_BINARY", self.agent.display().to_string()),
             ("AH_LOG_LEVEL", "error".to_string()),
+            // These tests are about the attach viewer, which is opt-in.
+            ("AH_FOREGROUND_VIEWER", "1".to_string()),
         ] {
             lines.push_str(&format!("export {name}={}\n", shell_quote(&value)));
         }
