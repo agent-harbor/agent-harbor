@@ -156,6 +156,9 @@ impl LlmTrafficCapture {
             completed: false,
             finished: false,
             llm_request_link: None,
+            started_at_ms: now_ms(),
+            responded_at_ms: None,
+            ended_at_ms: None,
         })
     }
 
@@ -264,6 +267,12 @@ pub struct TrafficExchange {
     /// traffic): the exchange then emits one when it finishes, unless the
     /// handler already linked one ([`ExchangeLink::take_id`]).
     llm_request_link: Option<Arc<AtomicBool>>,
+    /// When the exchange was opened, its response head arrived, and it
+    /// finished (Unix milliseconds), for the head's timing fields
+    /// (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    started_at_ms: u64,
+    responded_at_ms: Option<u64>,
+    ended_at_ms: Option<u64>,
 }
 
 impl TrafficExchange {
@@ -343,6 +352,7 @@ impl TrafficExchange {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) {
         self.response_status = Some(status);
+        self.responded_at_ms.get_or_insert_with(now_ms);
         self.response_headers = headers
             .into_iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -384,6 +394,7 @@ impl TrafficExchange {
             return;
         }
         self.finished = true;
+        self.ended_at_ms = Some(now_ms());
         self.emit_linked_llm_request();
 
         let mut redactor = TrafficRedactor::new();
@@ -1098,6 +1109,9 @@ fn render_part(
         redactions,
         incomplete,
         body_omitted,
+        started_at_ms: Some(exchange.started_at_ms),
+        responded_at_ms: exchange.responded_at_ms,
+        ended_at_ms: exchange.ended_at_ms,
     };
     RenderedPart {
         head_json: serde_json::to_vec(&head).unwrap_or_default(),
@@ -1151,6 +1165,11 @@ fn split_into_chunks(text: &str, limit: usize) -> Vec<&str> {
 /// token.
 fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'_' | b'-' | b'.' | b'=')
+}
+
+/// Wall-clock Unix milliseconds.
+fn now_ms() -> u64 {
+    now_ns() / 1_000_000
 }
 
 fn now_ns() -> u64 {
@@ -1254,6 +1273,45 @@ mod tests {
         // its length is bounded by construction rather than by truncation.
         let long = exchange_detail("POST", &format!("/v1/{}/responses", "a".repeat(10_000)));
         assert_eq!(long, "POST responses");
+    }
+
+    /// Both parts' heads carry the exchange's millisecond times, in order:
+    /// the visualizer cannot show overlapping calls from the whole-second
+    /// chunk timestamps (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    #[test]
+    fn both_heads_carry_ordered_millisecond_timing() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let capture = capture(1 << 20);
+        let before = now_ms();
+        let mut exchange = capture.begin(&tx, start(r#"{"input":"hi"}"#)).expect("open");
+        exchange.set_response_head(200, [("content-type", "text/event-stream")]);
+        exchange.push_response_bytes(b"data: {\"type\":\"response.completed\"}\n\n");
+        exchange.complete();
+        let after = now_ms();
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        for event in &events {
+            let head: LlmTrafficHead = serde_json::from_slice(&event.head_json).expect("head");
+            let started = head.started_at_ms.expect("started");
+            let responded = head.responded_at_ms.expect("responded");
+            let ended = head.ended_at_ms.expect("ended");
+            assert!(
+                before <= started && started <= responded && responded <= ended && ended <= after
+            );
+        }
+    }
+
+    /// An exchange that never got a response has no response time.
+    #[test]
+    fn an_unanswered_exchange_has_no_response_time() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let capture = capture(1 << 20);
+        drop(capture.begin(&tx, start(r#"{"input":"hi"}"#)).expect("open"));
+        let events = drain(&mut rx);
+        let head: LlmTrafficHead = serde_json::from_slice(&events[0].head_json).expect("head");
+        assert!(head.started_at_ms.is_some() && head.ended_at_ms.is_some());
+        assert_eq!(head.responded_at_ms, None);
     }
 
     /// An exchange is published as a request part and a response part, both

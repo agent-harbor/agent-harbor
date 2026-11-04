@@ -42,6 +42,16 @@ impl DatabaseManager {
         Ok(Self { db })
     }
 
+    /// [`Self::with_path`], waiting for another process's migration of the
+    /// same SQLite file only as `wait` allows.
+    pub async fn with_path_and_migration_lock_wait(
+        url: &str,
+        wait: ah_local_db::MigrationLockWait,
+    ) -> crate::Result<Self> {
+        let db = Database::open_with_migration_lock_wait(url, &PoolConfig::default(), wait).await?;
+        Ok(Self { db })
+    }
+
     /// Create a database manager with an existing database instance.
     pub fn with_database(db: Database) -> Self {
         Self { db }

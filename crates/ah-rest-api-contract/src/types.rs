@@ -4838,6 +4838,19 @@ pub struct LlmTrafficHead {
     /// The body was not text and was not stored; `body` says what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_omitted: bool,
+    /// When the proxy opened the exchange (Unix milliseconds). The chunk
+    /// timestamps have whole-second resolution, too coarse to show which
+    /// calls overlapped (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    /// Absent on recordings made before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When the response head arrived (Unix milliseconds); absent when no
+    /// response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<u64>,
+    /// When the exchange finished or broke off (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the

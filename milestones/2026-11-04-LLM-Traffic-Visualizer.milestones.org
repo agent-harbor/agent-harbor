@@ -1,0 +1,114 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: LLM Traffic Visualizer Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Follow-ups in specs/LLM-Traffic-Visualizer.md § "What is left": in-flight exchanges (an early request publish in the proxy), incremental AHR reads for the no-broadcaster stream, the utoipa schema, one reassembly shared with ah_recorder::llm_traffic.
+  :last_updated: 2026-11-04
+  :executive_summary: The session LLM traffic visualizer is specified and implemented: the ah-llm-traffic model, four REST routes with SSE, the WebUI /traffic page, and ah session traffic (live terminal view, list, HAR/JSONL export).
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Show a session's LLM traffic as a conversation, in time order, with sub-agents branching and rejoining, every exchange open for inspection, beside the native TUI and the Agent Harbor UI.
+  :related_specs: [[file:../specs/LLM-Traffic-Visualizer.md][LLM Traffic Visualizer]]
+  :END:
+  The operator asked for the visualizer on 2026-11-04 and delegated the
+  details. The spec records each decision taken under that delegation and
+  each amendment to Halt-Discovery.md, REST-Service/API.md and CLI/session.md.
+
+* Milestones
+
+** M1: Model, routes, WebUI page and terminal view
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] The spec, with the record it reads and every decision.
+    - [X] Millisecond timing in the captured head (proxy and contract).
+    - [X] The ah-llm-traffic crate: assembly, parsing, threads and lanes, filters, exports, serve-time redaction.
+    - [X] The REST routes: list, detail, SSE stream, HAR/JSONL export; owner-only.
+    - [X] The WebUI page /traffic/{id}, the task page link and the ?at= focus.
+    - [X] ah session traffic: live terminal view, --list, --export, --url, --open, --ahr.
+
+*** Verification
+    - test_name: llm_traffic_view_threads_fork_and_join_through_the_task_call
+      description: Threads, exact fork and join through a Task call, lanes, time order.
+      status: passing
+    - test_name: llm_traffic_redaction_never_shows_a_planted_credential
+      description: A planted key and bearer token reach no list, detail or export.
+      status: passing
+    - test_name: llm_traffic_view_push_reports_exchange_threads_and_cap_updates
+      description: Live pushes agree with the batch view; the cap is reported once.
+      status: passing
+    - test_name: both_heads_carry_ordered_millisecond_timing
+      description: The proxy stamps ordered start, response and end times on both heads.
+      status: passing
+    - test_name: llm_traffic_rest_lists_details_and_exports_redacted
+      description: List, search, detail, 404 and both exports over the real server.
+      status: passing
+    - test_name: llm_traffic_rest_refuses_shared_scopes
+      description: A shared-viewer scope gets 403 llm_traffic_owner_only on every route.
+      status: passing
+    - test_name: llm_traffic_rest_stream_sends_snapshot_then_live_exchanges
+      description: The SSE stream sends a snapshot, then live exchange and thread updates.
+      status: passing
+    - test_name: llm_traffic_rest_reads_the_ahr_recording
+      description: A session recorded only in its AHR file is read from it.
+      status: passing
+    - test_name: llm_traffic_tui_draws_lanes_fork_and_join
+      description: The terminal view draws the lane glyphs and collapsed sections.
+      status: passing
+    - test_name: llm_traffic_tui_never_shows_a_planted_credential
+      description: No terminal tab or list text shows the planted key.
+      status: passing
+    - test_name: llm_traffic_cli_lists_and_exports_a_recording
+      description: ah session traffic --ahr lists, searches and exports a real recording.
+      status: passing
+    - test_name: llm_traffic_rest_stream_follows_the_recording_beside_the_broadcaster
+      description: Live traffic written only to the recording streams while a broadcaster exists.
+      status: passing
+    - test_name: llm_traffic_rest_stream_of_an_ended_session_ends
+      description: An ended session's stream sends its snapshot, then end.
+      status: passing
+    - test_name: llm_traffic_redaction_covers_the_request_target_and_the_llm_request_summary
+      description: A key in the query string or the LlmRequest summary reaches no output.
+      status: passing
+    - test_name: llm_traffic_metadata_only_ids_are_stable_across_merges
+      description: Metadata-only exchange ids do not depend on event positions.
+      status: passing
+    - test_name: llm_traffic_tui_a_live_exchange_after_a_search_is_matched_on_its_summary
+      description: A live exchange that arrives after a search is matched on its summary.
+      status: passing
+    - test_name: open_web_url_refuses_what_is_not_a_web_address
+      description: Server-supplied addresses open only when they are http(s) URLs.
+      status: passing
+
+*** Implementation Details
+    The authoritative record is the session's AHR event stream: LlmRequest
+    events always, LlmTraffic chunks when record-llm-traffic-in-ahr is on. The
+    MITM capture directories are not read: they are unredacted and host-local.
+    Threads are keyed by API, system prompt and first user message, as in
+    claude-trace; lanes are laid out like a git graph.
+
+*** Key Source Files
+    - crates/ah-llm-traffic/src/view.rs - Incremental assembly, derivation, redaction.
+    - crates/ah-llm-traffic/src/threads.rs - Thread keys, fork and join, lanes.
+    - crates/ah-rest-server/src/handlers/session_llm_traffic.rs - The routes.
+    - crates/ah-tui/src/llm_traffic/ - The terminal view.
+    - crates/ah-cli/src/session_traffic.rs - ah session traffic.
+    - webui/app/src/routes/(app)/traffic/[id].tsx - The WebUI page.
+
+*** Outstanding Tasks
+    An adversarial review (a separate agent) found eight defects; seven are
+    fixed with regression tests (live traffic from the recording beside the
+    broadcaster, request-target redaction, the stream's end event, stable
+    metadata ids, safe URL opening, searches during live updates, the fork rule
+    in the spec). The eighth, rebuilding the view on every request, is the
+    first follow-up below.
+    The follow-ups listed in the spec's § "What is left".

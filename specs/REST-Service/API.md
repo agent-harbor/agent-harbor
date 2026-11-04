@@ -2436,6 +2436,48 @@ Content (all formats share the same logical structure; presentation differs):
 - Plan sections with entry status.
 - Error sections.
 
+#### LLM Traffic
+
+A session's LLM traffic: every request and response the agent exchanged with
+its provider, assembled from the session's `LlmRequest` and `LlmTraffic`
+events. Each exchange is parsed per provider API and placed on a conversation
+thread. The data model, the thread and lane rules and the surfaces are in
+[LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md).
+
+- `GET /api/v1/sessions/{id}/llm-traffic`: `{ sessionId, captured,
+capReached?, exchanges: [ExchangeSummary], threads: [TrafficThread], links:
+{ web?, timeline? } }`. It takes these query parameters:
+  - `q`: a case-insensitive search of the summaries and the redacted bodies;
+  - `model`, `thread`, `state`, `tool`;
+  - `inference` (default `true`, which hides non-inference traffic);
+  - `errors`.
+
+  Exchanges are listed in time order.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`: one
+  exchange's summary, its headers and raw bodies, its request parsed into a
+  conversation, and its response parsed into content blocks. An unknown
+  exchange is `404`.
+- `GET /api/v1/sessions/{id}/llm-traffic/stream`: SSE. It opens with one
+  `snapshot` event: the list with no filter. After that it sends:
+  - `exchange`, a new or updated summary;
+  - `threads`, the full thread list;
+  - `cap_reached`;
+  - `end`, once the session has ended. Nothing follows it.
+
+  Events carry no id, so a reconnecting client gets a new snapshot. While the
+  session runs, the stream also follows its AHR recording, which is where the
+  recorder writes captured traffic.
+
+- `GET /api/v1/sessions/{id}/llm-traffic/export?format=har|jsonl`: a
+  download, either HAR 1.2 or claude-trace-shaped JSONL. It takes the list's
+  filter, and an unknown format is `400`.
+
+The routes take the ordinary session ownership rule. Every body and header
+value is redacted again (`ah_credentials::traffic_redaction`) before it is
+served. A shared-viewer scope (`?view=shared` or `?st=`) is refused with
+`403 {"code": "llm_traffic_owner_only", "detail": …}`.
+
 #### Feedback
 
 Endpoints for the feedback subsystem agents use to request rich human
