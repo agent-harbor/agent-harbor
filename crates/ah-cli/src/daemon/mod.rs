@@ -274,7 +274,7 @@ pub enum InstalledVersionStorageMode {
 impl DaemonArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::Autostart(args) => args.run(config, json).await,
             DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,

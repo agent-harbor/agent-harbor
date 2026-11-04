@@ -71,6 +71,7 @@ impl ScopedMachine {
         std::fs::create_dir_all(home.join(".codex"))?;
         std::fs::write(home.join(".codex").join("auth.json"), "{}")?;
         write_shim(&bin_dir.join("codex"))?;
+        write_supervisor_shims(&bin_dir)?;
 
         Ok(Self {
             _root: root,
@@ -125,6 +126,17 @@ impl ScopedMachine {
 /// A shim that exists and answers `--version`, which is all detection asks.
 fn write_shim(path: &Path) -> Result<()> {
     ah_test_process_tree::write_executable(path, "#!/bin/sh\necho 'shim 1.0.0'\n")?;
+    Ok(())
+}
+
+/// No-op stand-ins for the supervisor commands the run-modes step reaches
+/// through `ah server autostart enable|disable` (both register the startup
+/// service): the real ones would reload and start units in the developer's
+/// own user manager. What these tests check is the artifact and the config.
+fn write_supervisor_shims(dir: &Path) -> Result<()> {
+    for supervisor in ["systemctl", "loginctl", "launchctl"] {
+        write_shim(&dir.join(supervisor))?;
+    }
     Ok(())
 }
 
@@ -369,6 +381,7 @@ fn plant_agent_fixture(home: &Path, root: &Path) -> Result<PathBuf> {
     let bin_dir = root.join("wizard-bin");
     std::fs::create_dir_all(&bin_dir)?;
     write_shim(&bin_dir.join("codex"))?;
+    write_supervisor_shims(&bin_dir)?;
     Ok(bin_dir)
 }
 

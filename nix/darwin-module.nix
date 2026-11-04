@@ -73,7 +73,7 @@ in
     enableLaunchAgent = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Manage the Agent Harbor per-user daemon with a launchd LaunchAgent.";
+      description = "Install the Agent Harbor per-user startup service as a launchd LaunchAgent (com.agent-harbor.daemon). It starts the daemon at login only when the user's run-at-startup setting (daemon.autostart) is on.";
     };
 
     applicationSupportDir = lib.mkOption {
@@ -155,24 +155,34 @@ in
         --pid-file ${doubleQuote cfg.pidFile}
     '';
 
-    launchd.user.agents.agent-harbor = lib.mkIf cfg.enableLaunchAgent {
+    # The per-user startup service, under the label `ah server autostart` uses
+    # (com.agent-harbor.daemon), so launchd holds one job and the CLI's status
+    # sees it. `--at-startup` exits 0 unless the user's run-at-startup setting
+    # (daemon.autostart) is on, and exits 3 beside a daemon that is already
+    # serving. launchd's KeepAlive cannot exempt one exit status from a
+    # restart, so the job is not kept alive, exactly like the CLI's plist.
+    # AH_STARTUP_SERVICE_MANAGER marks the job as this module's: nix-darwin
+    # copies the plist into ~/Library/LaunchAgents, where the CLI writes its
+    # own, and the marker is what keeps the CLI from rewriting it.
+    launchd.user.agents.agent-harbor-daemon = lib.mkIf cfg.enableLaunchAgent {
       serviceConfig = {
+        Label = "com.agent-harbor.daemon";
         ProgramArguments = [
           cfg.launchAgentAh
           "server"
           "start"
           "--no-access-point-loop"
+          "--at-startup"
           "--pid-file"
           cfg.pidFile
         ];
         RunAtLoad = true;
-        KeepAlive = {
-          SuccessfulExit = false;
-        };
+        KeepAlive = false;
         ProcessType = "Background";
         StandardOutPath = "${cfg.logDir}/server.out.log";
         StandardErrorPath = "${cfg.logDir}/server.err.log";
         EnvironmentVariables = {
+          AH_STARTUP_SERVICE_MANAGER = "nix-darwin";
           AH_ACTIVATION_STORE = cfg.activationStore;
           AH_RUNTIME_ROOT_CHANNEL = "nix";
           AH_NIX_GC_ROOTS_DIR = cfg.gcRootsDir;

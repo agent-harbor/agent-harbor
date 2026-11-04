@@ -259,11 +259,11 @@ let
             cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references/" 2>/dev/null || true
           fi
           find "$GC_ROOTS_DIR" -maxdepth 1 -type l -print -exec readlink {} \; >"$EVIDENCE_DIR/gcroots.txt" 2>/dev/null || true
-          userctl cat agent-harbor.service >"$EVIDENCE_DIR/user-agent-harbor.service" 2>&1 || true
-          userctl show agent-harbor.service >"$EVIDENCE_DIR/user-agent-harbor.show" 2>&1 || true
-          userctl status agent-harbor.service >"$EVIDENCE_DIR/user-agent-harbor.status" 2>&1 || true
+          userctl cat agent-harbor-daemon.service >"$EVIDENCE_DIR/user-agent-harbor-daemon.service" 2>&1 || true
+          userctl show agent-harbor-daemon.service >"$EVIDENCE_DIR/user-agent-harbor.show" 2>&1 || true
+          userctl status agent-harbor-daemon.service >"$EVIDENCE_DIR/user-agent-harbor.status" 2>&1 || true
           userctl status nixos-activation.service >"$EVIDENCE_DIR/user-nixos-activation.status" 2>&1 || true
-          run_as_user journalctl --user -u agent-harbor.service -n 200 --no-pager >"$EVIDENCE_DIR/user-agent-harbor.journal.log" 2>&1 || true
+          run_as_user journalctl --user -u agent-harbor-daemon.service -n 200 --no-pager >"$EVIDENCE_DIR/user-agent-harbor.journal.log" 2>&1 || true
           run_as_user journalctl --user -u nixos-activation.service -n 200 --no-pager >"$EVIDENCE_DIR/user-nixos-activation.journal.log" 2>&1 || true
           journalctl -u "user@$USER_UID.service" -n 200 --no-pager >"$EVIDENCE_DIR/user-manager.journal.log" 2>&1 || true
         }
@@ -288,7 +288,13 @@ let
 
         systemctl start "user@$USER_UID.service"
         wait_for_file "$RUNTIME_DIR/bus" 30
-        userctl start agent-harbor.service
+        # The unit is the per-user startup service: it starts a daemon only
+        # when the user's run-at-startup setting is on (Packaging.md
+        # "Installed Services vs. Activated Modes"). Turn it on the way
+        # onboarding records it, as a boolean.
+        run_as_user mkdir -p "$HOME_DIR/.config/agent-harbor"
+        printf '[daemon]\nautostart = true\n' | run_as_user tee "$HOME_DIR/.config/agent-harbor/config.toml" >/dev/null
+        userctl start agent-harbor-daemon.service
         chown "$USER_NAME:$USER_NAME" "$EVIDENCE_DIR"
 
         wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
@@ -325,7 +331,7 @@ let
 
         grep -Eq 'NOT restarting the following user units:.*agent-harbor\.service|NOT restarting the following user units: agent-harbor\.service' \
           "$EVIDENCE_DIR/system-switch-n-plus-one.stderr.log" ||
-          fail "system switch did not report restartIfChanged=false skip for agent-harbor.service"
+          fail "system switch did not report restartIfChanged=false skip for agent-harbor-daemon.service"
 
         daemon_pid_after=$(wait_for_daemon_pid "$daemon_pid_before")
         [ "$daemon_pid_after" != "$daemon_pid_before" ] || fail "daemon PID did not advance after system switch"
@@ -338,10 +344,10 @@ let
         assert_live_reference daemon "$VERSION_N_PLUS_ONE" yes
         assert_symlink_target "$GC_ROOTS_DIR/daemon-$(basename "$VERSION_N_PLUS_ONE")" "$VERSION_N_PLUS_ONE"
 
-        userctl cat agent-harbor.service >"$EVIDENCE_DIR/user-agent-harbor.service"
-        grep -q '^X-RestartIfChanged=false$' "$EVIDENCE_DIR/user-agent-harbor.service" ||
+        userctl cat agent-harbor-daemon.service >"$EVIDENCE_DIR/user-agent-harbor-daemon.service"
+        grep -q '^X-RestartIfChanged=false$' "$EVIDENCE_DIR/user-agent-harbor-daemon.service" ||
           fail "NixOS generated user service lacks X-RestartIfChanged=false"
-        grep -q "^ExecStart=$VERSION_N_PLUS_ONE/bin/ah server start --no-access-point-loop$" "$EVIDENCE_DIR/user-agent-harbor.service" ||
+        grep -q "^ExecStart=$VERSION_N_PLUS_ONE/bin/ah server start --no-access-point-loop --at-startup$" "$EVIDENCE_DIR/user-agent-harbor-daemon.service" ||
           fail "NixOS generated user service does not point at N+1 package"
 
         profile_ah=/run/current-system/sw/bin/ah

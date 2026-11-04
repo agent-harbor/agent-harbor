@@ -92,13 +92,13 @@ async fn apply_mode_answers(
 struct OnboardWrites<'a> {
     /// The autostart answer, when the run-modes step asked it.
     ///
-    /// Recorded as `daemon.autostart` as well as the registration: the
-    /// registration is that mode's source of truth, so `ah server autostart`
-    /// writes only that, but the daemon-start self-heal consults
-    /// `daemon.autostart` to decide whether a stale registration is one the user
-    /// asked for, and onboarding is where that intent is recorded (Fleet-Connect
-    /// M4 leaves this to M5 by design). It MUST be a boolean: `autostart =
-    /// "true"` is not one, and the gate would read it as "not asked for".
+    /// Recorded as `daemon.autostart`, the run-at-startup setting the startup
+    /// service reads at login. `set_mode(Autostart, …)` (`ah server autostart
+    /// enable|disable`) writes it too; onboarding records it here as well so
+    /// that a pin on the key is reported in the wizard's own summary
+    /// (`Not saved: …`) rather than only as a failed mode switch. It MUST be a
+    /// boolean: `autostart = "true"` is not one, and the startup service would
+    /// read it as off.
     autostart: Option<bool>,
     /// A fresh sign-in skip. Only a fresh skip is written: re-writing it on
     /// every run would churn the file, and writing `false` when the step did not

@@ -1966,6 +1966,14 @@ pub struct AccessPointArgs {
     #[arg(long = "daemon-child", hide = true)]
     pub daemon_child: bool,
 
+    /// Internal: set only by the per-user startup service (`ah server
+    /// autostart`). The run-at-startup setting (`daemon.autostart`) is read
+    /// first, and unless it is true the process exits 0 without starting a
+    /// daemon (CLI/server.md § `ah server start`). On-demand spawns and
+    /// hot-upgrade successors never pass it.
+    #[arg(long = "at-startup", hide = true)]
+    pub at_startup: bool,
+
     /// Override the PID file path (test/dev helper). When unset, the
     /// platform-specific default from `ah_server::paths` is used.
     #[arg(long = "pid-file", hide = true)]
@@ -7761,6 +7769,7 @@ mod tests {
             idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -7818,6 +7827,7 @@ mod tests {
             idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,

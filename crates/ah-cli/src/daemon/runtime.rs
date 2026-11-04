@@ -3609,7 +3609,7 @@ fn resolve_operations_worker_orchestrators_blocking()
 ///   because it could not touch a login item would be trading the floor for a
 ///   convenience.
 fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
-    if !autostart_self_heal_intended(&config.resolved_json) {
+    if !run_at_startup_configured(&config.resolved_json) {
         return;
     }
 
@@ -3675,23 +3675,47 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
     }
 }
 
-/// Whether the user asked for the daemon to start at startup.
+/// The "run at startup" setting (`daemon.autostart`): whether the user asked
+/// for the daemon to start at startup.
 ///
 /// Default **false**: a machine that never ran onboarding has not asked for
-/// this (Configuration.md §`daemon.autostart`), and a self-heal that ran on an
-/// absent key would be acting on an intent nobody expressed. A non-boolean
-/// value is a configuration mistake, and the safe reading of a mistake here is
-/// "not asked for".
+/// this (Configuration.md §`daemon.autostart`). A non-boolean value is a
+/// configuration mistake, and the safe reading of a mistake here is "not
+/// asked for".
 ///
-/// Split out from [`heal_stale_autostart_registration`] so the gate is testable
-/// without a daemon: the function it guards resolves the *real* user's login
+/// One reading for every consumer: the startup service's `--at-startup` gate
+/// ([`startup_service_should_exit`]), `ah server autostart status`, and the
+/// daemon-start self-heal ([`heal_stale_autostart_registration`]), which only
+/// rewrites a registration the user asked for. Split out so the gate is
+/// testable without a daemon: the self-heal resolves the *real* user's login
 /// items, which no test may touch.
-fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
+pub(crate) fn run_at_startup_configured(resolved_json: &serde_json::Value) -> bool {
     const AUTOSTART_POINTER: &str = "/daemon/autostart";
     resolved_json
         .pointer(AUTOSTART_POINTER)
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The startup service's gate (`ah server start --at-startup`, CLI/server.md
+/// § `ah server start`; product-owner decision of 2026-11-04): with run at
+/// startup off, the service must exit 0 before it takes the instance lock,
+/// binds anything or enrolls the machine. Exit 0 is what keeps the supervisor
+/// from restarting it: systemd's `Restart=on-failure` and launchd's
+/// `KeepAlive` both leave a successful exit alone.
+///
+/// Returns the message to print when the service should exit, `None` when it
+/// should start the daemon. Without `--at-startup` (an on-demand spawn, a
+/// hot-upgrade successor) the setting is never consulted.
+pub(crate) fn startup_service_should_exit(
+    at_startup: bool,
+    resolved_json: &serde_json::Value,
+) -> Option<&'static str> {
+    (at_startup && !run_at_startup_configured(resolved_json)).then_some(
+        "run at startup is off (daemon.autostart is not true), so the startup service exits \
+         without starting a daemon; any `ah` command starts one on demand, and \
+         `ah server autostart enable` turns run at startup on",
+    )
 }
 
 /// Whether the observed registration is one the daemon-start self-heal may
@@ -3908,6 +3932,54 @@ mod tests {
         }
     }
 
+    /// The startup service's gate: only `--at-startup` consults the setting,
+    /// and only a boolean `true` lets the service start a daemon. Every other
+    /// reading (absent, `false`, the string `"true"`) exits.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn startup_service_exits_unless_run_at_startup_is_true() {
+        let log = create_test_log("startup_service_exits_unless_run_at_startup_is_true");
+        let hint = format!("log={}", log.display());
+        for (at_startup, document, exits) in [
+            (true, serde_json::json!({}), true),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": "true" } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": true } }),
+                false,
+            ),
+            // An on-demand spawn never reads the setting.
+            (
+                false,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                false,
+            ),
+            (false, serde_json::json!({}), false),
+        ] {
+            let message = startup_service_should_exit(at_startup, &document);
+            assert_eq!(
+                message.is_some(),
+                exits,
+                "at_startup={at_startup} document={document}; {hint}"
+            );
+            if let Some(message) = message {
+                assert!(
+                    message.contains("run at startup is off"),
+                    "{message}; {hint}"
+                );
+            }
+        }
+    }
+
     /// The daemon-start self-heal acts on exactly one situation, and its three
     /// deliberate non-actions are rules rather than accidents.
     ///
@@ -3950,7 +4022,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                autostart_self_heal_intended(&document),
+                run_at_startup_configured(&document),
                 expected,
                 "{why}; document={document}; {hint}"
             );
@@ -3967,6 +4039,8 @@ mod tests {
             linger: None,
             notes: Vec::new(),
             reason: None,
+            managed_by: None,
+            last_run: None,
         };
         assert!(
             !autostart_self_heal_applies(&status(None, false)),

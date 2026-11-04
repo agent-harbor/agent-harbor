@@ -261,9 +261,9 @@ assert_live_reference runner "$AH_HM_SWITCH_VERSION_N" yes
 assert_live_reference daemon "$AH_HM_SWITCH_VERSION_N_PLUS_ONE" yes
 assert_symlink_target "$GC_ROOTS_DIR/daemon-$(basename "$AH_HM_SWITCH_VERSION_N_PLUS_ONE")" "$AH_HM_SWITCH_VERSION_N_PLUS_ONE"
 
-unit="$XDG_CONFIG_HOME/systemd/user/agent-harbor.service"
+unit="$XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service"
 grep -q '^X-RestartIfChanged=false$' "$unit" || fail "generated Home Manager user service lacks X-RestartIfChanged=false"
-grep -q "^ExecStart=$AH_HM_SWITCH_VERSION_N_PLUS_ONE/bin/ah daemon serve$" "$unit" ||
+grep -q "^ExecStart=$AH_HM_SWITCH_VERSION_N_PLUS_ONE/bin/ah server start --no-access-point-loop --at-startup$" "$unit" ||
   fail "generated Home Manager user service does not point at N+1 package"
 
 profile_ah="$HOME/.nix-profile/bin/ah"

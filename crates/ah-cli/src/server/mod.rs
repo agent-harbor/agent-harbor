@@ -224,9 +224,7 @@ pub enum ServerCommands {
 impl ServerArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            Some(ServerCommands::Start(args)) => {
-                apply_server_start_defaults(with_server_config(args, config)).run().await
-            }
+            Some(ServerCommands::Start(args)) => run_server_start(args, config).await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
@@ -240,7 +238,7 @@ impl ServerArgs {
             Some(ServerCommands::WorkspaceOp(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
-            Some(ServerCommands::Autostart(args)) => args.run(json).await,
+            Some(ServerCommands::Autostart(args)) => args.run(config, json).await,
             Some(ServerCommands::RemoteTasks(args)) => args.run(config, json).await,
             Some(ServerCommands::Status(args)) => args.run(json).await,
             Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
@@ -251,13 +249,33 @@ impl ServerArgs {
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
-            None => {
-                apply_server_start_defaults(with_server_config(self.access_point, config))
-                    .run()
-                    .await
-            }
+            None => run_server_start(self.access_point, config).await,
         }
     }
+}
+
+/// `ah server start` (and its flat form): the startup service's run-at-startup
+/// gate first, then the SC2 unified-server defaults.
+///
+/// The gate runs before anything else — before the instance lock, a socket or
+/// the PID file — so a service whose user turned run at startup off leaves no
+/// trace and exits 0, which its supervisor does not restart
+/// (`crate::daemon::runtime::startup_service_should_exit`).
+async fn run_server_start(
+    args: AccessPointArgs,
+    config: &crate::config::ConfigResult,
+) -> Result<()> {
+    if let Some(message) =
+        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    {
+        use std::io::Write as _;
+        tracing::info!(message, "startup service exiting");
+        // The supervisor's journal is where the user looks; a write that
+        // fails there has nowhere better to go, so it is not an error.
+        let _ = writeln!(std::io::stderr(), "{message}");
+        return Ok(());
+    }
+    apply_server_start_defaults(with_server_config(args, config)).run().await
 }
 
 /// Hand `ah server start` the server keys of the configuration `ah` loaded
