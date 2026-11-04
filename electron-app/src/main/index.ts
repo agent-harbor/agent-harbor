@@ -55,6 +55,7 @@ import {
 // import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
 import { routeWindowOpensToBrowser } from './external-links';
 import {
   guiTokenWithWebuiUrlEnabled,
@@ -1021,6 +1022,7 @@ app.whenReady().then(async () => {
     // Create application menu
     createApplicationMenu({
       openAccountLimits: () => openAccountLimits(),
+      openHealth: () => openHealthWindow(),
       showBackgroundProcessStatus: backgroundProcessStatus
         ? () => void backgroundProcessStatus.showDialog()
         : undefined,
@@ -1069,6 +1071,9 @@ app.whenReady().then(async () => {
     const wizardModule = await import('./onboarding-wizard/wizard-window');
     wizardModule.setupWizardIpcHandlers();
     console.log('[main] Onboarding wizard IPC handlers initialized');
+
+    // Health page IPC (M9): the window itself opens from the menu.
+    setupHealthIpcHandlers();
 
     // Check if onboarding wizard should be shown on first launch (M30)
     // This replaces the individual prompts for CLI symlink, FSKit, and daemon
