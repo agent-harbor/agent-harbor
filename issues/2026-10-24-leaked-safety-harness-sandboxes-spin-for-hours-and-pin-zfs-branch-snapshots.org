@@ -404,8 +404,9 @@
 * Status 2026-11-04: leaked agent processes pin branch *snapshots* through private =.zfs/snapshot= automounts
 
   A second shape of the same leak class, found on nixos-ci-bare-003 while
-  reclaiming =/home= (issues/2026-10-31-a-launch-with-fs-snapshots-disable-
-  snapshots-the-whole-home-dataset-on-every-tool-call.org).
+  reclaiming =/home= after the whole-home snapshot leak (milestone HSL1 in
+  =milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org=; its issue
+  file is closed).
 
   - *What was pinned.* Five =zfs_root/root/home@ah_snapshot_branch-*=
     snapshots from 2026-10-09..18: orphaned ephemeral origins with expired
