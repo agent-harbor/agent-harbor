@@ -1,0 +1,140 @@
+#+TITLE: Session Routing Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: SR-M1 waits for the operator's answers to the open questions in Session-Routing.md; SR-M2 (the deterministic rules) starts once they are answered.
+  :last_updated: 2026-11-04
+  :current_milestone: SR-M1
+  :executive_summary: Planned: each session goes to the one server of its workspace, chosen by explicit choice, the only server, the workspace's enrollment or a small routing agent, instead of every connected server.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Send each session to the one server that contributes its workspace or team, choose that server automatically (with a small routing agent when several servers could take it), and keep showing every server's sessions on the machine.
+  :related_specs: [[file:../specs/Session-Routing.md][Session-Routing.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+  :END:
+
+  The requirements are SR-AREQ1 to SR-AREQ3 in Session-Routing.md, decided by
+  the operator on 2026-11-04. They replace "each upstream server this machine
+  is connected to" in AD-AREQ1. The daemon today registers every session with
+  every connected server (crates/ah-server/src/direct_upstream.rs,
+  session_started and the late-server claim of cb956baf6a); this plan narrows
+  that to the routed server.
+
+* Milestones
+
+** SR-M0: Spec and plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Session-Routing.md with SR-AREQ1 to SR-AREQ3, the routing rules, events and open questions.
+    - [X] AD-AREQ1 and AD-AREQ5 point to it; the per-server step of § AHR streaming upstream is marked as changing.
+
+*** Spec Changes
+    - spec: specs/Session-Routing.md
+      sections: Authoritative requirements; Design; Open questions
+      summary: A session goes to the one server of its workspace, chosen by rules and, when they do not decide, by a small routing agent reading the opening prompt.
+      commits: pending
+      approval: requirements approved 2026-11-04 by operator (decision given in session); the Design section is proposed and the open questions are pending
+    - spec: specs/Auto-Daemonization.md
+      sections: AD-AREQ1; AD-AREQ5; AHR streaming upstream
+      summary: A session is made known to the server it is routed to, not to every connected server.
+      commits: pending
+      approval: approved 2026-11-04 by operator (decision given in session)
+
+*** Verification
+    - test_name: prek run --files specs/Session-Routing.md milestones/2026-11-04-Session-Routing.milestones.org
+      description: The spec and the plan pass markdownlint, cspell, prettier and the milestone linter.
+      status: passing
+
+** SR-M1: The open questions answered
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: SR-M0
+   :END:
+
+   Blocked on the operator: how a server describes what it contributes, a
+   launch with no opening prompt, showing and redirecting the choice, and
+   whether the router may add to the prompt (Session-Routing.md § Open
+   questions).
+
+*** Deliverables
+    - [ ] Record each answer in Session-Routing.md as a requirement or design, and remove the question.
+
+*** Verification
+    - test_name: verify_sr_m1_no_open_question_remains
+      description: Session-Routing.md has no Decision Needed block left.
+      status: pending
+
+** SR-M2: The deterministic rules and one owed server
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SR-M1
+   :complexity: large
+   :END:
+
+   Serves SR-AREQ1.
+
+*** Deliverables
+    - [ ] The daemon routes a session by rules 1 to 3 of Session-Routing.md (explicit --server, the only server, the workspace's enrollment) and owes it to that server only.
+    - [ ] A session no rule routes stays local and is reported not routed; a server added later is not owed sessions routed elsewhere.
+    - [ ] Log session_routed and session_route_failed; show Routed: in ah sessions show.
+    - [ ] Update the upstream events of Fleet-Observability.md § 3.2 and the tests of the late-server claim.
+
+*** Verification
+    - test_name: test_sr_m2_a_session_in_an_enrolled_workspace_goes_to_its_server_only
+      description: With two connected servers, a session in a workspace enrolled with one is registered with that one and not the other.
+      status: pending
+      negative_control: A session with --server naming the other server goes there instead.
+    - test_name: test_sr_m2_a_server_added_later_is_not_sent_routed_sessions
+      description: Adding a third server while the session runs sends it nothing.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/direct_upstream.rs - DirectUpstream::session_started, outbox_of, run_upload_worker
+    - crates/ah-domain-types/src/workspace.rs - detect_workspace_root, the workspace identity
+    - specs/Workspaces.md - enrollment and .ah-workspace
+
+** SR-M3: The routing agent
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SR-M2
+   :complexity: large
+   :END:
+
+   Serves SR-AREQ2.
+
+*** Deliverables
+    - [ ] A one-shot routing agent on the cheapest configured tier, given the opening prompt and the candidate servers with what each contributes, answering one server or undecided.
+    - [ ] The prompt reaches the session's agent and the chosen server as typed; the router's input and answer are never logged.
+    - [ ] An interactive launch the router cannot decide asks the user.
+
+*** Verification
+    - test_name: test_sr_m3_two_teams_prompts_go_to_their_two_servers
+      description: Two prompts naming two teams' work are routed to the two teams' servers, and each first prompt equals what was typed.
+      status: pending
+      allowed_mocks: A scripted model answering the routing call, to make the selection deterministic without a metered API.
+    - test_name: test_sr_m3_an_undecided_router_leaves_the_session_local
+      description: A non-interactive launch the router cannot place stays local and logs session_route_failed.
+      status: pending
+
+** SR-M4: Every server's sessions shown on the machine
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SR-M2
+   :external_prereqs: Fleet-Observability.md
+   :END:
+
+   Serves SR-AREQ3. Shares the aggregate list with FOBS-M5 of
+   2026-11-04-Fleet-Observability.milestones.org.
+
+*** Deliverables
+    - [ ] ah sessions lists the sessions of every connected server, a routed session naming where it is.
+
+*** Verification
+    - test_name: test_sr_m4_a_session_routed_to_one_server_is_listed_on_the_machine
+      description: A machine connected to A and B lists a session routed to A, naming A.
+      status: pending

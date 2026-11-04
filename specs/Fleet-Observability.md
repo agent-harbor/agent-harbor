@@ -1,105 +1,291 @@
-# Fleet Observability: Key Events, Introspection RPCs and Metrics
+# Fleet Observability: Key Events, Introspection and Metrics
 
 <!-- cspell:ignore outbox outboxes SVID SVIDs ahpx ahps ahct QUIC jsonl wchans reregistrations notAfter -->
 
-> **Status:** Draft, awaiting operator approval, except D6, which the operator
-> decided on 2026-11-04 ([§7](#d6-the-daemons-version-in-a-registration)). Nothing in
-> [§3](#3-key-events-each-process-logs) beyond what
-> [Logging-Guidelines.md](Logging-Guidelines.md) already requires, and nothing
-> in [§4](#4-introspection-rpcs-and-the-ah-commands-that-read-them) or
-> [§5](#5-metrics), is implemented before the operator approves it. Every
-> product choice is an open decision in [§7](#7-open-decisions).
->
-> Written 2026-11-03 at the operator's direction: "key events should be
-> logged, debug RPCs and metrics should be able to peek into the state of
-> running processes, so you can diagnose what the issues are."
+> **Status:** ☐ Planned, except the parts marked ✓. Every product choice was
+> decided by the operator on 2026-11-04 ([§2](#2-authoritative-requirements),
+> decision record in [§7](#7-decision-record)). Implementation plan:
+> [2026-11-04-Fleet-Observability.milestones.org](../milestones/2026-11-04-Fleet-Observability.milestones.org).
+> The audit this spec started from is
+> [docs/research/2026-11-03-Fleet-Observability-Audit.md](../docs/research/2026-11-03-Fleet-Observability-Audit.md).
 
-## 1. Why
+## 1. Scope
 
-On 2026-11-03 tmux showed 41 running `ai --ah-lite` sessions across the
-fleet, while `ah session list --server macbook-2012` showed 12 running: about
-one per host, 4 with no host, stale running entries on two hosts and empty
-task and workspace fields. Nobody could tell from the outside why a host's
-daemon had or had not registered a session with the hub. The investigation
-of each incident of the previous week
-([§2.3](#23-the-past-weeks-incidents)) had the same shape: when a process
-fails with an error, the error is usually logged; when it stays silent,
-skips work, or falls back, nothing records it, and the investigator guesses,
-reads code, or samples `/proc`.
-
-This specification makes three properties hold for the four long-lived
-processes of a fleet (the per-user **daemon**, the **hub**, the
-**relay and tunnel** layer, and the **LLM proxy**):
+This specification covers the four long-lived processes of a fleet: the
+per-user **daemon** on each machine, the **hub**, the **relay and tunnel**
+layer, and the **LLM proxy**. It makes three things hold for each of them:
 
 1. Every transition an operator must reason about is a **key event** in the
-   process's log, with a stable name and fields ([§3](#3-key-events-each-process-logs)).
-2. The current state of a running process can be **asked**, without a
-   debugger, through the same control socket or REST surface the `ah` CLI
-   already uses ([§4](#4-introspection-rpcs-and-the-ah-commands-that-read-them)).
-3. Counts and backlogs are **metrics** with bounded labels, rendered from the
-   same state documents as the RPCs so the two cannot disagree
-   ([§5](#5-metrics)).
+   process's log, with a stable name and fields
+   ([§3](#3-key-events-each-process-logs)).
+2. The current state of a running process can be **asked** through the `ah`
+   CLI, over the control socket or REST surface it already uses
+   ([§4](#4-introspection-and-the-ah-commands-that-read-it)).
+3. Counts and backlogs are **metrics** with bounded labels. They are rendered
+   from the same state documents as the introspection answers, so the two
+   cannot disagree, and they can be read from whatever observability setup
+   the operator runs ([§5](#5-metrics)).
 
 It refines [Logging-Guidelines.md](Logging-Guidelines.md) (levels, fields,
-redaction) for these processes, and is the local, always-on counterpart of
-[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md),
-which exports telemetry to third-party collectors. The upstream behaviour it
-observes is specified in [Auto-Daemonization.md](Auto-Daemonization.md)
-(AD-AREQ1 to AD-AREQ6) and [Remote-Mode.md](Remote-Mode.md) §3.1.
+redaction) for these processes. Exporting telemetry to third-party collectors
+is [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)'s;
+this spec only names it as one of the ways metrics are read. The upstream
+behaviour it observes is specified in
+[Auto-Daemonization.md](Auto-Daemonization.md) (AD-AREQ1 to AD-AREQ6),
+[Session-Routing.md](Session-Routing.md) (which server a session goes to) and
+[Remote-Mode.md](Remote-Mode.md) §3.1.
 
-## 2. Audit (agent-harbor at `2abe089055`, 2026-11-03)
+## 2. Authoritative requirements
 
-### 2.1 What each process exposes today
+Decided by the operator. The direction that started this spec, 2026-11-03:
+"key events should be logged, debug RPCs and metrics should be able to peek
+into the state of running processes, so you can diagnose what the issues
+are." The choices below were decided on 2026-11-04.
 
-| Process                                                             | Log destination                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Key events logged                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Introspection                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Metrics                                                                                                                                                                                   |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Daemon (`ah daemon serve`)                                          | File only. A daemon `ah` spawns on demand is passed `--log-file` for `~/.local/share/agent-harbor/daemon.log` (Linux) or `~/Library/Logs/daemon.log` (macOS); one started by hand or by a service unit writes the shared `agent-harbor.log` every other `ah` command writes (`crates/ah-cli/src/main.rs`). Both contradict Logging-Guidelines.md § "Non-TUI Binaries" (stderr by default). `AH_LOG_FILE` overrides; ignores `AH_HOME` (issue `2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state`); journal sees nothing (issue `2026-11-02-ah-server-sends-every-log-line-to-a-file-so-a-service-managers-journal-sees-none`). Lossy 8192-line queue. No `ah` command shows it. | Pool: server joined/left, online, offline (first failure only; retries at debug). Upstream: re-registration on `404`, upload given up, recording finalized, reverse stream opened. **Not logged:** a registration the hub accepted; every retried registration, upload and finalize failure (debug only); every skip (server offline, device id unresolved, empty pool, session not owed to a server); the registration sent without the daemon's own record of the session; local session registration (debug only); session status changes.                                                                                                                                                                                                           | `ah daemon status [--json]` (PID file only: pid, sockets, uptime; the PID file records the daemon's `version` but the command **does not print it**). `ah servers status [--json]` (`GetServerConnections`: per server state, protocol, `last_seen`, failures, `connects`, `last_error`). `GetRemoteSessions` (per server sync status) has **no CLI**. Per-session upstream state exists only as outbox files `<recordings>/<session>/upstream/<server>.json` (acked, finalized, abandoned, reregistrations; no registered flag, no time, no last error). | None. Pool counters live only in status rows.                                                                                                                                             |
-| Hub (`ah server start`)                                             | File only: `~/.local/share/agent-harbor/acp-access-point.log`; journal sees only the port line.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Direct session **first** registration (`ah_audit` `direct_session_registered`, session id only); upload refused for a wrong origin; executor enrolled, disconnected, presence transitions, SVID renewed, connection closed for an inactive SVID; per-request `auth_success`/`auth_failure`. **Not logged:** every re-registration and status change; every registration refusal (missing origin, invalid id, invalid body, both `409` conflicts); most recording-append refusals (wrong token scope, unknown session `404`, framing, post-finalize `409`); the daemon channel's origin, its close and its replacement; `503 origin_unreachable`; SVID issue (debug); a heartbeat failing tenant validation (dropped silently); `ServerError::Database`. | `GET /api/v1/sessions[/{id}]` (`ah session list/show --server`): status, host, agent, description. `DirectSessionRecord.origin_device_id`, `registered_at` and `updated_at` are **not exposed**; for database-backed sessions `updatedAt` is `ended_at` or `started_at` (`crates/ah-rest-server/src/models.rs`), not when the hub last heard. `GET /api/v1/executors`: `health` is the constant `"healthy"`. No listing of daemon channels. `/healthz`, `/readyz`, `/version`.                                                                            | None.                                                                                                                                                                                     |
-| Relay and tunnel                                                    | Each process's own file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Executor QUIC link: attempt (names `remote_server`, not the address dialed), up, refused SVID, closed, back-off with `last_error`. Hub gateway: executor accepted (debug), tunnel open, close, reject. Command relay, remote session: connection lifecycle. Live recorder relay: watchdog warn "missed its heartbeat". **Not logged:** a QUIC handshake that never answers (bounded only by the 6-hour idle timeout).                                                                                                                                                                                                                                                                                                                                   | `ah enroll status` (state, `last_error`; `auto` rows always "daemon offline", issue `2026-11-02-ah-enroll-status-reports-every-automatic-enrollment-as-daemon-offline`; no SVID expiry, no dialed address). `ah executor list`. Nothing lists command-relay, session-tunnel or remote-session connections.                                                                                                                                                                                                                                                | None.                                                                                                                                                                                     |
-| LLM proxy (`llm-api-proxy proxy`, `serve-remote`, per-launch relay) | Own stdout/journal (`agent-harbor-llm-proxy`), or the agent's terminal for a per-launch relay, plus `<launch>/relay-tunnels.jsonl`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Routing decisions, credential health, `serve-remote` refusals (peer and static reason; no device or token digest), capture sessions, every relay `CONNECT` refusal. **Not logged:** an info-level per-request completion (status, latency); the client-facing status of a failed request (answered `200`, issue `2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200`); `ah-active-proxy` has no tracing at all.                                                                                                                                                                                                                                                                                                                      | `GET /status` and `/.well-known/agent-harbor/status` (off unless `--admin-auth`). No `ah` command reads them. No list of open tunnels.                                                                                                                                                                                                                                                                                                                                                                                                                    | Prometheus `/metrics` from `MetricsSnapshot` (requests by outcome, durations, waits, tokens, backends); no provider, host, status or refusal-code labels. `metrics::export()` is a no-op. |
+### FOBS-AREQ1: Key transitions are named events
 
-Redaction today: no log macro in the four processes records a header,
-`Authorization`, or a token value; credentials are identified only by
-digest. Nothing scans for `ahpx_`/`ahps_` tokens, and error strings a server
-echoes back are logged as received (for example `upstream server offline`
-logs the server's raw error text, which `ah servers status` also shows as
-`last_error`). `ah_server::server_pool::redact_url` returned the credential
-part of an unparseable URL instead of dropping it, which contradicts its own
-documentation and Logging-Guidelines.md § Field Naming (`url`: redact
-credentials); fixed together with the logging below
-([§8](#8-landed-before-approval)).
+☐ Planned (✓ for the rows marked in [§3](#3-key-events-each-process-logs)).
 
-### 2.2 The fleet's questions, answered today or not
+Every transition an operator must reason about to explain what a process did,
+skipped or is waiting for is logged as a key event with a stable name and
+documented fields. A silent skip, a fallback that loses information and a
+retry loop are transitions too.
 
-| Question                                                                                                              | Answered today by                                                                                                                                                                                                                                                                                                                | Gap                                                                                                                                                                                                                                                                                                                |
-| --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Which sessions does this daemon know?                                                                                 | `ah session list` on the host.                                                                                                                                                                                                                                                                                                   | —                                                                                                                                                                                                                                                                                                                  |
-| Which did it register with the hub, when, with what host, task and workspace?                                         | Nothing. The outbox file says how many records the hub acknowledged, not whether or when it accepted the registration or what it was told. After [§8](#8-landed-before-approval): `grep upstream_session_registered ~/.local/share/agent-harbor/daemon.log`.                                                                     | An RPC listing each session's state per server ([§4.1](#41-daemon)). The registration's identity is by design host, agent, version, model and description, never workspace or prompt (AD-AREQ6).                                                                                                                   |
-| Why did registration fail or get skipped?                                                                             | Connection-level only: `ah servers status` (`last_error`). Session-level failures are debug lines; skips are silent. After [§8](#8-landed-before-approval): WARN `upstream_session_registration_failed`, `upstream_session_not_owed`, `upstream_session_abandoned`; INFO `upstream_session_owed` with "no server is configured". | Same RPC, with `last_error`, the skip reason, and `last_attempt_at` per session and server: one session's retried upload ends the worker's pass, so the sessions after it are not attempted at all and log nothing (issue `2026-10-31-one-sessions-retried-upload-holds-back-every-later-session-to-that-server`). |
-| What does the hub believe about each session, and when did it last hear from it?                                      | `ah session show <id> --server <hub> --json`: status, host, agent, version, description. After [§8](#8-landed-before-approval): the hub log's `direct_session_registered`, `direct_session_updated`, `direct_session_host_dropped`.                                                                                              | The origin device id, first and last registration time, last upload time and acknowledged sequence, and whether the origin's reverse stream is connected ([§4.2](#42-hub)).                                                                                                                                        |
-| Which relay and tunnel connections are up, and their last error?                                                      | Daemon to hub: `ah servers status --json`. Executor to hub: `ah enroll status` for `system` rows only. LLM relay: the launch's `relay-tunnels.jsonl`.                                                                                                                                                                            | The daemon's reverse stream state; executor connections from the hub's side with last heartbeat; the dialed address and in-flight handshake; command-relay and session tunnels; hub's list of daemon channels.                                                                                                     |
-| What is a session waiting on right now?                                                                               | `ah session show <id>`: `Input: awaiting input`, with its signal.                                                                                                                                                                                                                                                                | Waiting on the LLM proxy (credential rotation, rate limit), on a stalled relay, or on a tool command; [Agent-Session-Supervision.md](Agent-Session-Supervision.md) §10's "blocking reason" is planned, not exposed.                                                                                                |
-| Which sessions did a daemon restart's startup reconciliation mark stopped, and why?                                   | A count only (`runtime.rs` "marked stale persisted running sessions", `recorder.rs` "marked stale non-terminal recording sessions"); issue `2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped`.                                                                                                            | One event per session with the pass and the reason ([§3.2](#32-daemon)).                                                                                                                                                                                                                                           |
-| Did a running session's recorder reconnect to a restarted daemon, and was it adopted (events opened, outbox created)? | Only "recorder control link established" at launch.                                                                                                                                                                                                                                                                              | `local_session_registered` with `reconnect=true` and `recorder_reconnected`, then `upstream_session_owed` at adoption.                                                                                                                                                                                             |
-| Is the daemon still failing to reach a server it marked offline hours ago?                                            | `ah servers status` (`consecutive_failures`); after the first WARN every retry is DEBUG (192 silent failures observed; issue `2026-11-03-a-macos-daemon-loses-its-hub-with-no-route-to-host-while-the-host-reaches-it`).                                                                                                         | A periodic WARN while offline, and `ah_daemon_upstream_offline_seconds` ([§5](#5-metrics)).                                                                                                                                                                                                                        |
-| Which binary is this daemon or recorder, and who spawned it?                                                          | Nothing; recorders keep their launch binary, and repeated `ah daemon serve` spawns failing a migration check do not name their parent.                                                                                                                                                                                           | `version`, `commit`, `exe` and `parent_pid` in `daemon_started`; the registration carries the daemon's version ([decision D6](#d6-the-daemons-version-in-a-registration)).                                                                                                                                         |
-| The 41 vs 12 comparison                                                                                               | Not answerable from either side; the investigation required SSH to every host and reading outbox files and timestamps.                                                                                                                                                                                                           | The daemon RPC on each host, the hub's per-origin view, and the daemon's version in each registration ([decision D6](#d6-the-daemons-version-in-a-registration)) together answer it in one command per side.                                                                                                       |
+- _Rationale:_ the past week's incidents were all investigated by reading
+  code or sampling `/proc`, because the process stayed silent where it
+  skipped work or fell back (audit).
+- _Observed:_ each event of [§3](#3-key-events-each-process-logs) appears
+  once per transition, at its level, with its fields, in a test that drives
+  the real process boundary.
 
-### 2.3 The past week's incidents
+### FOBS-AREQ2: A running process's state can be asked
 
-| Incident                                                                                                                                                                                                                                                                                                                                                            | What the investigator had to use                                                                       | What would have answered it directly                                                                                                                                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A sandboxed agent cannot tunnel through the LLM proxy (`ERR_PROXY_TUNNEL`, resolved: a deploy lag)                                                                                                                                                                                                                                                                  | A/B runs with and without the sandbox, three hypotheses, a red-herring daemon line, then git ancestry. | The per-launch `relay-tunnels.jsonl` refusal (exists since Q104); the running build's commit in `ah daemon status` and in the relay's first log line ([§3.1](#31-common-rules)); a refusal counter by code ([§5](#5-metrics)). |
-| An executor dialing an unreachable fleet URL hangs for six hours                                                                                                                                                                                                                                                                                                    | `daemon.log` silence, `ping`, `ssh`, reading infra configuration and code.                             | `executor_connect_attempt` naming the dialed address, `executor_handshake_timed_out`, and `ah enroll status` showing state `connecting`, address, attempt count and time since the attempt began.                              |
-| `--unless-enrolled` treats an expired SVID as a live identity                                                                                                                                                                                                                                                                                                       | Code reading.                                                                                          | The SVID's expiry and `expired` in `ah enroll status`; `enrollment_identity_expired` at install.                                                                                                                               |
-| The stale relay: a live recorder stops forwarding output and input while its agent keeps working (closed by `2abe089055`)                                                                                                                                                                                                                                           | `/proc` wchans sampled over 5 s, socket queues, a disproved deadlock guess, decoding `recording.ahr`.  | The stall heartbeat and held or refused input counts (now in the footer) as structured events and in an RPC ([§4.3](#43-relay-and-tunnel)).                                                                                    |
-| A daemon restart marks running sessions stopped and finalizes them on the hub (issue `2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped`)                                                                                                                                                                                                     | Outbox files, file timestamps and count-only log lines on each host over SSH.                          | `daemon_startup_session_marked_stale` per session; `local_session_registered` on adoption; `GetUpstreamSessions`.                                                                                                              |
-| Watching a direct session through the hub gets `503` (issue `2026-11-02-direct-sessions-reach-hub-m20-watching-through-the-hub-gets-503`)                                                                                                                                                                                                                           | The test's `503` answer and code reading.                                                              | `daemon_channel_request_failed` with its reason, and `channelConnected` in the session's `origin`.                                                                                                                             |
-| Silent skips and loops in background work (issues `2026-10-30-daemon-background-sync-never-starts-for-a-self-hosted-api-key-server`, `2026-10-31-a-daemon-whose-sync-server-names-itself-relays-its-account-limits-reads-to-itself-until-the-hub-timeout`, `2026-10-31-remote-mode-connect-retry-misses-credential-refresh-hanging-connects-and-recorded-launches`) | Code reading.                                                                                          | The same rule as [§3.1](#31-common-rules) applied there: a skipped start is an INFO naming why, a relay names its target, a retry streak warns once. Their events are left to the owning specs.                                |
-| The hub's direct sessions without a host (issue `2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life`)                                                                                                                                                                                                                    | Counting `--json` records by hand; the older-daemon explanation is inferred from timing.               | `upstream_session_registered … local_record=false host=not reported` on the host, `direct_session_host_dropped` on the hub, and the daemon version in the registration.                                                        |
-| Sessions launched from an agent-harbor dev shell are recorded by a worktree daemon (`agent-harbor-<hash>`) on an old build that pin rollouts never replace, so the hub gets them without a host (issue `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`)                                                     | `/proc/<pid>/environ` of each daemon and `find` over every data directory on the host.                 | `daemon_started` with `isolated` on the host; from the hub, the daemon build and instance in the registration ([D6](#d6-the-daemons-version-in-a-registration)).                                                               |
+☐ Planned.
+
+The state an operator needs to explain a fleet (which sessions a daemon
+knows and where each was sent, which connections are up and why not, what
+the hub last heard from each machine) is answered by an `ah` command,
+without a debugger, `/proc` or reading files on the host.
+
+- _Rationale:_ the 2026-11-03 comparison of 41 running sessions against 12 on
+  the hub took SSH to every host and reading outbox files.
+- _Observed:_ [§4](#4-introspection-and-the-ah-commands-that-read-it)'s
+  commands answer the questions the audit lists, each in one command.
+
+### FOBS-AREQ3: Metrics fit every common observability setup
+
+☐ Planned. Operator decision, 2026-11-04 (D3): "We need to serve users who
+might have different needs here. Make it a configurable knob and implement
+surfaces that will enable easy integration of agent harbor into all the
+typical observability setups."
+
+Which surfaces expose the metrics of [§5](#5-metrics) is a setting. The
+surfaces cover reading them with `ah` alone, scraping them with Prometheus,
+and pushing them to an OpenTelemetry collector.
+
+- _Rationale:_ operators run different stacks, from none to a full
+  collector pipeline.
+- _Observed:_ the same metric reads the same value through each enabled
+  surface, and a disabled surface opens no listener.
+
+### FOBS-AREQ4: No credential in a log, a status document or a metric
+
+☐ Planned (✓ for the events landed in [§8](#8-implementation)).
+Non-negotiable constraint, from the operator's task rules: "Logs must never
+contain them; the spec must say so and tests must check it." Operator
+decision, 2026-11-04 (D8): text another process sent is kept and scrubbed.
+
+No log record, introspection answer or metric of the four processes carries
+a token, API key, password, cookie, `Authorization` or `Cookie` header, or
+any value starting `ahpx_`, `ahps_` or `ahct_`. Every error text that came
+from another process passes through
+`ah_rest_api_contract::redaction::redact_secrets` before it is logged or
+reported; the text is kept, so a hub's explanation of a refusal still
+reaches the operator.
+
+- _Rationale:_ logs and status are copied into issues, chats and agent
+  context; a credential there is disclosed.
+- _Observed:_ the canary tests of [§6](#6-tests).
+
+### FOBS-AREQ5: The hub knows which daemon records each session
+
+✓ Implemented ([§8](#8-implementation)). Operator decision, 2026-11-04 (D6
+(a) and (i)); the `isolated` value was confirmed by the operator on the same
+day.
+
+Every session registration names the daemon that sends it: its version, its
+commit when the build embeds one, and its instance (`primary`, `isolated`,
+or the `<dirname>-<hash>` worktree suffix, never a path). The hub logs and
+shows it, so a session recorded by an old or isolated daemon is visible from
+the hub. The wire rules are in [REST-Service/API.md](REST-Service/API.md)
+`PUT /api/v1/sessions/{id}/direct`.
+
+- _Rationale:_ the no-host sessions of 2026-11-03 were recorded by worktree
+  daemons on old builds, found only through `/proc` (issue
+  `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`).
+- _Observed:_ `ah sessions show <id> --server <hub>` prints a `Daemon:` line.
+
+Fleet builds are told apart by their version: the operator decided that
+every fleet build bumps the build number (issue
+`2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`,
+[Versioning-Strategy.md](Versioning-Strategy.md)).
+
+### FOBS-AREQ6: Sessions are listed by `ah sessions`, connections by `ah servers`
+
+☐ Planned. Operator decision, 2026-11-04 (D1): "`ah servers` … should not be
+concerned with sessions in particular. The sessions related surfaces go under
+`ah sessions` (renaming to plural is intentional here, for consistency)", and
+"`ah sessions` should list all sessions by default (local and upstream). It
+may feature flags for filtering the list based on specific criteria (e.g.
+upstream servers, executors, repositories, etc)".
+
+The command group `ah session` is renamed `ah sessions`, and the singular
+form is removed. `ah sessions` with no subcommand lists every session this
+machine can see: those its daemon records and those on the servers it is
+connected to. Where each local session was sent, and why it was not, is part
+of the session's own view. `ah servers` shows connections to servers, never
+per-session state. The command syntax is
+[CLI/session.md](CLI/session.md)'s.
+
+- _Rationale:_ one place to look for a session, whichever machine runs it.
+- _Observed:_ `ah sessions` on a host lists its own sessions and the
+  connected hub's, and `ah sessions show <id>` names the session's upload
+  state per server.
+
+### FOBS-AREQ7: `ah daemon` is this machine's daemon, `ah server` runs a hub
+
+☐ Planned. Operator decision, 2026-11-04 (D4 follow-up): `ah daemon` for the
+local daemon, `ah server` only for running a hub.
+
+Everything about this machine's own per-user daemon (starting it, its
+status, its log, its resident modes, its installed-version hooks) is under
+`ah daemon`. `ah server` starts and manages a hub. No subcommand exists
+under both. This resolves issue
+`2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`.
+The command syntax is [CLI/server.md](CLI/server.md)'s.
+
+- _Rationale:_ two spellings of one switch made the specs and `--help`
+  disagree; the role of the machine, not the history of the code, decides
+  the name.
+- _Observed:_ `ah --help` lists each daemon command once, under `ah daemon`.
+
+### FOBS-AREQ8: A daemon's log reaches the service manager and one command
+
+☐ Planned. Operator decision, 2026-11-04 (D4).
+
+A daemon started by a service manager or by hand logs to stderr, so the
+journal or launchd log holds it, as [Logging-Guidelines.md](Logging-Guidelines.md)
+§ "Non-TUI Binaries" already requires. The daemon `ah` starts on demand,
+whose stderr nobody reads, keeps its log file. `ah daemon logs` reads
+whichever applies, and `ah daemon status` names it.
+
+- _Rationale:_ the journal saw nothing (issue
+  `2026-11-02-ah-server-sends-every-log-line-to-a-file-so-a-service-managers-journal-sees-none`),
+  and an isolated daemon's log path had to be guessed.
+- _Observed:_ `ah daemon logs --since 10m` prints the daemon's recent key
+  events on Linux and macOS, for a service-managed and an on-demand daemon.
+
+### FOBS-AREQ9: Privileged views are admin surfaces
+
+☐ Planned. Operator decision, 2026-11-04 (D2): extend the existing
+resources, "but if something feels like crossing into privileged territory,
+you can create separate admin surfaces"; (D10): the fleet-wide view relayed
+through the hub, admin only.
+
+What the hub knows of a session and the machine that registered it is shown
+on the existing session and executor resources, to whoever can read the
+session. A view that reveals more than the hub stores (such as each
+machine's sessions the hub never received, asked of every connected daemon
+through the hub) is a separate admin surface behind an admin credential.
+It covers only the sessions owed to that hub or routed nowhere, never a
+session routed to another server ([Session-Routing.md](Session-Routing.md)
+SR-AREQ1).
+
+- _Rationale:_ one command per side should answer the fleet question
+  without widening what an ordinary reader of the hub learns.
+- _Observed:_ the fleet view answers for an admin credential and refuses an
+  ordinary one.
+
+### FOBS-AREQ10: "Last heard" reflects any sign of life
+
+☐ Planned. Operator decision, 2026-11-04 (D11).
+
+The hub's "last heard" for a direct session is the latest of its last
+registration, its last accepted upload, and its origin's reverse stream being
+connected now. The hub keeps the last upload time and acknowledged sequence
+of each direct session for this.
+
+- _Rationale:_ a healthy quiet session re-registers rarely, so its last
+  registration alone looks stale.
+- _Observed:_ a session that uploads but does not re-register shows a
+  current "last heard".
+
+### FOBS-AREQ11: Executor health is its real presence
+
+☐ Planned. Operator decision, 2026-11-04 (D12).
+
+`GET /api/v1/executors` reports, as `health`, the presence state the hub
+holds for each executor (`available`, `degraded`, `offline`, …), and
+`healthy=true` matches `available` only. Each executor also carries
+`lastHeartbeatAt` and `connectedAt`.
+
+- _Rationale:_ every executor reads `healthy` today, so the filter filters
+  nothing.
+- _Observed:_ an executor whose heartbeats stopped reads `offline`.
+
+### FOBS-AREQ12: A connection attempt that gets no answer ends
+
+☐ Planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
+
+A QUIC handshake to a server that does not answer gives up after a bounded
+time and is retried with the existing back-off. The bound is a setting,
+15 seconds unless configured.
+
+- _Rationale:_ an executor dialing an unreachable URL hung for six hours.
+- _Observed:_ `executor_handshake_timed_out` after the bound, then a retry.
+
+### FOBS-AREQ13: The LLM proxy is diagnosable without flooding its log
+
+☐ Planned. Operator decisions, 2026-11-04: D5 (per-request lines at DEBUG),
+D13 (a refusal names who), D14 (`ah proxy status`).
+
+A request the proxy serves is logged at DEBUG by default; a refusal or upstream failure
+is a WARN. A refused client is named by the device id its credential
+resolved to, or, for a credential the proxy does not know, by an
+8-character prefix of its digest, so repeated attempts can be grouped; this
+amends [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)'s rule for its log. `ah proxy status` reads the proxy's state.
+
+- _Rationale:_ the journal must stay readable, and a refusal that names
+  nobody cannot be acted on.
+- _Observed:_ two refused attempts with one unknown credential log the same
+  prefix; `ah proxy status` shows recent refusals by code.
+
+### FOBS-AREQ14: A server that stays unreachable keeps being reported
+
+☐ Planned (once per streak ✓). Operator decision, 2026-11-04 (D15).
+
+While a server stays unreachable, the daemon repeats
+`upstream_server_reconnect_failed` at WARN every 10 minutes, so a long
+outage is in the log as long as it lasts.
+
+- _Rationale:_ 192 failed reconnects were logged at DEBUG after one WARN.
+- _Observed:_ a test with a stopped server and a shortened period logs the
+  repeat.
+
+### FOBS-AREQ15: Non-goal: an in-memory history of events
+
+Operator decision, 2026-11-04 (D7). The daemon keeps no ring of recent
+events; its log is the record, read with `ah daemon logs`.
+
+- _Rationale:_ one record, the log, rather than a second one that can disagree
+  with it; [FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command)
+  makes the log readable with one command.
+- _Observed:_ the daemon's control socket answers no event-history request.
 
 ## 3. Key events each process logs
+
+Serves [FOBS-AREQ1](#fobs-areq1-key-transitions-are-named-events) and
+[FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric).
 
 ### 3.1 Common rules
 
@@ -120,7 +306,7 @@ credentials); fixed together with the logging below
   (`upstream_server_reconnect_failed`).
 - **Fields** use the conventions of Logging-Guidelines.md § Field Naming,
   plus: `session_id` (that document's `task_id`; the daemon and hub code
-  already name a session this way, and approval amends the field list),
+  already name a session this way; this spec amends that list),
   `agent` (its `agent_type`), `server` (the catalog name), `origin_device_id`
   (the 32-hex device id a daemon names in `X-AH-Device-Id`), `reason` (a
   closed `snake_case` set listed per event), `error` (the whole cause chain).
@@ -134,48 +320,52 @@ credentials); fixed together with the logging below
 - **Each process logs its version and commit** once at start, and
   `ah daemon status --json` carries them.
 - **Never logged:** a token, API key, password, cookie, `Authorization` or
-  `Cookie` header, or any value starting `ahpx_` or `ahps_`; a session's
+  `Cookie` header, or any value starting `ahpx_`, `ahps_` or `ahct_`; a session's
   description, prompt or working directory (the hub never receives the last
   two, and the operator's description is free text that may hold anything).
   A credential is identified only by its digest prefix, and only where a
-  refusal must name which one. Error text a remote server sent is logged only
-  after `ah_rest_api_contract::redaction::redact_secrets`
-  ([decision D8](#d8-scrubbing-error-text-from-other-servers) settles how
-  widely). Tests check this ([§6](#6-tests)).
+  refusal must name which one. Error text another process sent, in any of the
+  four processes, is logged only after
+  `ah_rest_api_contract::redaction::redact_secrets`
+  ([FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric)).
+  Tests check this ([§6](#6-tests)).
 
 ### 3.2 Daemon
 
-| Event                                        | Level                                                       | Fields                                                                                                                                                                                                                                      | When                                                                                                                                                                                                                                                                                                                           |
-| -------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `daemon_started`                             | INFO                                                        | `version`, `commit`, `exe`, `pid`, `parent_pid`, `log_file`, `isolated`                                                                                                                                                                     | Once, after startup.                                                                                                                                                                                                                                                                                                           |
-| `daemon_startup_session_marked_stale`        | INFO                                                        | `session_id`, `pass` (`persisted_rows`, `recordings`), `reason`                                                                                                                                                                             | Each session the startup reconciliation stops (until b3f0262e33 a count only). ✓                                                                                                                                                                                                                                               |
-| `local_session_registered`                   | INFO                                                        | `session_id`, `kind`, `reconnect` (a recorder reconnecting to a restarted daemon; "connected before" is tracked per connection kind, so a control link's registration does not make the event producer's a reconnection), `previous_daemon` | A recorder registers a session (until b3f0262e33 a debug line). ✓                                                                                                                                                                                                                                                              |
-| `recorder_reconnected`                       | INFO                                                        | `session_id`, `kind`, `reconnect`, `previous_daemon`                                                                                                                                                                                        | A running session's recorder reconnects to a restarted daemon and is adopted; logged in place of `local_session_registered` for that registration. ✓                                                                                                                                                                           |
-| `daemon_restart_session_adopted`             | INFO                                                        | `session_id`, `stopped_ms_ago` (milliseconds since the startup reconciliation stopped it)                                                                                                                                                   | A returning recorder makes a session the startup reconciliation stopped run again. ✓                                                                                                                                                                                                                                           |
-| `upstream_server_reconnect_failed`           | WARN once per streak (a repeat while offline waits for D15) | `server`, `failures`, `failure`, `error` (redacted)                                                                                                                                                                                         | A reconnect fails (DEBUG on repeats). ✓                                                                                                                                                                                                                                                                                        |
-| `upstream_server_online`                     | INFO                                                        | `server`, `protocol`, `stream`, `recovered`, `outage_ms`, `failures`                                                                                                                                                                        | A server comes online. ✓                                                                                                                                                                                                                                                                                                       |
-| `local_session_status_changed`               | INFO                                                        | `session_id`, `status`, `previous_status`                                                                                                                                                                                                   | A session's status changes.                                                                                                                                                                                                                                                                                                    |
-| `upstream_device_name_missing`               | WARN                                                        | `reason` (`unset`, `invalid`)                                                                                                                                                                                                               | Once at start, when every registration will lack a host. ✓                                                                                                                                                                                                                                                                     |
-| `upstream_session_owed`                      | INFO                                                        | `session_id`, `servers` (comma-separated; empty when no server is configured)                                                                                                                                                               | A session starts. ✓ [§8](#8-landed-before-approval)                                                                                                                                                                                                                                                                            |
-| `upstream_session_owed_late`                 | INFO                                                        | `session_id`, `server`                                                                                                                                                                                                                      | A live session has no outbox for a server (the server joined later, or it could not be written at session start): the worker creates it on every pass, online or not (if it cannot, `upstream_session_outbox_unwritable`). Once per session and server. ✓                                                                      |
-| `upstream_session_not_owed`                  | WARN                                                        | `session_id`, `server`                                                                                                                                                                                                                      | A server has no outbox for an ended session (it joined later). Once per session and server. ✓ An outbox that exists and cannot be read is `upstream_session_outbox_unreadable`; one that cannot be written at session start is `upstream_session_outbox_unwritable`, and that server is left out of `upstream_session_owed`. ✓ |
-| `upstream_session_registered`                | INFO; WARN when `local_record=false`                        | `session_id`, `server`, `status`, `ended`, `host`, `agent`, `agent_version`, `daemon_version`, `daemon_commit`, `daemon_instance`, `local_record`, `recovered`                                                                              | The hub accepted a registration (first on a connection, or after the status or identity changed). ✓                                                                                                                                                                                                                            |
-| `upstream_session_registration_failed`       | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | A registration is retried. ✓                                                                                                                                                                                                                                                                                                   |
-| `upstream_session_upload_failed`             | WARN once per streak                                        | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | An append or finalize is retried. ✓                                                                                                                                                                                                                                                                                            |
-| `upstream_session_upload_recovered`          | INFO                                                        | `session_id`, `server`, `acked`                                                                                                                                                                                                             | The append that ends a failure streak. ✓                                                                                                                                                                                                                                                                                       |
-| `upstream_session_reregistering`             | INFO                                                        | `session_id`, `server`, `reregistrations`                                                                                                                                                                                                   | The hub answered that it does not know the session (an append or a finalize): it is registered again and every record resent, at most `max_reregistrations` times for the session, after which `upstream_session_abandoned`. ✓                                                                                                 |
-| `upstream_session_already_finalized`         | INFO                                                        | `session_id`, `server`                                                                                                                                                                                                                      | The hub answered `409` to an append. ✓                                                                                                                                                                                                                                                                                         |
-| `upstream_session_finalized`                 | INFO                                                        | `session_id`, `server`, `records`                                                                                                                                                                                                           | The recording is complete on the hub. ✓                                                                                                                                                                                                                                                                                        |
-| `upstream_session_abandoned`                 | WARN                                                        | `session_id`, `server`, `reason`                                                                                                                                                                                                            | A refusal ends the session's upload. ✓                                                                                                                                                                                                                                                                                         |
-| `upstream_reverse_stream_opened` / `_closed` | INFO                                                        | `server`, `lived_ms`, `reason` (`eof`, `error`, `idle_timeout`)                                                                                                                                                                             | The reverse stream opens, or closes after being healthy (a quick close is DEBUG until it becomes a streak).                                                                                                                                                                                                                    |
-| `upstream_server_offline`                    | WARN                                                        | as today, with `error` through `redact_secrets` ([decision D8](#d8-scrubbing-error-text-from-other-servers))                                                                                                                                | The first failure.                                                                                                                                                                                                                                                                                                             |
+| Event                                        | Level                                                                                                                                        | Fields                                                                                                                                                                                                                                      | When                                                                                                                                                                                                                                                                                                                           |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `daemon_started`                             | INFO                                                                                                                                         | `version`, `commit`, `exe`, `pid`, `parent_pid`, `log_file`, `isolated`                                                                                                                                                                     | Once, after startup.                                                                                                                                                                                                                                                                                                           |
+| `daemon_startup_session_marked_stale`        | INFO                                                                                                                                         | `session_id`, `pass` (`persisted_rows`, `recordings`), `reason`                                                                                                                                                                             | Each session the startup reconciliation stops. ✓                                                                                                                                                                                                                                                                               |
+| `local_session_registered`                   | INFO                                                                                                                                         | `session_id`, `kind`, `reconnect` (a recorder reconnecting to a restarted daemon; "connected before" is tracked per connection kind, so a control link's registration does not make the event producer's a reconnection), `previous_daemon` | A recorder registers a session. ✓                                                                                                                                                                                                                                                                                              |
+| `recorder_reconnected`                       | INFO                                                                                                                                         | `session_id`, `kind`, `reconnect`, `previous_daemon`                                                                                                                                                                                        | A running session's recorder reconnects to a restarted daemon and is adopted; logged in place of `local_session_registered` for that registration. ✓                                                                                                                                                                           |
+| `daemon_restart_session_adopted`             | INFO                                                                                                                                         | `session_id`, `stopped_ms_ago` (milliseconds since the startup reconciliation stopped it)                                                                                                                                                   | A returning recorder makes a session the startup reconciliation stopped run again. ✓                                                                                                                                                                                                                                           |
+| `upstream_server_reconnect_failed`           | WARN once per streak, then every 10 minutes while offline ([FOBS-AREQ14](#fobs-areq14-a-server-that-stays-unreachable-keeps-being-reported)) | `server`, `failures`, `failure`, `error` (redacted)                                                                                                                                                                                         | A reconnect fails (DEBUG on repeats). ✓                                                                                                                                                                                                                                                                                        |
+| `upstream_server_online`                     | INFO                                                                                                                                         | `server`, `protocol`, `stream`, `recovered`, `outage_ms`, `failures`                                                                                                                                                                        | A server comes online. ✓                                                                                                                                                                                                                                                                                                       |
+| `local_session_status_changed`               | INFO                                                                                                                                         | `session_id`, `status`, `previous_status`                                                                                                                                                                                                   | A session's status changes.                                                                                                                                                                                                                                                                                                    |
+| `upstream_device_name_missing`               | WARN                                                                                                                                         | `reason` (`unset`, `invalid`)                                                                                                                                                                                                               | Once at start, when every registration will lack a host. ✓                                                                                                                                                                                                                                                                     |
+| `upstream_session_owed`                      | INFO                                                                                                                                         | `session_id`, `servers` (comma-separated; empty when no server is configured)                                                                                                                                                               | A session starts. ✓ [§8](#8-implementation)                                                                                                                                                                                                                                                                                    |
+| `upstream_session_owed_late`                 | INFO                                                                                                                                         | `session_id`, `server`                                                                                                                                                                                                                      | A live session has no outbox for a server (the server joined later, or it could not be written at session start): the worker creates it on every pass, online or not (if it cannot, `upstream_session_outbox_unwritable`). Once per session and server. ✓                                                                      |
+| `upstream_session_not_owed`                  | WARN                                                                                                                                         | `session_id`, `server`                                                                                                                                                                                                                      | A server has no outbox for an ended session (it joined later). Once per session and server. ✓ An outbox that exists and cannot be read is `upstream_session_outbox_unreadable`; one that cannot be written at session start is `upstream_session_outbox_unwritable`, and that server is left out of `upstream_session_owed`. ✓ |
+| `upstream_session_registered`                | INFO; WARN when `local_record=false`                                                                                                         | `session_id`, `server`, `status`, `ended`, `host`, `agent`, `agent_version`, `daemon_version`, `daemon_commit`, `daemon_instance`, `local_record`, `recovered`                                                                              | The hub accepted a registration (first on a connection, or after the status or identity changed). ✓                                                                                                                                                                                                                            |
+| `upstream_session_registration_failed`       | WARN once per streak                                                                                                                         | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | A registration is retried. ✓                                                                                                                                                                                                                                                                                                   |
+| `upstream_session_upload_failed`             | WARN once per streak                                                                                                                         | `session_id`, `server`, `acked`, `error`                                                                                                                                                                                                    | An append or finalize is retried. ✓                                                                                                                                                                                                                                                                                            |
+| `upstream_session_upload_recovered`          | INFO                                                                                                                                         | `session_id`, `server`, `acked`                                                                                                                                                                                                             | The append that ends a failure streak. ✓                                                                                                                                                                                                                                                                                       |
+| `upstream_session_reregistering`             | INFO                                                                                                                                         | `session_id`, `server`, `reregistrations`                                                                                                                                                                                                   | The hub answered that it does not know the session (an append or a finalize): it is registered again and every record resent, at most `max_reregistrations` times for the session, after which `upstream_session_abandoned`. ✓                                                                                                 |
+| `upstream_session_already_finalized`         | INFO                                                                                                                                         | `session_id`, `server`                                                                                                                                                                                                                      | The hub answered `409` to an append. ✓                                                                                                                                                                                                                                                                                         |
+| `upstream_session_finalized`                 | INFO                                                                                                                                         | `session_id`, `server`, `records`                                                                                                                                                                                                           | The recording is complete on the hub. ✓                                                                                                                                                                                                                                                                                        |
+| `upstream_session_abandoned`                 | WARN                                                                                                                                         | `session_id`, `server`, `reason`                                                                                                                                                                                                            | A refusal ends the session's upload. ✓                                                                                                                                                                                                                                                                                         |
+| `upstream_reverse_stream_opened` / `_closed` | INFO                                                                                                                                         | `server`, `lived_ms`, `reason` (`eof`, `error`, `idle_timeout`)                                                                                                                                                                             | The reverse stream opens, or closes after being healthy (a quick close is DEBUG until it becomes a streak).                                                                                                                                                                                                                    |
+| `upstream_server_offline`                    | WARN                                                                                                                                         | `server`, `error` through `redact_secrets` ([FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric))                                                                                                                 | The first failure.                                                                                                                                                                                                                                                                                                             |
 
-The rows of §2.2 on startup reconciliation, recorder adoption and a server still offline (`daemon_startup_session_marked_stale`,
-`local_session_registered`, `recorder_reconnected`,
-`upstream_server_reconnect_failed`, `upstream_server_online`) were landed
-as missing logging by the session that owns the restart and registration
-issues, under the same conventions (`b3f0262e33`), and
-`daemon_restart_session_adopted` with its restart fix (`bfac0ed935`).
+☐ Planned change with [Session-Routing.md](Session-Routing.md) (SR-M2): a
+session is owed only to the server it is routed to. `upstream_session_owed` is
+then logged when the session is routed, not when it starts, and `servers`
+names that one server. `upstream_session_owed_late` applies only to a routed
+session whose outbox could not be written when it was routed.
+`upstream_session_not_owed` keeps its meaning, a server that joined later,
+and drops to INFO, since not sending such a server the session is then the
+intended behaviour. A session routed nowhere is reported by
+`session_route_failed` (Session-Routing.md § Events), once, with no server.
 
 ### 3.3 Hub
 
@@ -189,154 +379,223 @@ issues, under the same conventions (`b3f0262e33`), and
 | `daemon_channel_replaced`             | INFO                                                                 | `origin_device_id`                                                                                                                                                                                                                                                                                               | A newer stream of one origin replaces the older.                                                                                                                                                                |
 | `daemon_channel_request_failed`       | WARN                                                                 | `origin_device_id`, `session_id`, `reason` (`origin_unreachable`, `no_answer`, `malformed_answer`)                                                                                                                                                                                                               | A relayed request is answered `503`.                                                                                                                                                                            |
 | `recording_append_refused`            | WARN                                                                 | `session_id`, `status`, `reason` (`token_scope`, `token_session`, `unknown_session`, `framing`, `finalized`, `stale_generation`, `not_configured`)                                                                                                                                                               | Every refused append not already logged; the existing `direct_session_upload_refused` (wrong origin) and `recording_upload_refused` (not placed on the token's executor) keep their names.                      |
-| `executor_accepted`                   | INFO                                                                 | `executor_id`, `remote`                                                                                                                                                                                                                                                                                          | The gateway accepts an executor connection (today debug).                                                                                                                                                       |
-| `executor_heartbeat_rejected`         | WARN                                                                 | `executor_id`, `reason`                                                                                                                                                                                                                                                                                          | A heartbeat fails validation (today dropped silently).                                                                                                                                                          |
-| `executor_svid_issued`                | INFO                                                                 | `executor_id`, `not_after`                                                                                                                                                                                                                                                                                       | An SVID is issued (today debug).                                                                                                                                                                                |
+| `executor_accepted`                   | INFO                                                                 | `executor_id`, `remote`                                                                                                                                                                                                                                                                                          | The gateway accepts an executor connection.                                                                                                                                                                     |
+| `executor_heartbeat_rejected`         | WARN                                                                 | `executor_id`, `reason`                                                                                                                                                                                                                                                                                          | A heartbeat fails validation.                                                                                                                                                                                   |
+| `executor_svid_issued`                | INFO                                                                 | `executor_id`, `not_after`                                                                                                                                                                                                                                                                                       | An SVID is issued.                                                                                                                                                                                              |
 
 ### 3.4 Relay and tunnel
 
-| Event                               | Level                                              | Fields                                                    | When                                                                                                 |
-| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub (fixes the field naming `remote_server` instead of the address dialed).   |
-| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([decision D9](#d9-a-bounded-quic-handshake)). |
-| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                      |
-| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                |
-| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                      |
+| Event                               | Level                                              | Fields                                                    | When                                                                                                                                                       |
+| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub; the field names the address dialed.                                                                                            |
+| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends); 15 s unless configured). |
+| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                                                                            |
+| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                                                                      |
+| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                                                                            |
 
 ### 3.5 LLM proxy
 
-| Event                         | Level                                                                  | Fields                                                                                                                           | When                                                                                                              |
-| ----------------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `llm_proxy_started`           | INFO                                                                   | `version`, `commit`, `listen`, `mode`, `admin_enabled`                                                                           | Start; WARN `llm_proxy_exposed` when it listens beyond loopback with a provider key and no client authentication. |
-| `llm_proxy_request_completed` | DEBUG or INFO ([decision D5](#d5-a-per-request-llm-proxy-log-at-info)) | `request_id`, `provider`, `model`, `client_status`, `upstream_status`, `duration_ms`, `wait_ms`                                  | Every request.                                                                                                    |
-| `llm_proxy_upstream_failed`   | WARN                                                                   | `request_id`, `provider`, `upstream_status`, `client_status`, `error`                                                            | An upstream failure, with the status the client was given.                                                        |
-| `llm_proxy_request_refused`   | WARN                                                                   | `peer`, `reason`, and `device_id` when the credential resolved to one ([decision D13](#d13-naming-the-refused-llm-proxy-client)) | An unauthenticated or unauthorized client.                                                                        |
-| `llm_proxy_fell_through`      | WARN                                                                   | `model`, `provider`                                                                                                              | A local-model request is routed to a cloud provider.                                                              |
-| device relay refusals         | WARN                                                                   | as today (`relay_log.rs`)                                                                                                        | Unchanged.                                                                                                        |
+| Event                         | Level                                                                                     | Fields                                                                                                                                                                                                                          | When                                                                                                              |
+| ----------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `llm_proxy_started`           | INFO                                                                                      | `version`, `commit`, `listen`, `mode`, `admin_enabled`                                                                                                                                                                          | Start; WARN `llm_proxy_exposed` when it listens beyond loopback with a provider key and no client authentication. |
+| `llm_proxy_request_completed` | DEBUG ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | `request_id`, `provider`, `model`, `client_status`, `upstream_status`, `duration_ms`, `wait_ms`                                                                                                                                 | Every request.                                                                                                    |
+| `llm_proxy_upstream_failed`   | WARN                                                                                      | `request_id`, `provider`, `upstream_status`, `client_status`, `error`                                                                                                                                                           | An upstream failure, with the status the client was given.                                                        |
+| `llm_proxy_request_refused`   | WARN                                                                                      | `peer`, `reason`, `device_id` when the credential resolved to one, otherwise `credential_digest` (the first 8 hex characters of its digest) ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | An unauthenticated or unauthorized client.                                                                        |
+| `llm_proxy_fell_through`      | WARN                                                                                      | `model`, `provider`                                                                                                                                                                                                             | A local-model request is routed to a cloud provider.                                                              |
+| device relay refusals         | WARN                                                                                      | the fields of `relay_log.rs`                                                                                                                                                                                                    | Unchanged.                                                                                                        |
 
-## 4. Introspection RPCs and the `ah` commands that read them
+## 4. Introspection and the `ah` commands that read it
 
-All read-only, all returning a document whose `--json` form is the RPC's
-answer unchanged, all credential-free. The daemon's are control-socket RPCs
-alongside `GetServerConnections`; the hub's are REST routes whose
-authentication [decision D2](#d2-where-hub-introspection-lives) settles.
-Command names below are the recommended options of
-[decision D1](#d1-where-daemon-introspection-lives) and D2, under one rule
-for the `ah servers` group: without `--server` a command shows this
-machine's daemon's view; with `--server <name>` it asks that server.
-(`ah servers proxy` differs: without `--server` it asks the server `ah login`
-resolves. Whether it is brought under the rule is part of D1.)
+All read-only. Each command's `--json` output is its RPC's or route's answer,
+unchanged, and none of them returns a credential
+([FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric)).
+The daemon's answers are control-socket RPCs beside the existing
+`GetServerConnections`; the hub's are REST routes. Command syntax is the CLI
+specs' ([CLI/session.md](CLI/session.md), [CLI/server.md](CLI/server.md),
+[CLI/login.md](CLI/login.md)); this section names what each one answers.
 
-### 4.1 Daemon
+### 4.1 Sessions (`ah sessions`)
 
-- **`GetUpstreamSessions`**, read by `ah servers sessions [<name>] [--session <id>] [--json]` (`<name>` filters by catalog entry). One row
-  per session and server: `session_id`, `server`, `owed` (and
-  `not_owed_reason`), `registered` (with `registered_at` and the identity
-  last accepted: status, host present, agent, version), `acked` and
-  `local_records`, `finalized`, `abandoned`, `reregistrations`,
-  `last_attempt_at`, `failing_since`, `last_error`. Answers "which sessions
-  did this daemon register, and why not".
-- **`GetServerConnections`** (exists), extended with the reverse stream
-  (`open`, `opened_at`, `last_close_reason`), `owed_sessions`,
-  `failing_sessions`, and the lifecycle sync status `GetRemoteSessions`
-  already computes (`live`, `cursor`, `full_resyncs`, `last_error`); read by
-  `ah servers status` (exists).
-- **`ah daemon status`** (exists) gains `version`, `commit` and `log_file`.
-- **`GetRecentEvents`**, read by `ah daemon events [--session <id>] [--since <dur>] [--json]`: the key events of [§3.2](#32-daemon) kept in a
-  bounded in-memory ring (the last 1000), so an agent can ask "what happened
-  to this session's upload" without the log file ([decision D7](#d7-a-recent-events-ring)).
+Serves [FOBS-AREQ2](#fobs-areq2-a-running-processs-state-can-be-asked) and
+[FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-servers).
 
-### 4.2 Hub
+- **`ah sessions`** lists every session this machine can see: the sessions
+  its daemon records, and the sessions of every server it is connected to
+  (the daemon already pulls them, `GetRemoteSessions`). A session that is
+  both local and on a server is one row, which names both. Filters narrow
+  the list: by server, by executor, by repository, and by upload state.
+- **`ah sessions show <id>`** adds, for a session this machine records, one
+  `Upstream:` line per server it is routed to: its upload state, records
+  acknowledged of records recorded, the last attempt, how long it has been
+  failing, and the last error. A session routed nowhere says why
+  ([Session-Routing.md](Session-Routing.md)). With `--server <hub>`, it shows
+  the hub's view, including the `Origin:`, `Last heard:` and `Daemon:` lines
+  of [§4.3](#43-hub).
+- **`GetUpstreamSessions`** is the daemon RPC behind both. One row per
+  session and server it is owed to (the one server it is routed to, once
+  [Session-Routing.md](Session-Routing.md) applies), and one row with no
+  server for a session routed nowhere: `session_id`, `server`, `owed` (and `not_owed_reason`),
+  `registered` (with `registered_at` and the identity last accepted: status,
+  host present, agent, version), `acked` and `local_records`, `finalized`,
+  `abandoned`, `reregistrations`, `last_attempt_at`, `failing_since`,
+  `last_error`. The upload states the filters and the metrics use are
+  `owed`, `registered`, `failing`, `finalized`, `abandoned` and `not_owed`,
+  and `unrouted` for a session owed to no server.
+- The live recorder's watchdog state (stalled, input held, input refused) is
+  part of the session's state in `ah sessions show --json`, as `relay`.
 
-- **`GET /api/v1/sessions/{id}`** gains, for a direct session, an `origin`
-  object: `deviceId`, `registeredAt`, `lastRegisteredAt`, `lastUploadAt`,
-  `acknowledgedSeq`, `channelConnected`, `daemonVersion`, `daemonCommit` and
-  `daemonInstance`
-  ([decisions D6](#d6-the-daemons-version-in-a-registration) and
-  [D11](#d11-what-the-hub-records-of-an-origin-and-what-last-heard-means)).
-  The three daemon fields are decided (D6) and implemented: `origin` exists
-  with them alone until D11 settles the rest. `ah session show --server
-<hub>` prints them as a `Daemon:` line; its `Origin:` and `Last heard:`
-  lines wait for D11 too.
-  (That it omits the `Host:` line instead of printing `not reported` is an
-  existing AD-AREQ6 defect, recorded in issue
-  `2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life`.)
-- **`GET /api/v1/direct-origins`**, read by `ah servers origins --server
-<hub> [--json]`: each origin that registered a session, with `deviceId`,
+### 4.2 This machine's daemon (`ah daemon`) and its connections (`ah servers`)
+
+Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-by-ah-servers),
+[FOBS-AREQ7](#fobs-areq7-ah-daemon-is-this-machines-daemon-ah-server-runs-a-hub) and
+[FOBS-AREQ8](#fobs-areq8-a-daemons-log-reaches-the-service-manager-and-one-command).
+
+- **`ah daemon status`** prints the daemon's `version`, `commit` and
+  `log_file` beside its pid, sockets and uptime.
+- **`ah daemon logs [--follow] [--since <duration>]`** reads the daemon's
+  log: its log file for the on-demand daemon, its stderr through the service
+  manager (the journal, or launchd's log) for a service-managed one.
+- **`ah servers status`** stays connection-level. `GetServerConnections`
+  gains, per server, the reverse stream (`open`, `opened_at`,
+  `last_close_reason`), the number of sessions owed to it and failing on
+  it, and the lifecycle sync status `GetRemoteSessions` already computes
+  (`live`, `cursor`, `full_resyncs`, `last_error`). It names no session.
+- **`ah login status`** reports each enrollment of this machine, with
+  `dialed_address`, `connecting_since`, `attempt`, and its identity's
+  `not_after` and `expired`. Automatic enrollments are answered by the
+  daemon that owns them. (`ah enroll` folds into `ah login`;
+  [CLI/login.md](CLI/login.md).)
+
+### 4.3 Hub
+
+Serves [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces) to
+[FOBS-AREQ11](#fobs-areq11-executor-health-is-its-real-presence).
+
+- **`GET /api/v1/sessions/{id}`** carries, for a direct session, an `origin`
+  object, under the same authentication as the session itself: `deviceId`,
+  `registeredAt`, `lastRegisteredAt`, `lastUploadAt`, `acknowledgedSeq`,
+  `channelConnected`, `lastHeardAt`, and the daemon fields `daemonVersion`,
+  `daemonCommit` and `daemonInstance` (✓ those three). Showing `deviceId`
+  amends AD-AREQ6's list of what the hub's record shows: it is a 128-bit
+  identifier that groups a machine's sessions without naming the machine.
+  `lastHeardAt` is the latest of the three signals of
+  [FOBS-AREQ10](#fobs-areq10-last-heard-reflects-any-sign-of-life).
+- **`GET /api/v1/direct-origins`**, read by `ah servers origins <NAME>`:
+  each machine that registered a session, with `deviceId`,
   `channelConnected`, `channelOpenedAt`, `requestsServed`, `lastRequestAt`,
-  and the number of direct sessions it registered and how many are running.
-  Served by single-user hubs only, as the daemon channel is.
-- **`GET /api/v1/executors`** reports the presence state, `lastHeartbeatAt`
-  and `connectedAt` the hub holds, in place of the constant `"healthy"`
-  ([decision D12](#d12-what-executor-health-means)).
+  `lastHeardAt`, and how many direct sessions it registered and how many are
+  running. Same authentication as the sessions. Served by single-user hubs,
+  as the daemon channel is.
+- **`GET /api/v1/executors`** reports presence as `health`, with
+  `lastHeartbeatAt` and `connectedAt`
+  ([FOBS-AREQ11](#fobs-areq11-executor-health-is-its-real-presence)).
+- **Admin: the fleet view.** `GET /api/v1/admin/fleet/upstream-sessions`
+  asks every daemon connected to the hub for its `GetUpstreamSessions`
+  answer, over the reverse stream the hub already holds, and merges them,
+  marking each origin that did not answer in time. Each daemon answers only
+  with the sessions owed to the asking hub and those routed nowhere, never
+  one routed to another server. It answers an admin credential only; what
+  the hub's admin credential is, is an open question
+  ([§4.5](#45-open-questions)). `ah sessions --server <hub> --all-origins` reads it, so
+  one command lists every session of every connected machine, the ones the
+  hub holds and the ones it does not, with the reason.
 
-### 4.3 Relay and tunnel
+### 4.4 LLM proxy (`ah proxy status`)
 
-- `ah enroll status` reports, per enrollment, `dialed_address`,
-  `connecting_since`, `attempt`, and the SVID's `not_after` and `expired`;
-  `auto` rows are answered by the daemon that owns them.
-- The live recorder's watchdog state (stall, input held and refused) is part
-  of the session's state in `ah session show --json` as `relay` (a new
-  field, [decision D11](#d11-what-the-hub-records-of-an-origin-and-what-last-heard-means)
-  lists it with the other new state).
+Serves [FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log).
 
-### 4.4 LLM proxy
+- **`ah proxy status [--server <name>]`** reads the proxy's `/status`
+  document. Without `--server` it reads the proxy `ah login` resolves, as
+  `ah servers proxy` does for the CA report.
+- `/status` gains `recent_refusals` (code, count and last time; the refused
+  client is named in the log only, as Remote-LLM-Proxy.md keeps device ids
+  and digests out of its documents) and `open_tunnels` (a count, never
+  broken down by target host, which would disclose what sites agents visit).
+- `requests_total` gains the labels `provider` and `client_status_class`,
+  amending [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) § Metrics.
 
-- The proxy's existing `/status` document gains `recent_refusals` (code,
-  count, last time) and `open_tunnels` (a count, never broken down by
-  target host, which would disclose what sites agents visit). Which `ah`
-  command reads it is [decision D14](#d14-reading-the-llm-proxys-state);
-  `ah servers proxy status` today prints the proxy CA report the hub vouches
-  for, not the proxy's `/status`.
+### 4.5 Open questions
+
+**Decision Needed:** What is the hub's admin credential for the admin
+surfaces of [FOBS-AREQ9](#fobs-areq9-privileged-views-are-admin-surfaces)?
+A single-user hub's credential already carries the user's whole authority.
+Options: (a) a separate admin API key the hub's owner creates
+(`ah server` on the hub); (b) the owner's ordinary credential with an
+`admin` scope it must request; (c) on a multi-tenant hub, the organization
+administrator role of [Organizations-and-Teams.md](Organizations-and-Teams.md).
+
+**Decision Needed:** The name of the handshake bound of
+[FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends).
+Options: (a) one machine-wide setting, `network.quic-handshake-timeout`;
+(b) per catalog entry, `[servers.<name>] handshake-timeout`, with the
+machine-wide one as its default.
+
+The command names, flags, settings, defaults and routes in §§ 4 and 5 that
+the decisions of [§7](#7-decision-record) do not name are this spec's
+proposal. The decisions name the groups (`ah sessions`, `ah servers`,
+`ah daemon`, `ah server`, `ah proxy status`), the configurable choice of
+metrics surfaces, the 15-second handshake default and the admin-only fleet
+view.
 
 ## 5. Metrics
 
-Prometheus text exposition, with names, units and `_total` suffixes per
-<https://prometheus.io/docs/practices/naming/>, rendered from the
-status documents of [§4](#4-introspection-rpcs-and-the-ah-commands-that-read-them)
+Serves [FOBS-AREQ3](#fobs-areq3-metrics-fit-every-common-observability-setup).
+
+Names, units and `_total` suffixes follow
+<https://prometheus.io/docs/practices/naming/>. Each metric is rendered from
+the status documents of [§4](#4-introspection-and-the-ah-commands-that-read-it),
 as [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) § Observability does, so a
-metric and its RPC cannot disagree. **No label carries a session id, a host
-name of another machine, or any free text**; per-session state is the RPC's.
-`server` is the catalog name (bounded by the catalog), `reason` and
-`outcome` are the closed sets of [§3](#3-key-events-each-process-logs).
+metric and its answer cannot disagree. **No label carries a session id,
+another machine's host name, or any free text**; per-session state is the
+introspection's. `server` is the catalog name (bounded by the catalog), and
+`reason` and `outcome` are the closed sets of
+[§3](#3-key-events-each-process-logs).
 
-| Metric                                         | Type        | Labels                                                                                                                                         | Process                                                |
-| ---------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `ah_build_info`                                | gauge (1)   | `version`, `commit`, `process`                                                                                                                 | all                                                    |
-| `ah_log_records_dropped_total`                 | counter     | `process`                                                                                                                                      | all                                                    |
-| `ah_daemon_sessions`                           | gauge       | `state` (`live`, `ended`)                                                                                                                      | daemon                                                 |
-| `ah_daemon_upstream_sessions`                  | gauge       | `server`, `state` (`owed`, `registered`, `failing`, `finalized`, `abandoned`, `not_owed`)                                                      | daemon                                                 |
-| `ah_daemon_upstream_registrations_total`       | counter     | `server`, `outcome` (`accepted`, `failed`, `refused`)                                                                                          | daemon                                                 |
-| `ah_daemon_upstream_records_uploaded_total`    | counter     | `server`                                                                                                                                       | daemon                                                 |
-| `ah_daemon_upstream_records_owed`              | gauge       | `server`                                                                                                                                       | daemon                                                 |
-| `ah_daemon_upstream_connection_up`             | gauge (0/1) | `server`, `stream` (`pool`, `reverse`)                                                                                                         | daemon                                                 |
-| `ah_daemon_upstream_connects_total`            | counter     | `server`                                                                                                                                       | daemon                                                 |
-| `ah_daemon_upstream_offline_seconds`           | gauge       | `server`                                                                                                                                       | daemon                                                 |
-| `ah_hub_direct_sessions`                       | gauge       | `status`                                                                                                                                       | hub                                                    |
-| `ah_hub_direct_registrations_total`            | counter     | `outcome`, `reason`                                                                                                                            | hub                                                    |
-| `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                                                                            | hub                                                    |
-| `ah_hub_daemon_channels`                       | gauge       | —                                                                                                                                              | hub                                                    |
-| `ah_hub_executors`                             | gauge       | `presence`                                                                                                                                     | hub                                                    |
-| `ah_hub_executor_connections_total`            | counter     | `outcome`, `reason`                                                                                                                            | hub                                                    |
-| `ah_executor_svid_not_after_timestamp_seconds` | gauge       | `enrollment`                                                                                                                                   | executor (the expired-SVID incident was executor-side) |
-| `ah_executor_handshakes_in_flight`             | gauge       | `enrollment`                                                                                                                                   | executor                                               |
-| `ah_executor_connect_attempts_total`           | counter     | `enrollment`, `outcome`                                                                                                                        | executor                                               |
-| `ah_llm_proxy_refusals_total`                  | counter     | `code`                                                                                                                                         | LLM proxy                                              |
-| `ah_llm_proxy_relay_tunnels_total`             | counter     | `outcome`, `code`                                                                                                                              | LLM proxy                                              |
-| `ah_llm_proxy_fallthrough_total`               | counter     | `provider`                                                                                                                                     | LLM proxy                                              |
-| `ah_llm_proxy_requests_total` (exists)         | counter     | `outcome`, plus `provider` and `client_status_class` if [decision D14](#d14-reading-the-llm-proxys-state) amends Remote-LLM-Proxy.md § Metrics | LLM proxy                                              |
+| Metric                                         | Type        | Labels                                                                                    | Process   |
+| ---------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------- | --------- |
+| `ah_build_info`                                | gauge (1)   | `version`, `commit`, `process`                                                            | all       |
+| `ah_log_records_dropped_total`                 | counter     | `process`                                                                                 | all       |
+| `ah_daemon_sessions`                           | gauge       | `state` (`live`, `ended`)                                                                 | daemon    |
+| `ah_daemon_upstream_sessions`                  | gauge       | `server`, `state` (`owed`, `registered`, `failing`, `finalized`, `abandoned`, `not_owed`) | daemon    |
+| `ah_daemon_unrouted_sessions`                  | gauge       | —                                                                                         | daemon    |
+| `ah_daemon_upstream_registrations_total`       | counter     | `server`, `outcome` (`accepted`, `failed`, `refused`)                                     | daemon    |
+| `ah_daemon_upstream_records_uploaded_total`    | counter     | `server`                                                                                  | daemon    |
+| `ah_daemon_upstream_records_owed`              | gauge       | `server`                                                                                  | daemon    |
+| `ah_daemon_upstream_connection_up`             | gauge (0/1) | `server`, `stream` (`pool`, `reverse`)                                                    | daemon    |
+| `ah_daemon_upstream_connects_total`            | counter     | `server`                                                                                  | daemon    |
+| `ah_daemon_upstream_offline_seconds`           | gauge       | `server`                                                                                  | daemon    |
+| `ah_hub_direct_sessions`                       | gauge       | `status`                                                                                  | hub       |
+| `ah_hub_direct_registrations_total`            | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_hub_daemon_channels`                       | gauge       | —                                                                                         | hub       |
+| `ah_hub_executors`                             | gauge       | `presence`                                                                                | hub       |
+| `ah_hub_executor_connections_total`            | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_executor_svid_not_after_timestamp_seconds` | gauge       | `enrollment`                                                                              | executor  |
+| `ah_executor_handshakes_in_flight`             | gauge       | `enrollment`                                                                              | executor  |
+| `ah_executor_connect_attempts_total`           | counter     | `enrollment`, `outcome`                                                                   | executor  |
+| `ah_llm_proxy_refusals_total`                  | counter     | `code`                                                                                    | LLM proxy |
+| `ah_llm_proxy_relay_tunnels_total`             | counter     | `outcome`, `code`                                                                         | LLM proxy |
+| `ah_llm_proxy_fallthrough_total`               | counter     | `provider`                                                                                | LLM proxy |
+| `ah_llm_proxy_requests_total` (exists)         | counter     | `outcome`, `provider`, `client_status_class`                                              | LLM proxy |
 
-**Reading them** ([decision D3](#d3-how-metrics-are-read)):
-`ah daemon metrics` prints the daemon's exposition from the control socket;
-`ah servers metrics --server <hub>` prints the hub's from
-`GET /api/v1/observability/metrics` (not `/api/v1/metrics`, whose
-`/tokens` child is the tray feed), under the authentication D2 settles. Export to a collector is
-[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)'s.
+### 5.1 Where metrics are read
+
+Each process exposes its metrics through the surfaces its configuration
+enables, in the `[observability.metrics]` table
+([Configuration.md](Configuration.md) conventions, settable per process):
+
+| Surface       | Setting                                  | Default | What it is                                                                                                                                                                                                                                                                 |
+| ------------- | ---------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah`          | always on                                | on      | `ah daemon metrics` prints the daemon's exposition over its control socket. `ah servers metrics <name>` prints a connected hub's from `GET /api/v1/observability/metrics`, under the hub's authentication (not `/api/v1/metrics`, whose `/tokens` child is the tray feed). |
+| Prometheus    | `prometheus.listen = "<address>:<port>"` | off     | An HTTP `/metrics` endpoint in Prometheus text exposition, for a Prometheus or any compatible scraper. A loopback address unless the operator names another; a non-loopback address also requires `prometheus.auth`, a bearer token file.                                  |
+| OpenTelemetry | `otlp = true`                            | off     | The same metrics pushed over OTLP through the exporter of [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md), to whichever collector `[telemetry.otel]` names (Grafana, Datadog, Honeycomb and others).                                        |
+
+A disabled surface opens no listener and starts no exporter.
 
 ## 6. Tests
 
-Each event, RPC and metric ships with a test that drives the real process
-boundary it describes, captures the log to its own file, and asserts on it
+Each event, answer and metric ships with a test that drives the real process
+boundary it describes, captures the log to its own file and asserts on it
 (the pattern of `crates/ah-server/tests/direct_upstream_m20.rs`):
 
 - **Events.** For each row of [§3](#3-key-events-each-process-logs): the
@@ -346,350 +605,107 @@ boundary it describes, captures the log to its own file, and asserts on it
 - **No credentials.** For each process: a canary `ahpx_…` API key in the
   catalog, a canary `Authorization: Bearer ahpx_…` header, a canary `ahps_…`
   in a session description, and a canary token in a remote server's error
-  body never appear in the captured log, the new RPC fields of
-  [§4](#4-introspection-rpcs-and-the-ah-commands-that-read-them) or the
-  metrics. (The description itself is served by `GET /api/v1/sessions/{id}`
-  by design, AD-AREQ6; the canary checks what this spec adds.)
-- **RPC agreement.** The RPC answer and the metric rendered from it agree for
-  each state of a session's upload (owed, registered, failing, finalized,
-  abandoned, not owed).
+  body never appear in the captured log, the introspection answers of
+  [§4](#4-introspection-and-the-ah-commands-that-read-it) or the metrics.
+  (The description itself is served by `GET /api/v1/sessions/{id}` by
+  design, AD-AREQ6; the canary checks what this spec adds.)
+- **Agreement.** The introspection answer and the metric rendered from it
+  agree for each upload state, through each enabled surface of
+  [§5.1](#51-where-metrics-are-read).
+- **Surfaces.** With every surface off but `ah`, no port is open; with
+  Prometheus on, a scrape returns the exposition; with OTLP on, a test
+  collector receives the same values.
 - **The fleet question.** An integration test with a real hub and two host
-  daemons, one of them a server added after a session started: `ah servers sessions` on each host and the hub's `origin` view together name every
-  session, which ones the hub has, and why the others are missing.
+  daemons: `ah sessions` on each host, and the hub's admin fleet view with
+  an admin credential, together name every session owed to the hub, which
+  ones it holds, and why the others are missing; a session routed to another
+  server is not in the view; the same view refuses an ordinary credential.
 - **Cardinality.** No metric label value is a session id or free text
   (checked over the exposition of a daemon with 50 sessions).
 
-## 7. Open decisions
+## 7. Decision record
 
-### D1. Where daemon introspection lives
+Each decision was put to the operator with its options on 2026-11-03 and
+decided on 2026-11-04. The requirement it became is in
+[§2](#2-authoritative-requirements).
 
-- (a) Under `ah servers …` (`ah servers sessions`, `ah servers status`):
-  upstream state is per server, and `ah servers status` already reads the
-  pool. **Recommended.**
-- (b) Under `ah daemon …` (`ah daemon upstream`): groups everything the
-  daemon knows; but `ah daemon` and `ah server` naming is itself unresolved
-  (issue `2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server`).
-- (c) As columns of `ah session list --upstream`: one familiar command, but
-  one row per session cannot show several servers.
+| Decision | Question                                   | Decided                                                                                                                                                                            | Requirement                                                       |
+| -------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| D1       | Where daemon introspection lives           | Session surfaces under `ah sessions` (renamed, singular removed), listing local and upstream sessions with filters; `ah servers` for connections only.                             | FOBS-AREQ6                                                        |
+| D2       | Where hub introspection lives              | Extend the existing resources; separate admin surfaces for anything privileged.                                                                                                    | FOBS-AREQ9                                                        |
+| D3       | How metrics are read                       | A configurable knob, with surfaces for the typical observability setups.                                                                                                           | FOBS-AREQ3                                                        |
+| D4       | Where logs go; `ah daemon` vs `ah server`  | Comply with stderr logging; `ah daemon logs`; `ah daemon` for this machine's daemon, `ah server` only for a hub.                                                                   | FOBS-AREQ7, FOBS-AREQ8                                            |
+| D5       | A per-request LLM proxy log at INFO        | DEBUG by default.                                                                                                                                                                  | FOBS-AREQ13                                                       |
+| D6       | The daemon in a registration               | Version and commit (a), and the instance (i); `isolated` confirmed. Fleet builds bump the build number.                                                                            | FOBS-AREQ5                                                        |
+| D7       | A recent-events ring                       | No ring.                                                                                                                                                                           | FOBS-AREQ15                                                       |
+| D8       | Scrubbing remote error text                | Every remote error text, in all four processes, passes `redact_secrets`; the text is kept.                                                                                         | FOBS-AREQ4                                                        |
+| D9       | A bounded QUIC handshake                   | Configurable, 15 s by default.                                                                                                                                                     | FOBS-AREQ12                                                       |
+| D10      | A fleet-wide view through the hub          | Relay through the reverse streams, admin only.                                                                                                                                     | FOBS-AREQ9                                                        |
+| D11      | What "last heard" means                    | The latest of last registration, last accepted upload and reverse stream connected now.                                                                                            | FOBS-AREQ10                                                       |
+| D12      | What executor health means                 | `health` becomes the real presence state.                                                                                                                                          | FOBS-AREQ11                                                       |
+| D13      | Naming a refused LLM proxy client          | The device id when known, and an 8-character digest prefix for an unknown credential.                                                                                              | FOBS-AREQ13                                                       |
+| D14      | Reading the LLM proxy's state              | A new `ah proxy status`.                                                                                                                                                           | FOBS-AREQ13                                                       |
+| D15      | Smaller choices                            | The 10-minute offline repeat; version, commit and log file in `ah daemon status`; the recorder's relay state in `ah sessions show --json`. `ah enroll` is retired into `ah login`. | FOBS-AREQ14, FOBS-AREQ8, FOBS-AREQ6, [CLI/login.md](CLI/login.md) |
+| D16      | Sessions that ended before a server joined | Superseded: a session goes to the server of the workspace it belongs to, chosen by a routing agent when there are several, not to every connected server.                          | [Session-Routing.md](Session-Routing.md)                          |
 
-### D2. Where hub introspection lives
+Two decisions about the stale worktree daemon were taken in its issue: the
+installed `ah` uses the primary daemon even from a shell that loaded an
+agent-harbor dev environment, and a worktree daemon that holds live sessions
+falls under the [Live-Upgrades.md](Live-Upgrades.md) policy
+([Local-State-Channels.md](Local-State-Channels.md), decisions of
+2026-11-04).
 
-- (a) Extend the existing session and executor resources (`origin` on
-  `Session`, real presence on `Executor`) and add `GET /api/v1/direct-origins` read by `ah servers origins --server <hub>`,
-  under the same authentication as `GET /api/v1/sessions`: whoever can read
-  the sessions can read where they come from. **Recommended.**
-- (b) One admin route `GET /api/v1/admin/introspection/{topic}` gated by an
-  operator credential (a role the hub does not define yet), read by
-  `ah servers inspect <hub> <topic>`.
+## 8. Implementation
 
-Either way the origin device id becomes visible to callers who can read the
-session: it is a 128-bit identifier that groups sessions by machine without
-naming it (issue
-`2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life`).
-AD-AREQ6 lists what the hub's record of a session carries (device name,
-agent with version and model, description); showing the device id amends
-that operator decision. Recommended: show it.
+What is implemented: the rows marked ✓ in [§3](#3-key-events-each-process-logs),
+and the parts of [§4](#4-introspection-and-the-ah-commands-that-read-it)
+marked ✓:
 
-### D3. How metrics are read
-
-- (a) Control socket for the daemon (`ah daemon metrics`), an authenticated
-  REST route for the hub; no new listener. **Recommended.**
-- (b) A loopback `/metrics` HTTP listener on each process for a local
-  Prometheus to scrape.
-- (c) No local metrics; OTLP export only.
-
-### D4. Where logs go
-
-Logging-Guidelines.md § "Non-TUI Binaries" already requires a daemon to log
-to stderr unless given `--log-file`/`--log-dir`; today's file-only logging
-is an existing defect (issue
-`2026-11-02-ah-server-sends-every-log-line-to-a-file-so-a-service-managers-journal-sees-none`),
-not an option. The decision is what serves the on-demand daemon, whose
-stderr no one reads:
-
-- (a) Comply for every daemon started by a service manager or by hand
-  (stderr, so the journal sees it); keep the spawner's `--log-file` for the
-  on-demand daemon; add `ah daemon logs [--follow] [--since]`, which reads
-  whichever applies, and print the path in `ah daemon status`.
-  **Recommended.**
-- (b) Comply only; no `ah daemon logs`.
-
-### D5. A per-request LLM proxy log at INFO
-
-- (a) DEBUG by default; the metrics and the refusal and failure WARNs carry
-  the operator's signal. **Recommended.**
-- (b) INFO: every request in the journal, at the cost of volume.
-
-### D6. The daemon's version in a registration
-
-**Decided by the operator, 2026-11-04: (a) and (i).** Implemented; see
-[§8](#8-landed-before-approval).
-
-- (a) A registration carries the daemon's `version` and `commit`; the hub
-  shows them in `origin`. Settles "is this host on an older daemon" from the
-  hub. A version is not a secret. This amends AD-AREQ6, whose operator
-  decision lists what the hub's record carries. **Chosen.**
-- (b) No: the hub learns only what AD-AREQ6 lists today.
-
-The second question: does a registration also say **which daemon** on the
-host sent it? A shell that has loaded an agent-harbor dev environment gives
-the installed `ah` its own worktree-suffixed daemon (`agent-harbor-<hash>`).
-That daemon keeps its own data directory and outlives every pin rollout,
-which replaces only the primary daemon. The hub then receives a session with
-only what that old build sends. Nothing on either side names that daemon
-(issue
-`2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`).
-
-- (i) The registration carries `daemon_instance`: `primary`, or the worktree
-  suffix. **Chosen.** The suffix is the checkout's directory name and a short
-  hash of its path (`<dirname>-<hash>`, from
-  `ah_domain_types::workspace::workspace_identifier`). It never contains the
-  full path. `upstream_session_registered` and the hub's
-  `direct_session_registered` log it next to the build from (a), and the hub
-  shows it in `origin`.
-- (ii) Only the host says so. Seeing it means a log or RPC on each host.
-
-What the decision means in detail, as implemented:
-
-- `daemonVersion` is what `ah --version` prints for the daemon's binary,
-  which includes the branch a development build came from
-  (`0.6.16-dev+<sha>.<branch>`). A character outside ASCII letters, digits,
-  `.`, `+`, `-` and `_` is sent as `-`, and the value is cut to 128
-  characters. `daemonCommit` is the commit the binary was built from, 7 to 64
-  lowercase hexadecimal characters, sent only when the build embeds one; a
-  build that does not sends none, and the hub shows it as not reported.
-  Release builds embed none today (issue
-  `2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`).
-- `daemonInstance` is `primary` for the daemon that holds the machine's
-  reverse stream, the worktree suffix of a daemon a dev shell started, or
-  `isolated` for any other daemon (an `AH_HOME`, an `AH_SOCKET_DIR` or a
-  custom `--acp-uds`). `isolated` is not in the operator's wording: without
-  it such a daemon would have to call itself `primary`, which is false. A
-  character of the directory name outside ASCII letters, digits, `-`, `_` and
-  `.` is sent as `_`, and the value is at most 128 characters.
-- A daemon from before this change sends none of the three. The hub then
-  shows an empty `origin`, every field not reported, which marks the
-  session's daemon as older than this change. A session the hub recorded
-  before it kept the daemon has no `origin` until its daemon registers it
-  again (on its next connection or status change), and that re-registration
-  is not logged as a change of daemon.
-
-Whether such a launch should use the isolated daemon at all, and who
-upgrades one that holds live sessions, are product decisions recorded in
-that issue, not in this spec.
-
-### D7. A recent-events ring
-
-- (a) The daemon keeps its last 1000 key events in memory and serves them
-  (`ah daemon events`). **Recommended**: agents can diagnose without file
-  access, and an isolated daemon's log path is not guessed.
-- (b) No ring; the log file is the only record.
-
-### D8. Scrubbing error text from other servers
-
-The events landed in [§8](#8-landed-before-approval) already pass an error a
-remote server answered through
-`ah_rest_api_contract::redaction::redact_secrets` (which now also matches
-`ahpx_`, `ahps_` and `ahct_` tokens), because Logging-Guidelines.md forbids a
-token in any log. The decision is how far that goes:
-
-- (a) Every `error` field whose text came from another process, in all four
-  processes, passes through `redact_secrets`. **Recommended.**
-- (b) Such fields log only the status code and a static reason, dropping the
-  remote text: safer, but loses the hub's explanation of a refusal.
-
-### D9. A bounded QUIC handshake
-
-The handshake timeout's value (recommended: 15 s, retried with the existing
-back-off) is a product choice, since a slow satellite link may need more.
-
-### D10. A fleet-wide view relayed through the hub
-
-Answering the 41 vs 12 question took SSH to every host. The hub already
-holds each daemon's reverse stream (`GET /api/v1/daemon-channel`), which
-carries attach, diff and logs requests today.
-
-- (a) The hub relays `GetUpstreamSessions` to every connected origin over
-  its reverse stream and merges the answers:
-  `ah servers sessions --server <hub> --all-origins`. One command answers the
-  fleet question. **Recommended**, for operator credentials only. It is
-  more than the hub stores today: its point is to reveal the sessions the
-  hub never received (not owed, failing), so it amends AD-AREQ6 and the
-  "daemon as local proxy" rule of what the hub learns; and it needs the
-  operator role D2(b) notes the hub does not define. It also adds a flag,
-  `--all-origins`.
-- (b) No relay; each host is asked on its own (`ssh <host> ah servers sessions`).
-
-### D11. What the hub records of an origin, and what "last heard" means
-
-`DirectSessionRecord` stores `origin_device_id`, `registered_at` and
-`updated_at` only. `lastUploadAt` and `acknowledgedSeq` need a schema change.
-And a registration is not a heartbeat: a healthy daemon re-registers only
-when a session's status or identity changes or its connection is new, so
-`lastRegisteredAt` goes stale on a quiet, healthy session.
-
-- (a) "Last heard" is the latest of the last registration, the last
-  accepted upload and the origin's reverse stream being connected now; the
-  hub stores the last upload time and acknowledged sequence per direct
-  session. **Recommended.**
-- (b) The daemon also re-registers every running session on a fixed period
-  (a heartbeat), and "last heard" is the last registration.
-
-The new `relay` field of `ah session show --json` ([§4.3](#43-relay-and-tunnel))
-is new local state of the same kind and is approved with this decision.
-
-### D12. What executor health means
-
-`GET /api/v1/executors` returns `health: "healthy"` for every executor, and
-the `healthy=true` filter therefore matches all of them.
-
-- (a) `health` becomes the presence state the hub holds (`available`,
-  `degraded`, `offline`, …), `healthy=true` matches `available` only, and
-  `lastHeartbeatAt` and `connectedAt` are added. **Recommended.**
-- (b) Keep `health` for compatibility; add `presence`, `lastHeartbeatAt`,
-  `connectedAt` beside it.
-
-### D13. Naming the refused LLM proxy client
-
-`serve-remote` logs a refusal with only the peer address and a static
-reason. [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) keeps tokens and their
-digests out of logs, status and metrics.
-
-- (a) Log the `device_id` the credential resolved to, when it did; nothing
-  for an unknown credential. **Recommended.**
-- (b) Also log an 8-character digest prefix of an unknown credential, to
-  group repeated attempts: amends Remote-LLM-Proxy.md.
-
-### D14. Reading the LLM proxy's state
-
-- (a) `ah servers proxy status --admin` reads the `/status` of the proxy the
-  existing `ah servers proxy` resolution names, beside the CA report it
-  prints today; `requests_total` gains `provider` and `client_status_class`
-  labels, amending Remote-LLM-Proxy.md § Metrics. **Recommended**: no new
-  command group.
-- (b) A new top-level `ah llm-proxy status [--server <name>]`.
-- (c) No `ah` command; operators `curl` the admin routes as today.
-
-### D15. Smaller choices this spec would otherwise make in passing
-
-Each with the recommendation in the text above; listed so approval is
-explicit:
-
-- `upstream_server_reconnect_failed` repeats at WARN every 10 minutes while a
-  server stays offline (recommended period; any fixed period works).
-- `ah daemon status` prints `version`, `commit` and `log_file`.
-- `auto` rows of `ah enroll status` are answered by the daemon that owns
-  them, not reported as "daemon offline".
-- The live recorder's watchdog state as a `relay` object in
-  `ah session show --json`.
-
-### D16. Sessions that ended before a server joined
-
-Since `cb956baf6a` a server added to the catalog is sent every session that
-is still live when it joins (`upstream_session_owed_late`). A session that
-had already ended is not sent, and the daemon reports it once per session and
-server as `upstream_session_not_owed`. Auto-Daemonization.md AD-AREQ1 and
-AD-AREQ5 say nothing about a server added after a session ended.
-
-- (a) Do not send ended sessions. Their absence shows as `not_owed` (and
-  `not_owed_reason`) in `GetUpstreamSessions`. **Recommended**: adding a
-  server should not replay the host's history into it without being asked.
-- (b) Send every ended session the daemon still tracks, as for a live one.
-- (c) Send ended sessions only when the operator asks (for example
-  `ah servers add --backfill`). This is a new CLI flag, so it would amend
-  Auto-Daemonization.md.
-
-If (a) is chosen, `upstream_session_not_owed` drops from WARN to INFO,
-because it then reports intended behaviour.
-
-## 8. Landed before approval
-
-Logging that [Logging-Guidelines.md](Logging-Guidelines.md) already required
-and was missing, landed as bug fixes with a failing test first (the rows
-marked ✓ in [§3](#3-key-events-each-process-logs)). The clauses that require
-them: § Log Levels, INFO ("task launch/completion", "significant application
-lifecycle events and state changes") for a session becoming known to, or
-changing on, a server; WARN ("network timeouts with automatic retry",
-"recoverable issues") for retried failures, refusals and the lossy fallback;
-§ Sensitive Data Handling and § Field Naming (`url`: redact credentials) for
-the redaction fixes. The `event` names and the once-per-streak rule are this
-spec's proposal; landing them early fixes their spelling, and approval may
-still rename them.
-
-- Daemon (`crates/ah-server/src/direct_upstream.rs`): `upstream_session_owed`,
-  `upstream_session_owed_late`, `upstream_session_not_owed`,
-  `upstream_session_registered` (WARN without the local record),
-  `upstream_session_registration_failed` and
+- **Daemon** ([direct_upstream.rs](../crates/ah-server/src/direct_upstream.rs)):
+  `upstream_session_owed`, `upstream_session_owed_late`,
+  `upstream_session_not_owed`, `upstream_session_registered` (WARN without
+  the local record), `upstream_session_registration_failed` and
   `upstream_session_upload_failed` once per streak (two separate streaks),
   `upstream_session_upload_recovered`, `upstream_session_reregistering`,
   `upstream_session_already_finalized`, `upstream_session_finalized`,
   `upstream_session_abandoned`, `upstream_device_name_missing`,
   `upstream_session_outbox_unwritable`, `upstream_session_outbox_unreadable`;
-  error text with its whole cause chain. Tests in
-  `crates/ah-server/tests/direct_upstream_m20.rs` and the module's unit
-  tests.
-- Hub (`crates/ah-rest-server/src/handlers/direct_sessions.rs`):
-  `direct_session_registered` with origin, host, agent and status;
-  `direct_session_updated`; `direct_session_host_dropped`;
-  `direct_session_registration_refused` with its reason;
-  `daemon_channel_opened` and `daemon_channel_closed` with the origin and
-  generation; a session id that could forge a log line is logged as
-  `invalid`. Tests
-  in `crates/ah-rest-server/tests/direct_session_registration_logs.rs`.
-- `ah_server::server_pool::redact_url` no longer returns the credential of
-  an unparseable URL, and drops a parseable URL's query and fragment.
-- Landed in `b3f0262e33` by the session that owns the daemon-restart issue, under the
-  same clauses (§ Log Levels INFO for lifecycle and state changes; WARN for
-  retried network failures): `daemon_startup_session_marked_stale`,
-  `local_session_registered`, `recorder_reconnected`,
-  `upstream_server_reconnect_failed` (once per streak; the 10-minute repeat
-  waits for D15) and the extended `upstream_server_online`. The same
-  session's restart fix, `bfac0ed935`, adds
-  `daemon_restart_session_adopted` (INFO, `session_id`, `stopped_ms_ago`;
-  test `recorder::logging_tests::a_revival_after_a_restart_is_logged`) and
-  tracks an event producer's earlier connections apart from its control
-  link's (test
-  `a_control_link_registered_first_does_not_make_the_producer_a_reconnection`).
-- `ah_rest_api_contract::redaction::redact_secrets` matches Agent Harbor's
-  own `ahpx_`, `ahps_` and `ahct_` tokens; the daemon's new failure events and
-  the abandon reason it persists pass the server's error text through it.
-  The same function scrubs what an external viewer of a shared session sees,
-  so those views now also mask Agent Harbor tokens: strictly more redaction,
-  never less.
+  error text with its whole cause chain. The restart work
+  ([recorder.rs](../crates/ah-server/src/recorder.rs),
+  [runtime.rs](../crates/ah-cli/src/daemon/runtime.rs)):
+  `daemon_startup_session_marked_stale`, `local_session_registered`,
+  `recorder_reconnected`, `daemon_restart_session_adopted`,
+  `upstream_server_reconnect_failed` (once per streak) and the extended
+  `upstream_server_online`.
+- **Hub** ([direct_sessions.rs](../crates/ah-rest-server/src/handlers/direct_sessions.rs)):
+  `direct_session_registered`, `direct_session_updated`,
+  `direct_session_host_dropped`, `direct_session_registration_refused`,
+  `daemon_channel_opened` and `daemon_channel_closed`; a session id that
+  could forge a log line is logged as `invalid`.
+- **Redaction:** `ah_server::server_pool::redact_url` drops an unparseable
+  URL's credential and a parseable one's query and fragment;
+  `ah_rest_api_contract::redaction::redact_secrets` matches `ahpx_`, `ahps_`
+  and `ahct_` tokens, which also masks them in what an external viewer of a
+  shared session sees.
+- **[FOBS-AREQ5](#fobs-areq5-the-hub-knows-which-daemon-records-each-session):**
+  `ah_rest_api_contract::DirectSessionDaemon` in every registration, filled
+  by `registered_daemon` in [runtime.rs](../crates/ah-cli/src/daemon/runtime.rs);
+  logged by the daemon and the hub, stored in the session record, shown as
+  `origin` in `GET /api/v1/sessions/{id}` and as `Daemon:` in the session's
+  show output ([session_cmd.rs](../crates/ah-cli/src/session_cmd.rs)
+  `format_session_origin`).
 
-No CLI flag, RPC or metric was added.
+## Key Integration Tests
 
-Landed after the operator decided D6 (2026-11-04):
-
-- Every registration carries `daemonVersion`, `daemonCommit` (when the build
-  embeds a commit) and `daemonInstance`
-  (`ah_rest_api_contract::DirectSessionDaemon`; the daemon fills it from
-  `ah --version`, `GIT_SHA` and its worktree suffix or isolation). The daemon
-  logs them in `upstream_session_registered`. The hub logs them in
-  `direct_session_registered`, logs a change of daemon at INFO in
-  `direct_session_updated` with the daemon it replaced, keeps them in the
-  session's record, and shows them as `origin` in `GET
-/api/v1/sessions/{id}`. `ah session show` prints a `Daemon:` line. Tests:
-  `direct_registration_names_the_daemon_that_sends_it`,
-  `direct_registration_daemon_fields_are_bounded`,
-  `a_daemon_instance_is_primary_isolated_or_its_worktree_suffix`,
-  `a_daemon_version_keeps_what_a_registration_can_carry` (contract);
-  `a_registration_names_this_daemon_and_only_the_primary_claims_primary`
-  (daemon runtime); `a_registration_names_the_daemon_that_sends_it`,
-  `a_daemon_without_a_commit_registers_it_as_not_reported` (daemon);
-  `a_registration_logs_and_shows_the_daemon_that_sent_it`,
-  `a_change_of_daemon_is_logged_with_the_daemon_it_replaced`,
-  `a_daemon_that_names_nothing_is_shown_as_not_reported`,
-  `an_invalid_daemon_field_is_refused_without_echoing_it`,
-  `a_change_of_commit_alone_is_logged_with_both_commits`,
-  `a_record_from_before_the_hub_kept_the_daemon_is_not_a_change`,
-  `a_stored_origin_is_shown_only_when_it_still_validates` (hub);
-  `a_direct_sessions_daemon_is_shown_with_what_it_did_not_report` (CLI).
-- Not delivered for the fleet yet: release builds embed no commit, and
-  `ah --version` prints the same `0.6.16-dev` across fleet pins, so a hub
-  cannot tell two pins apart by `daemonVersion` or `daemonCommit` (issue
-  `2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`).
-  What the hub can tell today is the instance (a stale worktree daemon is
-  named), and a daemon from before D6, which sends nothing. The operator
-  decided (2026-11-04) that fleet builds bump the build number, so the
-  version tells pins apart once that is done.
+- [direct_upstream_m20.rs](../crates/ah-server/tests/direct_upstream_m20.rs):
+  the daemon's upstream events against stand-in servers, once per streak,
+  recovery, a server added late, a finalize the server answers `404`, the
+  daemon named in every registration, and no credential in the log.
+- [direct_session_registration_logs.rs](../crates/ah-rest-server/tests/direct_session_registration_logs.rs):
+  the hub's registration events against its real state: first registration,
+  status and daemon changes, a dropped host, every refusal, a forged id, the
+  reverse stream's open and close, the `origin` view, and no credential or
+  description in the log.
+- The contract's unit tests in
+  [direct_sessions.rs](../crates/ah-rest-api-contract/src/direct_sessions.rs):
+  the daemon fields' wire names, bounds and instance derivation.
