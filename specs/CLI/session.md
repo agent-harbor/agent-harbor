@@ -2122,9 +2122,12 @@ ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
 an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
 its attention ends, it leaves the standard views at once, and the reaper is told the owner
-has finished. It destroys nothing and `ah session resume` reverses it; an ended session
-otherwise leaves the standard views after `view_clear_after`
-([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3; the exit-status tables are in Fleet-Monitoring.md § The command.
+has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
+while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
+its launcher and incognito flag are copied from the original and the caller is recorded as
+`resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
+refused until the reconciler confirms it. An ended session otherwise leaves the standard views after `view_clear_after`
+([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
 monitor line (or `ah session show`) lists the options as software-issued ids
 (`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
@@ -2134,11 +2137,12 @@ highlight), and takes the session's input lock (which an attached person's input
 takes). It re-verifies the remembered question against the live screen before and
 during sending, and otherwise sends nothing, prints the current question with its new
 option ids and exits with status 3, with the reason on stderr like the failed-prompt
-case above. A repeated option id is idempotent. `--text` fills a free-text option;
+case above. A repeated option id is idempotent. `--text` fills a free-text option (no control characters, at most `answer_text_max` characters, delivered as a bracketed paste where the TUI enables it and verified before Enter);
 `--keys ... --question` is the escape hatch for a TUI with no recognized option list.
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
-`task.steer` for the session's project (Session-Sharing.md), and the call is recorded
-with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
+`task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
+consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
 beside the event id `ah inbox watch --since` takes.
 
 ---
