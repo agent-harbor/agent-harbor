@@ -82,6 +82,11 @@ pub enum FollowerToServer {
     Other(Box<TaskManagerMessage>),
 }
 
+/// The exit code a recorder reports when it does not know the recorded
+/// command's status (the pre-refactor sentinel [`ServerToFollower::ExitCode`]
+/// documents).
+pub const UNKNOWN_EXIT_CODE: u32 = u32::MAX;
+
 /// A frame sent from the *recorder* (server) to a *follower* (client) over
 /// the session-socket protocol.
 ///

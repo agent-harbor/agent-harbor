@@ -1,7 +1,7 @@
 ---
 title: Workspace Templates and Async Artifact-Driven Collaboration
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-04
 ---
 
 # Workspace Templates and Async Artifact-Driven Collaboration
@@ -194,7 +194,7 @@ default = "0 8 * * *"
 [[options]]
 key = "monthly_spend_cap_usd"
 type = "int"
-label = "Monthly autonomous spend envelope in USD (0 = unlimited for solo owner)"
+label = "Monthly autonomous spend envelope in USD for each role that may approve spending"
 default = 2500
 
 [workspace_template]
@@ -393,6 +393,59 @@ Agent Harbor ships six built-in Workspace Templates under
      reproducing reported bugs in CoW sandboxes, authoring regression tests and
      fixes, passing 3-vendor adversarial review, and merging green changes under
      a bounded daily token quota (`daily_spend_cap_usd = 50`).
+
+#### Shipped Manifests and Their Option Contract
+
+_Added 2026-11-04 during milestone M2, which ships the six manifests under
+`ah-lib/extensions/<template-id>/extension.toml` (each with a `README.md`
+payload). The closed `[workspace_template]` schema is unchanged; this section
+records what the manifests decide where the sections above are silent._
+
+- **Practices for the three templates without a "Bundled Practices" list.**
+  `marketing-and-docs` enables `spec-driven-development`,
+  `workspace-coordinator`, `spec-index-agent` and `marketing-operations`.
+  `finance-and-legal` enables `spec-driven-development`,
+  `workspace-coordinator`, `spec-index-agent` and `accounting-operations`.
+  `zero-human-company` enables the `solo-full-company` practices.
+  `zero-human-maintainer` enables `spec-driven-development`,
+  `agents-branch-workflow`, `workspace-coordinator`, `spec-index-agent` and
+  `cross-vendor-review`. `zero-human-company` also recommends the
+  `solo-full-company` connectors; `zero-human-maintainer` recommends none.
+- **Roles beyond the table.** `solo-full-company` declares the three optional
+  department-owner roles with the grants of the matching single-department
+  template; its category chains name the department owner first and
+  `founder_owner` last, so leaving the owners unbound resolves every category to
+  the founder. A role that holds `spend.approve` carries the
+  `monthly_spend_cap_usd` envelope. `autonomous_governor` holds `task.create`,
+  `task.steer`, `feedback.answer`, `product.decision`, `publication.approve` and
+  `spend.approve`; `autonomous_maintainer` holds `task.create`, `task.steer`,
+  `feedback.answer`, `publication.approve` and `spend.approve`. Neither holds
+  `requirements.change`, `legal.approve` or `org.change`, which route to
+  `human_trustee` / `human_maintainer` (as does `product.decision` for the
+  maintainer). Both human roles hold `*` with an `unlimited` envelope. Default
+  chains are `[<autonomous role>, <human role>]`.
+- **Schedule targets.** Digest, briefing, audit and watchdog heartbeats target
+  `@coordinator`; heartbeats that act (dispatch, promotion, drafting,
+  reconciliation, sweeps) target `@fleet-manager`
+  ([Manager Agent](Manager-Agent.md)).
+- **`zero-human-maintainer` heartbeat.** The `issue-and-pr-webhook-triage`
+  heartbeat is the trigger of that id (`source = "http-webhook"`,
+  `mode = "per-event"`, no pinned `workflow`) plus the schedule
+  `issue-and-pr-webhook-triage-sweep` (`*/20 * * * *`).
+- **Zero-human option contract.** The schema has no field for the mechanisms
+  of [How `zero-human` Mode Adapts the Workspace Lifecycle](#how-zero-human-mode-adapts-the-workspace-lifecycle),
+  so each zero-human template declares them as `[[options]]`, which the
+  materializer maps: `question_automation_mode` (an enum whose only value is
+  `oracle-consensus`; it becomes `question_automation.mode`),
+  `min_review_vendors` (default `3`; also feeds
+  `cross-vendor-review.min_vendors`), and `daily_spend_cap_usd` /
+  `monthly_spend_cap_usd` (the circuit-breaker ceilings; defaults `100` / `2500`
+  for the company and `50` / `1000` for the maintainer). `[org.spend]` has only
+  a monthly key today, so the daily ceiling is carried by its option until
+  `[org.spend]` gains one.
+- **Spend cap value.** `monthly_spend_cap_usd` is a non-negative integer that is
+  the cap itself; `0` means a zero envelope, not unlimited (the example above
+  said otherwise).
 
 ### How `zero-human` Mode Adapts the Workspace Lifecycle
 

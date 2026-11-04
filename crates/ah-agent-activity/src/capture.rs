@@ -63,6 +63,8 @@ pub struct CaptureInput {
     pub agent_report: AgentReportCapture,
     /// Discrepancies logged for this session so far.
     pub discrepancies: usize,
+    /// The age of the snapshot the record comes from, when it is stale.
+    pub stale_age_ms: Option<u64>,
 }
 
 /// The agent's own report, as the capture records it.
@@ -112,6 +114,16 @@ pub struct RestartCapture {
     pub queued_input: Captured<Vec<String>>,
     pub agent_report: AgentReportCapture,
     pub discrepancies: usize,
+    /// Set when the capture was built from a snapshot written before the process
+    /// died (an unplanned restart), with the snapshot's age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<Stale>,
+}
+
+/// The age of the activity snapshot a capture was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Stale {
+    pub age_ms: u64,
 }
 
 impl RestartCapture {
@@ -132,6 +144,7 @@ impl RestartCapture {
             queued_input: queued(&record.queued_input, sources.queued_input),
             agent_report: input.agent_report.clone(),
             discrepancies: input.discrepancies,
+            stale: input.stale_age_ms.map(|age_ms| Stale { age_ms }),
         }
     }
 }

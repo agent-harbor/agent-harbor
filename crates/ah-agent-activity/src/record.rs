@@ -3,12 +3,12 @@
 
 //! The activity record (Live-Upgrades.md § The activity model).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One item of an activity class: a tool call, a sub-agent, a watcher, a
 /// background command, a schedule or a queued prompt. Only the fields the
 /// source knows are set; the rest are left out of the serialized capture.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityItem {
     /// Where the item was observed (`relay-keeper`, `agent-child`,
     /// `agent-report`, `queued`, ...).
@@ -42,7 +42,7 @@ pub struct ActivityItem {
 /// One activity class. `Unobservable` means no source the agent's version
 /// exposes can read it. That is not the same as empty: an unobservable field
 /// counts as not empty for the checkpoint (OD-19 (c)).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     Known(Vec<ActivityItem>),
     Unobservable,
@@ -50,7 +50,7 @@ pub enum Observed {
 
 /// Whether the agent is in a turn (its last response has not yet asked for
 /// nothing more and returned it to its prompt).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Turn {
     Running,
     Ended,
@@ -59,7 +59,7 @@ pub enum Turn {
 }
 
 /// What the screen shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ui {
     /// The agent's idle input prompt.
     IdlePrompt,
@@ -79,8 +79,9 @@ pub enum Ui {
 /// The half-typed input line. It is the person's own text: it is kept in its
 /// own 0600 file and never enters the capture (Live-Upgrades.md § Safe
 /// checkpoint, Privacy).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Draft {
+    #[default]
     Empty,
     Text(String),
     /// Taller than the input region or collapsed into a paste placeholder:
@@ -90,7 +91,7 @@ pub enum Draft {
 
 /// What the agent is doing now. The runner keeps one per session and updates
 /// it on every change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityRecord {
     pub turn: Turn,
     /// Tool calls the agent started and is waiting on, from its command relay.
@@ -106,6 +107,8 @@ pub struct ActivityRecord {
     pub ui: Ui,
     /// Prompts queued but not yet taken by the agent.
     pub queued_input: Observed,
+    /// Never serialized: the draft is the person's own text (OD-4).
+    #[serde(skip)]
     pub draft: Draft,
 }
 

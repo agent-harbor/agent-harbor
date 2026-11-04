@@ -1,0 +1,112 @@
+#+TITLE: =gpu-server-001= stopped mid-run and took =lint= and =Commercial platform Postgres tests= with it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: CI run 41742045171 (branch =agents-to-dev-2026-10-29=, head 0c1b9169eb)
+  :area: self-hosted runner host =gpu-server-001= (slots =agent-harbor-001=, =agent-harbor-002=)
+  :see_also: ~/m/dev/infra/docs/dossiers/gpu-servers.md, ~/m/dev/infra/docs/host-health/
+  :END:
+
+* Observed
+
+  Two required gates failed in the same run without a single failing step
+  between them, five seconds apart, on the two runner slots of one machine:
+
+  | runner slot                     | job                                | conclusion | ended    |
+  |---------------------------------+------------------------------------+------------+----------|
+  | gpu-server-001-agent-harbor-001 | Commercial platform Postgres tests | failure    | 02:03:13 |
+  | gpu-server-001-agent-harbor-002 | lint                               | failure    | 02:03:18 |
+
+  Both slots had completed an earlier job successfully on the same host in the
+  same run -- =Editor support benchmarks= at 00:49:54 on slot 001, =webui= at
+  00:54:58 on slot 002 -- so the host was healthy half an hour earlier.
+
+  Neither job recorded a step failure. Their last steps simply have a null
+  conclusion, as does every step after them, including =Complete runner=:
+
+  - =lint=: steps 1-31 all succeeded, among them =Check Cargo.lock satisfies
+    --locked= and =Verify Cargo registry policy=. Step 32 =Run Lint= never
+    concluded. Its log ends part-way through a =nix develop= environment dump,
+    mid-variable, with no error, no hook result and no summary. *No hook
+    reported =Failed= anywhere in 10048 lines.*
+  - =Postgres=: steps up to 11 succeeded, including =Run commercial platform
+    tests against real Postgres= and =Run database migration policy suite
+    against real Postgres=. Step 12 =Run hosted migration/serving split=
+    never concluded.
+
+  =lint= ran 68 minutes against a 240-minute budget, and its completed steps
+  sum to 14.6 minutes, so this was not a timeout of any kind.
+
+* Reading
+
+  A job whose log stops mid-line, whose remaining steps have no conclusion,
+  and which was nowhere near its budget, was killed rather than failed. Two of
+  them, on one host, within five seconds, after both slots had passed earlier
+  work: the host stopped, not the jobs.
+
+  The host came back inside the same run -- =Rust tests | x86_64-linux= was
+  running on slot =agent-harbor-001= shortly afterwards -- so whatever this
+  was, it was not fatal to the machine.
+
+* Why it matters beyond one run
+
+  =lint= and =Commercial platform Postgres tests= are both required. Two
+  required gates live on the two slots of this one host, so a single host
+  event fails the promotion gate regardless of the code, and reads afterwards
+  as two unrelated red checks. That is the same confusion this campaign has
+  repeatedly had to undo by hand: a red gate that says nothing about the tree.
+
+  What a reader should *not* conclude from that run: that =lint= has a failing
+  hook (it has none) or that the hosted migration/serving split is broken (the
+  two Postgres steps before it passed).
+
+* Next
+
+  The jobs are re-runnable and nothing in the tree needs changing for them.
+  For the operator: =gpu-server-001='s dossier and health log are the place to
+  look for what happened at 02:03 on 2026-11-04 -- the campaign has no access
+  to the host's own logs, so this entry records only what GitHub's side shows.
+
+* The same run lost a third gate, to a uniform slowdown
+
+  =Sandbox isolation | x86_64-linux= ran *181.8 minutes against a 180-minute
+  budget* in this run and was killed -- GitHub reports a job timeout as
+  =cancelled=, which is what its conclusion says. It had passed the previous
+  three runs.
+
+  The reason is not one slow step. Every step was 4-5x its own normal:
+
+  | step                               | 41362274436 | 41657925477 | 41742045171 |
+  |------------------------------------+-------------+-------------+-------------|
+  | Setup Nix                          |        41.7 |        21.7 |        60.5 |
+  | Run Linux sandbox isolation suites |        27.4 |        19.7 | 99.6 killed |
+  | Run plugin-host namespace tests    |         3.6 |         4.8 |        19.2 |
+  | *job total*                        |        81.0 |        51.8 |       181.8 |
+  | *conclusion*                       |     success |     success |   cancelled |
+
+  =Setup Nix= is the one this repository had already filed, and at 60.5 minutes
+  it set another record (the series in its own file reads 1-16, 13-21, 29-39,
+  now 60.5). But the isolation suites went from 19.7 to 99.6 minutes and the
+  plugin-host tests from 4.8 to 19.2. Those are not cache steps. The runner
+  itself -- =garm-ogy6leqexfdi= -- was several times slower than the runners
+  that ran the same job green twice before.
+
+  So this run had two infrastructure faults, not one: =gpu-server-001= stopping
+  at 02:03, and a Linux runner delivering a fraction of its usual throughput.
+  Three of the seven required gates were lost between them, none of them to
+  anything in the tree.
+
+* What *not* to do about it
+
+  The 180-minute budget is not too small. The same job finished in 51.8 and
+  81.0 minutes on healthy runners, both less than half of it, and the gate has
+  three green runs behind it. Raising the cap would hide a runner fault behind
+  a bigger number and make the next occurrence harder to see, which is the
+  opposite of what the Windows caps in this campaign were raised for -- those
+  were raised because measurement showed the *work* genuinely needed the time
+  (51.4 minutes of it, measured, for a step bounded at 30).
+
+  The budget stays. The three gates want a re-run, which is what a
+  demonstrably non-code failure is for.
