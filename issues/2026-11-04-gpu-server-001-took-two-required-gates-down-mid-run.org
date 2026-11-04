@@ -225,3 +225,46 @@
   | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
 
   Each one appears on the checks page as a failing test.
+
+* A sixth: the runner filled its disk (run 41886276407)
+
+  =lint= failed at =Verify the release shell carries the package extractors=,
+  and its =Post Setup Nix=, =Post Checkout=, =Post Generate token= and
+  =Complete runner= steps failed with it. The log says why:
+
+  #+begin_example
+  ##[warning]You are running out of disk space. The runner will stop working
+            when the machine runs out of disk space. Free space left: 0 MB
+  release shell tools regression failed: could not evaluate the release shell
+  error: Recipe `test-release-shell-tools` failed on line 4592 with exit code 1
+  ##[error]No space left on device : '.../_temp/_github_workflow/event.json'
+  #+end_example
+
+  Zero megabytes. The step could not evaluate a Nix expression, and the
+  runner could not write its own event file afterwards -- which is why four
+  post-steps failed too, a signature worth knowing on its own: a job whose
+  *cleanup* fails has usually lost the machine under it, not the check.
+
+  Runner =agent-harbor-001= (the Linux slot on gpu-server-001).
+
+* The ledger, six shapes
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step                      |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step                    |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+  | 4188627640 | lint              | runner filled its disk (0 MB free)         |
+
+  Six failures of required gates across five consecutive runs, none of them
+  about the tree, every one of them rendered on the checks page as a failing
+  test. Three different hosts and four distinct causes. The campaign's own
+  fixes are visible underneath: =lint='s last real hook failure was a
+  milestone status, fixed in the same run this disk exhaustion masked.
+
+  For the operator: this is the same disk pressure the workstation has been
+  under all day (m3 reached eleven free file descriptors of 491520, and its
+  own disk twice went under 20 GB), now reaching the CI runners. It is one
+  condition, not six incidents.
