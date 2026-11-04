@@ -74,7 +74,16 @@ impl LaunchAccountAffinity {
         let Some(path) = db_path.filter(|path| path.is_file()) else {
             return Self::detached();
         };
-        match Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default()).await {
+        // Bounded like the launch's other optional opens: a database held by
+        // another process's migration must not stop the agent from starting
+        // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+        match Database::open_sqlite_path_with_migration_lock_wait(
+            path,
+            &ah_local_db::PoolConfig::default(),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Self {
                 db: Some(db),
                 tenant: TenantContext::default(),

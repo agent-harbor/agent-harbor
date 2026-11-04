@@ -345,7 +345,13 @@ async fn try_record_local_snapshot(
     if !db_path.exists() {
         return Ok(());
     }
-    let db = ah_local_db::Database::open_sqlite_path(&db_path, &Default::default()).await?;
+    // Best-effort, so bounded (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+    let db = ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
+        &db_path,
+        &Default::default(),
+        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+    )
+    .await?;
     let Some(org_id) =
         ah_local_db::SessionStore::tenant_id_for_session(db.pool(), session_id).await?
     else {
