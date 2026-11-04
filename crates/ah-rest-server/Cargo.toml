@@ -262,6 +262,7 @@ libc = { workspace = true }
 # sha2 + x509-parser power the IID verifier and SAN parsing; time
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
@@ -397,6 +398,8 @@ ah-access-pointd = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+# Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
+ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)

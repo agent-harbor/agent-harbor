@@ -1,4 +1,4 @@
-<!-- cspell:words Yubi YubiKey psmux -->
+<!-- cspell:words Yubi YubiKey psmux webauthn -->
 
 # Self-Hosted Fleet: every machine of one operator as an executor
 
@@ -770,7 +770,12 @@ the hub's single owner and no more.
   - **Endpoint:** `POST /api/v1/auth/password/session` with the JSON body
     `{"password": "…"}`. JSON only: a cross-site form cannot send it. A request
     whose `Sec-Fetch-Site` is `cross-site` or `same-site` is refused with `403`.
-    Success is `204` with the session cookie. A wrong password, an unset
+    In `password` mode success is `204` with the session cookie. In
+    `password+passkey` mode success is `200` with `{"ticket": "…", "next":
+    "passkey"}` and no cookie; the ticket is redeemed only by the passkey step
+    below. In `passkey` mode the endpoint is `404` (`sign_in_method_not_offered`),
+    and so is `password+passkey` mode when no relying party is configured, since
+    no ticket could be redeemed. A wrong password, an unset
     password, a corrupt file and a password over 1024 bytes all get the same
     `401` body, `{"error": "invalid_password", "message": "the password was not
 recognized"}`.
@@ -797,15 +802,81 @@ recognized"}`.
   a web page is readable by every script the page runs. The API key remains the
   credential that reaches the hub when the password is lost, through `ah` on
   the hub's own computers.
-- **Passkey (WebAuthn, step 2b, not implemented in 2a).** Registration and
-  assertion will use the hub's origin as the relying party. The hub will store
-  each credential's public key, credential id and signature counter; it will
-  never store a private key or a secret that a passkey could be replayed with.
-  A counter that goes backwards will disable that credential and be reported
-  to the operator.
+- **Passkey (WebAuthn, step 2b).** A passkey is a platform or hardware
+  authenticator credential bound to the hub's public origin. Its rules:
+  - **Relying party.** The RP ID is the assigned home name, `<name>.home.arpa`,
+    and the RP origin is `https://<name>.home.arpa` (no port). Both come from
+    one value, `webui.assigned-name` in the user configuration (see the
+    `webui.sign-in` and `webui.assigned-name` keys under OQ-PWL2 and OQ-PWL1
+    below). The hub never takes them from a request, from `Host`, from
+    `X-Forwarded-*`, or from the OS hostname. When the value is absent or is not
+    a DNS name under `home.arpa`, the hub offers no passkey sign-in and no
+    passkey enrolment; the password path is unchanged. The source that renders
+    `webui.assigned-name` is pending (OQ-PWL1).
+  - **Secure context (OQ-PWL1).** The origin is `https`, so a browser runs the
+    ceremony only when it reaches the hub under that name over HTTPS. The hub
+    serves plain HTTP on its own listener (it has no TLS configuration), so a TLS
+    terminator must front it. Whether browsers trust that certificate is an
+    operator decision, not made here.
+  - **Enrolment.** A passkey is registered from the WebUI, at `/auth/passkey`,
+    by a browser that already holds a WebUI session. An API key or a login code
+    does not enrol a passkey (the hub refuses them on these routes), because a
+    passkey is a sign-in factor. The first passkey is enrolled while the hub is
+    in `password` mode, and the operator then changes the mode. Enrolment is
+    offered in every mode once a relying party is configured.
+  - **Ceremony checks.** Registration (`webauthn.create`) and sign-in
+    (`webauthn.get`) check: the challenge is one the hub issued, unused, and not
+    older than five minutes; `clientDataJSON.type`; the origin equals the RP
+    origin exactly; `rpIdHash` equals SHA-256 of the RP ID; the User Present and
+    User Verified flags are set. Assertions are ES256 (COSE `-7`, P-256) only,
+    and the signature covers `authenticatorData || SHA-256(clientDataJSON)`.
+    Attestation statements are not verified: the hub trusts no attestation root,
+    because it needs only the key the same authenticator signs with later.
+  - **Stored (public material only).** `webui-passkeys.json` beside
+    `daemon.sqlite`, owner-only (`0600`), written atomically. Each entry holds
+    the credential id, the SEC1 public key, the signature counter, a nickname,
+    the creation time and a `disabled` flag. No private key, no shared secret,
+    no challenge and no session is stored. The format is
+    `{"version": 1, "passkeys": [...]}`; unknown fields are refused.
+  - **Counter.** A signature counter that does not increase, when either the
+    stored or the presented value is non-zero, disables that credential
+    (`disabled: true`), refuses it from then on, and is logged to the audit
+    target for the operator. Enrolling it again is the way back.
+  - **Endpoints.** `GET /api/v1/auth/webui/sign-in` reports the mode, whether
+    each sign-in method is offered, and whether enrolment is offered (`enrol`;
+    no session). `POST /api/v1/auth/passkey/sign-in/options`
+    returns a challenge and the enrolled credential ids (no session).
+    `POST /api/v1/auth/passkey/sign-in/session` takes `{"ticket"?, "credential"}`
+    (ticket required in `password+passkey` mode) and answers `204` with the
+    cookie, or `401 invalid_passkey` with no detail. `POST
+/api/v1/auth/passkey/registration/options` and `POST
+/api/v1/auth/passkey/registration` need a WebUI session. The sign-in routes
+    are `404` when passkey sign-in is not offered; the enrolment routes are `404`
+    when no relying party is configured. The sign-in routes are exempt from the
+    tenant middleware, as the password route is; the enrolment routes are
+    human-UI-only (`crate::data_auth::is_human_ui_route`).
+  - **Challenges.** Held in memory: 32 random bytes each, single use, five
+    minutes to live, at most 64 outstanding. A restart discards them.
+
+**Configuration (step 2b).** Two keys under `[webui]` in the user
+configuration (`crates/ah-cli/src/webui_sign_in.rs` reads them):
+
+- `webui.sign-in`: `"password"` (default), `"passkey"` or `"password+passkey"`.
+  An unrecognized value is read as `"password+passkey"`, the stricter mode, and
+  logged, so a typo never drops the second factor. In `passkey` or
+  `password+passkey` mode with no relying party, no passkey is offered and the
+  password step is refused too (no ticket is issued), so the hub accepts no
+  sign-in until the name is set or the mode is changed. A configuration that
+  fails to load is read as `password+passkey` with no relying party, so a load
+  failure never drops the second factor.
+- `webui.assigned-name`: the home name assigned to this hub, `<name>.home.arpa`.
+  It is the only input to the RP ID and origin (OQ-PWL1). Its rendering source
+  is pending. Until it is set, passkey sign-in and enrolment are off.
 
 **Session.** A password sign-in mints a WebUI session of its own kind
-(`password-session`) in the daemon's UI credential store (`crate::data_auth`):
+(`password-session`) in the daemon's UI credential store (`crate::data_auth`).
+A passkey sign-in mints the same kind of session, after its own checks, and
+in `password+passkey` mode a session exists only after both factors:
 256 random bits, kept only as a SHA-256 digest, 12 hours, lost on a restart.
 The cookie is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/;
 Max-Age=43200`. The cookie authorizes:
@@ -844,16 +915,33 @@ password or passkey into an executor, a daemon or the sync protocol.
 **Open questions.** Both carry a default, recorded here so that the work can
 proceed. Neither default is confirmed.
 
-- **OQ-PWL1 (operator): the TLS origin for passkeys.** Default: a passkey
-  needs a secure context, that is an `https://` origin or `localhost`, and the
-  hub does not offer passkey sign-in on a plain-HTTP origin that is not
-  `localhost`. The TLS origin itself (a reverse proxy with a trusted
-  certificate, or the hub's own TLS) is still open. Status: **PENDING OPERATOR
-  CONFIRMATION**. Step 2b depends on it; step 2a does not.
+- **OQ-PWL1 (operator): the TLS origin for passkeys.** **DECIDED** by the
+  operator: the hub detects the home name assigned to it and uses it as the
+  WebAuthn RP ID, with the RP origin `https://<name>.home.arpa`. There is no
+  manual entry and no hard-coded host. The name is the assigned name from the
+  infrastructure inventory, not the OS hostname. The hub reads it as the
+  rendered user-configuration value `webui.assigned-name`. When that value is
+  absent or invalid, passkey sign-in and enrolment are off. Consequence: a
+  passkey needs a secure context, so the WebUI is reached over `https://`, and
+  the hub does not offer passkey sign-in on a plain-HTTP origin.
+  **Still pending, not decided:** (a) the source that renders
+  `webui.assigned-name` (the inventory owns the name; no reader in the hub yet);
+  (b) the browser-trusted certificate for the name (no `home.arpa` name has one
+  today, so the trust path is an operator choice, not made here). Status:
+  **DECIDED; inputs (a) and (b) PENDING OPERATOR**.
 - **OQ-PWL2 (operator): a password alongside a passkey, or either alone.**
-  Default: either factor is sufficient alone, both may be enrolled, the hub
-  offers password sign-in when a password is set, and passkey sign-in when a
-  passkey is registered (step 2b). Status: **PENDING OPERATOR CONFIRMATION**.
+  **DECIDED** by the operator: the hub supports the password and the passkey,
+  each alone or both together, and whether both are required is the user's
+  configuration choice, through `webui.sign-in`:
+  - `"password"` (the default, the only method before step 2b): the password
+    alone signs in.
+  - `"passkey"`: a passkey alone signs in. The password form is not offered.
+  - `"password+passkey"`: both factors are required in one sign-in flow (two
+    factors). The password step returns a single-use sign-in ticket, five
+    minutes to live, which only the passkey step redeems. A session is minted
+    only after both pass; a missing or wrong factor is refused.
+    The `api_key` method and the one-time `ui-login` code are unchanged in every
+    mode.
 
 ### 3.10 Server address resolution and fallback
 

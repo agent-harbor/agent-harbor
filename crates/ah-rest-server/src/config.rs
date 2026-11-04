@@ -565,6 +565,10 @@ pub struct ServerConfig {
     /// password can be set, so password sign-in is refused.
     pub webui_password_path: Option<PathBuf>,
 
+    /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet
+    /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
+    pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -1273,6 +1277,7 @@ impl Default for ServerConfig {
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             webui_password_path: None,
+            webui_sign_in: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             index_recordings_on_upload: false,
