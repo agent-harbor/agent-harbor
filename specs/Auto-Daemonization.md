@@ -81,7 +81,8 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   is missing or stale. This keeps session inspection usable after daemon idle
   shutdown while preserving remote-first behavior for enrolled environments.
 - **Idle shutdown**: daemon exits after a configurable inactivity window
-  (default 24 h, matching today's `--idle-timeout` for ACP).
+  (`daemon.idle-timeout-secs`, default 24 h), and never while it holds an
+  active fleet enrollment (_Activity and idle shutdown_).
 - **Foreground agents**: agent processes (`ah claude`, `ah codex`,
   `ah agent start`, `ah acp client`, …) continue to run in the user's
   terminal, inherit its environment, and attach to the user's
@@ -575,19 +576,26 @@ that never itself waits for the child.
 
 The per-user daemon — `ah server start --no-access-point-loop`, the argv both
 the on-demand spawn and the resident registration start — shuts itself down
-once it has been idle for `daemon.idle-timeout-secs`. A full `ah server start`,
-the access point a self-hosted fleet's executors connect to, never idles out:
-its work arrives over the fleet transport, which no idle timer observes.
+once it has been idle for `daemon.idle-timeout-secs`. A process that hosts the
+fleet listener never idles out: the full `ah server start`, the access point a
+self-hosted fleet's executors connect to, and a daemon started with
+`--no-access-point-loop --fleet-listen`. Their work arrives over the fleet
+transport, which no idle timer observes, and an `--idle-timeout` given to one
+is ignored with a warning.
 
 **An enrolled daemon stays up.** While the daemon holds an **active fleet
 enrollment** — at least one `source = "auto"` row in its enrollment pool
 (_Automatic fleet enrollment_ below) whose connection loop is running and not
 paused; connecting, connected and reconnecting all count — it never idles out.
+A loop that has ended for good does not count, although its row stays: an
+identity the server refused with no recovery left, or a self-enrollment the
+tenant's policy withholds. Otherwise one refusal would keep the daemon up for
+ever.
 That enrollment is the user's statement that work may be placed on this
 machine (the "Accept remote tasks" mode, _The mode matrix_), and a daemon that
 idled out would take the machine out of the user's fleet without anyone asking.
 When the last active enrollment ends (`ah logout`, `ah server remote-tasks
-disable`, `ah enroll pause`, a revocation the daemon may not recover), the
+disable`, a refusal the daemon cannot recover from), the
 daemon is subject to the timer again, and the window starts in full at that
 moment. _Approved by the product owner on 2026-11-04 ("Enrolled stays up"),
 replacing the earlier rule that the daemon idled out after 24 h even while
@@ -602,9 +610,12 @@ window when the last of them ends:
   `task_manager_sock` and the recording writes it makes.
 - A REST request, from its arrival until its response body has been sent or
   dropped. A long-lived SSE subscription (the tray's, the WebUI's) therefore
-  counts for as long as it is open.
+  counts for as long as it is open. A request upgraded to a WebSocket (an ACP
+  connection, a session terminal, a fleet terminal relay, a noVNC view) counts
+  until the WebSocket closes, not only until its `101` response.
 - A session the daemon's own REST executor launched whose agent process is
-  still running. Those sessions end with the daemon (_Graceful shutdown_), so
+  still running. A session whose process has exited, or whose owner task
+  failed, does not count while it waits to be cleaned up. Those sessions end with the daemon (_Graceful shutdown_), so
   idling out under them would end them.
 - An active fleet enrollment (above).
 
@@ -615,7 +626,9 @@ REST-enabled daemon did not idle out at all; the rule above restores idle
 shutdown without losing that guarantee.
 
 **Timeout.** `daemon.idle-timeout-secs` ([Configuration.md](Configuration.md)),
-read from the host's own configuration layers when the daemon starts. Default
+read when the daemon starts from the host's own configuration layers (system,
+user, environment), never from a workspace or repository the daemon's working
+directory is in: the daemon is shared by every client on the host. Default
 86 400 s (24 h), matching ACP ([`acp.rs`](../crates/ah-cli/src/acp.rs)); `0`
 disables idle shutdown. The hidden `--idle-timeout <SECS>` flag of
 `ah server start` overrides it for one process (`ah acp --idle-timeout`
@@ -1672,8 +1685,9 @@ worker or in Tier-2, not silently inflate the always-resident launcher.
 #### Tier 2 — the _full daemon_ (spawned on demand)
 
 Identical lifecycle to _Daemon lifecycle_ above: spawned on demand,
-idles out (here a short timeout, e.g. 5–15 minutes, makes sense
-because tier 1 covers the gap). Hosts the TaskManager, REST/SSE,
+idles out unless it holds an active fleet enrollment (here a short
+timeout, e.g. 5–15 minutes, makes sense because tier 1 covers the
+gap). Hosts the TaskManager, REST/SSE,
 ACP gateway, recording aggregator, and live tray data feed.
 Foreground agents and the GUI Electron app continue to talk to
 tier 2; tier 1 is invisible to them.

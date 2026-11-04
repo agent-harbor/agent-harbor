@@ -432,8 +432,10 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               overrides `daemon.idle-timeout-secs`
                               for this process. `0` disables it.
                               Default: the key, else 86400 (24 h).
-                              Ignored without `--no-access-point-loop`:
-                              the full server never idles out.
+                              Ignored, with a warning, by a process
+                              hosting the fleet listener (the full
+                              server, or `--fleet-listen`): it never
+                              idles out.
   --remote-server <URL>       Upstream URL the daemon's ACP gateway
                               forwards to when `--no-access-point-loop`
                               is set. Matches `ah daemon serve
