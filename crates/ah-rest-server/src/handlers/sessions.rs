@@ -12477,8 +12477,12 @@ pub async fn stream_session_terminal(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(mut query): Query<TerminalWsQuery>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
+    // The upgraded terminal socket is activity of the daemon hosting this
+    // server for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
     let auto = query.is_auto();
     let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(session) => session,
@@ -12499,6 +12503,7 @@ pub async fn stream_session_terminal(
                         &query,
                         auto,
                         ws,
+                        held,
                     )
                     .await
                 }
@@ -12567,6 +12572,7 @@ pub async fn stream_session_terminal(
             }
         };
         return Ok(ws.on_upgrade(move |mut socket| async move {
+            let _held = held;
             if greet(&mut socket, &hello).await {
                 relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
             }
@@ -12588,6 +12594,7 @@ pub async fn stream_session_terminal(
         Ok(None) => {}
         Ok(Some(attached)) => {
             return Ok(ws.on_upgrade(move |mut socket| async move {
+                let _held = held;
                 if greet(&mut socket, &hello).await {
                     relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
                 }
@@ -12654,6 +12661,7 @@ pub async fn stream_session_terminal(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _presence = presence;
+        let _held = held;
         if !greet(&mut socket, &hello).await {
             return;
         }

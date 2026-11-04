@@ -1409,7 +1409,7 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
     let stale_session_id = "persisted-stale-running-session";
     seed_running_session_row(&env, stale_session_id).await?;
 
-    let handle = tokio::spawn(env.serve_args_with_rest(30).run());
+    let handle = tokio::spawn(env.serve_args_with_rest(120).run());
     let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("daemon should advertise REST endpoint")?;
@@ -1502,7 +1502,7 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
-    let mut args = env.serve_args_with_rest(30);
+    let mut args = env.serve_args_with_rest(120);
     args.pid_file = Some(pid_file.clone());
     args.control_sock = Some(control_sock.clone());
     args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1622,7 +1622,7 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
 
-    let mut args = env.serve_args_with_rest(30);
+    let mut args = env.serve_args_with_rest(120);
     args.pid_file = Some(pid_file.clone());
     args.control_sock = Some(control_sock.clone());
     args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1676,7 +1676,7 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&task_manager_sock);
 
-    let mut restarted_args = env.serve_args_with_rest(30);
+    let mut restarted_args = env.serve_args_with_rest(120);
     restarted_args.pid_file = Some(pid_file.clone());
     restarted_args.control_sock = Some(control_sock.clone());
     restarted_args.webui_pid_file = Some(webui_pid_file.clone());
@@ -1947,7 +1947,7 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
     let task_manager_sock = socket_dir.path().join("task-manager.sock");
     let webui_pid_file = ah_home.join("webui.pid");
     let serve_args = || {
-        let mut args = env.serve_args_with_rest(30);
+        let mut args = env.serve_args_with_rest(120);
         args.pid_file = Some(pid_file.clone());
         args.control_sock = Some(control_sock.clone());
         args.webui_pid_file = Some(webui_pid_file.clone());

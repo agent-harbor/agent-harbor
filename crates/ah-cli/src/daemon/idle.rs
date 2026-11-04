@@ -36,6 +36,10 @@ use tracing::{info, warn};
 /// JSON pointer of `daemon.idle-timeout-secs` in the merged configuration.
 pub const IDLE_TIMEOUT_POINTER: &str = "/daemon/idle-timeout-secs";
 
+/// The camelCase spelling earlier drafts of Auto-Daemonization.md used. Never
+/// read; its presence is reported.
+const UNREAD_CAMEL_CASE_POINTER: &str = "/daemon/idleTimeoutSecs";
+
 /// The window when neither the key nor `--idle-timeout` sets one: 24 h.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 86_400;
 
@@ -85,6 +89,17 @@ impl IdleShutdownPolicy {
 /// describe as a string. Anything else is a configuration mistake: it is
 /// logged and `None` is returned, so the default applies rather than a guess.
 pub fn idle_timeout_secs_from_resolved(resolved_json: &Value) -> Option<u64> {
+    if resolved_json.pointer(UNREAD_CAMEL_CASE_POINTER).is_some() {
+        // The spelling earlier drafts of the spec used. It was never read and
+        // is not accepted, so a user who set it must hear that it does
+        // nothing (Configuration.md, `daemon.idle-timeout-secs`).
+        warn!(
+            key = "daemon.idleTimeoutSecs",
+            use_instead = "daemon.idle-timeout-secs",
+            "daemon.idleTimeoutSecs is not a configuration key and is ignored; \
+             set daemon.idle-timeout-secs instead"
+        );
+    }
     let value = resolved_json.pointer(IDLE_TIMEOUT_POINTER)?;
     let parsed = match value {
         Value::Null => return None,
@@ -101,6 +116,27 @@ pub fn idle_timeout_secs_from_resolved(resolved_json: &Value) -> Option<u64> {
         );
     }
     parsed
+}
+
+/// The merged configuration of the host's own layers (system, user,
+/// environment) that `daemon.idle-timeout-secs` is read from.
+///
+/// Never a workspace's or a repository's: the daemon is shared by every `ah`
+/// client on the host, so the directory it happened to be started from must
+/// not decide when it exits. `crate::config::load_config` would detect a
+/// workspace from the working directory; this resolves with none. `None` when
+/// the configuration cannot be loaded, which leaves the default in force.
+pub fn host_resolved_config() -> Option<Value> {
+    match crate::config::load_config_in_workspace(None, None, None, &[], None) {
+        Ok(config) => Some(config.resolved_json),
+        Err(error) => {
+            warn!(
+                error = %format!("{error:#}"),
+                "could not load the host configuration; daemon.idle-timeout-secs takes its default"
+            );
+            None
+        }
+    }
 }
 
 /// The daemon's record of client activity: how many connections and requests
@@ -258,7 +294,9 @@ pub async fn wait_until_idle(activity: &DaemonActivity, window: Duration, holds:
         }
 
         let idle_for = Instant::now().saturating_duration_since(activity.last_activity());
-        if idle_for >= window {
+        // Re-check the open connections last: one accepted while the holds were
+        // being asked about is activity, and returning now would shut it down.
+        if idle_for >= window && activity.in_flight() == 0 {
             info!(
                 idle_secs = idle_for.as_secs(),
                 window_secs = window.as_secs(),
@@ -266,7 +304,7 @@ pub async fn wait_until_idle(activity: &DaemonActivity, window: Duration, holds:
             );
             return;
         }
-        tokio::time::sleep((window - idle_for).min(poll)).await;
+        tokio::time::sleep(window.saturating_sub(idle_for).min(poll)).await;
     }
 }
 

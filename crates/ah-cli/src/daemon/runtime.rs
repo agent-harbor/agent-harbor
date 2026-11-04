@@ -2572,8 +2572,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         }
     };
     // `daemon.idle-timeout-secs`, unless `--idle-timeout` overrides it; `None`
-    // when this process never idles out.
-    let idle_window = idle_shutdown.window(loaded_config.as_ref().map(|cfg| &cfg.resolved_json));
+    // when this process never idles out. Read from the host's own layers only,
+    // not from a workspace the daemon's working directory may be in
+    // (Configuration.md); the configuration loaded above includes one.
+    let idle_window = match idle_shutdown {
+        crate::daemon::idle::IdleShutdownPolicy::Never => None,
+        policy => policy.window(crate::daemon::idle::host_resolved_config().as_ref()),
+    };
     match idle_window {
         Some(window) => info!(window_secs = window.as_secs(), "daemon idle shutdown armed"),
         None => info!("daemon idle shutdown disabled"),
@@ -3197,7 +3202,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Open connections and requests are read from `activity`; the holds are
     // the rest of "not idle": a running session this daemon's REST executor
     // launched, and an active fleet enrollment ("Enrolled stays up", product
-    // owner decision of 2026-11-04). A paused enrollment does not hold.
+    // owner decision of 2026-11-04). A paused enrollment, or one whose loop has
+    // ended for good, does not hold.
     let mut idle_holds: Vec<crate::daemon::idle::IdleHold> = Vec::with_capacity(2);
     if let Some(controller) = idle_session_controller.take() {
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
@@ -3211,16 +3217,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let pool = fleet_pool.clone();
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
             let pool = pool.clone();
-            async move {
-                for (_, handle) in pool.list().await {
-                    if handle.current_status().await.state
-                        != crate::server::enrollment_pool::RuntimeState::Paused
-                    {
-                        return Some("an active fleet enrollment");
-                    }
-                }
-                None
-            }
+            async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
         }));
     }
     let idle_activity = activity.clone();

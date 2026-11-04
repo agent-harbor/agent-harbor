@@ -10,6 +10,13 @@
 //! a [`RequestActivityObserver`] through [`crate::Server::with_request_activity`];
 //! this module wraps every response body so the observer's token lives exactly
 //! as long as the response does.
+//!
+//! A WebSocket upgrade is the exception: its response (`101 Switching
+//! Protocols`) ends at once while the connection it hands over stays open. So
+//! the middleware also puts an [`UpgradeActivity`] into the request's
+//! extensions, and every handler that upgrades takes it and holds
+//! [`hold_upgraded`]'s token inside its `on_upgrade` task, for as long as the
+//! upgraded connection lives.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,12 +39,35 @@ pub trait RequestActivityObserver: Send + Sync + 'static {
     fn request_started(&self) -> ActivityToken;
 }
 
+/// The activity observer of the request being served, for a handler that
+/// turns the request into a long-lived upgraded connection.
+///
+/// Extract it as `Option<Extension<UpgradeActivity>>`: it is absent when the
+/// server has no observer (every server but the per-user daemon).
+#[derive(Clone)]
+pub struct UpgradeActivity(Arc<dyn RequestActivityObserver>);
+
+impl UpgradeActivity {
+    /// Begin the activity of an upgraded connection; hold the token until the
+    /// connection ends.
+    pub fn hold(&self) -> ActivityToken {
+        self.0.request_started()
+    }
+}
+
+/// [`UpgradeActivity::hold`] for the optional extractor the upgrading handlers
+/// take: `None` when the server observes nothing.
+pub fn hold_upgraded(activity: Option<axum::Extension<UpgradeActivity>>) -> Option<ActivityToken> {
+    activity.map(|axum::Extension(activity)| activity.hold())
+}
+
 /// Middleware: begin activity at arrival, and tie its end to the response body.
 pub(crate) async fn observe_request(
     State(observer): State<Arc<dyn RequestActivityObserver>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    request.extensions_mut().insert(UpgradeActivity(Arc::clone(&observer)));
     let token = observer.request_started();
     let response = next.run(request).await;
     response.map(|inner| {
@@ -147,5 +177,102 @@ mod tests {
             0,
             "a body dropped unsent ends the request"
         );
+    }
+
+    /// Serve `app` on an ephemeral loopback port: the SSE and WebSocket cases
+    /// need a real connection, which `oneshot` does not have.
+    async fn serve(app: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn settles_at(open: &AtomicUsize, expected: usize) -> bool {
+        for _ in 0..100 {
+            if open.load(Ordering::SeqCst) == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        open.load(Ordering::SeqCst) == expected
+    }
+
+    /// An open SSE subscription is one open request for as long as the client
+    /// keeps it, and ends when the client goes away.
+    #[tokio::test]
+    async fn an_open_sse_stream_holds_until_the_client_leaves() {
+        use axum::response::sse::{Event, Sse};
+        let counter = Counter::default();
+        let open = counter.open.clone();
+        let observer: Arc<dyn RequestActivityObserver> = Arc::new(counter);
+        let app = Router::new()
+            .route(
+                "/events",
+                get(|| async {
+                    let first = futures::stream::once(async {
+                        Ok::<_, std::convert::Infallible>(Event::default().data("hello"))
+                    });
+                    Sse::new(futures::StreamExt::chain(first, futures::stream::pending()))
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                observer,
+                observe_request,
+            ));
+        let addr = serve(app).await;
+
+        let mut response = reqwest::get(format!("http://{addr}/events")).await.unwrap();
+        let first = response.chunk().await.unwrap().expect("the first event");
+        assert!(String::from_utf8_lossy(&first).contains("hello"));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(open.load(Ordering::SeqCst), 1, "the stream is still open");
+        drop(response);
+        assert!(
+            settles_at(&open, 0).await,
+            "the client left; the stream ended"
+        );
+    }
+
+    /// A WebSocket's 101 response ends at once; the upgraded connection is held
+    /// by the token its handler takes with [`hold_upgraded`], until it closes.
+    #[tokio::test]
+    async fn an_upgraded_websocket_holds_until_it_closes() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use futures::{SinkExt as _, StreamExt as _};
+        let counter = Counter::default();
+        let open = counter.open.clone();
+        let observer: Arc<dyn RequestActivityObserver> = Arc::new(counter);
+        let app = Router::new()
+            .route(
+                "/ws",
+                get(
+                    |ws: WebSocketUpgrade,
+                     activity: Option<axum::Extension<UpgradeActivity>>| async move {
+                        let held = hold_upgraded(activity);
+                        ws.on_upgrade(move |mut socket| async move {
+                            let _held = held;
+                            while let Some(Ok(_)) = socket.recv().await {}
+                        })
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(observer, observe_request));
+        let addr = serve(app).await;
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            open.load(Ordering::SeqCst),
+            1,
+            "the upgraded connection is open, though its 101 response has ended"
+        );
+        client.close(None).await.unwrap();
+        while client.next().await.is_some() {}
+        let _ = client.flush().await;
+        assert!(settles_at(&open, 0).await, "the socket closed");
     }
 }

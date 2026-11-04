@@ -2470,10 +2470,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            // The full server is the fleet access point: its work arrives over
-            // the fleet transport, which no idle timer observes, so it never
-            // idles out (Auto-Daemonization.md §_Activity and idle shutdown_).
-            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::Never,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2593,9 +2590,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
-                timeout_override_secs: self.idle_timeout,
-            },
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -3296,6 +3291,31 @@ impl AccessPointArgs {
             return Ok(None);
         }
         default_token_signing_key_path().map(Some)
+    }
+
+    /// Whether this process idles out (Auto-Daemonization.md §_Activity and
+    /// idle shutdown_).
+    ///
+    /// The per-user daemon (`--no-access-point-loop`) does, after
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`. A process that hosts the
+    /// fleet listener (the full server, or a daemon started with
+    /// `--fleet-listen`) does not: its work arrives over the fleet transport,
+    /// which no idle timer observes. An `--idle-timeout` given to one is
+    /// reported as ignored rather than silently dropped.
+    fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
+        if self.no_access_point_loop && self.fleet_listen.is_none() {
+            return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            };
+        }
+        if let Some(secs) = self.idle_timeout {
+            warn!(
+                idle_timeout_secs = secs,
+                "--idle-timeout is ignored: a server hosting the fleet listener never \
+                 idles out"
+            );
+        }
+        crate::daemon::idle::IdleShutdownPolicy::Never
     }
 
     async fn load_token_signing_key(
@@ -7623,6 +7643,47 @@ mod tests {
         for args in servers {
             assert!(!parse(args).is_device_daemon(), "a server: {args:?}");
         }
+    }
+
+    /// A process hosting the fleet listener never idles out, whatever
+    /// `--idle-timeout` says; the per-user daemon (`--no-access-point-loop`)
+    /// takes the flag as its override, and without it reads
+    /// `daemon.idle-timeout-secs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_per_user_daemon_idles_out() {
+        use crate::daemon::idle::IdleShutdownPolicy;
+        let policy = |args: &[&str]| {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args.idle_shutdown_policy()
+        };
+        assert_eq!(policy(&[]), IdleShutdownPolicy::Never);
+        assert_eq!(policy(&["--idle-timeout", "5"]), IdleShutdownPolicy::Never);
+        assert_eq!(
+            policy(&["--no-access-point-loop"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: None
+            }
+        );
+        assert_eq!(
+            policy(&["--no-access-point-loop", "--idle-timeout", "5"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+        // A daemon that hosts the fleet listener serves executors over QUIC,
+        // which no idle timer sees, so it is a server here.
+        assert_eq!(
+            policy(&[
+                "--no-access-point-loop",
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--idle-timeout",
+                "5"
+            ]),
+            IdleShutdownPolicy::Never
+        );
     }
 
     #[test]

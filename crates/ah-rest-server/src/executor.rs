@@ -3709,11 +3709,17 @@ impl TaskExecutor {
         }
     }
 
-    /// How many sessions this executor launched whose agent process is
-    /// registered as running (a launch registers it, its completion or
-    /// retirement removes it).
+    /// How many sessions this executor launched whose agent process is still
+    /// running. An owner that has finished (or panicked) stays registered
+    /// until the completion sweep or an explicit stop claims it, so being
+    /// registered is not enough; its task must not have finished.
     pub async fn running_session_count(&self) -> usize {
-        self.running_tasks.read().await.len()
+        self.running_tasks
+            .read()
+            .await
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count()
     }
 
     /// Pause a running task through the runtime controller boundary.
