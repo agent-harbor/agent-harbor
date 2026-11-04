@@ -903,8 +903,8 @@ Harbor's policy layers, remote view, speech capture and
 :complexity: large
 :END:
 
-Claimed 2026-11-03 by the GA7 implementation session (uncommitted; the review
-agent commits). Partially implemented: see the status block below.
+Claimed 2026-11-03 by the GA7 implementation session; committed by the GA7
+review on 2026-11-04. Partially implemented: see the status block below.
 Design, current behavior (M1-M8), authorization model, lifecycle and the open
 decision D6 (recommended default, pending the operator) are in
 [[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] § "Daemon-mediated desktop input (DMI-AREQ1)"; the
@@ -941,15 +941,175 @@ Implemented and verified hermetically on Linux (see Verification):
   under =AH_DESKTOP_INPUT_VIA_DAEMON=1=; =ah desktop stop-all= and =ah desktop
   resume=. A missing grant prints the Agent Harbor instruction and exits non-zero.
 
+Second slice (2026-11-03, uncommitted, GA7 routing of the remaining verbs):
+
+- Routed through the daemon on macOS, and under =AH_DESKTOP_INPUT_VIA_DAEMON=1=
+  on any platform: =tree=, =find=, =element=, =text=, =wait= (one accessibility
+  tree read each; the CLI filters the answer exactly as before), =windows=,
+  =list-apps=, =action=, =focus=, =screenshot=, =record=. =ocr= is not routed:
+  it is refused on macOS in the =ah= process before any OS call, and the daemon
+  answers =backend-unavailable= for it.
+- Vocabulary in =ah_core::desktop_input=: one =DesktopOp= variant per routed
+  verb (tag =op=, field names of the CLI flags), =DesktopOutput= (the line, and
+  the data as JSON in the reply's =result_json=), =DesktopClass= (=observe=,
+  =capture=, =input=, =kill-switch=), and =capability_admits=, the single
+  class-to-capability table.
+- Capability classes: =observe= (tree, windows, list-apps); =capture=
+  (screenshot, record, ocr); =input= (click, type, key, scroll, drag, action,
+  focus). The umbrella =read= admits observe and capture; =input= admits all
+  three. A mint names only these four verbs; any other is refused at the mint.
+- The macOS backend (=ah-cli/src/daemon/desktop_input.rs=) calls the same
+  provider functions the =ah= process called. Screenshot and record share
+  =macos_capture_still= and a new =macos_record_manifest= (extracted from
+  =RecordArgs::run_macos=), so the manifest is the same whichever process made
+  the capture.
+- The CLI makes output paths absolute before routing: the daemon's working
+  directory is not the caller's.
+- =WindowInfo= and =MacAppSummary= moved from the macOS-only =macos_substrate=
+  to =ah_domain_types::desktop_protocol= and are re-exported there, so the
+  routed path compiles on every platform. Their strict decoding is unchanged.
+- The audit line keeps verb, application, outcome and refusal code. For =type=
+  and =action= it keeps the length of the text or value. The =DesktopOp= =Debug=
+  rendering is redacted (this closes the gap listed below).
+- Every desktop verb except the kill switch spends the per-session budget (spec
+  gap 2). The indicator is raised by input only, as before.
+
+Second-slice verification (Linux, hermetic):
+
+- Red before the change: the five new routing tests in
+  =desktop_daemon_boundary.rs= failed (run log in the session scratchpad:
+  5 failed, 5 passed; the five passes are the pre-existing input and kill-switch
+  tests). After the change: 10 of 10 pass.
+- =desktop_rpc_authorization.rs=: 12 new rows in =observation_and_capture=
+  (class table over the socket, application scope, shared budget, kill switch,
+  grant-missing naming Screen Recording, data reply, audit by length, consent
+  once per session). 31 of 31 pass.
+- =ah-core= desktop unit tests (round trip of every new variant, class of every
+  verb, tree verb names, the admission table, the redacted =Debug=, the action
+  value length): 16 pass (the filter also selects the existing wire tests).
+- Mutation checks, each applied, run and reverted by a script, with the sources
+  checked afterwards: M1 (the capture class admitted by =observe=) fails
+  =a_capability_admits_exactly_the_classes_its_verbs_name= and
+  =a_capture_capability_admits_the_screenshot_and_refuses_the_tree=. M2 (any
+  capability admits observation) fails
+  =a_capture_capability_admits_the_screenshot_and_refuses_the_tree=. M3 (reads
+  do not spend the budget) fails =observation_spends_the_per_session_budget=. M4
+  (capture checks Accessibility) fails
+  =a_capture_without_screen_recording_names_that_grant=. Under M1 one
+  sandboxed-peer test did not return (the panicking body leaves its peer
+  waiting); the harness has no per-test timeout. Recorded as a test-harness
+  gap.
+- macOS code is not compiled on Linux. The routed branches of the verbs and the
+  native backend are NEEDS-LIVE for the build (see below).
+
+Review (2026-11-04, GA7 review agent): the MCP bypass above is closed by
+refusal, and the refusal is now tested on every platform. Verified on Linux in
+this review; the snapshot daemon of this worktree was running and the disk had
+room, both checked before each run:
+
+- ah-core desktop lib: 11 passed of 11.
+- ah-server =desktop_input= lib: 1 passed of 1.
+- ah-server =desktop_rpc_authorization=: 31 passed of 31.
+- ah-cli =desktop_daemon_boundary=: 10 passed of 10.
+- ah-cli lib =use_cmd::desktop=: 374 passed of 374 (one cross-platform test
+  removed and one added, so the count is unchanged).
+- =cargo clippy -D warnings= on ah-core, ah-domain-types, ah-server, ah-cli
+  (all targets) and =cargo fmt --check= on the same crates: clean.
+- =cargo check -p ah-cli=: clean.
+
+Restored in this review. The only cross-platform test among the eight removed
+from =mcp_exec= was =unimplemented_variants_still_fail_closed=, which tested the
+catch-all arm that routing removed. Its replacement,
+=a_desktop_verb_is_refused_by_name_when_a_route_is_selected=, runs on every
+platform through the =refuse_if_routed= helper that =execute_tool= now calls
+with =routed()=.
+
+Not run here: the macOS-only =a_routed_desktop_verb_is_refused_in_process_with_the_daemon_code=
+(the end-to-end refusal on the managed image). It is NEEDS-LIVE.
+
+The seven removed macOS-only tests asserted in-process execution that D7 forbids
+(the two listing parity tests, =desktop_windows_reaches_the_macos_substrate=,
+=list_apps_is_executed_rather_than_named=, and three =desktop_windows_applies_*=
+filter tests). The window-filter behaviour they covered (app, focused and
+workspace filters through MCP) has no test on macOS now. The filter still runs
+in the daemon's macOS path, so this is a gap to check on the Mac, not a blocker.
+
+Mutation residue: none found in this review. There are no untracked files and
+no debug or mutation markers in the diff. The mutation checks listed in the
+second-slice verification were the implementer's and were not repeated here.
+
+Spec gaps (recorded here; the approved spec text is not edited):
+
+1. DMI-AREQ1 and =CLI/desktop.md= name the capabilities =read= and =input= only.
+   The =observe= and =capture= classes, and =read= as the umbrella of both, are a
+   decision of this slice. So is =input= admitting the =observe= and =capture=
+   classes: it is a superset, not a sibling, so the rule "no class admits
+   another's verbs" does not hold for =input=. Approve both shapes into the spec
+   or change them.
+2. The rate limit is stated for "input events" (DMI-AREQ1 item 5). Observation
+   and capture spend the same per-session bucket, so reads cannot pass the input
+   limit. Decide whether reads get a bucket of their own.
+3. Consent is asked at the "first input request" (item 4). The implementation
+   asks at the first agent request of any class, tree reads included, and the
+   answer covers the session.
+4. The spec names =DesktopResult= / =DesktopError= as the answers. The wire
+   carries the line and a JSON =result_json= in =DesktopResponse=. The =--json=
+   shapes of the CLI are unchanged.
+5. The spec is silent on OCR on macOS. No backend exists, so =ocr= is classed
+   =capture= and not routed.
+6. The request tag changed from =verb= to =op=. Nothing outside this change
+   produces these requests, and GA7 is unreleased.
+
+Routing gaps that remain (each runs OS accessibility, input or capture APIs in
+the =ah= process on macOS, or is an identity question; none is routed in this
+slice):
+
+- VoiceOver: =sr-start=, =sr-get-speech=, =sr-last-utterance=, =sr-navigate=,
+  =sr-speak-element=, =sr-assert-speech=, =sr-stop= (=speech.rs= macOS paths:
+  AX notifications and =CGEvent= key presses in-process).
+- =capture-pass=: its live driver lists windows, captures and presses keys
+  in-process (=capture.rs= =LiveCaptureDriver=).
+- =doctor=: probes the =ah= process's own Accessibility trust and runs
+  =lsappinfo=. It reports the terminal's grant, not the daemon's, which is the
+  identity this requirement fixes. It belongs to GA8 (=ah health=).
+- =session new= / =restart-appium= / stop: start and stop the Mac2
+  (WebDriverAgentMac) server from the =ah= process (=macos_appium::start_server=).
+  A reused desktop session keeps the server an earlier CLI process started, so
+  the accessibility read of a routed =tree= may still be attributed to that
+  process. This is the M7 question; it is not settled here.
+- =mcp-server= on the managed executor image: REFUSED, not routed (review,
+  2026-11-03). With =macos_isolated::selected()= the server no longer runs any
+  desktop verb in its own process (=mcp_exec.rs=, =execute_tool=). Each one
+  (tree, find, element, text, list-apps, windows, click, type, key, scroll,
+  drag, action, focus, and the rest of the shared vocabulary that the server
+  had executed) is refused by name with the stable code
+  =route-through-daemon-required= (=ah_core::desktop_input=). Remote-view
+  verbs still run in the server, as before. The in-process M3.c tests that
+  asserted execution on macOS are removed. A cross-platform refusal test and a
+  macOS-only one replace them. Routing these verbs through the daemon's client path (with the same
+  capability classes) is OPEN: until it lands, an agent on the managed image
+  cannot run them through the MCP server at all. The refusal is NEEDS-LIVE on
+  the managed image and was not compiled or run in this review.
+- =snapshot=: the macOS reader is behind the =native-desktop-snapshot= feature,
+  which is off.
+- =run-script=: no direct OS call in =script_runner.rs=; a script's own
+  =ah desktop= calls route individually.
+- Refused on macOS today, so no OS call: =ocr=, =launch=, =record-start=,
+  =record-stop=, =login-session=, =profile-create=, =profile-login=.
+- Managed-executor isolation (=macos_isolated=): the routed verbs reach the same
+  isolated dispatch from inside the daemon. Whether the daemon's identity
+  satisfies that dispatch's session boundary is unverified (NEEDS-LIVE on the
+  managed image).
+
 Not done (open; the report lists them as deviations):
 
 - =NativeMacBackend= delegates to the existing =provider= functions rather than
   moving =macos_substrate.rs= / =macos_capture.rs= behind the trait; it is
   compiled only on macOS and has not been built there. =GuiAssertBackend= (GA5b)
   does not exist.
-- Only the input verbs route through the daemon. =tree=, =find=, =element=,
-  =text=, =wait=, =action=, =focus=, =windows=, =screenshot=, =record=, =ocr=
-  still run in the =ah= process on macOS, which D7 does not allow.
+- The routing of the second slice covers the verbs listed above. The verbs in
+  the "Routing gaps that remain" list still run OS calls in the =ah= process on
+  macOS, which D7 does not allow. They are open.
 - =daemon-not-eligible= is never produced. No launchd start, bundle-path or
   signing-identity check (=identity-unstable=), no hot-upgrade hand-over or drain.
 - No tray item, no global shortcut, no tray "automating" badge; the indicator is
@@ -978,9 +1138,8 @@ Not done (open; the report lists them as deviations):
   =AH_DESKTOP_INPUT_VIA_DAEMON=1= remains as the Linux client routing seam only.
 - Revocation is re-read on every request, but no event is emitted for GA8 to
   show. The tray and launch-time capability minting are still open (see above).
-- =DesktopOp= still renders its typed text through its derived =Debug=. The wire
-  request's =Debug= is redacted, and no code path logs an op, but a future
-  ={:?}= of an op would leak text. Redact it when the next desktop change lands.
+- The password and secure-field exclusion now also applies to tree reads: the
+  tree carries the text of every field it reads. It is still not implemented.
 - Consent race (review, fixed): the consent question waits on the user. A
   =stop-all= during that wait used to let the input proceed. The answer is now
   accepted only if the kill switch is off and the capability still stands, and
@@ -996,11 +1155,11 @@ Hermetic checklist (no Mac, no grant, no display). Run on Linux 2026-11-03:
 
 - test_name: the_cli_never_performs_desktop_input_on_macos
   file: crates/ah-cli/tests/desktop_daemon_boundary.rs
-  description: Partial. Five process-boundary tests run the real =ah= binary against a daemon hosted in the test process with =FakeBackend=; the fake records the pid that acted (the daemon's, not the child's) and an unreachable daemon performs nothing. Not done: a spy backend in the CLI process, and the macOS link check (NEEDS-LIVE).
+  description: Partial. Ten process-boundary tests run the real =ah= binary against a daemon hosted in the test process with =FakeBackend=. The fake records the pid that acted (the daemon's, not the child's), and an unreachable daemon performs nothing. The second slice adds one test per routed verb group (tree family, windows and list-apps, action and focus, screenshot and record) and a grant-missing capture test. Not done: a spy backend in the CLI process, and the macOS link check (NEEDS-LIVE).
   status: partial
 - test_name: desktop_rpc_authorization_matrix
   file: crates/ah-server/tests/desktop_rpc_authorization.rs
-  description: 19 tests over the real control socket and real sandboxed peers (Linux namespaces): unattested, other-uid (pure matrix; the kernel cannot be asked for another uid), sandboxed without capability, capability for another session, read-only, expired, consent per session, declined consent, stop-all and resume, rate limit and refill, audit without typed text, indicator, backend unavailable, grant status, caller cannot mint or stop. Plus one unit test in ah-server (desktop_input::tests::a_stop_all_during_the_consent_question_stops_the_input) for the consent race. Mutation check (review): removing the same-uid check, the capability session binding, the rate-limit refill, or the post-consent re-check each fails its test.
+  description: 31 tests (12 added in the second slice, in =observation_and_capture=) over the real control socket and real sandboxed peers (Linux namespaces): unattested, other-uid (pure matrix; the kernel cannot be asked for another uid), sandboxed without capability, capability for another session, read-only, expired, consent per session, declined consent, stop-all and resume, rate limit and refill, audit without typed text, indicator, backend unavailable, grant status, caller cannot mint or stop. Plus one unit test in ah-server (desktop_input::tests::a_stop_all_during_the_consent_question_stops_the_input) for the consent race. Mutation check (review): removing the same-uid check, the capability session binding, the rate-limit refill, or the post-consent re-check each fails its test.
   status: passing
 - test_name: grant_missing_is_a_structured_error_not_a_fallback
   file: crates/ah-cli/tests/desktop_daemon_boundary.rs (planned path desktop_grant_missing.rs was not used)
@@ -1012,7 +1171,7 @@ Hermetic checklist (no Mac, no grant, no display). Run on Linux 2026-11-03:
   status: pending
 - test_name: wire_round_trip_desktop
   file: crates/ah-core/src/control_plane_wire.rs, crates/ah-core/src/desktop_input.rs
-  description: Round trips of the three requests and their replies; the capability token is redacted in Debug; op JSON and the text-length rule.
+  description: Round trips of the three requests and their replies; the capability token is redacted in Debug; op JSON for every verb (second slice), the redacted op Debug, the class of every verb and the capability admission table.
   status: passing
 
 *** NEEDS-LIVE (GA7)
@@ -1022,6 +1181,32 @@ Needs a real Mac; nothing here is claimed until the operator runs it.
 - A tmux-hosted "ah desktop click" and "ah desktop tree" succeed with no terminal or tmux grant; the same from iTerm, Terminal, a script and ssh into the user's session (consent shown).
 - M7: whether a daemon cold-started by a tmux-hosted CLI is its own responsible process or inherits tmux's; if it inherits, the launchd start becomes mandatory (the default) and the fallbacks of the spec are evaluated.
 - The grant surviving an upgrade of a signed build, and being lost on an ad-hoc build; revocation while running.
+- Routed verbs, second slice (run on a Mac from a plain Terminal and from inside
+  =tmux=, with Agent Harbor granted Accessibility and Screen Recording, and the
+  daemon's audit line in =ah_audit= read for each):
+  - =ah desktop tree --json= : success = exit 0 and a JSON object with a =role= key.
+  - =ah desktop find --role button= : success = exit 0 and "element(s) found.".
+  - =ah desktop windows --json= and =ah desktop list-apps --json= : success = exit 0
+    and a JSON array holding the open window or application.
+  - =ah desktop action <PATH> press= and =ah desktop focus <PATH>= on a test window:
+    success = exit 0, "performed press on <PATH>" / "focused <PATH>", and the
+    control reacts.
+  - =ah desktop screenshot --output /tmp/ga7-shot.png= : success = exit 0 and a
+    non-empty PNG at that path.
+  - =ah desktop record --duration 2 --output /tmp/ga7-rec.mov= : success = exit 0 and
+    a manifest whose duration is about 2 s.
+  - With Screen Recording revoked for Agent Harbor, the screenshot command : success
+    = non-zero exit and the message names "Screen Recording".
+  - Build check (the macOS code is not compiled on Linux): =cargo check -p ah-cli=
+    on macOS : success = no error in =daemon/desktop_input.rs=,
+    =use_cmd/desktop/capture.rs=, =windows.rs=, =convenience.rs=, =actions.rs=.
+  - MCP refusal on the managed image (review): with
+    =AH_DESKTOP_SESSION_BACKEND=macos-isolated= set, an MCP =tools/call= for
+    =desktop_get_tree=, =desktop_list_apps=, =desktop_key= or =desktop_windows=
+    answers a JSON-RPC error whose text begins =route-through-daemon-required=,
+    and no OS call is made in the MCP server process (check the daemon's
+    =ah_audit= line and that no input happens). The same tool with no route
+    selected still describes the request.
 
 ** GA8: ah health desktop checks and grant fix actions; ah desktop doctor deprecated (HLTH-AREQ1, HLTH-AREQ2)
 :PROPERTIES:
