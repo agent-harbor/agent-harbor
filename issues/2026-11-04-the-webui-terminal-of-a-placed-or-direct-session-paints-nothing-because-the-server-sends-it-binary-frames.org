@@ -1,0 +1,56 @@
+#+TITLE: The WebUI terminal of a placed or direct session paints nothing: the server sends the browser's JSON framing binary follower frames
+
+* Issue
+  :PROPERTIES:
+  :status: resolved by the WebUI terminal bridge (2026-11-04)
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor agents @ d99fdcbdc's successor of 2026-11-04 (code read; the regression test below fails without the fix)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (relay_terminal_ws_remote, relay_terminal_ws_direct)
+  :evidence: crates/ah-cli/tests/ws_terminal_local_and_remote_m10.rs (=e2e_ws_terminal_json_framing_reaches_a_remote_session=)
+  :END:
+
+* Observed
+
+  =WS /api/v1/sessions/{id}/terminal= without =framing=binary= is the JSON
+  envelope the WebUI / Electron terminal panel reads
+  (=TerminalPanel.tsx= calls =JSON.parse= on every message). For a session
+  the server reaches over an executor's enrollment channel (a placed
+  session) or over a direct session's origin daemon, the handler routed to
+  =relay_terminal_ws_remote= / =relay_terminal_ws_direct=, which byte-pump
+  the follower protocol as *binary* messages whatever framing the client
+  asked for, and drop every text message (the panel's =input= frames).
+
+  So in a browser attached to the hub's own WebUI, the terminal of every
+  placed or direct session stays blank and ignores typing. The local
+  daemon's relay of a connected server's session (=relay_fleet_terminal=,
+  Self-Hosted-Fleet M15) already converted the framing, which is why the
+  workstation path worked while the hub path did not. This is one cause of
+  the "WebUI renders nothing for hub sessions" reports in agent-harbor#664.
+
+* Expected
+
+  REST-Service/API.md § "Attach Session Terminal": the endpoint is "the
+  single endpoint behind both =ah session attach= … and the WebUI /
+  Electron terminal panel. It works regardless of which machine in the
+  fleet is running the session."
+
+* Resolved
+
+  Both relays now render each frame for the client's framing through the
+  shared =downstream_message= and read the client's messages through the
+  shared =upstream_step= (moved from =fleet_sessions.rs=), so the four relay
+  paths — local, remote executor, direct, connected server — read and write
+  the JSON envelope identically. The regression test attaches with the JSON
+  framing to a real recorded =sh= on a second executor over real QUIC and
+  types into it.
+
+* Not reproduced here
+
+  =ah session attach --server= from another host also reportedly paints
+  nothing (filed by the fleet operator's =ahlite-default= session, no issue
+  file found). The CLI asks for =framing=binary=, so this defect does not
+  explain it. An attach the server relays from its own terminal hub (a
+  local or direct session) now starts from a screen snapshot, which removes
+  one way a late attach paints a fragment; a placed session's backlog still
+  comes from its recorder's session socket (Live-Upgrades LU-M3). The
+  cross-host case was not reproduced in an isolated setup and remains open.

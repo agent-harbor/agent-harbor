@@ -1448,6 +1448,45 @@ bytes a local follower exchanges over the recorder's UNIX session socket
 inspect frame bodies, so the protocol has exactly one definition and a new
 frame type needs no server change.
 
+**JSON framing** (no `framing=binary`; the WebUI / Electron panel). Text
+messages, one JSON object each. Server→client: `{"type":"hello","mode":"rw"|"ro","reason"?}`
+first, then `{"type":"resize","cols","rows"}`, `{"type":"pty","encoding":"base64","data"}`
+and `{"type":"exit","code"}`. Client→server: `{"type":"input","encoding":"base64","data"}`
+(keystrokes or a paste, verbatim) and `{"type":"resize","cols","rows"}` (the explicit
+"Fit agent to window" only). A client ignores a `type` it does not know.
+
+**Mode.** `mode=rw` (default), `mode=ro` (alias `observer`), or `mode=auto`:
+read-write when the caller holds `executor.attach_terminal`, else read-only
+(a caller who may not even watch is still refused). For a connected server's
+session the daemon asks that server to type and attaches read-only when it
+answers `403`. The browser uses `auto`; the CLI keeps `rw`, whose refusal is
+the `403` below. `hello.reason` says why an `auto` attachment is read-only.
+Any other `mode` value is read-only.
+
+**Backlog `screen`** (the default) with the JSON framing is a **screen
+snapshot**, not a byte tail, wherever the serving side keeps a terminal model
+of the session (the server's `TaskSocketHub` for sessions it relays — local
+and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
+socket of a placed session). The binary framing of a local session keeps the
+retained frames until LU-M3 settles how `ah session attach` repaints the
+user's own terminal. A snapshot is
+a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
+(`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
+alternate screen, the cursor (position and visibility), the drawing
+attributes and the input modes (application cursor and keypad, bracketed
+paste, mouse protocol and encoding, focus reporting). The model is fed from
+PTY offset 0; when the server joined the stream late (it restarted, or the
+recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
+to the in-memory backlog's floor, then the backlog. When neither is possible
+the retained frames are sent, as before. The builder is
+`ah_recorder::screen_snapshot`, shared by every serving side; what it does not
+restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
+`pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
+stands at. Output a reconnecting recorder resends that the snapshot already
+holds is not sent again. A JSON follower of a session relayed from the hub
+that falls behind the live stream, or sees the recorder's stream move
+(`BacklogFloor`), is sent a fresh snapshot rather than a gap or a duplicate.
+
 **Routing.** The server resolves the session's executor row:
 
 - If the authoritative recorder is local to the server process, it connects to

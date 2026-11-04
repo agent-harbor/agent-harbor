@@ -404,6 +404,12 @@ BEHAVIOR
   - On attach the current screen is repainted from the session's scrollback
     before live output resumes, so you never land on a blank terminal.
     `--backlog` selects how much: `screen` (default), a byte count, or `none`.
+    The WebUI and Electron terminal panel are painted from a snapshot of the
+    serving side's terminal model instead (screen, scrollback, cursor and
+    terminal modes; REST-Service/API.md § "Attach Session Terminal"). This
+    command keeps the byte backlog on a local session until Live-Upgrades
+    LU-M3 gives its viewer the snapshot; an attach to a direct session through
+    a server already starts from one, beginning with a terminal reset.
   - Detaching (Ctrl-b d by default, or just closing the terminal) does not stop
     the agent, does not end the session, and does not lose output — the session
     keeps recording. Reattaching later replays and resumes.
