@@ -415,6 +415,11 @@ During development, different git worktrees may contain incompatible modificatio
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
 
+A `release` build never inserts the workspace identifier
+([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)).
+In dev mode it still skips the Linux system socket, so it uses the
+user-started daemon's socket.
+
 #### Tests never reach a real dataset
 
 A test that launches an agent through `ah`, or drives a session whose hooks

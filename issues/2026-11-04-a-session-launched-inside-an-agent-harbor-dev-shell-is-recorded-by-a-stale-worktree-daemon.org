@@ -62,6 +62,24 @@
   daemon's version, commit and =daemon_instance= (primary, or the worktree
   suffix). Decisions 1 and 2 stay here.
 
+* Decisions (2026-11-04)
+
+  The operator decided both questions:
+
+  1. =ai --ah-lite= sessions never use a dev shell's isolated daemon. They
+     always use the user's primary daemon, which rollouts upgrade. A
+     =release=-channel build now ignores the =AH_DEV_MODE= worktree suffix
+     (=ah_domain_types::workspace::worktree_suffix_for=), so the state
+     directories, daemon socket and pipe it resolves are the primary
+     daemon's; specs/Local-State-Channels.md § Build channels states the
+     rule. =AH_DEV_MODE= still makes it prefer the user-started
+     FS-snapshots daemon's socket to the machine-wide one.
+  2. Isolated daemons are for explicit dev-build tests only. Upgrading one
+     that holds live sessions falls under the specs/Live-Upgrades.md
+     policy.
+
+  The dotfiles =bin/ai= side is a separate change.
+
 * Evidence
 
   - L3: =find ~/.local/share/agent-harbor -maxdepth 3 -name '<id>*'= finds

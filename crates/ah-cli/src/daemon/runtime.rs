@@ -784,7 +784,8 @@ fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolat
 }
 
 /// Whether this daemon's environment gives it state of its own, apart from the
-/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree.
+/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree
+/// of a `dev` build (a `release` build never takes the worktree suffix).
 fn daemon_is_isolated() -> bool {
     std::env::var_os("AH_HOME").is_some()
         || std::env::var_os("AH_SOCKET_DIR").is_some()
