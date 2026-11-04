@@ -1,8 +1,8 @@
-#+TITLE: =Run Linux sandbox isolation suites= takes 3-5x longer than when it was green, and its own code did not change
+#+TITLE: =Run Linux sandbox isolation suites= spends its hour compiling, not testing -- the step's wall time tracks cargo-cache warmth
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- the premise was wrong; see "What it actually is"
   :recorded: 2026-11-04
   :observed_in: CI =Sandbox isolation | x86_64-linux=, runs 41742045171, 41772877444, 41802581961 (three different runners)
   :area: just test-sandbox-isolation -> -p sandbox-fs -p sandbox-core -p sandbox-integration, and ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest
@@ -34,53 +34,64 @@
   So the tests are the same tests. What they exercise, or what they run on,
   changed.
 
-* Two readings, and how the evidence has moved
+* What it actually is
 
-  I have read this both ways during the campaign and should be explicit about
-  that rather than present one.
+  *Corrected.* The first version of this file called this a 3-5x slowdown of
+  the suite. That was wrong, and run 41802581961 settled it by being the first
+  of the slow runs to finish the step instead of being killed:
 
-  *Degraded runners.* Supported initially by run 41742045171, where every step
-  of the job was 4-5x its own normal (=Setup Nix= 60.5, plugin-host 19.2) --
-  a uniformly slow host. Supported generally by the state of the fleet on
-  these days: five infrastructure failures of required gates across four runs
-  (see the companion file), a host stopping, a store GC deleting a step's
-  derivation, a runner missing a daemon, and the macOS workstation hitting
-  its system-wide file-descriptor ceiling.
+  #+begin_example
+  Summary [ 395.835s] 249 tests run: 248 passed, 1 failed, 2 skipped
+  #+end_example
 
-  *A real slowdown in what the suite drives.* Supported by run 41772877444,
-  where plugin-host took a normal 6.2 minutes in the same job whose isolation
-  step ran ~98 -- not a uniformly slow host. Supported more strongly by this
-  run being the third in a row, on the third runner: three independent
-  machines producing the same five-fold figure is hard to call coincidence.
+  *The tests take 6.6 minutes.* The step took 77.2. The difference is
+  compilation: 1386 =Compiling= lines between 09:51:14 and 11:07:45, because
+  =test-sandbox-isolation= depends on =build-sandbox-isolation-tests= and that
+  runner's cargo cache was cold.
 
-  I called it "tracking the healthy profile" earlier in this run at 17
-  minutes, which was premature -- the healthy range *ends* at 27.4, so a
-  17-minute reading carried no information. At 75.3 it is clearly the slow
-  profile.
+  So the 19.7 / 27.4 / ~99 / ~98 / 77.2 spread is not the suite getting
+  slower. It is how much a given runner had to build first:
 
-  On balance the second reading now looks likelier, and the first is not
-  excluded.
+  | run        | step  | of which tests | reading                     |
+  |------------+-------+----------------+-----------------------------|
+  | 4136227443 |  27.4 | not recorded   | warm cache                  |
+  | 4165792547 |  19.7 | not recorded   | warm cache                  |
+  | 4174204517 |  99.6 | never reported | cold cache, killed at budget|
+  | 4177287744 | ~98   | never reported | cold cache, killed with host|
+  | 4180258196 |  77.2 | *6.6*          | cold cache, finished        |
 
-* The candidate I could not confirm
+  249 tests in 6.6 minutes is healthy, and it is what the two green runs were
+  also doing -- their step was short because they had little to compile, not
+  because they ran different tests.
 
-  =bd68cff901 fix(proc-contain): reap the helpers long-lived ah processes spawn
-  and drop= is the one commit in the window that touches what these tests
-  exercise rather than the tests themselves. It adds =reap_on_drop.rs= and a
-  =RecorderProcess { pid, start_ticks }= liveness check to
-  =session_adoption.rs=. A suite that spawns and tears down many process trees
-  is exactly where a change to reaping would show up as wall time.
+  This is the same shape as two other findings in this campaign rather than a
+  new one: the Windows shards spending 238.5 of 240 minutes on cache-shaped
+  setup, and `ah-lib-loader` serving templates from a stale compilation unit.
+  A build artifact's age decides the verdict.
 
-  Against it: =reap_on_drop.rs= uses a non-blocking =try_wait= on a reaper
-  thread, with no sleep or bounded wait paid per drop. The obvious mechanism
-  is not there, so I am naming it as a candidate and not as the cause.
+* What it leaves
 
-* What would settle it
+  One real failure, which the step had never got far enough to report before:
 
-  Running =just test-sandbox-isolation= at f077db27a5 and at 0c1b9169eb on the
-  same Linux host, and comparing. This campaign works from a macOS
-  workstation; the suite is Linux-only (namespaces, cgroups, mounts) and
-  cannot be run here at all. Someone with a Linux host can answer it in two
-  runs.
+  #+begin_example
+  FAIL [3.591s] (163/249) sandbox-core::session_sandbox_e2e
+                          session_timeout_kills_and_reports_timed_out
+  panicked at crates/sandbox-core/tests/session_sandbox_e2e.rs:934:5:
+  output before the deadline is kept; full output in .../target/test-logs/sandbox-cor...
+  #+end_example
 
-  If it is the runners, the figure should return to ~20 minutes on a quiet
-  one. If it is the dependency, it will not.
+  248 of 249 pass. That one test is what stands between this gate and green,
+  and like `unsandboxed_native_stop_reaps_agent_tree` it reports a *path*
+  rather than its diagnosis -- though this step does upload
+  `target/test-logs`, so the log is reachable from the run's artifacts.
+
+* What I got wrong, and why it was avoidable
+
+  I had the figure (77.2 minutes for the step) and reached for a cause before
+  reading what the step spent it on. The nextest summary line was in the log
+  the whole time. Two earlier runs could not have told me -- they were killed
+  before printing it -- but this one could, and I wrote the analysis from the
+  step duration alone, then corrected it ten minutes later from the same log.
+
+  The candidate commit named in the first version, `bd68cff901`, is not
+  implicated at all: there is no slowdown to explain.
