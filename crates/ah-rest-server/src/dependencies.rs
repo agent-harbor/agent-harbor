@@ -598,6 +598,22 @@ pub trait TaskController: Send + Sync {
         })
     }
 
+    /// [`Self::subscribe_pty_from_floor`] with a screen snapshot of the
+    /// session to paint an attaching terminal from
+    /// ([`crate::terminal_snapshot`]). The default keeps no terminal model,
+    /// so it offers none and the follower is sent the retained frames.
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(crate::task_socket::ScreenSubscription {
+            snapshot: None,
+            offset: None,
+            skip: 0,
+            raw: self.subscribe_pty_from_floor(session_id).await?,
+        })
+    }
+
     /// Forward an answer given on a relayed feedback request to the server
     /// the task was handed off to (`crate::feedback_relay`).
     ///
@@ -772,6 +788,13 @@ impl TaskController for TaskExecutor {
         session_id: &str,
     ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
         Ok(TaskExecutor::subscribe_pty_from_floor(self, session_id).await)
+    }
+
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(TaskExecutor::subscribe_pty_screen(self, session_id).await)
     }
 
     async fn respond_to_relayed_feedback(

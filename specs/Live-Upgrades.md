@@ -275,7 +275,11 @@ The runner owns only what cannot be rebuilt by another process:
 1. the agent's process tree and its termination policy;
 2. the agent PTY (or stdio) and the input writer;
 3. the follower (session) socket and its screen backlog, including the
-   cursor and terminal modes, so a new viewer repaints exactly;
+   cursor and terminal modes, so a new viewer repaints exactly (the
+   snapshot format is `ah_recorder::screen_snapshot`, which the server's
+   terminal hub already serves to browser and CLI followers:
+   REST-Service/API.md § "Attach Session Terminal", added 2026-11-04 by the
+   WebUI terminal bridge);
 4. the recorder IPC socket, the takeover socket and the command-trace socket
    the agent's children were told about at spawn, which cannot be renamed
    later;

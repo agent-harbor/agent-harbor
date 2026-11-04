@@ -1309,6 +1309,20 @@ The recorder's confirmation process:
 - `Snapshot`
   - `snapshot_id`: uint64 - ID of the filesystem snapshot that was created
   - `label`: string (optional) - human-readable label for this snapshot
+- `DeepResearchCompleted` (appended after every earlier request, so their union
+  selectors are unchanged) - a deep-research run inside the recorded session
+  (`ah ask --deep-research`) produced a brief
+  ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) item 6, "Deep
+  research briefs")
+  - `provider`: tagged enum - the research provider
+  - `brief_id`: string - `hex(SHA256("ah-badge-brief-v1:" || brief))`; the
+    server answers an error, and the recorder never sees the request, unless it
+    is 64 lowercase hex characters
+  - `completed_at`: uint64 - Unix seconds at which the brief completed
+
+  The recorder appends a `SessionDeepResearchCompleted` session event under its
+  own session id to the `.ahr` file and forwards it to the daemon, then answers
+  success; a recording without a session id answers an error.
 
 **Response**
 

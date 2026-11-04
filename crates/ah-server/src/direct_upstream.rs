@@ -169,6 +169,26 @@ pub trait LocalSessions: Send + Sync {
         String,
     >;
 
+    /// [`Self::subscribe_pty`], with the backlog replaced by a screen snapshot
+    /// of the session (`specs/REST-Service/API.md` § "Attach Session
+    /// Terminal", backlog `screen`), and the count of `PtyData` bytes at the
+    /// front of the live stream the snapshot already holds (output a
+    /// reconnecting recorder is resending). The default has no terminal
+    /// model and serves the retained frames.
+    async fn subscribe_screen(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+            u64,
+        ),
+        String,
+    > {
+        self.subscribe_pty(session_id).await.map(|(backlog, live)| (backlog, live, 0))
+    }
+
     /// Type into the session's terminal.
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]);
 
@@ -1752,8 +1772,15 @@ async fn serve_attach(
     // know is not permission to type.
     let read_write = matches!(attach.mode.as_str(), "rw" | "readwrite");
     let (out_tx, out_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
-    let subscription = local.subscribe_pty(session_id).await;
-    let (backlog, mut live) = match subscription {
+    // The screen snapshot unless the attach asked for no backlog or a byte
+    // count (which the retained frames serve).
+    let snapshot = matches!(attach.backlog.as_deref(), None | Some("") | Some("screen"));
+    let subscription = if snapshot {
+        local.subscribe_screen(session_id).await
+    } else {
+        local.subscribe_pty(session_id).await.map(|(backlog, live)| (backlog, live, 0))
+    };
+    let (backlog, mut live, skip) = match subscription {
         Ok(subscription) => subscription,
         Err(reason) => {
             let refusal = ControlMessage::AttachErr(AttachErr {
@@ -1793,6 +1820,8 @@ async fn serve_attach(
         })
     };
     let skip_backlog = attach.backlog.as_deref() == Some("none");
+    // What the snapshot already painted is not sent again.
+    let mut resent = ah_rest_server::task_socket::ResentFilter::new(skip);
     let downstream = async {
         if out_tx.send(Ok(frame_attach_answer(&ok))).await.is_err() {
             return;
@@ -1807,6 +1836,9 @@ async fn serve_attach(
         loop {
             match live.recv().await {
                 Ok(frame) => {
+                    let Some(frame) = resent.admit(frame) else {
+                        continue;
+                    };
                     let exit = matches!(frame, TaskManagerMessage::PtyExit(_));
                     if out_tx.send(Ok(frame.to_length_prefixed_bytes())).await.is_err() || exit {
                         return;
@@ -2179,6 +2211,39 @@ impl LocalSessions for AppStateLocalSessions {
             .as_ref()
             .ok_or_else(|| "this daemon serves no terminals".to_string())?;
         controller.subscribe_pty(session_id).await.map_err(|err| format!("{err:#}"))
+    }
+
+    async fn subscribe_screen(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+            u64,
+        ),
+        String,
+    > {
+        let controller = self
+            .state
+            .task_controller
+            .as_ref()
+            .ok_or_else(|| "this daemon serves no terminals".to_string())?;
+        let recording = match self.state.config.recordings_dir.as_ref() {
+            Some(dir) => {
+                ah_rest_server::handlers::recording_rpc::held_recording_path(dir, session_id)
+                    .map_err(|err| err.to_string())?
+            }
+            None => None,
+        };
+        let painted = ah_rest_server::terminal_snapshot::subscribe_screen(
+            controller.as_ref(),
+            session_id,
+            recording,
+        )
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+        Ok((painted.backlog, painted.receiver, painted.skip))
     }
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) {

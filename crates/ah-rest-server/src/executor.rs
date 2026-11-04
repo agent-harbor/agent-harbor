@@ -995,6 +995,10 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 
@@ -4272,6 +4276,15 @@ impl TaskExecutor {
         session_id: &str,
     ) -> crate::task_socket::TerminalSubscription {
         self.task_socket_hub.subscribe_from_floor(session_id).await
+    }
+
+    /// [`Self::subscribe_pty_from_floor`] with the hub's screen snapshot
+    /// ([`crate::task_socket::TaskSocketHub::subscribe_screen`]).
+    pub async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> crate::task_socket::ScreenSubscription {
+        self.task_socket_hub.subscribe_screen(session_id).await
     }
 
     /// Start the task executor

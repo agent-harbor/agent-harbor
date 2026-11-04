@@ -132,4 +132,18 @@ impl TaskController for TestTaskController {
     )> {
         Ok(self.hub.subscribe(session_id).await)
     }
+
+    async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
+        Ok(self.hub.subscribe_from_floor(session_id).await)
+    }
+
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(self.hub.subscribe_screen(session_id).await)
+    }
 }
