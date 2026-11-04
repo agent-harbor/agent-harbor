@@ -247,6 +247,21 @@ pub enum ServerError {
         diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
     },
 
+    /// Hosted work could not be placed because the only executors that could
+    /// take it are managed hosts that take no hosted work as they stand
+    /// (Executor-Enrollment §3.1.1, K2, decisions D4 and D6). Rendered as
+    /// `409 {"error": <code>, "detail": …}` with the refusal's stable code
+    /// (`managed_windows_host_not_single_principal`,
+    /// `managed_host_sessions_not_isolated`), so a caller can tell it from a
+    /// fleet that lacks a capability.
+    #[error("{detail}")]
+    ManagedHostRefused {
+        /// The refusal's stable code.
+        code: &'static str,
+        /// One sentence saying why.
+        detail: String,
+    },
+
     /// The executor that holds a hosted session's workspace (or a hosted
     /// task's `.ah/` state) is not connected, or did not answer
     /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
@@ -305,6 +320,24 @@ pub struct ExecutorUnavailableBody {
     pub executor: String,
     /// Why it cannot serve the request now.
     pub detail: String,
+}
+
+/// The `409` body for [`ServerError::ManagedHostRefused`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ManagedHostRefusedBody {
+    /// The refusal's stable code.
+    pub error: String,
+    /// Why the work was not placed.
+    pub detail: String,
+}
+
+impl From<ah_local_db::placement::ManagedHostRefusal> for ServerError {
+    fn from(refusal: ah_local_db::placement::ManagedHostRefusal) -> Self {
+        ServerError::ManagedHostRefused {
+            code: refusal.code(),
+            detail: format!("Cannot place this session: {}", refusal.detail()),
+        }
+    }
 }
 
 /// The `409` body for [`ServerError::NoMatchingExecutor`].
@@ -697,6 +730,15 @@ impl ServerError {
                 errors: problem.errors.clone(),
             },
             // The real body is rendered by `IntoResponse` below, which carries
+            // the refusal's code as data.
+            ServerError::ManagedHostRefused { code, detail } => ProblemDetails {
+                problem_type: format!("https://docs.example.com/errors/{code}"),
+                title: "Managed Executor Refused".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
+            // The real body is rendered by `IntoResponse` below, which carries
             // the unmet list as data rather than as prose.
             ServerError::NoMatchingExecutor { unmet } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/no-matching-executor".to_string(),
@@ -736,6 +778,16 @@ impl IntoResponse for ServerError {
         // has to be able to read the feature name back out to decide whether to
         // drop the node, ask the user to enrol a host, or route the work
         // elsewhere.
+        if let ServerError::ManagedHostRefused { code, detail } = &self {
+            return (
+                StatusCode::CONFLICT,
+                Json(ManagedHostRefusedBody {
+                    error: (*code).to_string(),
+                    detail: detail.clone(),
+                }),
+            )
+                .into_response();
+        }
         if let ServerError::NoMatchingExecutor { unmet } = &self {
             return (
                 StatusCode::CONFLICT,

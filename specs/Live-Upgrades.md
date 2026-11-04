@@ -4,7 +4,7 @@ status: Approved by the operator (2026-11-03)
 last_updated: 2026-11-03
 ---
 
-<!-- cspell:words ptmx setsid subreaper respawn reattach checkpointed ahlite agnostically TEMPFAIL -->
+<!-- cspell:words AUTOSPAWN ptmx setsid subreaper respawn reattach checkpointed ahlite agnostically TEMPFAIL -->
 
 # Live Upgrades
 
@@ -139,6 +139,17 @@ A daemon upgrade with sessions running keeps every session running and
 controllable (input, resize, stop, attach) and loses or duplicates no event.
 This is [Daemon-Hot-Upgrades.md § Goals](Daemon-Hot-Upgrades.md#goals),
 restated here because every other layer relies on it.
+
+It holds across builds: a recorder of an older build keeps running through
+the hand-over (and, under `new-sessions`, for days), so the successor must
+decode every event an older runner sends. The wire types a runner sends the
+daemon (`SessionEventSeq` and the `SessionEvent` union inside it) change only
+by appending, never by changing an existing variant or field layout, and
+each is pinned by golden bytes from the oldest build a fleet may still run.
+_Observed 2026-11-04 on gpu-server-001:_ after a hand-over to a build with a
+changed layout, the successor logged `Failed to decode inner SessionEvent
+from SessionEventSeq ... OffsetSkipsVariableBytes(13)` for an older
+recorder's session, and those events were lost.
 
 ### LU-AREQ8: A safe checkpoint is the end of a turn
 
@@ -301,21 +312,84 @@ spawned from inside an agent's tree (issue
 go through the same path, so no session's command-tree supervisor adopts
 them.
 
+The runner's start, agreed with LU-M3 on 2026-11-04:
+
+1. **One unit per runner generation.** On Linux with a reachable systemd
+   user manager, each runner is a transient service of its own:
+   `systemd-run --user --unit=ah-runner-<session-id>-<runner_generation> --collect`.
+   The generation is part of the name because the old and the new runner of
+   one session run side by side during an agent upgrade (§ Stop and resume
+   step 4).
+2. **The environment goes through a file, not the command line.** The
+   launcher writes the runner's environment to a file in the session's run
+   directory, created `0600` and exclusively (`O_EXCL`). The runner reads it
+   and deletes it before it starts the agent. It is never passed with
+   `systemd-run --setenv`: a unit's properties are readable by every process
+   of the user through `systemctl --user show`, so values such as tokens
+   would leak. The file holds NUL-separated `NAME=value` entries, the format
+   of `/proc/<pid>/environ`, so any value fits, a line break included. A
+   name that cannot be an environment variable name is left out and logged
+   by name, never with its value.
+3. **The fallback is never a bare child of a supervised tree.** Without a
+   reachable user manager the launcher starts the runner with a double fork
+   and `setsid`, but only outside every supervised agent tree. Inside one (a
+   sub-session started by an agent), it asks its session's runner to start
+   it, over the route of OD-6 (`crates/ah-server/src/daemon_spawn_route.rs`).
+   It fails with an error naming the cause if that route is unreachable;
+   until the daemon's `SpawnRunner` exists, that is the only alternative. A
+   double fork there would be adopted by the tree's subreaper and retired
+   with it.
+4. **No spawn variables reach the runner.** The runner's environment drops
+   `AH_DAEMON_SPAWN_SOCKET`, `AH_DAEMON_SPAWN_OWNER_PID` and
+   `AH_DAEMON_SPAWN_PID_FILE`, the recorder-scoped variables
+   (`AH_RECORDER_IPC_SOCKET`, `AH_CMDTRACE_*`) and the preload variables,
+   as a daemon's environment does. The runner then advertises its own route
+   to its agent (`advertise_recorder`).
+5. **The unit is recorded.** The runner's unit name (or, for the fallback,
+   its pid and start time) is written into the session's runner manifest, so
+   the daemon, `ah session stop` and `ai-restore-sessions` can find and stop
+   it without walking a pane's process tree.
+
 The bootstrap is the one case the daemon cannot cover: the first `ah` on a
 host with no daemon running, no systemd user manager and no autostart
 registration. If that first `ah` is outside every supervised tree, it
 starts the daemon with a double fork, as today. If it is inside one (an
 agent's command), a daemon it started would be retired with that tree, so
 it does not start one. It asks its own session's runner to start the
-daemon instead ([OD-6](#od-6-daemon-spawn-from-inside-an-agent-tree)). It reaches the runner through the recorder IPC
-socket the agent inherited. The runner is the agent tree's parent, outside
-the tree, so the daemon it double-forks is adopted by the runner's ancestor
-and not by the subreaper. A legacy session, whose recorder is the pane
-process, has no such runner; there the command fails with an error naming
-`ah server autostart` as the fix. The process knows
-it is inside a supervised tree from the `AH_SESSION_ID` and
-command-trace variables the launcher exports into the agent's
-environment.
+daemon instead ([OD-6](#od-6-daemon-spawn-from-inside-an-agent-tree)),
+implemented in LU-M2 (`crates/ah-server/src/daemon_spawn_route.rs`):
+
+- **The route.** The first recorder of a chain of nested sessions
+  advertises, in the environment its agent inherits, its IPC socket
+  (`AH_DAEMON_SPAWN_SOCKET`), its pid (`AH_DAEMON_SPAWN_OWNER_PID`) and the
+  PID file of the daemon it starts (`AH_DAEMON_SPAWN_PID_FILE`). Nested
+  recorders keep the outer route. A daemon spawn in any other process of
+  the tree, for that same PID file, sends `EnsureDaemon` on the socket.
+  The recorder is the supervisor's parent, outside the tree, so the daemon
+  it double-forks is adopted by the recorder's ancestors and not by the
+  subreaper.
+- **What runs.** The recorder starts the daemon it would start for itself,
+  from the current build (§ Daemon replacement); the request names nothing
+  to run, so a process in a sandboxed session chooses when a daemon starts
+  but not what runs outside the sandbox.
+- **Locking.** The asking client holds the per-PID-file spawn lock and
+  polls the PID file for readiness; the recorder spawns without the lock.
+- **Legacy sessions.** The foreground `ah <agent>` launch of today hosts its
+  recorder in the pane process (§ Process Model Today), which is also
+  outside the supervised tree, so legacy sessions get the route too. A
+  spawn whose route is advertised but unreachable fails with an error
+  naming `ah server autostart` as the fix, instead of starting a daemon
+  that would end with the session.
+- **Scope.** A spawn of any other daemon (a test's, an isolated
+  `AH_HOME`'s) is not routed, and the daemon's own environment drops the
+  three variables, so sessions it launches advertise their own route. A
+  nested session of another daemon advertises its own route for its
+  subtree.
+- **Limits.** The recorder starts nothing while a daemon holds the instance
+  lock, and runs one spawn at a time. `AH_DAEMON_CLIENT_NO_AUTOSPAWN` is
+  honoured by the asking client, which then never asks. A daemon that dies during start-up is seen by the asking client
+  only when its discovery budget runs out (the routed spawn has no
+  readiness channel); recorded as a known limitation.
 
 ### What the foreground viewer still owes the person who launched it
 
@@ -344,7 +418,10 @@ person expects the pane to behave as if the agent ran in it:
   `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
   `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
   the agent, can find the session without the agent being the pane's
-  descendant.
+  descendant. _Amended in LU-M3:_ `@ah_agent_pid` holds the pid of the
+  runner's main process, whose descendant the agent is, not the agent's
+  own pid: the runner is what a restore or a respawn has to find, and the
+  agent's pid changes at every agent restart (§ Stop and resume).
 - **Environment.** The agent's environment is the launcher's, captured
   before the runner forks, so a launch behaves exactly as today.
 
@@ -1204,49 +1281,87 @@ Podman, SSH, …). A successor started by an activation hook with a different
 systemd unit's minimal `PATH`) is still replaced by the first strict launch.
 LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-identity)):
 
-- the successor inherits the predecessor daemon's `PATH` (read from
-  `/proc/<pid>/environ` on Linux, recorded in the PID file elsewhere), so a
-  hand-over never changes the fingerprint by itself;
-- a strict client accepts runtime-tool drift
-  (`PayloadVersionMatch::AllowRuntimeToolDrift`) from a daemon that is the
-  current activation (§ Daemon replacement), and logs the drift instead of
-  replacing the daemon.
+- on Linux the successor inherits the predecessor daemon's `PATH` (read
+  from `/proc/<pid>/environ`), so a hand-over never changes the fingerprint
+  by itself. Elsewhere it does not; the next rule covers those hosts;
+- a strict client never replaces a daemon of the current build (§ Daemon
+  replacement), whatever its host tools, and logs the difference instead.
 
 ### Daemon replacement (LU-M2)
 
 Serves: LU-AREQ1, LU-AREQ7.
 
 The payload identity of LU-M1 says only whether two builds are the same; it
-cannot be ordered. "Current" is therefore a separate fact the PID file
-carries:
+cannot be ordered. "Current" is a separate fact, implemented in LU-M2
+(`crates/ah-server/src/current_build.rs`):
 
-- **What is current.** The daemon publishes `activation_version` in its PID
-  file: the activation store's version id it runs (`AH_RUNTIME_VERSION`).
-  The current version is `current.json`'s. A host with no activation store
-  (the fleet today, which installs the bare package) has no `current.json`;
-  there the current build is the one the user's stable launcher resolves
-  (the canonical target of `command -v ah` in a login environment, which a
-  `home-switch` moves).
+- **What is current.** The runtime root named by the current pointer
+  (`current.json`) of the activation store in `AH_ACTIVATION_STORE`, which
+  the Home Manager module exports and moves on every switch. A build is
+  current when its executable's canonical path lies under that root; for
+  a daemon, the executable its payload identity names. A host whose
+  environment names no activation store has no current build, and the
+  identity policy of LU-M1 applies unchanged. The fleet gets a store from
+  the Home Manager module (LU-M2's dotfiles deliverable). _Amended in
+  LU-M2: the draft read "current" from a new `activation_version` PID-file
+  field, and without a store from the canonical target of `command -v ah`
+  in a login environment. The identity executable already names the build,
+  so no field is needed. A `PATH` lookup is unreliable here: sessions
+  prepend their own store path, dev shells and tests have their own `ah`,
+  and the lookup would make an isolated test daemon depend on the host's
+  install._
+- **Which daemon it governs.** The activation records the PID file of the
+  daemon it handed over in the pointer's metadata (`daemon_pid_file`), and
+  the rules below apply only to that daemon. A process that inherited the
+  user's `AH_ACTIVATION_STORE` but runs a daemon of its own (a test, an
+  isolated `AH_HOME`) is not governed by it. A pointer without the record
+  (an older activation) governs only the user's default daemon. Clients read
+  the pointer without the store's lock (a sandbox may see it read-only); a
+  store that exists but cannot be read keeps whatever daemon runs.
 - **A client never replaces the current daemon.** A strict client whose own
-  build is not current uses the current daemon as the observer policy does
-  and warns once that it is older. It replaces a daemon only when that
-  daemon is not current and the client is, or when the daemon is
-  unreachable.
-- **Runners never respawn an old daemon.** A recorder that finds no daemon
-  (`ensure_daemon_running` with `expected_version: None`,
-  `crates/ah-server/src/recorder.rs`) spawns it through the parenting model of
-  § Who starts the runner, from the **current** launcher, not from its own
-  `current_exe`. Under `new-sessions`, runners on old builds live for days;
-  spawning from their own build was the main source of downgrades.
+  build is not current uses the current daemon and logs why. So does a
+  client of the current build whose host tools differ (OD-18). A client
+  replaces a daemon of another build only when what it would start is
+  current (its own executable is, or the current build has a launcher, to
+  which every spawn is rewritten), or when the daemon is unreachable. When neither the daemon nor
+  the client is current, the daemon is kept: replacing it would not move
+  the host forward.
+- **Daemons are started from the current build.** Every spawn of a governed
+  daemon runs the current root's `bin/ah`, whatever the spawning process
+  runs, with nothing of the spawning build's runtime environment: `AH_BIN`
+  and `AH_RUNTIME_ROOT` name the current build, the installed-version names
+  follow its root, the variables a launcher derives from its own install
+  (`AH_LIB_DIR`, `AH_RUNTIME_GC_ROOT`, `AH_SANDBOX_TOOLS_DIR`, the payload
+  stamp, …) are dropped so the current launcher derives them, and `PATH`
+  loses the fixed (store) directories whose `ah` is another build's. The
+  hand-over successor's inherited `PATH` is cleaned the same way. The spawning process may be a recorder of an old session, or a
+  client of an old build that finds no daemon. Under `new-sessions`,
+  runners on old builds live for days, and spawning from their own build
+  was the main source of downgrades.
 - **Restarts keep live sessions running.** A daemon starting outside a
   hand-over does not mark a `running` session stopped while its runner is
-  alive. It marks the rows `reconnecting`, a state shown as such and never
-  as `stopped` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)). Only a
-  session whose runner has not re-registered within the grace window **and**
-  whose runner PID (from its manifest) is gone becomes `stopped`. The status
-  event the reconciler writes carries `reason: "daemon-restart"`, so a
-  runner that re-registers restores `running` without undoing an operator's
-  stop.
+  alive. Only a session whose runner has not re-registered within the grace
+  window **and** whose runner process is gone becomes `stopped`. The status
+  the reconciler writes is preceded by its own mark
+  (`daemon_restart_stopped`), so a runner that re-registers later restores
+  `running` without undoing an operator's stop.
+  - _Implemented:_ the grace, the mark and the revival landed with issue
+    `2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped`
+    (`crates/ah-server/src/session_adoption.rs`). LU-M2 adds the runner
+    process: a daemon records the pid (and on Linux the start time) of each
+    session's attested recorder when its control link registers
+    (`recordings/<id>/recorder-process.json`). The next daemon's start
+    leaves a session whose recorded process still runs `running` past the
+    grace, and stops it only when that process exits before reconnecting.
+    Foreground launches write no runner manifest, so the manifest the draft
+    named could not serve here.
+  - _Display:_ the visible `reconnecting` state of
+    [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
+    (shown as such, never as `stopped`) is part of LU-M7 (§ Display),
+    together with the `UPGRADE` column. Until then, such a session reads
+    `running` during the window, which its live runner makes true. It
+    cannot be a new `SessionStatus`: older clients, and the hub, reject an
+    unknown status, so it is an additive field of the session view.
 
 ## Tests
 
@@ -1258,9 +1373,10 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
 | `unstamped_daemon_publishes_its_executable_identity`                                               | a recorder-respawned daemon is accepted by its build's clients                                                                                                                                                                                                                                                                                                                                                                  | LU-M1     |
 | hand-over tests assert `assert_publishes_this_builds_identity`                                     | a successor is accepted by its build's clients                                                                                                                                                                                                                                                                                                                                                                                  | LU-M1     |
-| `strict_launch_after_handover_keeps_the_successor`                                                 | `ah <agent>` after a hand-over neither replaces the daemon nor marks sessions stopped                                                                                                                                                                                                                                                                                                                                           | LU-M2     |
-| `daemon_restart_keeps_live_sessions_running`                                                       | a crash-restart leaves sessions with live runners `running`, shown `reconnecting` meanwhile (OD-5)                                                                                                                                                                                                                                                                                                                              | LU-M2     |
+| `successor_behind_a_wrapper_publishes_the_identity_its_clients_compute` (LU-M1)                    | `ah <agent>` after a hand-over keeps the successor: it publishes the identity its build's clients compute                                                                                                                                                                                                                                                                                                                       | LU-M1     |
+| `daemon_restart_keeps_live_sessions_running`                                                       | a restart leaves a session whose recorder process lives `running`, and stops it once that process exits                                                                                                                                                                                                                                                                                                                         | LU-M2     |
 | `older_client_does_not_downgrade_the_current_daemon`                                               | an old build's launch uses the current daemon                                                                                                                                                                                                                                                                                                                                                                                   | LU-M2     |
+| `current_client_replaces_an_older_daemon`                                                          | a client of the current build still replaces a daemon of an older one, and starts the current build                                                                                                                                                                                                                                                                                                                             | LU-M2     |
 | `daemon_spawned_in_an_agent_tree_outlives_the_session`                                             | the shared daemon, started through the session's runner, survives the end of the session whose agent asked for it (OD-6)                                                                                                                                                                                                                                                                                                        | LU-M2     |
 | `foreground_launch_survives_pane_kill`                                                             | `ah claude` in tmux; `kill-pane`; the agent keeps running and `ah session attach` repaints it (OD-1)                                                                                                                                                                                                                                                                                                                            | LU-M3     |
 | `foreground_launch_exit_status_is_the_agents`                                                      | the viewer of a launch exits with the agent's status                                                                                                                                                                                                                                                                                                                                                                            | LU-M3     |
@@ -1285,12 +1401,13 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
 | `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
 | `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ai --ah-lite`-shaped session: the pane, `ai` and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                              | LU-M6     |
+| `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-AREQ7)                                                                                                                                                                                                                           | LU-M5     |
 | `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
 | `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
 | `upgrade_with_two_viewers`                                                                         | two attached viewers both show the placeholder and both repaint after the resume                                                                                                                                                                                                                                                                                                                                                | LU-M6     |
 | `viewer_and_agent_upgrade_at_once`                                                                 | a viewer upgrade requested during `RunnerReplacing` waits for `RunnerReplaced` and succeeds                                                                                                                                                                                                                                                                                                                                     | LU-M6     |
 | `successor_inherits_the_predecessors_path`                                                         | a hand-over started with a different `PATH` publishes the predecessor's fingerprint (OD-18)                                                                                                                                                                                                                                                                                                                                     | LU-M2     |
-| `strict_client_tolerates_tool_drift_from_the_current_daemon`                                       | a strict launch whose `PATH` resolves different host tools keeps the current daemon and logs the drift (OD-18)                                                                                                                                                                                                                                                                                                                  | LU-M2     |
+| `an_older_client_never_replaces_the_current_daemon` (unit, `ah-server` `current_build`)            | the replacement decision keeps the current daemon for an older client and for host-tool drift (OD-18)                                                                                                                                                                                                                                                                                                                           | LU-M2     |
 | `crashed_viewer_is_respawned_in_place_<backend>`                                                   | a killed viewer is respawned in the same pane on every backend with a respawn primitive, and reopened in a new window on the others (OD-3)                                                                                                                                                                                                                                                                                      | LU-M4     |
 | `resume_behavior_<agent>`                                                                          | per agent and version, measured: after a checkpoint stop and after a mid-turn stop, whether the resumed agent starts a turn by itself and which watcher classes it re-arms; the result must match the declaration's `resume_behavior` and `rearm` (OD-17)                                                                                                                                                                       | LU-M5     |
 | `draft_survives_the_restart_<agent>`                                                               | a half-typed prompt at the checkpoint is typed back after the resume, not submitted; one that cannot be read whole is reported with the command that prints it (OD-4)                                                                                                                                                                                                                                                           | LU-M6     |
@@ -1575,6 +1692,64 @@ Every new release of an agent is outside its declaration's
 - (c) Upgrade without a probe and warn.
 
 **Decided (2026-11-03):** (a), with a fuller probe: Agent Harbor ships the scenario mock's scenario files with its payload, and the probe runs the new executable through them (§ Versions no declaration covers). The probe skip that (a) gave the forced upgrade is a separate `--no-probe` flag; `--now` does not skip it.
+
+## Remote LLM Proxy Upgrades (proposed, awaiting operator approval)
+
+Recorded on 2026-11-03 at the fleet manager's request. This section widens
+the approved spec, so nothing in it is decided until the operator approves
+it. The milestone is LU-M8.
+
+**Observed.** On 2026-11-03 at 21:25:02 a `home-switch` on the hub host
+restarted the Home Manager user unit `agent-harbor-llm-proxy`
+(`llm-api-proxy serve-remote`). The unit has `Restart=always` and no
+`X-RestartIfChanged=false`, so Home Manager restarts it on every switch that
+changes it. Every fleet session's in-flight LLM requests failed, and the
+agents retried them. A pin rollout is therefore a fleet-wide interruption of
+model traffic, whatever the daemon and runners do.
+
+**Proposed requirement (LU-AREQ11).** Upgrading the remote LLM proxy loses
+no in-flight request and refuses no new one. A stream in progress completes
+on the build that started it. New connections reach the new build. The
+relays in the sessions reconnect without the agent seeing an error.
+
+**Design, with the choices to decide.**
+
+- **Listener hand-over.** Options:
+  - (a) A successor started with `--upgrade-from <pid>` receives the
+    listening sockets over a Unix socket (`SCM_RIGHTS`), as the daemon's
+    hand-over does (Daemon-Hot-Upgrades.md).
+  - (b) systemd socket activation: the unit's sockets stay open across a
+    restart. This alone does not keep in-flight streams, so it would still
+    need (c).
+  - (c) The predecessor stops accepting once the successor serves, and
+    drains its in-flight streams before it exits.
+
+  _Recommended:_ (a) with (c), so the same command works without systemd.
+
+- **Drain bound.** Streams can run for many minutes. _Recommended:_ a
+  configurable bound (default 15 min), after which the predecessor closes
+  what is left and logs each request it cut.
+- **Relays.** The session-side relay (`llm-api-proxy` in the agent's tree)
+  retries a request that failed before its first response byte on a new
+  connection. A response cut mid-stream cannot be resumed (the provider APIs
+  have no resume), which is why the drain must cover it.
+- **State.** Account selection, admission and credential custody live in
+  the proxy's store (Remote-LLM-Proxy.md), which the successor reads. No
+  in-memory decision may be lost by the hand-over, so any in-memory
+  admission state is either persisted at prepare or rebuilt from the store.
+- **Deployment.** The dotfiles unit gets `X-RestartIfChanged=false`, and an
+  activation step runs the upgrade command explicitly. This lands only once
+  the hand-over exists, because without it the unit would stay on the old
+  build until a manual restart.
+
+**Tests (proposed).**
+
+| Test                                                | Proves                                                                                        |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build |
+| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                |
+| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                 |
+| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                             |
 
 ## Not Yet Covered
 

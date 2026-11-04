@@ -333,6 +333,40 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     expect(screen.queryByTestId('center-view-terminal')).toBeNull();
   });
 
+  it('watch only reopens a live terminal read-only and back (Self-Hosted-Fleet M15)', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    // Not offered outside the terminal view.
+    expect(screen.queryByTestId('terminal-watch-only-toggle')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
+    expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false');
+    const toggle = screen.getByTestId('terminal-watch-only-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('true'),
+    );
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('terminal-readonly-reason')).not.toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: true },
+    );
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false'),
+    );
+    expect(screen.queryByTestId('terminal-readonly-reason')).toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: false },
+    );
+  });
+
   it('test_webui_terminal_view_resizes_column_to_fixed_grid', async () => {
     render(() => <TaskDetailsPage />);
 

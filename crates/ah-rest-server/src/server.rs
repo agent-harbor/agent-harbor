@@ -794,6 +794,7 @@ impl Server {
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
             recording_upload_tokens,
+            ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -2771,6 +2772,34 @@ impl Server {
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
                 .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // Self-Hosted-Fleet §3.9 (step 2a): the WebUI password sign-in.
+                // It authenticates its own caller, so it is tenant-exempt.
+                .route(
+                    "/auth/password/session",
+                    post(crate::webui_password::password_session),
+                )
+                // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
+                // routes authenticate their own caller; enrolment needs a WebUI session.
+                .route(
+                    "/auth/webui/sign-in",
+                    get(crate::webui_passkey::sign_in_methods),
+                )
+                .route(
+                    "/auth/passkey/sign-in/options",
+                    post(crate::webui_passkey::sign_in_options),
+                )
+                .route(
+                    "/auth/passkey/sign-in/session",
+                    post(crate::webui_passkey::sign_in),
+                )
+                .route(
+                    "/auth/passkey/registration/options",
+                    post(crate::webui_passkey::registration_options),
+                )
+                .route(
+                    "/auth/passkey/registration",
+                    post(crate::webui_passkey::registration),
+                )
                 // SDS6: step-up and the data-source audit view. Human-UI-only
                 // (`crate::data_auth::is_human_ui_route`): the data-auth layer
                 // admits a GUI token or the WebUI cookie and nothing else.

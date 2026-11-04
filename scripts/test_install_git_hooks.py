@@ -51,6 +51,17 @@ LOG_DIR = Path(os.environ.get("AH_TEST_LOG_DIR") or ROOT / ".result" / "test-log
 WRAPPER_MARKER = "# Agent Harbor dev-shell hook wrapper v1"
 ENTER_FAILURE = "could not enter the Agent Harbor dev shell"
 
+# How long one command of these tests may run before it is killed. It is a loop
+# detector, not a speed check: a wrapper whose recursion guard regressed
+# re-executes itself forever, and any finite bound catches that. It was 60s, and
+# that failed a healthy run: on hms on 2026-11-04, with its disks saturated by
+# builds (load ~200), the real python `pre-commit install` in
+# RealHookManagerClobberTests.setUp passed 60s, where it takes 2.3-3.0s at load
+# ~220 on a host whose disks are not saturated (the slowest of the 70 commands
+# these tests run then; the whole module took 58s). A bound well past any
+# healthy command still stops a runaway loop within one hook run.
+COMMAND_BOUND_SECONDS = 300
+
 
 def _real_tool(name: str) -> str | None:
     """The real tool: `$AH_TEST_REAL_<NAME>` when set (the flake check), else PATH."""
@@ -219,7 +230,13 @@ class HookFixture(unittest.TestCase):
         return env
 
     def run_cmd(
-        self, command: list[str], *, stdin: str = "", cwd: Path | None = None, **env: str
+        self,
+        command: list[str],
+        *,
+        stdin: str = "",
+        cwd: Path | None = None,
+        bound_seconds: float = COMMAND_BOUND_SECONDS,
+        **env: str,
     ) -> subprocess.CompletedProcess[str]:
         # Its own process group, killed whole on a timeout: a wrapper whose
         # recursion guard regressed re-executes itself through the stub shell
@@ -236,7 +253,7 @@ class HookFixture(unittest.TestCase):
             start_new_session=True,
         ) as process:
             try:
-                stdout, stderr = process.communicate(stdin, timeout=60)
+                stdout, stderr = process.communicate(stdin, timeout=bound_seconds)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 stdout, stderr = process.communicate()
@@ -416,6 +433,28 @@ class EnterFailureTests(HookFixture):
         self.assertEqual(self.nix_env_entries(), 1, self.log.hint())
         self.assertEqual(self.prek_calls(), [], self.log.hint())
         self.assertEqual(list(self.hook_tmp.iterdir()), [], f"temporary file left behind; {self.log.hint()}")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "checks the killed child through /proc")
+class CommandBoundTests(HookFixture):
+    """The bound still stops a command that never ends, and its whole group."""
+
+    def test_a_command_that_never_ends_fails_and_leaves_nothing_running(self) -> None:
+        pid_file = self.tmp / "child.pid"
+        loop = ["sh", "-c", f'sleep 300 & echo $! > "{pid_file}"; wait']
+        with self.assertRaises(AssertionError) as caught:
+            self.run_cmd(loop, bound_seconds=5)
+        self.assertIn("timed out", str(caught.exception))
+        # On a loaded host `sh` may not have started its child within the
+        # bound; then there is no child to have survived.
+        if not pid_file.exists():
+            return
+        child = int(pid_file.read_text(encoding="utf-8").strip())
+        # The group was SIGKILLed; once the orphan is reaped it no longer exists.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and Path(f"/proc/{child}").exists():
+            time.sleep(0.05)
+        self.assertFalse(Path(f"/proc/{child}").exists(), "the timed-out command's child survived")
 
 
 class MissingEntryPointTests(HookFixture):

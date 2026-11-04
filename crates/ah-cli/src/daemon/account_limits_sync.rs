@@ -695,14 +695,39 @@ mod tests {
             .expect("the hub's socket address");
         // One port free on both loopback addresses: the relay listens on
         // `127.0.0.2`, nothing on `127.0.0.3`.
-        let relay = (0..50)
-            .find_map(|_| {
-                let relay = std::net::TcpListener::bind(("127.0.0.2", 0)).ok()?;
-                let port = relay.local_addr().ok()?.port();
-                std::net::TcpListener::bind(("127.0.0.3", port)).ok()?;
-                Some(relay)
-            })
-            .expect("a port free on both loopback addresses");
+        //
+        // Those two addresses exist on Linux, which puts the whole of
+        // 127.0.0.0/8 on the loopback interface, and not on macOS, which
+        // configures 127.0.0.1 alone and needs `ifconfig lo0 alias 127.0.0.2`
+        // for the rest. This test needs two origins differing only by host at
+        // one port, so unlike the rest-client test it cannot be rewritten onto
+        // one address with two ports. Where the aliases are absent it records
+        // a skip rather than failing: a missing loopback alias is the host's
+        // state, not a defect in the sync worker.
+        let aliases_present = std::net::TcpListener::bind(("127.0.0.2", 0)).is_ok();
+        let relay = (0..50).find_map(|_| {
+            let relay = std::net::TcpListener::bind(("127.0.0.2", 0)).ok()?;
+            let port = relay.local_addr().ok()?.port();
+            std::net::TcpListener::bind(("127.0.0.3", port)).ok()?;
+            Some(relay)
+        });
+        let Some(relay) = relay else {
+            let reason = if aliases_present {
+                "no port was free on both 127.0.0.2 and 127.0.0.3 in 50 tries".to_string()
+            } else {
+                "127.0.0.2 is not bindable on this host: macOS configures only                  127.0.0.1 on lo0, so this test's two same-port origins need                  `ifconfig lo0 alias 127.0.0.2` (and .3) to exist"
+                    .to_string()
+            };
+            ci_skip_tracker::record_skipped_test(
+                "al49_a_hub_slower_than_the_cap_is_not_unreachable_for_the_sync_worker",
+                &reason,
+            );
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!("[skip al49_a_hub_slower_than_the_cap...] {reason}");
+            }
+            return;
+        };
         let port = relay.local_addr().expect("its address").port();
         relay.set_nonblocking(true).expect("non-blocking");
         let relay = tokio::net::TcpListener::from_std(relay).expect("the relay");

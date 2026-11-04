@@ -180,6 +180,12 @@ pub mod tray_metrics;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod webui_assets;
+/// The WebUI passkey of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2b):
+/// the sign-in mode, the relying party, the passkey store and the ceremony checks.
+pub mod webui_passkey;
+/// The WebUI password of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2a):
+/// the hash store, the sign-in endpoint and its throttle.
+pub mod webui_password;
 pub mod whatsapp_inbound;
 /// Graph-Workflows GW3 — the server's validation of workflow-graph
 /// definitions: the contract crate's validator with this server's JSON Schema

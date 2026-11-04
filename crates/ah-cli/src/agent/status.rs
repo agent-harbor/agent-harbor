@@ -590,6 +590,15 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::SessionActivityObservation(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] {}: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.name),
+                    String::from_utf8_lossy(&e.payload)
+                );
+            }
             SessionEvent::SessionGitCommitAttributed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

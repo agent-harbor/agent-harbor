@@ -161,14 +161,21 @@ impl BuildVmCleanupWatchdogCommand {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let pid = command.spawn().map(|child| child.id()).with_context(|| {
+        // The watchdog is a backstop for a crash of this process, so it must be
+        // able to outlive it: it is never killed or waited for here. It is
+        // spawned into a `ReapOnDrop` that the returned guard keeps for the
+        // whole build, so once the build writes the completion sentinel and
+        // drops the guard it is reaped, not left a zombie of a long-lived
+        // caller such as `ah agent start` (`specs/Auto-Daemonization.md` --
+        // "Reaping what a long-lived process spawns").
+        let process = ah_proc_contain::ReapOnDrop::spawn(&mut command).with_context(|| {
             format!(
                 "spawn build VM cleanup watchdog '{}'",
                 self.executable.display()
             )
         })?;
         Ok(SpawnedBuildVmCleanupWatchdog {
-            pid,
+            process,
             vm_id: vm_id.clone(),
             watchdog_token,
             retain_file,
@@ -181,7 +188,11 @@ impl BuildVmCleanupWatchdogCommand {
 }
 
 struct SpawnedBuildVmCleanupWatchdog {
-    pid: u32,
+    /// The watchdog process. Its fields drop after [`Drop::drop`] below has
+    /// written the completion sentinel, so the reaper thread the handle passes
+    /// the child to only waits for the watchdog to see the sentinel and exit.
+    /// Nothing else may wait for its pid.
+    process: ah_proc_contain::ReapOnDrop,
     vm_id: VmId,
     watchdog_token: String,
     retain_file: PathBuf,
@@ -192,6 +203,10 @@ struct SpawnedBuildVmCleanupWatchdog {
 }
 
 impl SpawnedBuildVmCleanupWatchdog {
+    fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
     fn retain_failed_vm(&mut self) -> anyhow::Result<()> {
         let mut sentinel = std::fs::OpenOptions::new()
             .create_new(true)
@@ -947,7 +962,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if let Some(watchdog) = cleanup_guard.cleanup_watchdog() {
             tracing::info!(
                 vm_id = %vm_id,
-                watchdog_pid = watchdog.pid,
+                watchdog_pid = watchdog.pid(),
                 "spawned build VM cleanup watchdog"
             );
         }
@@ -4433,7 +4448,7 @@ tags = ["latest"]
         assert!(
             !child_pgid.trim().is_empty(),
             "watchdog pid {} did not record its process group in {}",
-            watchdog.pid,
+            watchdog.pid(),
             pgid_file.display()
         );
         let parent_pgid_output = Command::new("ps")
@@ -4451,6 +4466,109 @@ tags = ["latest"]
             child_pgid.trim(),
             parent_pgid.trim(),
             "watchdog must not inherit the reviewer's process group; otherwise reviewer cancellation kills the cleanup backstop before it can delete temporary VMs"
+        );
+    }
+
+    /// A build leaves no zombie of its build-VM cleanup watchdog.
+    ///
+    /// The watchdog is a separate process that runs through the build and
+    /// exits once the build writes its completion file. The driver used to
+    /// keep only its pid, so a long-lived caller (`ah agent start`
+    /// materializing a starting point in-process) kept one zombie per build VM
+    /// (`specs/Auto-Daemonization.md` -- "Reaping what a long-lived process
+    /// spawns"). The stand-in behaves like the real watchdog: it runs until
+    /// the completion file it was given exists. Nothing here waits for it;
+    /// `ah_test_process_tree::children` reads `/proc` without `waitpid`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_reaps_its_cleanup_watchdog_after_signalling_completion() {
+        use ah_test_process_tree::children::assert_reaped_within_budget;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write(&root.join("second.sh"), "#!/bin/sh\necho second\n");
+        let pid_file = root.join("watchdog-pid");
+        let stand_in = root.join("watchdog-stand-in");
+        ah_test_process_tree::write_executable(
+            &stand_in,
+            format!(
+                "#!/bin/sh\necho $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+                 completion=\n\
+                 while [ $# -gt 0 ]; do\n\
+                 if [ \"$1\" = --completion-file ]; then completion=\"$2\"; fi\n\
+                 shift\n\
+                 done\n\
+                 [ -n \"$completion\" ] || exit 2\n\
+                 while [ ! -e \"$completion\" ]; do sleep 0.02; done\n\
+                 exit 0\n",
+                pid = pid_file.display()
+            ),
+        )
+        .expect("write watchdog stand-in");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let work_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+        let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
+        let outcome = driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions {
+                    no_cache: true,
+                    cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
+                        executable: stand_in,
+                        args_before_vm_id: Vec::new(),
+                        args_after_vm_id: Vec::new(),
+                    }),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build");
+        assert!(
+            !outcome.cache_hit,
+            "the watchdog regression needs a real VM build, not a cache hit"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            let recorded = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if let Ok(pid) = recorded.trim().parse::<u32>() {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the watchdog stand-in never started; dir {}",
+                root.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let completion = std::fs::read_dir(work_dir.path().join("cleanup-watchdogs"))
+            .expect("watchdog root")
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "complete"));
+        let log_path = test_log_path("build-vm-cleanup-watchdog-reaping");
+        write(
+            &log_path,
+            &format!("watchdog_pid={pid}\nfixture_dir={}\n", root.display()),
+        );
+        assert!(
+            completion,
+            "a successful build must write the watchdog's completion file"
+        );
+
+        assert_reaped_within_budget(
+            &[pid],
+            &format!(
+                "the build VM cleanup watchdog after the build (diagnostic log: {})",
+                log_path.display()
+            ),
         );
     }
 

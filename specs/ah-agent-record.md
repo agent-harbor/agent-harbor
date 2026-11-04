@@ -72,10 +72,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--fast`
 
 - Replay the complete `.ahr` file immediately, producing the file state of all lines. Print the final state to the current terminal.
+- The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
+- Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
+- When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
 
 #### `--no-colors`
 
-Don't emit ANSI color codes when replaying or emitting the final state.
+Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
 
 #### `--print-meta`
 
@@ -125,6 +128,8 @@ Replay Pipeline:
    - Finally to the **viewer** for real-time display
 
 4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
+
+   The native view keeps the text attributes the agent draws with as well as its colors: bold (SGR 1), dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7) reach the viewer's terminal on the cells the agent set them on, and nowhere else. Dim matters in particular: Claude Code draws its empty-prompt placeholder (`Try "..."`) and its post-turn suggestion dim, and without the attribute they cannot be told from text the user typed. The recorder's vt100 parser does not track blink (SGR 5), hidden (SGR 8) or strikethrough (SGR 9), so those are not reproduced. The viewer's own dimming of the lines after a selected moment's branch point (§6.0.1) is applied on top of the agent's attributes.
 
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
@@ -1198,6 +1203,15 @@ producing output. Lines therefore have two numberings:
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
 
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
+
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line
 map and the scroll indicator (§6) are all absolute, and only `TerminalState`
@@ -1205,9 +1219,26 @@ converts to in-memory indices when it reads a line's content. The window may
 start no earlier than the oldest held line (`Home` lands there) and ends at the
 newest line. Selecting a moment whose line has dropped off the top lands the
 window on the oldest held line; the inline task entry is not drawn there,
-because the line it would sit on is gone. Reaching the cap therefore only discards the oldest lines: the
+because the line it would sit on is gone. Such a jump never lands silently:
+the status row shows "this moment's output is no longer held; showing the
+oldest line kept" at its left edge, in the warning style of the relay notice
+and after it, separated by a middle dot, when both are up. The notice is
+transient, like the exit confirmation: the next key clears it, wherever
+that key goes (a viewer command, the instruction overlay and its `Esc`, or the
+agent), as does a wheel scroll; the next moment jump shows it again only if
+that moment has dropped off too. Reaching the cap therefore only discards the oldest lines: the
 viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
+
+Replay for `branch-points` (3) follows the same rule: it replays the
+recording through a `TerminalState` with the live recorder's cap, walks the
+held lines in the absolute numbering, and prints each moment immediately
+before the line it was recorded at, so a moment recorded after the cap is
+printed next to its own line's text. A moment whose line has dropped off the
+top is not lost: it is printed before the oldest held line, ahead of every
+line, in recording order, and its `line` field in the JSON, Markdown and CSV
+output still reports the absolute line it was recorded at (1-based in
+Markdown and CSV).
 
 ---
 

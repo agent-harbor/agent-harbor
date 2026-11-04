@@ -249,6 +249,14 @@ Installers and package post-install hooks activate a new version as follows:
    successor fails before takeover, the previous current pointer remains in
    place. If no daemon is active, activation succeeds after publishing the
    current pointer and the next `ah` invocation starts the new version.
+   Except that a live daemon that already runs what the activation would start is kept,
+   and only the current pointer is published: its identity executable is the
+   daemon binary the activation would hand over to and, where the process's
+   environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
+   version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+   every switch, so without this rule an unchanged pin restarted the daemon
+   every time (issue
+   `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 
@@ -483,11 +491,11 @@ depend on Electron and Playwright, which were previously only in the GUI package
 Maintaining two packages created a confusing situation where the "CLI" package could not
 perform core workflows.
 
-| Package                 | Contents                                                                                                          | Use Case                                                               |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `agent-harbor-fs`       | `agentharborfs-fuse`, `agentharborfs-daemon`, AgentHarborFS interpose shim                                        | Users who only need filesystem mounts and AgentHarborFS branch support |
-| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                           | AI coding agent integrations                                           |
-| `agent-harbor`          | `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentharborfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                      |
+| Package                 | Contents                                                                                                                           | Use Case                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `agent-harbor-fs`       | `agentharborfs-fuse`, `agentharborfs-daemon`, AgentHarborFS interpose shim                                                         | Users who only need filesystem mounts and AgentHarborFS branch support |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                                            | AI coding agent integrations                                           |
+| `agent-harbor`          | `ah`, `ah-background`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentharborfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                      |
 
 ### System Dependencies
 
@@ -2426,11 +2434,12 @@ do not have Nix.
 
 ### Linux
 
-| Binary Type           | Requirement                                                               | Verification                          |
-| --------------------- | ------------------------------------------------------------------------- | ------------------------------------- |
-| Portable (patchelf'd) | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2` | `scripts/verify-portable-*.sh`        |
-| Musl static           | `ldd` reports "statically linked" or "not a dynamic executable"           | `scripts/verify-portable-*.sh`        |
-| AI coding agents      | Same as above — no `/nix/store` references                                | `scripts/verify-portable-ai-tools.sh` |
+| Binary Type                          | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Verification                                                                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Portable (patchelf'd)                | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `scripts/verify-portable-*.sh`                                                                                                                              |
+| Musl static                          | `ldd` reports "statically linked" or "not a dynamic executable"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `scripts/verify-portable-*.sh`                                                                                                                              |
+| AI coding agents                     | Same as above — no `/nix/store` references                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `scripts/verify-portable-ai-tools.sh`                                                                                                                       |
+| Background Process (`ah-background`) | GTK cannot be linked statically, so it ships its own glibc loader (`ld.so`) and its complete ELF closure, including the libraries loaded with `dlopen` (appindicator, xkbcommon, Wayland, X11, libglvnd, the Vulkan loader), with a bundled font, `fonts.conf` and XKB data, under `lib/ah-background/`. The launcher (`bin/ah-background` in the `ah-background-portable` Nix output, `resources/cli/ah-background` in the Electron packages) runs it through that loader with `FONTCONFIG_FILE` and `XKB_CONFIG_ROOT` set, so it needs neither the system linker nor a minimum host glibc. No `/nix/store` loader, RPATH or path `NEEDED` entry; every `NEEDED` library is bundled; every file matches `runtime.json` and is the build architecture. | `scripts/linux-background-package.py verify`, run when the Nix package is built, when `build-cli-linux-*` stages it and in electron-builder `afterPack.cjs` |
 
 ### macOS
 

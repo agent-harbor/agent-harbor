@@ -82,10 +82,16 @@
 //! that makes a freshly written file fail to execute with `ETXTBSY` while
 //! other test threads spawn processes (see [`executable`]).
 //!
+//! # Reaping
+//!
+//! A test that proves code reaps the helpers it spawns asks the Linux-only
+//! `children` module which of them are still children of the test process.
+//!
 //! Unix only: on other targets the crate is empty.
 
 #![cfg(unix)]
 
+pub mod children;
 pub mod executable;
 mod scan;
 

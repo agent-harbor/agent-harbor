@@ -47,6 +47,13 @@ pub struct BootstrapTokenScope {
     /// fleet. Carried on the server-minted token for the reason
     /// `owner_user_id` is: the redeeming daemon never chooses its own scope.
     pub session: Option<ah_local_db::SvidSessionScope>,
+    /// Executor-Enrollment §3.1.1, K2, decision D4: the managed class of a
+    /// platform-provisioned host. `Some` only from
+    /// [`super::ManagedHostTokenMinter`], the enrollment authority the
+    /// platform's orchestrator mints through; every REST mint (the operator
+    /// bootstrap token, self-enrollment, `/vm-sessions/launch`) passes `None`,
+    /// so no request and no executor can obtain a managed-class issuance.
+    pub managed: Option<ah_local_db::ManagedExecutorClass>,
     /// Hint about which capabilities the VM is expected to
     /// advertise once it comes up. The server treats it as
     /// opaque for now (recorded in the JWT claims, surfaced in
@@ -98,6 +105,22 @@ pub struct BootstrapTokenClaims {
     /// The session's instance lease, when one records the VM.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub lease_id: Option<String>,
+    /// The session's hard deadline (Unix seconds; K2, decision D5): the SVID
+    /// the token redeems never outlives it. Absent on a token minted before
+    /// the deadline existed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub session_deadline: Option<i64>,
+    /// `"managed"` for a platform-provisioned host's token (K2, decision D4),
+    /// absent (or `"standard"`) for every other.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub executor_class: Option<String>,
+    /// The operating system the platform provisioned a managed host with.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub managed_os: Option<String>,
+    /// Whether the platform bound a managed host to a single principal, its
+    /// `owner_user_id` (K2, decision D6).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub single_principal: Option<bool>,
     /// Opaque hint about expected capability set.
     #[serde(default)]
     pub feature_set_hint: Vec<String>,
@@ -119,6 +142,7 @@ impl BootstrapTokenClaims {
                 Ok(Some(ah_local_db::SvidSessionScope {
                     session_id: session_id.to_string(),
                     lease_id: self.lease_id.clone().filter(|lease| !lease.trim().is_empty()),
+                    deadline: self.session_deadline,
                 }))
             }
             (Some(scope), _) => Err(BootstrapTokenError::InvalidToken(format!(
@@ -128,17 +152,89 @@ impl BootstrapTokenClaims {
     }
 }
 
-/// The scope, session and lease claims of a token minted for `session`.
-fn session_claims(
-    session: Option<ah_local_db::SvidSessionScope>,
-) -> (Option<String>, Option<String>, Option<String>) {
-    match session {
-        None => (None, None, None),
+impl BootstrapTokenClaims {
+    /// The managed class this token's issuance records
+    /// (Executor-Enrollment §3.1.1, K2, decision D4), or `None` for a
+    /// standard executor. A class this binary does not know, a managed claim
+    /// without a known operating system, a managed claim on a per-session
+    /// VM's token, a single-principal binding with no principal, or any
+    /// managed field on a standard token is an invalid token: an issuance
+    /// this server cannot classify must never be recorded.
+    pub fn managed_class(
+        &self,
+    ) -> Result<Option<ah_local_db::ManagedExecutorClass>, BootstrapTokenError> {
+        let invalid = |detail: &str| Err(BootstrapTokenError::InvalidToken(detail.to_string()));
+        match self.executor_class.as_deref() {
+            None | Some(ah_local_db::EXECUTOR_CLASS_STANDARD) => {
+                if self.managed_os.is_some() || self.single_principal.is_some() {
+                    return invalid("a standard token carries managed-class fields");
+                }
+                Ok(None)
+            }
+            Some(ah_local_db::EXECUTOR_CLASS_MANAGED) => {
+                let Some(os) =
+                    self.managed_os.as_deref().and_then(ah_local_db::ManagedHostOs::parse)
+                else {
+                    return invalid("a managed-class token names no known operating system");
+                };
+                if self.scope.as_deref() == Some(ah_local_db::SVID_SCOPE_SESSION) {
+                    return invalid("a per-session VM's token cannot be managed-class");
+                }
+                let single_principal = self.single_principal.unwrap_or(false);
+                let names_principal =
+                    self.owner_user_id.as_deref().is_some_and(|owner| !owner.trim().is_empty());
+                if single_principal && !names_principal {
+                    return invalid("a single-principal managed token names no principal");
+                }
+                Ok(Some(ah_local_db::ManagedExecutorClass {
+                    os,
+                    single_principal,
+                }))
+            }
+            Some(_) => invalid("the token's executor class is unknown"),
+        }
+    }
+}
+
+/// The claims of a token minted for `scope`, under `jti`, issued at `iat`
+/// and expiring at `exp`.
+fn claims_for(scope: BootstrapTokenScope, jti: String, iat: i64, exp: i64) -> BootstrapTokenClaims {
+    let (scope_claim, session_id, lease_id, session_deadline) = match scope.session {
+        None => (None, None, None, None),
         Some(session) => (
             Some(ah_local_db::SVID_SCOPE_SESSION.to_string()),
             Some(session.session_id),
             session.lease_id,
+            session.deadline,
         ),
+    };
+    let (executor_class, managed_os, single_principal) = match scope.managed {
+        None => (None, None, None),
+        Some(managed) => (
+            Some(ah_local_db::EXECUTOR_CLASS_MANAGED.to_string()),
+            Some(managed.os.as_str().to_string()),
+            Some(managed.single_principal),
+        ),
+    };
+    BootstrapTokenClaims {
+        jti,
+        iss: ISS.to_string(),
+        aud: AUD.to_string(),
+        exp,
+        iat,
+        vm_id: scope.vm_id,
+        org_id: scope.org_id,
+        team_id: scope.team_id,
+        owner_user_id: scope.owner_user_id,
+        project_id: scope.project_id,
+        scope: scope_claim,
+        session_id,
+        lease_id,
+        session_deadline,
+        executor_class,
+        managed_os,
+        single_principal,
+        feature_set_hint: scope.feature_set_hint,
     }
 }
 
@@ -218,23 +314,7 @@ impl BootstrapTokenIssuer {
     ) -> Result<MintedToken, BootstrapTokenError> {
         let now = Utc::now().timestamp();
         let exp = scope.expires_at.map(|t| t.timestamp()).unwrap_or(now + self.default_ttl_secs);
-        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
-        let claims = BootstrapTokenClaims {
-            jti: jti.clone(),
-            iss: ISS.to_string(),
-            aud: AUD.to_string(),
-            exp,
-            iat: now,
-            vm_id: scope.vm_id,
-            org_id: scope.org_id,
-            team_id: scope.team_id,
-            owner_user_id: scope.owner_user_id,
-            project_id: scope.project_id,
-            scope: scope_claim,
-            session_id,
-            lease_id,
-            feature_set_hint: scope.feature_set_hint,
-        };
+        let claims = claims_for(scope, jti.clone(), now, exp);
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
@@ -257,23 +337,7 @@ impl BootstrapTokenIssuer {
     ) -> Result<MintedToken, BootstrapTokenError> {
         let jti = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
-        let (scope_claim, session_id, lease_id) = session_claims(scope.session);
-        let claims = BootstrapTokenClaims {
-            jti: jti.clone(),
-            iss: ISS.to_string(),
-            aud: AUD.to_string(),
-            exp: exp_unix,
-            iat: now,
-            vm_id: scope.vm_id,
-            org_id: scope.org_id,
-            team_id: scope.team_id,
-            owner_user_id: scope.owner_user_id,
-            project_id: scope.project_id,
-            scope: scope_claim,
-            session_id,
-            lease_id,
-            feature_set_hint: scope.feature_set_hint,
-        };
+        let claims = claims_for(scope, jti.clone(), now, exp_unix);
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
@@ -333,6 +397,7 @@ mod tests {
             session: None,
             feature_set_hint: vec!["browser.automation".to_string()],
             expires_at: None,
+            managed: None,
         }
     }
 
@@ -347,6 +412,7 @@ mod tests {
         let session = ah_local_db::SvidSessionScope {
             session_id: "vm-session-1".to_string(),
             lease_id: Some("lease-1".to_string()),
+            deadline: None,
         };
         let minted = issuer
             .mint_with_jti(
@@ -415,5 +481,102 @@ mod tests {
         let issuer_b = BootstrapTokenIssuer::with_secret(b"sec-b".to_vec());
         let minted = issuer_a.mint(scope()).expect("mint");
         assert!(issuer_b.validate(&minted.token).is_err());
+    }
+
+    /// K2b (Executor-Enrollment §3.1.1, D4, D5): a managed host's token
+    /// carries its class, OS and binding, and a per-session VM's carries its
+    /// deadline; all survive the round trip. A token whose class this server
+    /// cannot place is refused rather than read as a standard executor's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_managed_class_claim_and_a_session_deadline_round_trip_and_bad_claims_are_refused() {
+        let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
+        let class = ah_local_db::ManagedExecutorClass {
+            os: ah_local_db::ManagedHostOs::Windows,
+            single_principal: true,
+        };
+        let managed = issuer
+            .mint(BootstrapTokenScope {
+                owner_user_id: Some("user-alice".to_string()),
+                managed: Some(class),
+                ..scope()
+            })
+            .expect("mint");
+        let claims = issuer.validate(&managed.token).expect("validate");
+        assert_eq!(claims.managed_class().expect("a known class"), Some(class));
+        assert_eq!(claims.session_scope().expect("a known scope"), None);
+
+        let standard = issuer.validate(&issuer.mint(scope()).expect("mint").token).expect("ok");
+        assert_eq!(standard.managed_class().expect("standard"), None);
+        assert_eq!(
+            standard.executor_class, None,
+            "a standard token carries no class"
+        );
+
+        let session = ah_local_db::SvidSessionScope {
+            session_id: "vm-session-1".to_string(),
+            lease_id: Some("lease-1".to_string()),
+            deadline: Some(1_900_000_000),
+        };
+        let claims = issuer
+            .validate(
+                &issuer
+                    .mint(BootstrapTokenScope {
+                        session: Some(session.clone()),
+                        ..scope()
+                    })
+                    .expect("mint")
+                    .token,
+            )
+            .expect("validate");
+        assert_eq!(claims.session_deadline, Some(1_900_000_000));
+        assert_eq!(claims.session_scope().expect("session"), Some(session));
+
+        let refused = |claims: BootstrapTokenClaims, what: &str| {
+            assert!(
+                matches!(
+                    claims.managed_class(),
+                    Err(BootstrapTokenError::InvalidToken(_))
+                ),
+                "{what} must be refused: {claims:?}"
+            );
+        };
+        let base = issuer.validate(&managed.token).expect("validate");
+        refused(
+            BootstrapTokenClaims {
+                executor_class: Some("platinum".to_string()),
+                ..base.clone()
+            },
+            "an unknown class",
+        );
+        refused(
+            BootstrapTokenClaims {
+                managed_os: Some("plan9".to_string()),
+                ..base.clone()
+            },
+            "an unknown OS",
+        );
+        refused(
+            BootstrapTokenClaims {
+                owner_user_id: None,
+                ..base.clone()
+            },
+            "a single-principal binding with no principal",
+        );
+        refused(
+            BootstrapTokenClaims {
+                scope: Some(ah_local_db::SVID_SCOPE_SESSION.to_string()),
+                session_id: Some("vm-session-1".to_string()),
+                ..base.clone()
+            },
+            "a managed per-session VM",
+        );
+        refused(
+            BootstrapTokenClaims {
+                executor_class: None,
+                ..base
+            },
+            "managed fields on a standard token",
+        );
     }
 }

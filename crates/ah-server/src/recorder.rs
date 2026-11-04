@@ -52,6 +52,10 @@ const DEFAULT_DISCONNECTED_RECORDER_GRACE: Duration = Duration::from_secs(2);
 /// within it, so its session is never stopped at all.
 const DEFAULT_STARTUP_RECONCILIATION_GRACE: Duration = Duration::from_secs(12);
 
+/// How often the start checks a session whose recorder process outlived the
+/// grace without reconnecting, to stop it once that process is gone.
+const LIVE_RECORDER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Wall-clock bound on [`DaemonSessionClient::close`]'s final best-effort
 /// flush.
 ///
@@ -514,6 +518,17 @@ impl RecordingAggregator {
                         );
                     }
                 };
+                // The next daemon's start must not stop this session while
+                // this process lives (`session_adoption::record_recorder_process`).
+                if let Some(pid) = peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
+                    if let Err(error) = crate::session_adoption::record_recorder_process(
+                        &self.inner.recordings_dir,
+                        &session_id,
+                        pid,
+                    ) {
+                        warn!(session_id = %session_id, %error, "could not record the session's recorder process");
+                    }
+                }
                 return self.serve_recorder_control(stream, claim, session_socket).await;
             }
             other => {
@@ -891,57 +906,109 @@ impl RecordingAggregator {
 
     async fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
         let mut marked = 0;
+        let mut recorder_alive = Vec::new();
         for session_id in &self.inner.startup_reconciliation_candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
             }
-
-            let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
-            if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
-                continue;
-            }
-            // Decided and written under the adoption lock, so a recorder that
-            // registers meanwhile either is seen here or sees this stop.
-            let _adoption = self.inner.adoption.lock().await;
-            if self.session_has_active_connection(session_id) {
-                continue;
-            }
-            let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
-                continue;
-            };
-            let Some(status) = lifecycle.latest_status.as_ref() else {
-                continue;
-            };
-            if is_terminal_status(status) {
-                continue;
-            }
-
-            let ts = chrono::Utc::now().timestamp_millis() as u64;
-            // Marked as the start's own stop, so the session's recorder can
-            // still revive it. A session whose agent's exit is recorded has
-            // ended: its stop is unmarked and nothing revives it.
-            if !lifecycle.exited {
-                self.write_event(session_id, &startup_reconciliation_mark(ts));
-            }
-            self.write_event(
+            // Its recorder still runs and has not reconnected yet (an idle
+            // event producer reconnects only with its next event): it is not
+            // stopped while that process lives (specs/Live-Upgrades.md
+            // § Daemon replacement).
+            if crate::session_adoption::recorded_recorder_alive(
+                &self.inner.recordings_dir,
                 session_id,
-                &SessionEvent::status(SessionStatus::Stopped, ts),
-            );
-            // A terminal marker for a session nobody records any more.
-            self.inner.registry.finalize_session(session_id);
-            self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
-                .await;
-            self.sync_recordings_index(session_id).await;
+            ) {
+                recorder_alive.push(session_id.clone());
+                continue;
+            }
+            if self.mark_stale_recording_stopped(session_id).await {
+                marked += 1;
+            }
+        }
+        if !recorder_alive.is_empty() {
             tracing::info!(
-                event = "daemon_startup_session_marked_stale",
-                session_id = %session_id,
-                pass = "recordings",
-                reason = "no active connection after the startup grace",
-                "marked a stale recording session stopped"
+                sessions = ?recorder_alive,
+                "left running the sessions whose recorder process lives; each is stopped only if it exits before reconnecting"
             );
-            marked += 1;
+            self.watch_live_recorders(recorder_alive);
         }
         marked
+    }
+
+    /// Stop each of `sessions` once its recorder process exits without having
+    /// reconnected; leave it once a recorder connection is back.
+    fn watch_live_recorders(&self, mut sessions: Vec<String>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            while !sessions.is_empty() {
+                tokio::time::sleep(LIVE_RECORDER_POLL_INTERVAL).await;
+                let mut waiting = Vec::new();
+                for session_id in sessions {
+                    if this.session_has_active_connection(&session_id) {
+                        continue;
+                    }
+                    if crate::session_adoption::recorded_recorder_alive(
+                        &this.inner.recordings_dir,
+                        &session_id,
+                    ) {
+                        waiting.push(session_id);
+                        continue;
+                    }
+                    this.mark_stale_recording_stopped(&session_id).await;
+                }
+                sessions = waiting;
+            }
+        });
+    }
+
+    /// Stop one session a previous daemon left non-terminal, unless a
+    /// recorder connection for it is back. Returns whether it was stopped.
+    async fn mark_stale_recording_stopped(&self, session_id: &str) -> bool {
+        let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
+            return false;
+        }
+        // Decided and written under the adoption lock, so a recorder that
+        // registers meanwhile either is seen here or sees this stop.
+        let _adoption = self.inner.adoption.lock().await;
+        if self.session_has_active_connection(session_id) {
+            return false;
+        }
+        let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
+            return false;
+        };
+        let Some(status) = lifecycle.latest_status.as_ref() else {
+            return false;
+        };
+        if is_terminal_status(status) {
+            return false;
+        }
+
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+        // Marked as the start's own stop, so the session's recorder can
+        // still revive it. A session whose agent's exit is recorded has
+        // ended: its stop is unmarked and nothing revives it.
+        if !lifecycle.exited {
+            self.write_event(session_id, &startup_reconciliation_mark(ts));
+        }
+        self.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Stopped, ts),
+        );
+        // A terminal marker for a session nobody records any more.
+        self.inner.registry.finalize_session(session_id);
+        self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
+            .await;
+        self.sync_recordings_index(session_id).await;
+        tracing::info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "recordings",
+            reason = "no active connection after the startup grace",
+            "marked a stale recording session stopped"
+        );
+        true
     }
 
     /// Adopt a session whose recorder just registered (its event producer or
@@ -1318,11 +1385,19 @@ impl RecordingAggregator {
                     return;
                 }
                 let seq = payload.seq;
-                match payload.decode_event() {
-                    Ok(event) => {
-                        self.write_event(session_id, &event);
-                        self.persist_selected_model(session_id, &event).await;
-                        self.enqueue_upstream(session_id, seq, &event);
+                match payload.decode_events() {
+                    Ok(events) => {
+                        // A legacy frame carries the park and its kind under one seq. Upstream
+                        // takes the park only: the kind would reuse the seq, and the uploader
+                        // rejects a batch whose seqs do not run on (the session upload would
+                        // then abort). The kind is still written locally.
+                        for (index, event) in events.iter().enumerate() {
+                            self.write_event(session_id, event);
+                            self.persist_selected_model(session_id, event).await;
+                            if index == 0 {
+                                self.enqueue_upstream(session_id, seq, event);
+                            }
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -1387,6 +1462,13 @@ impl RecordingAggregator {
                     ts,
                 );
                 self.write_event(session_id, &event);
+                // A failed exit is also the session's failure reason: an
+                // `error` event, which the session API reads as
+                // `failure_reason` when nothing earlier explained the failure
+                // (`specs/REST-Service/API.md` § "List Sessions").
+                if let Some(reason) = agent_exit_failure_reason(code) {
+                    self.write_event(session_id, &SessionEvent::error(reason, ts));
+                }
             }
             // The terminal stream itself. The recorder persists it to its own
             // `recording.ahr`; here it only has to reach terminal followers.
@@ -1647,6 +1729,68 @@ fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: 
 
 fn is_terminal_status(status: &SessionStatus) -> bool {
     status.is_terminal()
+}
+
+/// The exit status a recorder reports when its child ended without one: the
+/// PTY closed before an exit was observed (`ah-tui` `record.rs`).
+const EXIT_STATUS_UNKNOWN: u32 = u32::MAX;
+
+/// Why a session failed, given the exit status its recorder reported for the
+/// agent (`TaskManagerMessage::ExitStatus`), or `None` for a successful exit.
+///
+/// The text is `agent exited with status N`. A status of `128 + N` where `N`
+/// is one of the standard signals that end a process on this host is the
+/// shell's report of a process ended by that signal, and the signal is named:
+/// `agent exited with status 143 (SIGTERM)`.
+/// That reading is a convention, not proof: an agent can also choose to exit
+/// with such a status, which is why the number is always kept.
+/// `specs/REST-Service/API.md` § "List Sessions" (`failure_reason`).
+pub fn agent_exit_failure_reason(code: u32) -> Option<String> {
+    match code {
+        0 => None,
+        EXIT_STATUS_UNKNOWN => Some("agent ended without reporting an exit status".to_string()),
+        _ => Some(match code.checked_sub(128).and_then(signal_name) {
+            Some(signal) => format!("agent exited with status {code} ({signal})"),
+            None => format!("agent exited with status {code}"),
+        }),
+    }
+}
+
+/// The name of signal `number` on this host. Signal numbers differ between
+/// Unix systems (`SIGUSR1` is 10 on Linux and 30 on macOS), so the table is
+/// built from `libc`'s constants rather than from fixed numbers.
+#[cfg(unix)]
+fn signal_name(number: u32) -> Option<&'static str> {
+    const SIGNALS: &[(libc::c_int, &str)] = &[
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGILL, "SIGILL"),
+        (libc::SIGTRAP, "SIGTRAP"),
+        (libc::SIGABRT, "SIGABRT"),
+        (libc::SIGBUS, "SIGBUS"),
+        (libc::SIGFPE, "SIGFPE"),
+        (libc::SIGKILL, "SIGKILL"),
+        (libc::SIGUSR1, "SIGUSR1"),
+        (libc::SIGSEGV, "SIGSEGV"),
+        (libc::SIGUSR2, "SIGUSR2"),
+        (libc::SIGPIPE, "SIGPIPE"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGVTALRM, "SIGVTALRM"),
+        (libc::SIGPROF, "SIGPROF"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGXCPU, "SIGXCPU"),
+        (libc::SIGXFSZ, "SIGXFSZ"),
+        (libc::SIGSYS, "SIGSYS"),
+    ];
+    let number = libc::c_int::try_from(number).ok()?;
+    SIGNALS.iter().find(|(signal, _)| *signal == number).map(|(_, name)| *name)
+}
+
+/// Windows reports no signals through an exit status.
+#[cfg(not(unix))]
+fn signal_name(_number: u32) -> Option<&'static str> {
+    None
 }
 
 fn variant_name(msg: &TaskManagerMessage) -> &'static str {
@@ -3531,6 +3675,106 @@ mod tests {
         let path = events_ahr_path(tmp.path(), "sess-A");
         let events = reconstruct_session_events(&path).unwrap();
         assert_eq!(events.len(), 3, "expected 3 events, got {}", events.len());
+    }
+
+    /// `specs/REST-Service/API.md` § "List Sessions", `failure_reason`: the
+    /// text a non-zero agent exit becomes, with the signal named for a
+    /// `128 + N` status and nothing for a successful exit.
+    #[test]
+    fn agent_exit_failure_reason_names_the_status_and_its_signal() {
+        assert_eq!(agent_exit_failure_reason(0), None);
+        assert_eq!(
+            agent_exit_failure_reason(1).as_deref(),
+            Some("agent exited with status 1")
+        );
+        assert_eq!(
+            agent_exit_failure_reason(127).as_deref(),
+            Some("agent exited with status 127")
+        );
+        // 128 itself is no signal (signal 0 does not exist).
+        assert_eq!(
+            agent_exit_failure_reason(128).as_deref(),
+            Some("agent exited with status 128")
+        );
+        assert_eq!(
+            agent_exit_failure_reason(u32::MAX).as_deref(),
+            Some("agent ended without reporting an exit status")
+        );
+        // Past every signal number: a plain status, never a guess.
+        assert_eq!(
+            agent_exit_failure_reason(255).as_deref(),
+            Some("agent exited with status 255")
+        );
+        #[cfg(unix)]
+        for (signal, name) in [
+            (libc::SIGINT, "SIGINT"),
+            (libc::SIGKILL, "SIGKILL"),
+            (libc::SIGSEGV, "SIGSEGV"),
+            (libc::SIGTERM, "SIGTERM"),
+            (libc::SIGUSR1, "SIGUSR1"),
+        ] {
+            let status = 128 + signal as u32;
+            assert_eq!(
+                agent_exit_failure_reason(status),
+                Some(format!("agent exited with status {status} ({name})"))
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            agent_exit_failure_reason(143).as_deref(),
+            Some("agent exited with status 143 (SIGTERM)")
+        );
+    }
+
+    /// The recorder's `ExitStatus` frame: a failed exit is persisted as the
+    /// session's `error` event after its `[exit]` log line, which the session
+    /// API reads as `failure_reason`; a successful one adds no error.
+    #[tokio::test]
+    async fn a_failed_exit_status_is_recorded_as_the_sessions_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf());
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept_with_peer().await.unwrap();
+                agg_clone.handle_connection_from(stream, peer).await.unwrap();
+            }
+        });
+        for (session_id, code) in [("sess-exit-ok", 0), ("sess-exit-term", 143)] {
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            TaskManagerMessage::ExitStatus(code).write_to(&mut client).await.unwrap();
+            client.shutdown().await.ok();
+            drop(client);
+        }
+        server.await.unwrap();
+        drop(agg);
+
+        let errors_of = |session_id: &str| -> Vec<String> {
+            reconstruct_session_events(&events_ahr_path(tmp.path(), session_id))
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Error(error) => {
+                        Some(String::from_utf8_lossy(&error.message).into_owned())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(errors_of("sess-exit-ok").is_empty());
+        assert_eq!(
+            errors_of("sess-exit-term"),
+            vec![agent_exit_failure_reason(143).unwrap()]
+        );
     }
 
     #[tokio::test]

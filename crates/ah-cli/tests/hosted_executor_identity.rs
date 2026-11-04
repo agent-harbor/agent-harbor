@@ -656,6 +656,7 @@ impl Hosted {
                 self_enroll_mints_per_minute: None,
                 sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
                 executor_credential_key: ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY),
+                max_session_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -797,6 +798,7 @@ impl Hosted {
                 expires_at: now + 3_600,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");
@@ -1551,6 +1553,7 @@ async fn redeem_session_vm_token(
         Some("ah-local-default".to_string()),
         session_id,
         None,
+        None,
     );
     let minted = hosted.enrollment.token_issuer.mint(scope).expect("mint the VM's token");
     hosted
@@ -1952,6 +1955,7 @@ async fn hosted_a_renewal_racing_a_revocation_never_outlives_it() {
             expires_at: now + 3_600,
             revoked_at: None,
             session: None,
+            managed: None,
         },
     )
     .await

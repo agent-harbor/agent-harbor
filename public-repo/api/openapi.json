@@ -15512,6 +15512,41 @@
           }
         }
       },
+      "SessionActivityObservationEvent": {
+        "type": "object",
+        "description": "An activity observation the runner records (LU-M5): its name as the spec\nwrites it, and its JSON payload.",
+        "required": [
+          "name",
+          "payload",
+          "timestamp"
+        ],
+        "properties": {
+          "name": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The event's name as the spec writes it: `session.restart.capture` or\n`session.activity.discrepancy`. UTF-8 encoded for SSZ."
+          },
+          "payload": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The event's payload as a JSON document in UTF-8 text."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionAgentQuestionEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
@@ -17760,6 +17795,29 @@
               }
             ],
             "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionActivityObservationEvent",
+                "description": "An activity observation the runner records for a restart or a\ndiscrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and\n§ The agent's own report). Appended last, like every LU-M5 variant, so\nan older peer drops it and keeps the stream."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_activity_observation"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An activity observation the runner records for a restart or a\ndiscrepancy (LU-M5, `specs/Live-Upgrades.md` § The restart capture and\n§ The agent's own report). Appended last, like every LU-M5 variant, so\nan older peer drops it and keeps the stream."
           },
           {
             "allOf": [

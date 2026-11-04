@@ -7962,6 +7962,60 @@ fn custom_llm_api_only_skips_implicit_stored_credentials() {
     );
 }
 
+/// The production Nix layout: the wrapper `<out>/bin/ah` (`AH_BIN`) execs
+/// the binary in another store path, prepends `<out>/bin` to `PATH`, and the
+/// user's profile links to `<out>/bin/ah`. The agent keeps the profile route
+/// and loses `<out>/bin`, so after the host upgrades its `ah` is the host's
+/// current one; without a profile route, the launch prepends its own
+/// directory as before (issue
+/// 2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades).
+#[cfg(unix)]
+#[test]
+fn agent_path_reaches_ah_through_the_profile_not_a_pinned_store_path() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let make = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let out_bin = root.join("store-out").join("bin");
+    let cli_bin = root.join("store-cli").join("bin");
+    let other_out_bin = root.join("store-other-out").join("bin");
+    make(&out_bin.join("ah"));
+    make(&cli_bin.join("ah"));
+    make(&other_out_bin.join("ah"));
+    // ~/.nix-profile -> home-manager-path, whose bin/ah links to <out>/bin/ah.
+    let hm_path = root.join("store-hm-path");
+    std::fs::create_dir_all(hm_path.join("bin")).unwrap();
+    symlink(out_bin.join("ah"), hm_path.join("bin").join("ah")).unwrap();
+    let profile = root.join("profile");
+    symlink(&hm_path, &profile).unwrap();
+    let profile_bin = profile.join("bin");
+    let exe = cli_bin.join("ah");
+    let identity = out_bin.join("ah");
+    let join = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+    let path = join(&[&out_bin, &profile_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&path, &exe, Some(&identity)),
+        Some(join(&[&profile_bin, Path::new("/usr/bin")])),
+        "the pinned <out>/bin is dropped; the profile route stays"
+    );
+    let no_profile = join(&[&out_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&no_profile, &exe, Some(&identity)),
+        None,
+        "without a link to this build the launch prepends as before"
+    );
+    let other_build = join(&[&other_out_bin, Path::new("/usr/bin")]);
+    assert_eq!(
+        path_reaching_ah_through_a_link(&other_build, &exe, Some(&identity)),
+        None
+    );
+}
+
 /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.
 #[test]
 #[serial_test::serial(env)]
@@ -14782,6 +14836,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
     let socket = scratch.path().join("recorder.sock");
     let (_server, mut commands) = ah_recorder::ipc::IpcServer::start(
         ah_recorder::ipc::IpcServerConfig {
+            daemon_spawner: None,
             socket_path: socket.clone(),
         },
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),

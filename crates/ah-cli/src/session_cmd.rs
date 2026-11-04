@@ -601,9 +601,26 @@ pub struct SessionJoinArgs {
 pub struct SessionAttachArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The session to attach to (omitted with `--running`).
-    #[arg(required_unless_present = "running", conflicts_with = "running")]
+    /// The session to attach to (omitted with `--running` or `--launched`).
+    #[arg(
+        required_unless_present_any = ["running", "launched"],
+        conflicts_with_all = ["running", "launched"]
+    )]
     pub session_id: Option<String>,
+    /// The viewer of a launch whose run was started detached: `ah <agent>` in a
+    /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
+    /// viewer still owes the person who launched it).
+    ///
+    /// The viewer attaches like `ah session attach <ID>`, through this machine's
+    /// daemon when the runner has no socket of its own, and when the session
+    /// ends it exits with the agent's exit status. Closing the viewer leaves the
+    /// session running.
+    #[arg(
+        long = "launched",
+        value_name = "SESSION_ID",
+        conflicts_with_all = ["running", "split", "title"]
+    )]
+    pub launched: Option<String>,
     /// Watch without typing.
     ///
     /// Enforced on the machine running the session, not merely in this client
@@ -2141,15 +2158,19 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     if let Some(split) = args.split {
         return crate::session_attach_placement::attach_placed(config, &args, split.into()).await;
     }
+    let launched = args.launched.is_some();
     let session_id = args
-        .session_id
+        .launched
         .clone()
+        .or_else(|| args.session_id.clone())
         .context("a session id is required unless --running is given")?;
 
     let server = attach_server_choice(config, &args.rest);
 
     // Local first, and answered without any network call: an explicit socket,
-    // or one discoverable under this machine's session-socket directory.
+    // or one discoverable under this machine's session-socket directory. A
+    // detached run has none (its viewers attach through the daemon), so a miss
+    // falls through to the daemon route, as for any other attach.
     let local_socket = discover_session_socket(&session_id, None).ok();
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
@@ -2253,6 +2274,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             prediction_threshold,
             // The terminal crosses the network behind the daemon.
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            Some(stop_on_close(&session_id)),
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2285,10 +2307,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
+                Some(stop_on_close(&session_id)),
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
+            let close_target = session_id.clone();
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2316,6 +2340,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 } else {
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
+                Some(stop_on_close(&close_target)),
             )
             .await?
         }
@@ -2342,8 +2367,65 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
+    // A session that ended without a status the recorder reported exits 1: it
+    // must not look like the agent succeeded. A detach keeps the command's own 0.
+    let status = match &exit {
+        crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
+            Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        crate::session_attach_terminal::AttachExit::Detached => None,
+    };
     report_attach_exit(&session_id, exit);
+    if launched {
+        exit_as_the_agent_did(status);
+    }
     Ok(())
+}
+
+/// What the viewer's close command does: stop the session through the same
+/// `ah session stop` the command line runs, in the background, so the viewer
+/// keeps showing the session until it ends (`specs/CLI/session.md`).
+///
+/// The stop runs as a child process rather than through this process's own
+/// session handler, so it takes the same route a person's `ah session stop`
+/// takes, including the daemon and any server the session lives on.
+fn stop_on_close(session_id: &str) -> crate::session_attach_terminal::OnClose {
+    let session_id = session_id.to_string();
+    std::sync::Arc::new(move || {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(program)
+                .args(["session", "stop"])
+                .arg(&session_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    })
+}
+
+/// The exit status of a launched viewer whose session ended with no status the
+/// recorder reported: a failure, never a success the agent did not show.
+const UNREPORTED_STATUS_EXIT: u32 = 1;
+
+/// Exit with the agent's status, so a launch behaves in its pane as the agent
+/// ran in it (`specs/Live-Upgrades.md` § What the foreground viewer still owes).
+///
+/// Exits the process rather than returning: the viewer is the whole of this
+/// process, and the status must reach the shell that ran `ah <agent>`. The
+/// terminal guard has already been dropped by the time the attach returned.
+/// Without a status (the viewer detached) this returns and the command exits 0,
+/// as an ordinary attach does.
+fn exit_as_the_agent_did(status: Option<u32>) {
+    if let Some(code) = status {
+        // Shell exit statuses are a byte; a larger recorded value has no
+        // faithful form in one, so it is truncated as the shell would.
+        std::process::exit((code & 0xff) as i32);
+    }
 }
 
 /// Say which of the two things happened. "Detached" and "the session ended"
@@ -2360,7 +2442,7 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
                 session_id
             );
         }
-        AttachExit::SessionEnded => {
+        AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
         }
     }

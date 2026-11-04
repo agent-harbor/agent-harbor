@@ -361,6 +361,7 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
         SessionEvent::ProxySilence(_) => "proxy_silence",
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
+        SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",

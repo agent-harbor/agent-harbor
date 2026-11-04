@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `engineering-department` Workspace Template.
+#
+# One Principal / VP of Engineering directing specification authoring,
+# milestone planning, sandboxed implementation, adversarial code review and
+# automatic `agents` to `dev` promotion (specs/Workspace-Templates.md, "The
+# Six Built-In Workspace Templates"). Request categories are members of the
+# closed vocabulary of specs/Organizational-Context.md ("Request categories").
+name = "engineering-department"
+version = "1.0.0"
+title = "Engineering Department"
+description = "One engineering lead owning architecture, implementation, QA, and DevOps through specs, milestones, and cross-vendor review."
+readme = "README.md"
+categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+label = "Target branch for automatic promotion"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+label = "Minimum independent LLM vendors required for review sign-off"
+default = 2
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend envelope in USD for the engineering owner"
+default = 2500
+
+[workspace_template]
+autonomy_mode = "department-owner"
+enabled_practices = [
+  "spec-driven-development",
+  "agents-branch-workflow",
+  "workspace-coordinator",
+  "spec-index-agent",
+  "cross-vendor-review",
+  "reprobuild",
+]
+
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
+
+[[workspace_template.directories]]
+path = "specs"
+readme = """
+# specs
+
+Canonical technical, product, and departmental specifications.
+"""
+
+[[workspace_template.directories]]
+path = "milestones"
+readme = """
+# milestones
+
+Org-mode milestone plans and verification evidence.
+"""
+
+[[workspace_template.directories]]
+path = "issues"
+readme = """
+# issues
+
+Active issue files (deleting an issue file records its resolution).
+"""
+
+[[workspace_template.directories]]
+path = "specs/evidence"
+readme = """
+# specs/evidence
+
+Verification evidence cited by milestone files: test logs, review verdicts, and benchmark results.
+"""
+
+[[workspace_template.roles]]
+id = "engineering_owner"
+title = "Engineering Owner (Principal / VP of Engineering)"
+department = "engineering"
+grants = [
+  "requirements.change",
+  "task.create",
+  "task.steer",
+  "publication.approve",
+  "spend.approve",
+]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[workspace_template.escalation]
+default = ["engineering_owner"]
+"requirements.change" = ["engineering_owner"]
+"task.create" = ["engineering_owner"]
+"task.steer" = ["engineering_owner"]
+"publication.approve" = ["engineering_owner"]
+"spend.approve" = ["engineering_owner"]
+
+[[workspace_template.schedules]]
+id = "continuous-branch-promotion"
+title = "Continuous Branch Promotion"
+department = "engineering"
+cron = "*/15 * * * *"
+target = "@fleet-manager"
+owner_role = "engineering_owner"
+prompt = "Check whether the integration branch is green and ahead of its mainline. When it is, prepare the promotion to the configured target branch and run the required gates and review; hold the landing at publication.approve for the owner."
+
+[[workspace_template.schedules]]
+id = "daily-engineering-digest"
+title = "Daily Engineering Digest"
+department = "engineering"
+cron = "0 8 * * 1-5"
+target = "@coordinator"
+owner_role = "engineering_owner"
+prompt = "Summarize the last working day's commits, spec changes, milestone transitions, review verdicts, and open blockers into a concise engineering digest with citations."
+
+[[workspace_template.schedules]]
+id = "nightly-test-debt-sweep"
+title = "Nightly Test-Debt Sweep"
+department = "engineering"
+cron = "0 2 * * *"
+target = "@fleet-manager"
+owner_role = "engineering_owner"
+prompt = "Find skipped, ignored, flaky, and missing tests against the verification sections of the active milestones, and open an issue file for each gap with the evidence that exposes it."

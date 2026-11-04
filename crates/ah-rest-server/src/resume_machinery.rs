@@ -1153,11 +1153,18 @@ impl ProductionResumeMachinery {
             Some(ownership) => ZfsOwnedRunningAgent::wrap(handle, ownership),
             None => handle,
         };
-        let restore_events = context_reconstruction_events(
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let mut restore_events = context_reconstruction_events(
             forked.restore_method,
             forked.restore_warning.as_deref(),
-            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+            now_ms,
         );
+        // The restart is recorded with what the session last reported (LU-M5).
+        restore_events.extend(restart_capture_events(
+            &ctx.history,
+            ctx.agent_name.as_deref().unwrap_or(""),
+            now_ms,
+        ));
         Ok(ResumeOutcome {
             handle,
             restore_events,
@@ -1484,6 +1491,45 @@ fn remounted_workspace_path(
         Ok(relative) => new_mountpoint.join(relative),
         Err(_) => workspace.to_path_buf(),
     }
+}
+
+/// The capture of an unplanned restart (LU-M5, Live-Upgrades.md § The restart
+/// capture): built from the last activity snapshot the session wrote into its
+/// history, marked stale with its age, or, when there is none, saying every
+/// class is unobservable. It is recorded beside the restore events of the resume.
+pub fn restart_capture_events(
+    history: &[RestSessionEvent],
+    agent: &str,
+    now_ms: u64,
+) -> Vec<RestSessionEvent> {
+    let snapshot = history.iter().rev().find_map(|event| match event {
+        RestSessionEvent::SessionActivityObservation(observation)
+            if observation.name.as_slice() == ah_agent_activity::SNAPSHOT_EVENT.as_bytes() =>
+        {
+            Some((
+                String::from_utf8_lossy(&observation.payload).into_owned(),
+                now_ms.saturating_sub(observation.timestamp),
+            ))
+        }
+        _ => None,
+    });
+    let captured_at = chrono::DateTime::from_timestamp_millis(i64::try_from(now_ms).unwrap_or(0))
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339();
+    let capture = ah_agent_activity::recovery_capture(
+        snapshot.as_ref().map(|(json, age)| (json.as_str(), *age)),
+        ah_agent_activity::declaration_for_software(agent),
+        &captured_at,
+        0,
+        agent,
+        "unknown",
+    );
+    let payload = serde_json::to_string(&capture).unwrap_or_default();
+    vec![RestSessionEvent::session_activity_observation(
+        ah_agent_activity::CAPTURE_EVENT,
+        payload,
+        now_ms,
+    )]
 }
 
 #[cfg(test)]

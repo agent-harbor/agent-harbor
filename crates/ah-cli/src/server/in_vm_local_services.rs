@@ -4706,6 +4706,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxySilence(_)
         | RestSessionEvent::InvestigationVerdict(_)
         | RestSessionEvent::SessionAwaitingInputKind(_)
+        | RestSessionEvent::SessionActivityObservation(_)
         | RestSessionEvent::SessionGitCommitAttributed(_)
         | RestSessionEvent::SessionPullRequestAttributed(_)
         | RestSessionEvent::SessionRepoInventorySample(_)

@@ -1,0 +1,67 @@
+#+TITLE: The agent's cursor and shape stay on screen while a file opened in the viewer covers the agent's terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor bf918f933b (agents; the cursor model landed in 72b0f9caac)
+  :area: crates/ah-tui/src/compositor.rs (ViewCompositor::focused_pane_cursor), crates/ah-tui/src/switchable.rs (SwitchableSession::render, open_in_viewer)
+  :END:
+
+  Left open by
+  [[file:2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org][the live viewer's misplaced cursor]]
+  (Finding E), as reported in its review: another program's cursor shape
+  stays in effect while an editor has the screen.
+
+* Observed
+
+  A file opened in the viewer (click-to-open under the built-in
+  multiplexer, =session-viewer.file-open-split-mode= =none=: in front,
+  full screen) over a native view whose agent keeps its cursor at 11,5
+  (1-based) in a steady underline (=ESC[4 q=), 100x30:
+
+  | In front                                                   | Hardware cursor         | Shape                    |
+  |------------------------------------------------------------+-------------------------+--------------------------|
+  | the agent's terminal                                       | 4,10 shown              | steady underline         |
+  | a running editor (=sh -c 'printf EDITOR; sleep 20'=)        | the editor's cell       | default (its own)        |
+  | the read-only file view (the editor could not be started)  | *4,10 shown, the agent's* | *steady underline, the agent's* |
+  | the view of an editor that exited, until it is closed      | *4,10 shown, the agent's* | *steady underline, the agent's* |
+
+  While the agent's terminal is not drawn at all, its cursor is shown over
+  the file view, at the agent's cell and in the agent's shape.
+
+  Reproducer: =crates/ah-tui/tests/live_recorder_cursor_followups.rs=
+  =a_file_view_over_the_agents_terminal_does_not_show_the_agents_cursor=,
+  a known failure (passes today, with both violations in its log).
+
+  Not affected: an editor opened through tmux (=editor.placement=
+  =new-pane= / =new-window=). tmux keeps a shape per pane: a client
+  attached to a private tmux 3.6a server (=TERM=xterm-256color=) received
+  =ESC[2 q= when it switched to a pane that never selected a shape and
+  =ESC[4 q= when it switched back to the pane that selected the underline.
+  The running in-viewer editor above is not affected either.
+
+* Expected
+
+  =specs/ah-agent-record.md= §6.0.6: the agent's cursor is placed on the
+  row that shows its grid row (CUR-AREQ2) and hidden when that row is not
+  on screen (CUR-AREQ4); a view without a text input hides it
+  (CUR-AREQ3). A full-screen file view covers every row of the agent's
+  terminal, so with no running editor focused the cursor is hidden, in
+  the default shape; a split file view leaves the agent's cursor where
+  the agent's terminal is drawn.
+
+* Cause
+
+  =ViewCompositor::focused_pane_cursor= returns =None= unless a *running
+  interactive* hosted pane has the focus, and =SwitchableSession::render=
+  then keeps the primary view's cursor (=unwrap_or(below)=), although a
+  front full-screen hosted view hides the primary view entirely
+  (=CompositorLayout::primary= is =None=).
+
+* Fix (suggested)
+
+  When the layout has a front full-screen view that is not a running
+  focused editor, the layer's cursor is hidden in the default shape
+  (=FrameCursor::default()=); when the primary view is drawn in a split,
+  keep its cursor only if it falls inside the primary's rectangle.

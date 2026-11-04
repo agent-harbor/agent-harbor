@@ -1394,6 +1394,7 @@ mod tests {
                 expires_at: 10_000,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .unwrap();

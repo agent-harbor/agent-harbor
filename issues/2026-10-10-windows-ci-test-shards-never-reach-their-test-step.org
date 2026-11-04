@@ -746,3 +746,93 @@
    forwarded and honoured (v0.2.10), the step is bounded so a failure arrives
    diagnosably, the diagnostic prints the witness capture, and the bound is
    now large enough that the clock is not what the shards report.
+
+** Run 41657925477: the step passes, once (2026-11-04)
+
+   With the bound at 60 minutes, *shard 3/3 passed =Set up the Reprobuild dev
+   environment=* in 51.4 minutes. That is the first time this step has
+   succeeded, and it settles what the bound was costing: the step was never
+   hanging, it was under-budgeted.
+
+   3/3 then went five steps further than any Windows shard in this file's
+   history:
+
+   | step                                           | outcome   |
+   |------------------------------------------------+-----------|
+   | Set up the Reprobuild dev environment          | success   |
+   | The pinned repro CLI is the one that will run  | success   |
+   | Ensure sibling repos are junctioned            | success   |
+   | Install JS dependencies                        | success   |
+   | Install Playwright browsers                    | cancelled |
+
+   The cancellation is the matrix's, not the shard's: 1/3 and 2/3 had failed,
+   so this job was cancelled while installing Playwright browsers. Nothing it
+   ran failed.
+
+   So the step's 51.4 minutes divide into the two halves the previous section
+   measured separately: ~22 minutes of uncached preparation (=ready in
+   1344.4s= in this run, against 1275.3s in the last) and ~29 minutes of
+   witness. 30 minutes never had room for either half, and the witness's empty
+   =.out= was a step killed mid-work rather than a =runquotad= hang -- the
+   hypothesis this file has carried since October can be set aside for the
+   shard that got the time it needed.
+
+   1/3 and 2/3 stopped at 60.1 minutes in the same run. Two shards racing each
+   other need more than the ~51 minutes the least contended one took, so the
+   bound is 90 minutes now (150 of the 240-minute job budget still left for
+   the tests). The expectation to check next run: all three clear the step, and
+   the shards then fail where the Strawberry Perl gap puts them -- compiling
+   =openssl-sys= under =ah-local-db= -- which is a runner-image action and the
+   next thing in the way.
+
+** Run 41742045171: the step passes, and the job budget is the next wall
+
+   With the bound at 90 minutes, *both* available shards passed =Set up the
+   Reprobuild dev environment= -- 78.4 and 77.5 minutes, against the 51.4 of
+   the one shard that cleared it last run. Two shards racing each other cost
+   half again as much as one, which is why 60 was still too small.
+
+   And then the job ran out of budget anyway. Shard 2/3, in full:
+
+   | step                                  |   min | outcome          |
+   |---------------------------------------+-------+------------------|
+   | Checkout code with internal submodules|   5.2 | success          |
+   | Install the pinned repro CLI          |   1.3 | success          |
+   | Set up the Reprobuild dev environment |  78.4 | success          |
+   | Install JS dependencies               |  55.5 | success          |
+   | Install Playwright browsers           |  98.2 | killed at budget |
+   | *job total*                           | 241.9 | of 240           |
+
+   *No Rust test ran.* 238.5 minutes of a 240-minute budget went on fetching
+   and building things that a served cache would supply, and the shard was
+   killed in the third such step.
+
+** This closes the repository side of this issue
+
+   Every step above is cache-shaped, and the numbers now say so without
+   inference: 78.4 for an environment "provider compiled, environment
+   re-derived", 55.5 for an npm install, 98.2 for a Playwright browser
+   download. None of them is a hang -- all three progressed, and the first two
+   finished. On a runner that substitutes from the Reprobuild and Nix caches
+   these are minutes, not hours.
+
+   So raising bounds further is pointless and I am not proposing it. The step
+   bound needed raising twice, and both raises were right -- they turned a step
+   that reported the clock into a step that reports its own verdict, and the
+   verdict is "succeeded, in 78 minutes". The job bound is the next wall, and
+   raising *it* would only move the kill into whichever setup step ran fourth.
+   A 240-minute job that cannot reach its first test does not need a bigger
+   number; it needs the caches.
+
+   What is left is entirely operator-side, and both items are now measured
+   rather than argued:
+
+   1. *Enrol these runners in the Reprobuild and Nix caches.* The =setup-dev-env=
+      action exposes no input for this -- checked against its whole input list,
+      not assumed -- so it cannot be done from this repository.
+   2. *Put Strawberry Perl on the runner image.* =ah-local-db= pulls
+      =openssl-sys=, which needs Perl to build, so the shards would fail
+      compiling it even with every step above served from cache.
+
+   Until both are done, this gate cannot pass, and that is not a statement
+   about the tree.

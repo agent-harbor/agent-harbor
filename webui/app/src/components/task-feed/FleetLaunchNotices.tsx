@@ -5,8 +5,9 @@
  * The sessions launched on the fleet from this page (Self-Hosted-Fleet M14),
  * each with where it runs: the connected server the local daemon created it
  * on and the executor that server placed it on. A fleet session runs on the
- * hub, not on this machine, so the local session list (the daemon's own
- * sessions) does not show it; this notice is where the launch is reported.
+ * hub, not on this machine; the notice reports the launch at once, and the
+ * session list shows the session (with the same origin) once the daemon's
+ * lifecycle index has it (Self-Hosted-Fleet M15).
  */
 
 import { For, Show } from 'solid-js';

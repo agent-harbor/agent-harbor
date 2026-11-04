@@ -113,6 +113,10 @@ impl M3Env {
             .env("XDG_STATE_HOME", self.root.join("xdg-state"))
             .env("AH_FS_RECONCILE_ENABLED", "0")
             .env("AH_LEAK_GC_ENABLED", "0")
+            // These daemons name their REST port with `--rest-port` (a
+            // reserved one, or the predecessor's on a hot upgrade), which
+            // `AH_REST_PORT` would outrank; the test runner exports it as 0.
+            .env_remove("AH_REST_PORT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

@@ -1033,6 +1033,7 @@ mod tests {
         let (server, mut commands) = ah_recorder::ipc::IpcServer::start(
             ah_recorder::ipc::IpcServerConfig {
                 socket_path: socket.clone(),
+                daemon_spawner: None,
             },
             Arc::new(AtomicU64::new(0)),
         )

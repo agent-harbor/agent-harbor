@@ -1,7 +1,7 @@
 ---
 title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
 status: Implemented, Production
-last_updated: 2026-05-18
+last_updated: 2026-11-04
 ---
 
 ## Summary
@@ -508,6 +508,53 @@ a reaper thread instead of forgetting it. A caller that needs the exit status
 waits on it itself; once the handle is dropped, the reaper owns the pid and
 nothing else in the process may wait for it. On Windows there is no zombie
 state; dropping the handle only closes it.
+
+This is one instance of the rule below, which holds for every helper a
+long-lived `ah` process starts.
+
+#### Reaping what a long-lived process spawns
+
+The daemon is not the only helper an `ah` process starts and lets go. Others
+outlive the call that started them by design: the session viewer runs
+`sh -c <tmux switch-client …>` for the FocusDashboard key without waiting for
+it, so the viewer never blocks on tmux; a VM session launcher starts an
+`ah vm cleanup-watchdog` that must outlive the launch and exits once teardown
+writes its cancel file; `ah desktop session remote-view start` starts a
+remote-view host that a later `stop` — possibly from another process — ends
+through the pids in the session's registry entry. The processes that start
+them are long-lived too: the daemon, a session viewer, the desktop MCP
+server, an `ah claude` recorder. Each helper such a process started and
+dropped used to stay its zombie from the helper's exit until its own exit:
+one per key press, per VM session, per stopped remote-view host. The rule,
+for every `ah` process:
+
+- **A process reaps every child it spawns.** A child whose exit status the
+  caller needs is waited for through its handle. A child that is let go is
+  spawned into, or wrapped right after the spawn in, the shared reap-on-drop
+  handle (`ah_proc_contain::ReapOnDrop`; `ah_server::spawn::DetachedChild` is
+  the same type); dropping that handle is how it is let go. A bare
+  `std::process::Child` is never dropped unreaped, and a spawn never keeps
+  only the pid.
+- **Letting a child go changes nothing else about it.** Dropping the handle
+  neither kills the child nor blocks the caller: a child that is still
+  running is handed to a small reaper thread that waits for it. A helper
+  designed to outlive its caller still does, and the caller's exit still
+  re-parents it.
+- **Once the handle is dropped, the reaper owns the pid.** Nothing else in the
+  process may `waitpid` it, since that races the reaper and may find it
+  already reaped (`ECHILD`). Code that knows the child only by pid — a
+  registry entry, a pid file, a cancel sentinel — may signal it and probe it
+  with `kill(pid, 0)`, never wait for it. A remote-view teardown therefore
+  signals the host's recorded pids (SIGTERM, then SIGKILL) and leaves the
+  reaping to the reaper of the process that started it, or to `init` once
+  that process has exited; a provider that still holds its handle reaps
+  through it (`stop()`).
+
+A test proves the rule for a spawn site by starting the child through the
+real code path, letting it go or tearing it down, and checking that its pid
+is no longer listed as a child of the test process
+(`/proc/self/task/*/children`, `ah_test_process_tree::children`) — a check
+that never itself waits for the child.
 
 ### Activity and idle shutdown
 
@@ -1097,7 +1144,7 @@ When the user has one or more remote servers configured under `[servers]`:
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
-- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
+- **Only the primary daemon holds it.** Every session of the machine registers under one device id, and a server keeps one reverse stream per device, a newer one replacing the older. So only the user's primary daemon, the one listening on the default ACP socket in an environment that gives it no state of its own (no `AH_HOME`, no `AH_SOCKET_DIR`, no dev-mode worktree of a `dev` build; a `release` build never takes one, [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)), opens the stream. A secondary daemon, on a custom `--acp-uds` or an isolated state root, does not claim the machine's device id on `/api/v1/daemon-channel`: its sessions are still registered and uploaded, but the server reaches them only through the primary's stream, which does not know them, and a secondary daemon never evicts it.
 - **One stream per server.** Catalog entries whose URLs name the same server share its one stream, held by the first name in name order. Two URLs name the same server when their parsed forms agree: scheme and host in lower case, the default port dropped, `/` for an empty path. The server reports no identity, so two URLs that reach one server by different addresses (a LAN name and a VPN name, say) are not detected.
 - **Reopening backs off unless the stream was healthy.** A stream that ends within a third of `channel_idle_timeout` (15 s by default) of opening, or whose open fails, is retried after a delay that starts at the poll interval (at least 100 ms) and doubles up to `max_backoff`. A stream that lived longer than that is reopened at once. The first open, and the open after a healthy stream ended or an open failed, are logged at `info`; other reopenings at `debug`.
 
@@ -1377,6 +1424,17 @@ rather than growing a fourth:
 | macOS    | `~/Library/LaunchAgents/<label>.plist` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`                                                                                                             |
 | Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
 | Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
+
+On Linux the unit is started at once, and at every login, whether or not an
+on-demand daemon is already running. Beside a running daemon its own daemon
+finds the instance lock held and exits with status 3
+([CLI/server.md](CLI/server.md) § `ah server start`), which the unit lists in
+`SuccessExitStatus=`: the unit ends inactive instead of restarting in a loop,
+and the running daemon keeps serving. When that daemon later idles out or
+stops, the unit is not started again until the next login; the next `ah`
+command spawns a daemon on demand, as it would with the mode off. A unit
+written without that status reads stale, so the daemon's self-heal rewrites
+it.
 
 Four properties are non-negotiable:
 

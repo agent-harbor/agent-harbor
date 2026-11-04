@@ -23,17 +23,31 @@
 
 mod capture;
 mod checkpoint;
+mod declaration;
 mod discrepancy;
 mod draft;
+mod probe;
 mod record;
+mod snapshot;
+mod tracker;
 
 pub use capture::{
-    AgentIdentity, CaptureInput, CaptureSources, Captured, RestartCapture, RestartCause,
-    redact_text,
+    AgentIdentity, AgentReportCapture, CaptureInput, CaptureSources, Captured, RestartCapture,
+    RestartCause, redact_text,
 };
 pub use checkpoint::{
     Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
 };
+pub use declaration::declaration_for_software;
+pub use declaration::{
+    DECLARATIONS, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
+};
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
 pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
+pub use probe::{ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, evaluate};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
+pub use snapshot::{
+    CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
+    snapshot_json,
+};
+pub use tracker::{ActivityTracker, Observability, ParkKind, Signal};

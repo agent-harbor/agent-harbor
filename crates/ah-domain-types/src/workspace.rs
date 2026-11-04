@@ -16,16 +16,17 @@
 //! falling back to the per-user `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
 //! of a daemon the user started when no service is installed.
 //!
-//! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
-//! isolated per git worktree. This is necessary because different worktrees may
-//! contain incompatible modifications to the daemon, and we want to avoid
-//! cross-contamination between test runs. The worktree identifier uses the format:
-//! `{dirname}-{hash}` (e.g., `release-management-583df8bb`).
+//! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), a `dev`
+//! build isolates paths per git worktree; a `release` build ignores it. This is
+//! necessary because different worktrees may contain incompatible modifications
+//! to the daemon, and we want to avoid cross-contamination between test runs.
+//! The worktree identifier uses the format: `{dirname}-{hash}` (e.g.,
+//! `release-management-583df8bb`).
 //!
 //! # Environment Variables
 //!
-//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation (automatically set
-//!   by the nix dev shell)
+//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation in a `dev` build
+//!   (automatically set by the nix dev shell)
 //! - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override the daemon socket path directly
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
@@ -162,13 +163,34 @@ pub fn current_workspace_identifier() -> Option<String> {
 
 /// Get the worktree-specific suffix for path isolation.
 ///
-/// In dev mode, returns `Some("release-management_583df8bb")` style identifier.
-/// In production mode or when not in a git worktree, returns `None`.
+/// In dev mode, a `dev` build returns a `Some("release-management-583df8bb")` style
+/// identifier. A `release` build, production mode, or a directory outside a git
+/// worktree returns `None` ([`worktree_suffix_for`]).
 pub fn get_worktree_suffix() -> Option<String> {
-    if !is_dev_mode() {
+    worktree_suffix_for(
+        crate::BUILD_CHANNEL,
+        is_dev_mode(),
+        current_workspace_identifier,
+    )
+}
+
+/// The decision behind [`get_worktree_suffix`], with the build channel and
+/// the environment passed in so both channels can be tested.
+/// `workspace_identifier` is asked only when a suffix applies.
+///
+/// A `release` build never applies the suffix, whatever the environment: an
+/// installed `ah` run from a shell that loaded a dev environment still uses
+/// the user's primary daemon and state, which rollouts upgrade
+/// ([Local-State-Channels.md § Build channels](../../../specs/Local-State-Channels.md#build-channels)).
+pub fn worktree_suffix_for(
+    channel: crate::BuildChannel,
+    dev_mode: bool,
+    workspace_identifier: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if channel == crate::BuildChannel::Release || !dev_mode {
         return None;
     }
-    current_workspace_identifier()
+    workspace_identifier()
 }
 
 /// Directory holding the machine-wide `ah-fs-snapshots-daemon` socket on Linux.
@@ -327,8 +349,10 @@ impl DaemonPaths {
 
         // Production Linux has one privileged daemon per machine, installed as a
         // system service (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Linux").
-        // Dev mode keeps its per-worktree socket so a worktree carrying daemon
-        // changes never talks to the installed daemon.
+        // Dev mode keeps its per-user socket (per-worktree in a `dev` build)
+        // so a worktree carrying daemon changes never talks to the installed
+        // daemon. A `release` build in dev mode therefore uses the per-user
+        // socket without a suffix.
         #[cfg(target_os = "linux")]
         if !is_dev_mode() {
             let system = Path::new(LINUX_SYSTEM_SOCKET_DIR).join(&self.socket_name);
@@ -675,6 +699,50 @@ mod tests {
         let id = workspace_identifier(path);
         // Root path has no file_name, falls back to "workspace"
         assert!(id.starts_with("workspace-"));
+    }
+
+    /// A `release` build never takes the `AH_DEV_MODE` worktree suffix, so an
+    /// installed `ah` run from a dev shell uses the user's primary daemon and
+    /// state (decision of 2026-11-04,
+    /// `issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org`).
+    #[test]
+    fn worktree_suffix_is_never_applied_by_a_release_build() {
+        let identifier = || Some("agent-harbor-db613607".to_string());
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, true, identifier),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, false, identifier),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, true, || {
+                panic!("a release build does not look up the worktree")
+            }),
+            None
+        );
+    }
+
+    /// A `dev` build keeps the suffix in dev mode inside a worktree: that is
+    /// the explicit opt-in for testing a dev build against its own daemon.
+    #[test]
+    fn worktree_suffix_is_applied_by_a_dev_build_in_dev_mode() {
+        let identifier = || Some("agent-harbor-db613607".to_string());
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, true, identifier),
+            Some("agent-harbor-db613607".to_string())
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, true, || None),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, false, || {
+                panic!("outside dev mode the worktree is not looked up")
+            }),
+            None
+        );
     }
 
     #[test]

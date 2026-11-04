@@ -28,6 +28,11 @@ Doubles, and why each is justified:
   exact frames instead of Silero VAD + Smart Turn.
 - fake_talker.py (test_realtime.Server) stands in for the GPU talker, as in
   test_conductor.py.
+- LateReturnAgent is brain.py's real AcpAgent (driving fake_acp_agent.py)
+  whose open_turn returns only once the agent's first tool call is in the
+  turn's trace. That is what a loaded host can do between sending the
+  prompt and the caller's next line; nothing else makes that interleaving
+  certain, and it is the one that lost a request's "working" event.
 
 Each test writes the brain's and the scripted agent's logs under its
 tmp_path; a failing assertion names them.
@@ -55,6 +60,9 @@ from timeline import Timeline
 
 HERE = Path(__file__).resolve().parent
 BRAIN = HERE.parents[1] / "brain" / "brain.py"
+sys.path.insert(0, str(BRAIN.parent))
+
+import brain as brain_py  # noqa: E402
 FAKE_AGENT = HERE / "fake_acp_agent.py"
 
 PLATFORM = "NOTE: The platform repo is on the dev branch."
@@ -592,3 +600,47 @@ async def test_an_amend_of_a_queued_amend_tells_the_agent_its_turn_was_stopped(b
     assert trace["r2"]["stopped"] == {"partial": partial, "change": second}, (trace["r2"], where)
     assert trace["r3"]["stopped"] == {"partial": partial, "change": combined}, (trace["r3"], where)
     assert [trace[rid]["carried_events"] for rid in ("r1", "r2", "r3")] == [0, 0, 0], where
+
+
+class LateReturnAgent(brain_py.AcpAgent):
+    """open_turn returns only after the agent's tool call was recorded (or,
+    for a turn without one such as the warm-up, after it ended): the reader
+    thread got there before the caller of open_turn ran again."""
+
+    def open_turn(self, text, *args, **kwargs):
+        turn = super().open_turn(text, *args, **kwargs)
+        deadline = time.time() + 30
+        while not (any(e["what"] == "tool_call" for e in turn.trace) or turn.ended.is_set()):
+            if time.time() > deadline:
+                raise AssertionError(f"the scripted agent neither called a tool nor ended its turn: {turn.trace}")
+            time.sleep(0.01)
+        return turn
+
+
+def test_a_tool_call_reported_before_open_turn_returns_still_reaches_the_client(tmp_path):
+    # The agent's first session/update can be recorded, on AcpAgent's reader
+    # thread, before open_turn returns to Brain._run. The request's progress
+    # listener must already be on the turn by then, or the "working" event
+    # for that tool call is lost and a client waiting for it (the amend tests
+    # above: "r1 is running") hangs.
+    script = tmp_path / "script.json"
+    script.write_text(json.dumps({"rules": [{"match": "platform", "reply": PLATFORM}], "default": "NOTHING"}))
+    agent_log = tmp_path / "agent.jsonl"
+    env = dict(os.environ, FAKE_ACP_SCRIPT=str(script), FAKE_ACP_GATES=str(tmp_path), FAKE_ACP_LOG=str(agent_log))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent = LateReturnAgent([sys.executable, str(FAKE_AGENT)], str(workspace), False, env)
+    try:
+        agent.start(str(workspace))
+        b = brain_py.Brain(agent, None, "Harbor", str(workspace))
+        req = b.submit({"id": "r1", "events": [{"type": "user", "text": "Which branch is the platform repo on?"}]})
+        events = []
+        while not events or events[-1]["event"] != "done":
+            events.append(req.out.get(timeout=30))
+    finally:
+        agent.proc.terminate()
+        agent.proc.wait(timeout=10)
+    where = f"(agent log {agent_log})"
+    assert [(e["event"], e.get("status")) for e in events] == [
+        ("accepted", None), ("working", "started"), ("working", "completed"), ("note", None),
+        ("done", "completed")], (events, where)

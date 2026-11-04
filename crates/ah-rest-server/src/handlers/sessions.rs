@@ -298,7 +298,14 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            legacy_session_material_exists(state, tenant_ctx, session_id).await
+            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+                return Ok(true);
+            }
+            // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
+            // one of its connected servers, which the session handlers answer
+            // through the daemon's fleet (`handlers::fleet_sessions`); every
+            // other session route still finds no such session here.
+            Ok(fleet_session_of(state, session_id).is_some())
         }
         None => Ok(false),
         Some(Some(owning_team)) => {
@@ -1242,6 +1249,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
         SessionEvent::ProxySilence(_) => "proxy_silence",
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
+        SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
@@ -1421,6 +1429,11 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.state),
             String::from_utf8_lossy(&event.class),
             event.silent_ms
+        ),
+        SessionEvent::SessionActivityObservation(event) => format!(
+            "{}: {}",
+            String::from_utf8_lossy(&event.name),
+            String::from_utf8_lossy(&event.payload)
         ),
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
@@ -1877,6 +1890,22 @@ pub(crate) async fn require_tenant_session(
     }
 
     Err(ServerError::SessionNotFound(session_id.to_string()))
+}
+
+/// Self-Hosted-Fleet M15: the daemon's fleet and its session `session_id`,
+/// when this server does not hold the session itself but one of its connected
+/// servers does (see [`crate::handlers::fleet_sessions`]). Callers ask only
+/// after the local lookup answered "not found".
+fn fleet_session_of(
+    state: &AppState,
+    session_id: &str,
+) -> Option<(
+    Arc<dyn crate::fleet_upstream::FleetUpstream>,
+    crate::fleet_upstream::FleetSession,
+)> {
+    let upstream = crate::handlers::fleet_sessions::upstream(state)?;
+    let entry = crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)?;
+    Some((upstream, entry))
 }
 
 /// Resolve an executor route after the caller has already established that
@@ -4177,6 +4206,26 @@ pub async fn list_sessions(
         &persisted_legacy_ids,
         &mut filtered_sessions,
     );
+    // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
+    // connected servers, from its lifecycle index, with their origin. Added
+    // before sorting and paging like the legacy recordings above: the page is
+    // a window over local and fleet sessions together, and the store's prefix
+    // still holds every local session that window can show.
+    let fleet_candidates = crate::handlers::fleet_sessions::fleet_session_ids(&state, &filters);
+    let local_fleet_ids = if fleet_candidates.is_empty() {
+        HashSet::new()
+    } else {
+        state
+            .session_store
+            .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
+            .await?
+    };
+    let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
+        &state,
+        &filters,
+        &local_fleet_ids,
+        &mut filtered_sessions,
+    );
     sort_sessions_newest_first(&mut filtered_sessions);
 
     let removed_store_candidates =
@@ -4188,6 +4237,7 @@ pub async fn list_sessions(
             .total
             .saturating_sub(removed_store_candidates)
             .saturating_add(appended_legacy)
+            .saturating_add(appended_fleet)
     };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
@@ -4615,7 +4665,22 @@ pub async fn get_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
+    {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers, as that server reports it, with its origin.
+        Err(ServerError::SessionNotFound(missing)) => {
+            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                let session =
+                    crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
+                        .await;
+                return Ok(Json(SessionView::new(session)));
+            }
+            return Err(ServerError::SessionNotFound(missing));
+        }
+        Err(error) => return Err(error),
+    };
     if allow_unscoped_sessions(&state)
         && internal_session.session.status == SessionStatus::Failed
         && internal_session.session.activity.failure_reason.is_none()
@@ -11908,7 +11973,20 @@ pub async fn stream_session_events(
     headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => {}
+        // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
+        // lifecycle index.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => Ok(
+                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
+                ),
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    }
 
     let after = session_event_resume_cursor(&query, &headers);
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
@@ -12121,7 +12199,21 @@ pub async fn stream_session_pty(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a fleet session's PTY stream, relayed from
+        // its server with the session raised to its full stream (how the
+        // terminal panel plays an ended fleet session).
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    crate::handlers::fleet_sessions::fleet_session_pty(upstream.as_ref(), &entry)
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let controller = state
         .task_controller
         .as_ref()
@@ -12206,14 +12298,14 @@ impl TerminalWsQuery {
     }
 
     /// The viewport to advertise, defaulting to the conventional terminal size.
-    fn viewport(&self) -> (u16, u16) {
+    pub(crate) fn viewport(&self) -> (u16, u16) {
         (
             self.cols.unwrap_or(80).max(1),
             self.rows.unwrap_or(24).max(1),
         )
     }
 
-    fn is_observer(&self) -> bool {
+    pub(crate) fn is_observer(&self) -> bool {
         let truthy = |v: &Option<String>| {
             matches!(
                 v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
@@ -12262,7 +12354,27 @@ pub async fn stream_session_terminal(
     Query(query): Query<TerminalWsQuery>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers is attached through the daemon's connection to it, with the
+        // catalog entry's credential; that server decides who may type.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    crate::handlers::fleet_sessions::fleet_terminal_response(
+                        upstream.as_ref(),
+                        &entry,
+                        &query,
+                        ws,
+                    )
+                    .await
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
 
     // Fleet-Connect M10: watching is not controlling.
     //
@@ -12376,7 +12488,7 @@ pub async fn stream_session_terminal(
 
 /// Serialize a PTY frame to the text JSON envelope the xterm.js client consumes.
 /// Returns `None` for frames the terminal panel does not render.
-fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
+pub(crate) fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
     let payload = match msg {
         TaskManagerMessage::PtyData(bytes) => {
             json!({ "type": "pty", "encoding": "base64", "data": B64.encode(bytes) })
@@ -12817,7 +12929,7 @@ async fn open_remote_attach(
 /// Only the 4-byte prefix is read; the body crosses untouched. This is what
 /// makes one WebSocket message carry exactly one frame, so a client needs the
 /// same reassembly for a remote session as for a local one.
-fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
     if carried.len() < 4 {
         return None;
     }
@@ -13037,7 +13149,7 @@ fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
 }
 
 /// Decode one length-prefixed frame, or `None` when it is malformed.
-fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
+pub(crate) fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
     use ssz::Decode;
     if bytes.len() < 4 {
         return None;
@@ -13131,37 +13243,56 @@ async fn handle_terminal_ws_text(
     text: &str,
     can_inject: bool,
 ) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+    if !can_inject {
         return;
-    };
+    }
+    match parse_terminal_ws_text(text) {
+        Some(TerminalWsInput::Input(bytes)) => {
+            let _ = controller.inject_bytes(session_id, &bytes).await;
+        }
+        Some(TerminalWsInput::Resize { cols, rows }) => {
+            let _ = controller.inject_resize(session_id, cols, rows).await;
+        }
+        None => {}
+    }
+}
+
+/// What a text frame of the terminal WebSocket's JSON envelope asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalWsInput {
+    /// Keystrokes (`{"type":"input","data":..}`, `encoding: "base64"` or
+    /// plain text); never empty.
+    Input(Vec<u8>),
+    /// `{"type":"resize","cols":c,"rows":r}`.
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Decode a text frame of the terminal WebSocket's JSON envelope; `None` for
+/// anything that is not input or a resize (or is malformed, or empty).
+/// Shared by the local relay and the fleet relay
+/// ([`crate::handlers::fleet_sessions`]), so both read the WebUI's frames
+/// the same way.
+pub(crate) fn parse_terminal_ws_text(text: &str) -> Option<TerminalWsInput> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     match value.get("type").and_then(|v| v.as_str()) {
         Some("input") => {
-            if !can_inject {
-                return;
-            }
             let bytes = match value.get("encoding").and_then(|v| v.as_str()) {
                 Some("base64") => {
                     value.get("data").and_then(|v| v.as_str()).and_then(|s| B64.decode(s).ok())
                 }
                 _ => value.get("data").and_then(|v| v.as_str()).map(|s| s.as_bytes().to_vec()),
-            };
-            if let Some(bytes) = bytes {
-                if !bytes.is_empty() {
-                    let _ = controller.inject_bytes(session_id, &bytes).await;
-                }
-            }
+            }?;
+            (!bytes.is_empty()).then_some(TerminalWsInput::Input(bytes))
         }
         Some("resize") => {
-            if !can_inject {
-                return;
-            }
-            let cols = value.get("cols").and_then(|v| v.as_u64());
-            let rows = value.get("rows").and_then(|v| v.as_u64());
-            if let (Some(cols), Some(rows)) = (cols, rows) {
-                let _ = controller.inject_resize(session_id, cols as u16, rows as u16).await;
-            }
+            let cols = value.get("cols").and_then(|v| v.as_u64())?;
+            let rows = value.get("rows").and_then(|v| v.as_u64())?;
+            Some(TerminalWsInput::Resize {
+                cols: u16::try_from(cols).unwrap_or(u16::MAX),
+                rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            })
         }
-        _ => {}
+        _ => None,
     }
 }
 

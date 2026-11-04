@@ -96,6 +96,7 @@ credentials); fixed together with the logging below
 | Watching a direct session through the hub gets `503` (issue `2026-11-02-direct-sessions-reach-hub-m20-watching-through-the-hub-gets-503`)                                                                                                                                                                                                                           | The test's `503` answer and code reading.                                                              | `daemon_channel_request_failed` with its reason, and `channelConnected` in the session's `origin`.                                                                                                                             |
 | Silent skips and loops in background work (issues `2026-10-30-daemon-background-sync-never-starts-for-a-self-hosted-api-key-server`, `2026-10-31-a-daemon-whose-sync-server-names-itself-relays-its-account-limits-reads-to-itself-until-the-hub-timeout`, `2026-10-31-remote-mode-connect-retry-misses-credential-refresh-hanging-connects-and-recorded-launches`) | Code reading.                                                                                          | The same rule as [§3.1](#31-common-rules) applied there: a skipped start is an INFO naming why, a relay names its target, a retry streak warns once. Their events are left to the owning specs.                                |
 | The hub's direct sessions without a host (issue `2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-its-whole-life`)                                                                                                                                                                                                                    | Counting `--json` records by hand; the older-daemon explanation is inferred from timing.               | `upstream_session_registered … local_record=false host=not reported` on the host, `direct_session_host_dropped` on the hub, and the daemon version in the registration.                                                        |
+| Sessions launched from an agent-harbor dev shell are recorded by a worktree daemon (`agent-harbor-<hash>`) on an old build that pin rollouts never replace, so the hub gets them without a host (issue `2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`)                                                     | `/proc/<pid>/environ` of each daemon and `find` over every data directory on the host.                 | `daemon_started` with `isolated` on the host; from the hub, the daemon build and instance in the registration ([D6](#d6-the-daemons-version-in-a-registration)).                                                               |
 
 ## 3. Key events each process logs
 
@@ -248,7 +249,8 @@ resolves. Whether it is brought under the rule is part of D1.)
 
 - **`GET /api/v1/sessions/{id}`** gains, for a direct session, an `origin`
   object: `deviceId`, `registeredAt`, `lastRegisteredAt`, `lastUploadAt`,
-  `acknowledgedSeq`, `channelConnected`, and `daemonVersion`
+  `acknowledgedSeq`, `channelConnected`, `daemonVersion` and
+  `daemonInstance`
   ([decisions D6](#d6-the-daemons-version-in-a-registration) and
   [D11](#d11-what-the-hub-records-of-an-origin-and-what-last-heard-means)).
   `ah session show --server <hub>` prints `Origin:` and `Last heard:` lines.
@@ -421,6 +423,32 @@ stderr no one reads:
   hub. **Recommended**: a version is not a secret. This amends AD-AREQ6,
   whose operator decision lists what the hub's record carries.
 - (b) No: the hub learns only what AD-AREQ6 lists today.
+
+In both cases a second question: does a registration also say **which
+daemon** on the host sent it? A shell that has loaded an agent-harbor dev
+environment gives the installed `ah` its own worktree-suffixed daemon
+(`agent-harbor-<hash>`). That daemon keeps its own data directory and
+outlives every pin rollout, which replaces only the primary daemon. The hub
+then receives a session with only what that old build sends. Nothing on
+either side names that daemon (issue
+`2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon`).
+
+- (i) The registration carries `daemon_instance`: `primary`, or the worktree
+  suffix. The suffix is the checkout's directory name and a short hash of
+  its path (`<dirname>-<hash>`, from
+  `ah_domain_types::workspace::workspace_identifier`). It never contains the
+  full path.
+  `upstream_session_registered` and the hub's `direct_session_registered`
+  log it next to the build from (a), and the hub shows it in `origin`.
+  **Recommended**: with (a), the hub shows a stale or isolated daemon
+  directly.
+- (ii) Only the host says so: `daemon_started` already logs `isolated`, and
+  `GetUpstreamSessions` names the instance. Seeing it means a log or RPC on
+  each host.
+
+Whether such a launch should use the isolated daemon at all, and who
+upgrades one that holds live sessions, are product decisions recorded in
+that issue, not in this spec.
 
 ### D7. A recent-events ring
 

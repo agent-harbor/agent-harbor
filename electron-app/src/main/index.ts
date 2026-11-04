@@ -21,7 +21,7 @@ import {
   getAhBinaryPath,
 } from './ah-webui-subprocess';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
-import { ensureBackgroundProcessRunning } from './background-process';
+import { startBackgroundProcess } from './background-process';
 import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
@@ -56,6 +56,7 @@ import {
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
+import { showWhenFirstReady } from './window-show';
 import {
   guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
@@ -584,12 +585,9 @@ function createMainWindow(): void {
 
   loadWebUI();
 
-  // Show window when ready to prevent visual flash
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow) {
-      mainWindow.show();
-    }
-  });
+  // Show the window when it is ready (no visual flash) or, where the hidden
+  // window never paints (Wayland), when its first load ends.
+  showWhenFirstReady(mainWindow);
 
   // Handle window state changes
   mainWindow.on('resize', () => {
@@ -1006,22 +1004,29 @@ app.whenReady().then(async () => {
     // Normal mode: create the main window
     createMainWindow();
 
-    // Create application menu
-    createApplicationMenu({ openAccountLimits: () => openAccountLimits() });
-    // Turning account limits notifications on or off, or pinning an account,
-    // through the app takes effect at once.
-    onGuiConfigChange(syncAccountLimitsNotifications);
-    console.log('[main] Application menu initialized');
-
     // The tray icon and launcher hotkeys live in the resident Tier-1
-    // launcher; make sure it is registered for login and running.
-    ensureBackgroundProcessRunning({
+    // launcher; make sure it is registered for login and running. A packaged
+    // app also reports a missing, failed or stopped one, and its Help menu
+    // gets "Background Process Status…" (specs/Agent-Harbor-GUI.md §
+    // "Background Process Problems"). This returns without waiting for it.
+    const backgroundProcessStatus = startBackgroundProcess({
       ahBinary: getAhBinaryPath(),
-      registerAutostart: app.isPackaged,
       // An AppImage runs from a temporary mount; relaunch it through the
       // image itself. A development build has no executable of its own.
       appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
     });
+
+    // Create application menu
+    createApplicationMenu({
+      openAccountLimits: () => openAccountLimits(),
+      showBackgroundProcessStatus: backgroundProcessStatus
+        ? () => void backgroundProcessStatus.showDialog()
+        : undefined,
+    });
+    // Turning account limits notifications on or off, or pinning an account,
+    // through the app takes effect at once.
+    onGuiConfigChange(syncAccountLimitsNotifications);
+    console.log('[main] Application menu initialized');
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused

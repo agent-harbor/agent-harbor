@@ -6,6 +6,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use ah_core::desktop_input::TreeVerb;
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::Result;
 use clap::Args;
@@ -327,7 +328,8 @@ impl FindElementsArgs {
     }
 
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        super::provider::fetch_tree(
+        super::daemon_input::fetch_tree(
+            TreeVerb::Find,
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
@@ -383,7 +385,8 @@ impl GetElementArgs {
     }
 
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        super::provider::fetch_tree(
+        super::daemon_input::fetch_tree(
+            TreeVerb::Element,
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
@@ -411,7 +414,8 @@ impl GetTextArgs {
     }
 
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        super::provider::fetch_tree(
+        super::daemon_input::fetch_tree(
+            TreeVerb::Text,
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
@@ -474,7 +478,8 @@ impl WaitArgs {
     }
 
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        super::provider::fetch_tree(
+        super::daemon_input::fetch_tree(
+            TreeVerb::Wait,
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
