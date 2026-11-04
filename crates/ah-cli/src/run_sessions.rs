@@ -152,6 +152,23 @@ pub struct LaunchRunDescriptor<'a> {
     pub description: Option<&'a str>,
 }
 
+/// How long a launch waits for another process's migration of the daemon
+/// database before going on without what it was opening (its session row,
+/// its workspace-feed mirror). The wait is otherwise unbounded, and a holder
+/// stuck behind a busy database kept fleet launches blank for minutes
+/// (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+///
+/// Five seconds per open. Before its recorder starts, a launch makes three
+/// bounded opens (the feed mirror twice, the session row once), and the
+/// recorded `ah <agent> --no-record` two more before it starts the agent
+/// (account affinity, the prompt snapshot); the limit check runs after the
+/// agent exits. These wait only when the database has work to do under a
+/// held lock: an open of a database already migrated by this build takes no
+/// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
+/// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
+/// genesis migration outlasts it goes on without the row and says so.
+pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -183,7 +200,14 @@ impl RunSessions {
             }
         }
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded: the run goes on without its row rather than wait on another
+        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.clone(),

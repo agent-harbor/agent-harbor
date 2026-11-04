@@ -403,9 +403,15 @@ impl ProgressChannel {
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = Self::with_queue(queue, org_id, recipient_session);
         // The workspace feed lives in the same file. Opening it is best-effort:
-        // a channel without the mirror still delivers to its recipient.
-        match ah_local_db::Database::open_sqlite_path(database, &ah_local_db::PoolConfig::default())
-            .await
+        // a channel without the mirror still delivers to its recipient, so it
+        // does not wait long on another process's migration of the file
+        // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+        match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
+            database,
+            &ah_local_db::PoolConfig::default(),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
         {
             Ok(feed) => Some(channel.with_feed(Arc::new(feed))),
             Err(error) => {
