@@ -41,6 +41,27 @@
   preload library (compare
   [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]).
 
+  It also breaks two local gates of this repository, measured 2026-11-04 on
+  home-pc by the BPP-M2 review from an =ah=-recorded agent session (the same
+  0.6.16 shim), on bg-packaging @ 3caaa41223:
+
+  - =just test-cargo-registry-contract=: =credential_free_environment= hands
+    each Nix stage an explicit allowlisted environment without =LD_PRELOAD=,
+    the shim adds it back at =execve=, and the FOD regression
+    (=tests/cargo_registry_fod_contract.py= =exercise=) rejects it: =cold stage
+    1 inherited credential/config variables=. A wrapper printed the extra
+    variable: =['LD_PRELOAD']=. With =env -u LD_PRELOAD= the same tree passes.
+  - =just test-linux-appimage-background=: the packaged Electron of the x64
+    AppImage aborted in its zygote (=FATAL:zygote_host_impl_linux.cc(207)]
+    Check failed: . : Invalid argument (22)=), so neither the GUI nor
+    =ah-background= started
+    (=.result/test-logs/appimage-background-ql1ks2zi/appimage.log=). With
+    =env -u LD_PRELOAD= the same image passed
+    (=.result/test-logs/appimage-background-3k27j5wx=). Not minimized: whether
+    the shim breaks Chromium's zygote outside the test's =bwrap= namespace,
+    for a user who starts the GUI from a recorded shell, was not checked; if
+    it does, that is a product defect of its own.
+
 * Expected
 
   Not specified. Proposed: the shim keeps itself in a child's =LD_PRELOAD= by
