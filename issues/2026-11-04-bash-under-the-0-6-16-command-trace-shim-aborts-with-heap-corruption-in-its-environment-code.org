@@ -81,3 +81,20 @@
   tree still corrupts the heap and whether the shim is necessary for it.
   Check every place the shim builds, replaces or frees an =envp= / =environ=
   array that the calling process still owns.
+
+* Also observed: rr cannot record under the shim (2026-11-04, same host)
+
+  Inside the same session, =rr record true= does not work:
+  - the rr-soft build that codetracer-native-backend pins hangs, looping on
+    SIGSEGV in its child before exec;
+  - upstream rr 5.9.0 dies with =Failed to SETOWN_EX ticks event fd= (EFAULT).
+  With =env -u LD_PRELOAD=, both record normally in hardware and in soft
+  mode (=perf_event_paranoid=2=, counters available). The shim wraps =fork=,
+  =clone= and =fcntl=. rr needs both its own =clone= semantics and
+  =F_SETOWN_EX= on its perf event fds, so those wrappers are the likely
+  point of failure.
+
+  This makes every rr-based test suite (codetracer-native-backend's
+  =just test-rr= / =test-soft= among them) fail when an agent runs it from
+  its session, while CI, which has no shim, is unaffected. The current
+  workaround is to run them with =env -u LD_PRELOAD=.
