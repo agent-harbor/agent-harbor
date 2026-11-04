@@ -1,0 +1,679 @@
+{
+  "capturedAt": "2026-11-04T13:06:21Z",
+  "batches": [
+    {
+      "file": "batch-00.json",
+      "capturedAt": "2026-11-04T13:06:21Z",
+      "repos": [
+        "agent-harbor",
+        "aztec-avm-runtime",
+        "blocktracer",
+        "codetracer",
+        "codetracer-agent-evals",
+        "codetracer-beam-recorder",
+        "codetracer-browser-extension",
+        "codetracer-cairo-recorder"
+      ]
+    },
+    {
+      "file": "batch-01.json",
+      "capturedAt": "2026-11-04T13:06:26Z",
+      "repos": [
+        "codetracer-cardano-recorder",
+        "codetracer-ci",
+        "codetracer-circom-recorder",
+        "codetracer-design-system",
+        "codetracer-evm-recorder",
+        "codetracer-example-recordings",
+        "codetracer-flame-demo",
+        "codetracer-flame-server"
+      ]
+    },
+    {
+      "file": "batch-02.json",
+      "capturedAt": "2026-11-04T13:06:30Z",
+      "repos": [
+        "codetracer-flow-recorder",
+        "codetracer-fuel-recorder",
+        "codetracer-image-diff",
+        "codetracer-js-recorder",
+        "codetracer-launcher",
+        "codetracer-leo-recorder",
+        "codetracer-marketing",
+        "codetracer-miden-recorder"
+      ]
+    },
+    {
+      "file": "batch-03.json",
+      "capturedAt": "2026-11-04T13:06:34Z",
+      "repos": [
+        "codetracer-move-recorder",
+        "codetracer-native-backend",
+        "codetracer-native-recorder",
+        "codetracer-native-test-programs",
+        "codetracer-observability-cli",
+        "codetracer-observability-e2e",
+        "codetracer-observability-grafana",
+        "codetracer-observability-jaeger"
+      ]
+    },
+    {
+      "file": "batch-04.json",
+      "capturedAt": "2026-11-04T13:06:39Z",
+      "repos": [
+        "codetracer-php-recorder",
+        "codetracer-polkavm-recorder",
+        "codetracer-private-recordings",
+        "codetracer-python-recorder",
+        "codetracer-ruby-recorder",
+        "codetracer-shell-recorders",
+        "codetracer-snapshot-codecs",
+        "codetracer-solana-recorder"
+      ]
+    },
+    {
+      "file": "batch-05.json",
+      "capturedAt": "2026-11-04T13:06:43Z",
+      "repos": [
+        "codetracer-test-mirror",
+        "codetracer-ton-recorder",
+        "codetracer-trace-format",
+        "codetracer-trace-format-nim",
+        "codetracer-visual-replay",
+        "codetracer-visual-replay-fixtures",
+        "codetracer-vscode-extension",
+        "codetracer-wasm-instrumenter"
+      ]
+    },
+    {
+      "file": "batch-06.json",
+      "capturedAt": "2026-11-04T13:06:48Z",
+      "repos": [
+        "codetracer-wasm-recorder",
+        "ctfs-poc",
+        "DemoVideoScript",
+        "DemoVideoScript-GuiAssert",
+        "DemoVideoScript-Playwright",
+        "DemoVideoScript-TermAssert",
+        "DemoVideoScript-WebDriverIO",
+        "DemoVideoStudio"
+      ]
+    },
+    {
+      "file": "batch-07.json",
+      "capturedAt": "2026-11-04T13:06:51Z",
+      "repos": [
+        "GuiAssert",
+        "GuiAssert-Did",
+        "GuiAssert-ElevenLabs",
+        "GuiAssert-HeyGen",
+        "GuiAssert-MuseTalk",
+        "GuiAssert-SadTalker",
+        "GuiAssert-Synthesia",
+        "GuiAssert-Tavus"
+      ]
+    },
+    {
+      "file": "batch-08.json",
+      "capturedAt": "2026-11-04T13:06:55Z",
+      "repos": [
+        "GuiAssert-Wav2Lip",
+        "hypervisor-primitive-probes",
+        "io-mon",
+        "isonim",
+        "isonim-docs",
+        "isonim-email",
+        "isonim-examples",
+        "isonim-gpui"
+      ]
+    },
+    {
+      "file": "batch-09.json",
+      "capturedAt": "2026-11-04T13:07:00Z",
+      "repos": [
+        "isonim-render-serve",
+        "isonim-tui",
+        "isonim-tui-serve",
+        "metacraft-github-actions",
+        "nim-acp",
+        "nim-agent-harbor",
+        "nim-agents",
+        "nim-everywhere"
+      ]
+    },
+    {
+      "file": "batch-10.json",
+      "capturedAt": "2026-11-04T13:07:04Z",
+      "repos": [
+        "nim-faststreams",
+        "nim-libvterm",
+        "nim-pty",
+        "nim-shm-gset",
+        "nim-shm-queue",
+        "nim-stackable-hooks",
+        "nim-termctl",
+        "nix-blockchain-development"
+      ]
+    },
+    {
+      "file": "batch-11.json",
+      "capturedAt": "2026-11-04T13:07:09Z",
+      "repos": [
+        "nix-codetracer-toolchains",
+        "nix-nim-development",
+        "nixos-modules",
+        "reprobuild",
+        "reprobuild-test-adapters",
+        "runquota",
+        "stackable-hooks-macos-tools",
+        "TermAssert"
+      ]
+    },
+    {
+      "file": "batch-12.json",
+      "capturedAt": "2026-11-04T13:07:16Z",
+      "repos": [
+        "TermAssertClient",
+        "tracing-formats-benchmarks",
+        "tree-sitter-nim"
+      ]
+    }
+  ],
+  "expected": {
+    "agent-harbor": {
+      "phase": "unknown",
+      "stabilisation": null,
+      "pr": null
+    },
+    "aztec-avm-runtime": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "blocktracer": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-01",
+      "pr": 903
+    },
+    "codetracer-agent-evals": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-24",
+      "pr": null
+    },
+    "codetracer-beam-recorder": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-browser-extension": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-cairo-recorder": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 20
+    },
+    "codetracer-cardano-recorder": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 18
+    },
+    "codetracer-ci": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-circom-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-design-system": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-20",
+      "pr": null
+    },
+    "codetracer-evm-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-example-recordings": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": 2
+    },
+    "codetracer-flame-demo": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-11",
+      "pr": null
+    },
+    "codetracer-flame-server": {
+      "phase": "no-agents-branch",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-flow-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-fuel-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-image-diff": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-js-recorder": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 24
+    },
+    "codetracer-launcher": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": 13
+    },
+    "codetracer-leo-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-marketing": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "codetracer-miden-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-move-recorder": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-native-backend": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-native-recorder": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-native-test-programs": {
+      "phase": "in-sync",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-observability-cli": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-16",
+      "pr": null
+    },
+    "codetracer-observability-e2e": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-observability-grafana": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-observability-jaeger": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-php-recorder": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-polkavm-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-private-recordings": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-13",
+      "pr": null
+    },
+    "codetracer-python-recorder": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-ruby-recorder": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-shell-recorders": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-snapshot-codecs": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-solana-recorder": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-test-mirror": {
+      "phase": "in-sync",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-ton-recorder": {
+      "phase": "step5-owed",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-trace-format": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-trace-format-nim": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-visual-replay": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "codetracer-visual-replay-fixtures": {
+      "phase": "in-sync",
+      "stabilisation": null,
+      "pr": null
+    },
+    "codetracer-vscode-extension": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "codetracer-wasm-instrumenter": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "codetracer-wasm-recorder": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "ctfs-poc": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "DemoVideoScript": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "DemoVideoScript-GuiAssert": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "DemoVideoScript-Playwright": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "DemoVideoScript-TermAssert": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "DemoVideoScript-WebDriverIO": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "DemoVideoStudio": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "GuiAssert": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "GuiAssert-Did": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-ElevenLabs": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-HeyGen": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-MuseTalk": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-SadTalker": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-Synthesia": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-Tavus": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "GuiAssert-Wav2Lip": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "hypervisor-primitive-probes": {
+      "phase": "no-agents-branch",
+      "stabilisation": null,
+      "pr": null
+    },
+    "io-mon": {
+      "phase": "step5-owed",
+      "stabilisation": null,
+      "pr": null
+    },
+    "isonim": {
+      "phase": "step5-owed",
+      "stabilisation": null,
+      "pr": null
+    },
+    "isonim-docs": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-23",
+      "pr": null
+    },
+    "isonim-email": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "isonim-examples": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-14",
+      "pr": null
+    },
+    "isonim-gpui": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "isonim-render-serve": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-14",
+      "pr": null
+    },
+    "isonim-tui": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "isonim-tui-serve": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "metacraft-github-actions": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nim-acp": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 15
+    },
+    "nim-agent-harbor": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 13
+    },
+    "nim-agents": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": 13
+    },
+    "nim-everywhere": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 14
+    },
+    "nim-faststreams": {
+      "phase": "in-sync",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nim-libvterm": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 12
+    },
+    "nim-pty": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": 11
+    },
+    "nim-shm-gset": {
+      "phase": "step5-owed",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nim-shm-queue": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "nim-stackable-hooks": {
+      "phase": "step5-owed",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nim-termctl": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": 10
+    },
+    "nix-blockchain-development": {
+      "phase": "stabilising",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": null
+    },
+    "nix-codetracer-toolchains": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nix-nim-development": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "nixos-modules": {
+      "phase": "anomaly-several-open",
+      "stabilisation": null,
+      "pr": null
+    },
+    "reprobuild": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-10-31",
+      "pr": 501
+    },
+    "reprobuild-test-adapters": {
+      "phase": "pr-pending",
+      "stabilisation": "agents-to-dev-2026-10-20",
+      "pr": 6
+    },
+    "runquota": {
+      "phase": "pr-red",
+      "stabilisation": "agents-to-dev-2026-11-04",
+      "pr": 48
+    },
+    "stackable-hooks-macos-tools": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-15",
+      "pr": null
+    },
+    "TermAssert": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-03",
+      "pr": null
+    },
+    "TermAssertClient": {
+      "phase": "to-promote",
+      "stabilisation": null,
+      "pr": null
+    },
+    "tracing-formats-benchmarks": {
+      "phase": "stale-stabilising",
+      "stabilisation": "agents-to-dev-2026-10-04",
+      "pr": null
+    },
+    "tree-sitter-nim": {
+      "phase": "no-agents-branch",
+      "stabilisation": null,
+      "pr": null
+    }
+  }
+}

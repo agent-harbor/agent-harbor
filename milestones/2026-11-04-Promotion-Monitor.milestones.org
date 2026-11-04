@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: PMON-M1 on high-mem-server (phase model over recorded forge fixtures). In parallel, the operator reviews PMON-M0's spec entries.
+  :next_steps: PMON-M2 on high-mem-server (panel on the WebUI and the TUI over PMON-M1's phase model). Decide PMON-M1's open question on how plugin options (repository list, poll interval) reach a worker before PMON-M2's polling. In parallel, the operator reviews PMON-M0's spec entries.
   :last_updated: 2026-11-04
-  :current_milestone: PMON-M1
-  :executive_summary: Planned. A Plugin-Framework UI plugin that shows, per repository, where its agents -> dev promotion stands and which session owns it; later contributed by the agents-branch-workflow practice.
+  :current_milestone: PMON-M2
+  :executive_summary: PMON-M1 done: phase model and batched GitHub GraphQL reader in a promotion-monitor plugin, tested on a real 99-repo capture (2 of 10 phases derived by one-field edits).
   :END:
 
 * Introduction
@@ -115,24 +115,54 @@
 
 ** PMON-M1: Phase model over recorded forge facts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A =promotion-monitor= plugin under =js-libs/plugin-host/plugins/promotion-monitor/= (=ah-plugin.json= + module), modelled on =hello-panel= and the repo-stats fixture, off by default like every plugin.
-    - [ ] A pure function from one repository's forge facts (dev...agents ahead/behind, =agents-to-dev-*= branches with their tips and containment in dev, the latest pull requests into dev with their state and check rollup) to its phase. Phases, as dotfiles =bin/promotion-status= defines them: =in-sync=, =to-promote=, =step5-owed=, =stabilising=, =stale-stabilising= (tip and name date both older than 48 h), =pr-pending=, =pr-red=, =pr-green=, =pr-closed-unmerged=, =anomaly-several-open=.
-    - [ ] Forge access: either =consumes: forge.provider@1 / ci.provider@1= (if X9c's providers can answer these facts) or a GitHub GraphQL reader under the =network= and =secrets= capabilities, batched and halving its batch on HTTP 502. The choice and its reason go in this milestone's Implementation Details.
-    - [ ] Recorded GraphQL responses as fixtures, captured once from the real repositories of the 2026-11-04 campaign, covering every phase.
+    - [x] A =promotion-monitor= plugin under =js-libs/plugin-host/plugins/promotion-monitor/= (=ah-plugin.json= + module), modelled on =hello-panel= and the repo-stats fixture, off by default like every plugin.
+    - [x] A pure function from one repository's forge facts (dev...agents ahead/behind, =agents-to-dev-*= branches with their tips and containment in dev, the latest pull requests into dev with their state and check rollup) to its phase. Phases, as dotfiles =bin/promotion-status= defines them: =in-sync=, =to-promote=, =step5-owed=, =stabilising=, =stale-stabilising= (tip and name date both older than 48 h), =pr-pending=, =pr-red=, =pr-green=, =pr-closed-unmerged=, =anomaly-several-open=.
+    - [x] Forge access: either =consumes: forge.provider@1 / ci.provider@1= (if X9c's providers can answer these facts) or a GitHub GraphQL reader under the =network= and =secrets= capabilities, batched and halving its batch on HTTP 502. The choice and its reason go in this milestone's Implementation Details.
+    - [x] Recorded GraphQL responses as fixtures, captured once from the real repositories of the 2026-11-04 campaign, covering every phase.
 
 *** Verification
     - test_name: promotion-monitor phase model
       file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
       description: Each fixture yields its recorded phase; a branch cut today from an old agents tip is stabilising, not stale; an open pull request on a branch contained in dev keeps it unlanded.
-      status: pending
-      falsifying_mutation: Deriving staleness from the tip commit date alone turns the fresh-branch fixture stale.
-      negative_control: A repository with agents == dev is in-sync with no branch listed.
+      status: passing 2026-11-04; the file's 14 tests pass, 7 of them in this describe
+      vacuity_guard: All 99 captured repositories are checked against phases promotion-status computed at capture time, and the test fails unless the fixtures together yield all ten phases; the fresh-branch case first asserts that its tip alone is older than 48 h and its name date is not.
+      falsifying_mutation: Deriving staleness from the tip commit date alone turns the fresh-branch fixture stale. Applied 2026-11-04 (name-date term removed from tipAgeHours in phases.mjs): 2 tests went red (codetracer-ruby-recorder recorded stabilising, got stale-stabilising; and the fresh-branch test), then reverted.
+      negative_control: A repository with agents == dev is in-sync with no branch listed (three captured repositories: codetracer-native-test-programs, codetracer-test-mirror, nim-faststreams).
+    - test_name: promotion-monitor GitHub GraphQL reader
+      file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
+      description: Reads a recorded batch of 8 in one query with the token only in the Authorization header; on HTTP 502 halves the batch (8, 4, 2, 2, 2, 2) and still returns every recorded node; a repository whose single query answers 502 gets no facts; NOT_FOUND errors are reported per repository; other HTTP errors fail without retry; repository names travel as GraphQL variables.
+      status: passing 2026-11-04; 7 tests
+      allowed_mocks: An injected fetch replays the recorded GraphQL responses (and answers 502 on demand), because GitHub's 502 on an expensive query cannot be provoked on purpose and the suite must not touch the network.
+    - test_name: yarn workspace @agent-harbor/plugin-host run test
+      description: The whole plugin-host suite, to show the plugin added to the reference plugins directory breaks no other test.
+      status: passing 2026-11-04; 14 files, 111 tests passed, 0 failed. An earlier run at load average ~200 timed out 2 worker tests at vitest's 5 s default (repo-stats-live, x9c-live-providers; neither uses the changed directory), and both files then passed alone (46/46). Independent review rerun 2026-11-04: 14 files, 111 passed, 0 failed; prek on every changed and new file passed, milestone-lint included.
+
+*** Implementation Details
+    - Forge access: a GitHub GraphQL reader (=github-graphql.mjs=) under the =network: ["api.github.com"]= and =secrets: ["github_token"]= capabilities, not =consumes: forge.provider@1 / ci.provider@1=. The frozen contracts (specs/Forge-CI-Provider-Contracts.md) and X9c's =github= / =github-actions= providers expose repositories, commits, pull requests, reviews, CI runs and jobs, but no branch listing, no ref comparison (=dev...agents= ahead/behind, a branch's containment in =dev=) and no per-commit check rollup, and they read REST one call per resource rather than one query per 8 repositories. Answering the phase facts through them would need a contract change (a spec change), so PMON-M1 reads GraphQL directly. If the contracts later gain refs and comparisons, the reader is the one module to swap.
+    - The reader sends promotion-status's =REPO_FIELDS= selection verbatim, 8 repositories per query under aliases =r<j>=, with owners and names as GraphQL variables (promotion-status splices them into the query text). On HTTP 502 it halves the batch and retries, and keeps the smaller batch for the rest of that call, as promotion-status does; at a batch of 1 the repository gets null facts and an error. Unlike promotion-status, which treats any unparsable or data-less answer as a 502, the reader halves only on 502 and throws =GithubGraphqlError= on any other HTTP error or a body with no =data=, so a bad token is not retried 15 times. Per-alias GraphQL errors (NOT_FOUND repository, missing =agents= head ref) are returned with the repository.
+    - Phase model (=phases.mjs=, pure): =classify(repo, facts, nowMs)= ports promotion-status =classify=. Staleness: a branch is =stale-stabilising= when min(tip age, name-date age) > 48 h, i.e. when tip AND name date are both older than 48 h. promotion-status implements exactly the plan's rule (=min(...) > STALE_HOURS=); no difference to follow. A branch name without a date falls back to the tip alone, and a missing tip date counts as infinitely old, as in promotion-status. The comparison uses the unrounded age (promotion-status compares the value rounded to 0.1 h, a 3-minute window at the boundary).
+    - Two deliberate deviations from promotion-status, both covered by tests: (1) when several of the last 5 pull requests share a head branch, the newest is that branch's pull request (promotion-status builds a dict over the newest-first list, so the oldest wins; the capture has such heads, e.g. metacraft-github-actions has four pull requests from agents-to-dev-2026-10-29); (2) only names starting with =agents-to-dev-= are branches (GitHub's =refs(query:)= is a substring filter). Neither changes any captured repository's phase.
+    - The two states promotion-status prints in its phase column but which are not phases, =unknown= (no repository returned) and =no-agents-branch=, are returned as =phase: null= with =unclassified= set, so =phase= is always one of the ten.
+    - Fixture provenance (=js-libs/plugin-host/tests/fixtures/promotion-monitor/README.md=): no =campaigns.json= existed on high-mem-server, so the 99 repositories are those the 2026-11-04 campaign's cut log (=~/.local/state/promotions/cut.log=) lists with =unstable=dev=. Captured once at 2026-11-04T13:06-13:07Z with =gh api graphql= in 13 batches of 8; bodies kept unedited (pretty-printed), headers dropped; no credential appears in them. Expected phases come from promotion-status =classify= with its clock frozen at each batch's capture time. Real coverage: in-sync 4 (codetracer-native-test-programs, ...), to-promote 22, step5-owed 5 (io-mon, nim-shm-gset, ...), stabilising 13 (nim-shm-queue, codetracer-vscode-extension and codetracer-ruby-recorder are branches cut today from tips 2-5 days old), stale-stabilising 35, pr-pending 1 (reprobuild-test-adapters), pr-red 14, anomaly-several-open 1 (nixos-modules), plus no-agents-branch 3 and unknown 1. Derived by one documented field edit, because no campaign repository had them: =pr-green= (nim-everywhere, PR #14 rollup FAILURE -> SUCCESS) and =pr-closed-unmerged= (nim-libvterm, PR #12 OPEN -> CLOSED). A GitHub search of metacraft-labs found no open green promotion pull request and no closed one whose branch still exists. The "open pull request on a branch contained in dev" case is derived in the test from io-mon (PR #58 MERGED -> OPEN).
+    - The plugin (=index.mjs=) registers one =promotions= panel and pushes a minimal one-line-per-repository frame on each surface; the PMON-M2 panel replaces it. It reads its repository list from =ctx.options.repos=, which no host provides yet, so today it renders "No repositories configured." and makes no network call. It is off by default like every plugin: nothing loads unless =experimental.plugins= is on and the plugin is installed with its capabilities granted.
+    - Adding the plugin to =js-libs/plugin-host/plugins/= changes what a host loading that directory sees, so the tests whose goldens describe a host with exactly =hello-panel= (=host.test.ts=, =budget.test.ts=) now use =helloPanelPluginsDir()= (=tests/helpers.ts=): a temporary directory linking only =hello-panel=. =eslint.config.mjs= gains =js-libs/plugin-host/plugins/*/*.mjs= in =allowDefaultProject=; without it ESLint could not parse any reference plugin (hello-panel included, before this change). =.cspell.json= gains PMON, stabilisation and stabilising (the phase names) for the fixtures README.
+    - Defects observed in promotion-status (not fixed there): the oldest-wins pull request per head above; any non-JSON or data-less answer (bad credentials, rate limit) is treated as a 502 and halved down to single-repository queries, after which those repositories silently show =unknown=; and a branch whose pull request is MERGED but whose tip is not in =dev= (a squash or rebase merge, or commits pushed after the merge) stays =stabilising= / =stale-stabilising= until someone deletes it (codetracer-example-recordings: PR #2 MERGED, its branch holds 8 commits =dev= lacks). The last follows the guide's definition of "not landed" and is kept; it is reported, not changed.
+    - Open questions: (1) How plugin options (the repository list, PMON-M3's campaign map, PMON-M2's poll interval) reach a plugin worker; the plugin host has no options channel, and =ctx.options= is a placeholder (Plugin-Framework spec decision). (2) Whether =forge.provider@1= should gain refs and comparisons so this plugin can consume it instead of owning a GitHub reader (Forge-CI-Provider-Contracts spec decision). (3) The capture names =agent-harbor= bare, so it resolves to metacraft-labs/agent-harbor, which does not exist (the repository is agent-harbor/agent-harbor); a campaign map should carry owners.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/promotion-monitor/ah-plugin.json - Manifest: panel, =network= and =secrets= capabilities, experimental.
+    - js-libs/plugin-host/plugins/promotion-monitor/phases.mjs - Pure phase model (=classify=, =byUrgency=, =nameDate=, =PHASES=).
+    - js-libs/plugin-host/plugins/promotion-monitor/github-graphql.mjs - Batched GitHub GraphQL reader with 502 halving and an injectable fetch.
+    - js-libs/plugin-host/plugins/promotion-monitor/index.mjs - Plugin entry: =activate=, =collectRows=, minimal panel frames.
+    - js-libs/plugin-host/tests/promotion-monitor-phases.test.ts - Phase-model and reader tests over the recorded fixtures.
+    - js-libs/plugin-host/tests/fixtures/promotion-monitor/ - Captured responses, expected phases, derived fixtures, README with provenance.
+    - js-libs/plugin-host/tests/helpers.ts - =helloPanelPluginsDir()= for the hello-panel goldens.
 
 *** Modules to Study & Entry Points
     - =js-libs/plugin-host/plugins/hello-panel/=, =js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/=, =tests/repo-stats-live.test.ts=.
