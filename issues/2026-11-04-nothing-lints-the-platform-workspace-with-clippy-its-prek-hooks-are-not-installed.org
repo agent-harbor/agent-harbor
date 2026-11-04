@@ -99,6 +99,22 @@
   meaningful when both checkouts are at the revisions that are published
   together. Name both, every time.
 
+* Reproduced while recording this issue
+
+  The commit that added this file is itself an instance. Staging one =.org= file
+  and committing it in this repository ran **8 Passed, 39 Skipped, 0 Failed**,
+  and the one hook named =clippy= reported:
+
+  #+begin_example
+  clippy..................................................................(no files to check)Skipped
+  #+end_example
+
+  One hook called =clippy=, skipped for want of a =.rs= file, in a hook list
+  that also printed =the platform pin agrees with itself= and =TPWI ledger
+  citations resolve to their parts= — which is how a reviewer can tell it is
+  this repository's list and not =platform='s. Commit
+  =41fff0b075ed8fa22f1562a7591d16996e255493=.
+
 * Direction
 
   Three separate changes. The third is the one that closes the hole; the first
