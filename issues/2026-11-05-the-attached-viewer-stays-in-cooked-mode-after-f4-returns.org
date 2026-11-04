@@ -1,0 +1,39 @@
+#+TITLE: The attached viewer stays in cooked mode after ah tui exits from F4
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3
+  :area: crates/ah-cli/src/session_attach_terminal.rs (run_tui), tests/live_upgrades_m3.rs
+  :END:
+
+* Observed
+
+  After =Ctrl+^ F4= runs =ah tui= from the attached viewer and the TUI exits,
+  the viewer's terminal is in cooked mode (=icanon= and =echo= set). The viewer
+  is supposed to be back in raw mode, so keys reach the agent as bytes.
+
+  =run_tui= calls =crossterm::terminal::enable_raw_mode()= after the child
+  exits. A diagnostic line the viewer paints to the pane after that call
+  (=RAW-RESULT=…) never appears, so the call is not reached, or its output
+  never reaches the pane, in the viewer that runs under the test harness.
+
+* Expected
+
+  The viewer re-enters raw mode once the TUI exits, before it repaints the
+  agent's screen.
+
+* Evidence
+
+  - Test =raw_mode_is_back_after_the_tui_exits= (live_upgrades_m3) fails: the
+    stty of the viewer's pty after the TUI exits shows =icanon echo=.
+  - Polling for 30 seconds does not change the mode.
+  - The stand-in TUI runs (=TUI-STAND-IN= appears) and the agent keeps running.
+
+* Cause
+
+  Not verified. Candidates, not yet tested: the viewer process reaches
+  =run_tui= only after the spawned TUI has changed the terminal, and the
+  re-entry runs against a different tty; or =enable_raw_mode= returns early
+  because stdin is not the pane tty in the viewer's process.
