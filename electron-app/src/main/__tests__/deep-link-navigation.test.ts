@@ -161,7 +161,7 @@ test.describe('DeepLinkNavigator (AL46)', () => {
     nav.webuiLoaded(WEBUI);
     for (const link of [
       'agent-harbor://nonsense',
-      'agent-harbor://portal/account-limits', // the proposed generic form, not implemented
+      'agent-harbor://portal/not-a-page', // well formed, but not in PORTAL_PAGES
       'agent-harbor://create?spec=x',
       'https://example.invalid/portal/account-limits',
     ]) {
@@ -169,6 +169,19 @@ test.describe('DeepLinkNavigator (AL46)', () => {
     }
     expect(host.loaded).toEqual([]);
     expect(host.revealed).toBe(0);
+  });
+
+  test('a portal page link loads that page on the WebUI origin, as the alias does', () => {
+    // M10 (AUL-AREQ1): portal/<page> is served from the table. The route is
+    // loaded on the origin the app itself loaded, never one from the link.
+    const { host, nav } = setup();
+    nav.webuiLoaded(WEBUI);
+    expect(nav.openUrl('agent-harbor://portal/account-limits').kind).toBe('navigated');
+    expect(nav.openUrl('agent-harbor://account-limits').kind).toBe('navigated');
+    expect(host.loaded).toEqual([
+      `${ORIGIN}/portal/account-limits`,
+      `${ORIGIN}/portal/account-limits`,
+    ]);
   });
 
   test('hostile account limits links are refused before any navigation', () => {

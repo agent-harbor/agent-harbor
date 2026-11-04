@@ -105,7 +105,7 @@ pub fn capability_admits(verbs: &[String], class: DesktopClass) -> bool {
 }
 
 /// One macOS privacy grant the daemon's identity needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Grant {
     /// `AXIsProcessTrusted`: the grant that lets input and the tree work.
@@ -120,6 +120,15 @@ impl Grant {
         match self {
             Grant::Accessibility => "accessibility",
             Grant::ScreenRecording => "screen-recording",
+        }
+    }
+
+    /// The inverse of [`Grant::as_str`]; `None` for any other name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "accessibility" => Some(Grant::Accessibility),
+            "screen-recording" => Some(Grant::ScreenRecording),
+            _ => None,
         }
     }
 
@@ -160,6 +169,52 @@ pub enum GrantState {
     /// This platform has no such grant (Linux and Windows keep their own
     /// path; DMI-AREQ1 § "Other platforms").
     NotApplicable,
+}
+
+/// What the daemon did when asked to raise a grant prompt (GA8,
+/// `ah health fix-accessibility`). The OS does not say whether it showed the
+/// dialog, so `OsSuppressed` is the daemon's own inference: it already asked
+/// for this grant in its lifetime and the grant is still missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestOutcome {
+    /// The prompt was raised for the first time in this daemon's lifetime.
+    PromptRaised,
+    /// The grant is already given, so nothing was raised.
+    AlreadyGranted,
+    /// The grant is still missing after an earlier request, so the OS will not
+    /// show the prompt again; the user must use System Settings.
+    OsSuppressed,
+    /// This daemon's platform has no such grant.
+    NotApplicable,
+    /// The OS call failed; the reason travels in the reply's `error`.
+    Failed,
+}
+
+impl RequestOutcome {
+    /// The name the CLI and the JSON use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestOutcome::PromptRaised => "prompt-raised",
+            RequestOutcome::AlreadyGranted => "already-granted",
+            RequestOutcome::OsSuppressed => "os-suppressed",
+            RequestOutcome::NotApplicable => "not-applicable",
+            RequestOutcome::Failed => "failed",
+        }
+    }
+
+    /// The inverse of [`RequestOutcome::as_str`].
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            RequestOutcome::PromptRaised,
+            RequestOutcome::AlreadyGranted,
+            RequestOutcome::OsSuppressed,
+            RequestOutcome::NotApplicable,
+            RequestOutcome::Failed,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == name)
+    }
 }
 
 /// The grant status the health check reads (GA8) and the CLI prints.
@@ -744,5 +799,31 @@ mod tests {
             value: None,
         };
         assert_eq!(press.text_len(), None);
+    }
+}
+
+#[cfg(test)]
+mod grant_request_tests {
+    use super::*;
+
+    /// The grant names are the wire and CLI spelling (`accessibility`,
+    /// `screen-recording`), and each parses back to the same grant.
+    #[test]
+    fn grant_names_parse_back_to_the_grant() {
+        for grant in [Grant::Accessibility, Grant::ScreenRecording] {
+            assert_eq!(Grant::parse(grant.as_str()), Some(grant));
+        }
+        assert_eq!(Grant::parse("screenRecording"), None);
+        assert_eq!(Grant::parse("terminal"), None);
+    }
+
+    /// The request outcomes travel as kebab-case names the health fix prints.
+    #[test]
+    fn request_outcomes_are_kebab_case() {
+        assert_eq!(RequestOutcome::PromptRaised.as_str(), "prompt-raised");
+        assert_eq!(RequestOutcome::AlreadyGranted.as_str(), "already-granted");
+        assert_eq!(RequestOutcome::OsSuppressed.as_str(), "os-suppressed");
+        assert_eq!(RequestOutcome::NotApplicable.as_str(), "not-applicable");
+        assert_eq!(RequestOutcome::Failed.as_str(), "failed");
     }
 }

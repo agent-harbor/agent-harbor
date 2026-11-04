@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use ah_core::desktop_input::{
     CAPABILITY_VERBS, CODE_BACKEND_UNAVAILABLE, CODE_BAD_REQUEST, CODE_GRANT_MISSING,
     CODE_INTERNAL, CODE_KILL_SWITCH, CODE_NOT_AUTHORIZED, CODE_RATE_LIMITED, DesktopClass,
-    DesktopOp, DesktopOutput, Grant, GrantSnapshot, GrantState, capability_admits,
+    DesktopOp, DesktopOutput, Grant, GrantSnapshot, GrantState, RequestOutcome, capability_admits,
     grant_missing_message,
 };
 use ah_ipc::{CodeSignatureAttestation, PeerProcess, SandboxAttestation};
@@ -201,6 +201,11 @@ pub trait DesktopBackend: Send + Sync {
     /// so a grant revoked while the daemon runs is seen by the next request.
     fn grants(&self) -> GrantSnapshot;
 
+    /// Raise the OS prompt for `grant` on the daemon's behalf (GA8). The OS
+    /// attributes the grant to the daemon's identity, so this is the only place
+    /// the prompt is raised. Implementations must not block on the user.
+    fn request_grant(&self, grant: Grant) -> RequestOutcome;
+
     /// Perform one desktop verb and return its result: the line the CLI prints
     /// and, for the verbs that read, the data.
     async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError>;
@@ -232,9 +237,23 @@ pub struct FakeBackend {
     accessibility: Mutex<GrantState>,
     screen_recording: Mutex<GrantState>,
     calls: Mutex<Vec<FakeCall>>,
+    /// Every grant prompt request, with the process that asked for it.
+    grant_requests: Mutex<Vec<FakeGrantRequest>>,
+    /// The grants whose prompt, once raised, makes the grant given.
+    granted_on_prompt: Mutex<HashSet<Grant>>,
+    /// The grants already asked for; a second request is `os-suppressed`.
+    asked: Mutex<HashSet<Grant>>,
     /// The data a verb answers with, keyed by the verb's name. A verb with no
     /// entry answers with its line and no data.
     outputs: Mutex<HashMap<&'static str, serde_json::Value>>,
+}
+
+/// One grant prompt request the fake received: the process that made it (the
+/// daemon's own pid, which is the process the OS attributes the grant to).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeGrantRequest {
+    pub caller_pid: u32,
+    pub grant: Grant,
 }
 
 /// One action the fake performed: the process that performed it, and the verb.
@@ -256,8 +275,22 @@ impl FakeBackend {
             accessibility: Mutex::new(accessibility),
             screen_recording: Mutex::new(screen_recording),
             calls: Mutex::new(Vec::new()),
+            grant_requests: Mutex::new(Vec::new()),
+            granted_on_prompt: Mutex::new(HashSet::new()),
+            asked: Mutex::new(HashSet::new()),
             outputs: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Make `grant` given once its prompt is raised, as the user answering the
+    /// dialog would.
+    pub fn grant_on_prompt(&self, grant: Grant) {
+        lock(&self.granted_on_prompt).insert(grant);
+    }
+
+    /// The grant prompt requests made so far, in order.
+    pub fn grant_requests(&self) -> Vec<FakeGrantRequest> {
+        lock(&self.grant_requests).clone()
     }
 
     /// Script the data the verb named `verb` (its `DesktopOp::verb()` name)
@@ -278,6 +311,13 @@ impl FakeBackend {
     pub fn calls(&self) -> Vec<FakeCall> {
         lock(&self.calls).clone()
     }
+
+    fn state_of(&self, grant: Grant) -> GrantState {
+        match grant {
+            Grant::Accessibility => *lock(&self.accessibility),
+            Grant::ScreenRecording => *lock(&self.screen_recording),
+        }
+    }
 }
 
 #[async_trait]
@@ -292,12 +332,28 @@ impl DesktopBackend for FakeBackend {
         }
     }
 
+    fn request_grant(&self, grant: Grant) -> RequestOutcome {
+        lock(&self.grant_requests).push(FakeGrantRequest {
+            caller_pid: std::process::id(),
+            grant,
+        });
+        if self.state_of(grant) == GrantState::Granted {
+            return RequestOutcome::AlreadyGranted;
+        }
+        // A second request while the grant is still missing: the OS does not
+        // show the dialog again.
+        if !lock(&self.asked).insert(grant) {
+            return RequestOutcome::OsSuppressed;
+        }
+        if lock(&self.granted_on_prompt).contains(&grant) {
+            self.set_grant(grant, GrantState::Granted);
+        }
+        RequestOutcome::PromptRaised
+    }
+
     async fn act(&self, op: &DesktopOp) -> Result<DesktopOutput, DesktopBackendError> {
         let grant = grant_for(op);
-        let state = match grant {
-            Grant::Accessibility => *lock(&self.accessibility),
-            Grant::ScreenRecording => *lock(&self.screen_recording),
-        };
+        let state = self.state_of(grant);
         if state != GrantState::Granted {
             return Err(DesktopBackendError::MissingGrant(grant));
         }
@@ -741,6 +797,12 @@ impl DesktopService {
         let state = lock(&self.state);
         snapshot.automating = !state.killed && !state.consented.is_empty();
         snapshot
+    }
+
+    /// Raise the OS prompt for `grant` through the backend (GA8). The caller is
+    /// checked by the connection loop, which answers only the user's client.
+    pub fn request_grant(&self, grant: Grant) -> RequestOutcome {
+        self.backend.request_grant(grant)
     }
 
     /// Whether the kill switch is on.

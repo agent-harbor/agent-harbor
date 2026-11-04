@@ -322,11 +322,13 @@
 
 ** M9: Electron Health page with fix buttons (HLTH-AREQ3)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: GA8
    :END:
 
-   Proposed, unclaimed (recommended owner: the GUI/Electron owner). Design, data
+   Proposed, unclaimed (recommended owner: the GUI/Electron owner). Work in
+   progress on branch =credential-acquisition= (uncommitted until reviewed; not
+   pushed; =origin/agents= not merged). Design, data
    source decision, fix states and accessibility:
    [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Health Page"; the check registry and fix actions it calls
    are [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Check registry and issues" (milestones GA8 and GA7 in
@@ -334,25 +336,37 @@
    [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] § "Health Page (Electron only)".
 
 *** Deliverables
-    - [ ] A local renderer window (not a WebUI route) with its own preload, opened from the application menu and the tray.
-    - [ ] Main process: runs =ah health --checks all --json= through an injectable command runner, validates =schemaVersion: 1=, drops unknown fields, caps strings, sends the renderer only the allow-listed fields.
-    - [ ] Fix buttons by issue id; the main process resolves the argv from its own last validated reply and allows only =fix-accessibility=, =fix-screen-recording=, =fix-proxy-trust=, =fix-daemon=; runs with =--json --yes=; 120 s timeout and kill.
-    - [ ] States idle, running, succeeded, needs-user-action, failed; re-check of the issue's check after a fix, on focus and on demand; the synthetic issue when =ah= cannot be run.
-    - [ ] Accessibility: landmark, real list, accessible names, one polite live region, focus management, keyboard operation, AA contrast in both themes, reduced motion.
+    - [ ] A local renderer window (not a WebUI route) with its own preload, opened from the application menu and the tray. Window, preload and the menu item are in; the tray entry is NOT (see gaps).
+    - [X] Main process: runs =ah health --checks all --json= through an injectable command runner, validates =schemaVersion: 1=, drops unknown fields, caps strings, sends the renderer only the allow-listed fields.
+    - [X] Fix buttons by issue id; the main process resolves the argv from its own last validated reply and allows only =fix-accessibility=, =fix-screen-recording=, =fix-proxy-trust=, =fix-daemon=; runs with =--json --yes=; 120 s timeout and kill.
+    - [X] States idle, running, succeeded, needs-user-action, failed; re-check of the issue's check after a fix, on focus and on demand; the synthetic issue when =ah= cannot be run.
+    - [ ] Accessibility: landmark, real list, accessible names, one polite live region, focus management, keyboard operation, reduced motion are in place; AA contrast in both themes is reasoned, not measured, and the keyboard and axe checks are NEEDS-LIVE.
+
+*** Review gaps (2026-11-04, review of the uncommitted work)
+    - Tray entry missing: =createTray= (=src/main/tray.ts=) is not called from this app's main process, so the page is reachable from the menu only. Spec asks for both.
+    - Copy command: shown only for a remedy that quotes an =ah= command in backticks. Spec asks for it on every issue with no fix.
+    - Open System Settings: shown only for the Accessibility and Screen Recording fixes.
+    - =fix-daemon= stops a running daemon and runs with =--yes= on the click alone (spec: the click is the confirmation). Confirm that is intended before this ships.
+    - Issue ids are checked against a pattern but not redacted. A secret-shaped id would reach the renderer's data attributes. Registry ids do not carry secrets today.
+    - The IPC sender check (only the Health window may call the three handlers) has no unit test; it needs the e2e spec, which has not run.
+    - The menu item has no unit test; the e2e spec opens it.
+    - The Solid component (=health-page.tsx=) has no unit test; the renderer tests cover the view model only.
+    - Contrast reasoned, not measured.
+    - Unrelated: =background-process-problems.test.ts= "a script that aborts itself records SIGABRT" failed once in three repeats on this branch. That file is not changed here.
 
 *** Verification
     - test_name: health page renders every fix state
-      file: electron-app/src/renderer/health/__tests__/health-page.test.tsx
-      description: Planned. Component tests with a fake bridge (justified in the header: the real bridge needs a spawned ah) over idle, running, succeeded, needs-user-action, failed and the empty state.
-      status: pending
+      file: electron-app/src/renderer/health/__tests__/health-page.test.ts
+      description: Done (21 pass). View-model tests (health-view.ts) over idle, running, succeeded, needs-user-action, failed and the empty state, the accessible names and the single live region. Not component (.tsx) tests: the Solid component is exercised only by the e2e spec below.
+      status: done
     - test_name: health main process contract
       file: electron-app/src/main/__tests__/health.test.ts
-      description: Planned. Injected command runner: action allow-list, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer.
-      status: pending
+      description: Done (32 pass). Injected command runner: action allow-list, argv must name the issue's own action, field filtering, timeout and kill, invalid JSON, missing binary, hostile fixture with secret-shaped values never reaching the renderer, short paths redacted. Plus health-command-runner.test.ts (4 pass): a real child process for the stdout cap, stderr discard, SIGKILL and spawn errors.
+      status: done
     - test_name: health page works without a daemon
       file: electron-app/tests/health-page.spec.ts
-      description: Planned. Playwright against a fake ah script printing fixtures (daemon stopped, daemon of another build, grant missing, daemon-not-eligible); axe pass and a keyboard-only run.
-      status: pending
+      description: Written, not run (needs a display and built bundles). Three tests: daemon mismatch and unreachable list their issues with a fix button; a keyboard fix with a polite announcement; an axe pass. The IPC sender check is not covered by any test yet.
+      status: needs-live
     - NEEDS-LIVE: the packaged app on a Mac raises the real prompt through the fix button and the entry listed is "Agent Harbor".
 
 *** Key Source Files
@@ -361,12 +375,12 @@
 
 ** M10: Portal deep links and the target surface (AUL-AREQ1, AUL-AREQ2, links)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M4
    :END:
 
-   Proposed, unclaimed (recommended owner: the GUI/Electron owner for the app
-   side, the TUI owner for M11). Spec:
+   In progress for the app side; the TUI side (M11) is unclaimed. Recommended
+   owner: the GUI/Electron owner for the app side, the TUI owner for M11. Spec:
    [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]] § "Portal pages and target surfaces" (decisions
    L1-L7, recommended defaults, pending the operator). Note that
    =agent-harbor://account-limits= already exists (AL21); this milestone
@@ -375,22 +389,35 @@
    unauthenticated session at the page; this milestone relies on it and does not
    duplicate it.
 
+*** Status (app side committed; in progress)
+    - Done in the Electron app: =portal/<page>= parsing against =PORTAL_PAGES= (route from the table only), the =account-limits= alias (L3), =surface=app|tui= with fallback and notice (L4), the contradiction rule with =tui=1=, structured refusals (=LinkRefusalCode=), and the notice and refusal messages shown from =handleDeepLink=. The spec is still [status:proposed]; this implements its recommended defaults (L1-L4) pending the operator's decisions.
+    - Not done: the =tui= surface itself (M11); the Rust mirror (=ah open=, standalone handler); the =url-handler.default-surface= config key (the parser takes the default as an option; the key is not read yet); rate limits and de-duplication of link events; the gate-dependent e2e test; the M10 NEEDS-LIVE check below (unchecked).
+    - OPEN SECURITY DEPENDENCY (PLCS-AREQ1, M18, not built). This is not shipped as safe. Until M18 lands, a link that opens a portal page (=portal/account-limits=, and the =account-limits= alias that predates M10) loads that page for an unauthenticated session. The page renders its portal layout with its own "Sign in to see your account limits" notice (PLCS spec C6). PLCS-AREQ1 forbids any in-page placeholder for a viewer with no credential, so this is a known violation, not an accepted state. The app side adds no gate and no placeholder, and nothing in this milestone makes a portal link sign-in-protected. The data endpoint answers 401 without a credential (PLCS C6); this review did not confirm that against a live server. Do not present portal links as protected until M18 and the e2e test in Verification pass.
+    - Review findings still open (2026-11-04 review; not fixed in this commit):
+      - The unknown-page refusal does not name the supported pages. Handling-AH-URL-Scheme.md ("Allow-list per surface") requires a refusal "naming the supported pages".
+      - =fs/...= with =surface=tui= is refused as an unknown command; the spec table asks for a fall back to the app. Today the app has no fs route, so the refusal keeps the existing behaviour. The spec needs a decision.
+      - A raw tab, CR or LF inside a link is not refused before parsing. The post-host text is taken from raw offsets, which assumes the URL parser dropped nothing. Every shape tried was refused, but the check belongs on the raw text up front.
+      - The alias accepts =agent-harbor://account-limits//=, as HEAD does, while =portal/account-limits//= is refused. An earlier note said the alias now refuses it; that was wrong. The alias keeps its HEAD behaviour for backward compatibility; the two forms should be aligned in the spec or the code.
+    - Review evidence (2026-11-04): =protocol-handler.test.ts= and =deep-link-navigation.test.ts= pass, 184 tests. =eslint --max-warnings 0= and =prettier --check= are clean on the touched files. The deep-link expectation changed only in the named example: =portal/account-limits= moved from refused to accepted (AUL-AREQ1). The security assertion stays: an unlisted page is refused and nothing loads. At HEAD (=b5b13baac87=), =automation-rpc=, =background-process-problems= and =deep-link-navigation= give 189 pass and 3 fail: two Chromium cookie tests in automation-rpc and one SIGABRT test in background-process-problems. Those files import neither =protocol-handler.ts= nor =index.ts=, so the three failures predate this change.
+
 *** Deliverables
-    - [ ] =portal/<page>= parsing against one =PORTAL_PAGES= table, route from the table only, alias =account-limits=, the refusal list of the spec.
-    - [ ] The =surface=app|tui= parameter, default surface and config key, the contradiction rule with =tui=1=, the per-surface allow-list and the fallback/refusal messages.
+    - [X] =portal/<page>= parsing against one =PORTAL_PAGES= table, route from the table only, alias =account-limits=, the refusal list of the spec.
+    - [X] The =surface=app|tui= parameter, the contradiction rule with =tui=1=, the per-surface allow-list and the fallback/refusal messages (app side only).
+    - [ ] Default surface config key =url-handler.default-surface= (parser option exists; config not wired).
     - [ ] The Rust mirror used by =ah open= and the standalone handler, from the same table.
-    - [ ] Rate limits and de-duplication of link events; notification texts.
+    - [ ] Rate limits and de-duplication of link events; notification texts beyond the fallback and refusal messages.
 
 *** Verification
     - test_name: portal link parsing and refusals
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
-      description: Planned. Every form, every refusal of the spec (open-redirect vectors, encodings, Unicode look-alikes, extra segments, query, fragment), alias, surface handling, and a property test that accepted links yield only table routes.
-      status: pending
+      description: Every allow-listed page, the alias, surface parse and fallback, table-driven refusals (open-redirect vectors, encodings, Unicode look-alikes, extra segments, query, fragment), backward compatibility of task, shared and fs, and a seeded property test that accepted portal links yield only table routes. Suite fails to load before the change (PORTAL_PAGES not exported); 184 pass across protocol-handler and deep-link-navigation after it.
+      status: done
     - test_name: portal link ends at sign-in with a safe return_to
       file: electron-app/tests/portal-deep-link.spec.ts
-      description: Planned. Against the mock server with a gate returning 303: no portal markup before sign-in; return_to is the table route; after sign-in the page opens.
+      description: Planned, blocked by PLCS-AREQ1 (M18). Against the mock server with a gate returning 303: no portal markup before sign-in; return_to is the table route; after sign-in the page opens.
       status: pending
     - NEEDS-LIVE: a link clicked in a real browser on each OS reaches the app and lands on the page after sign-in.
+    - M10 NEEDS-LIVE: on macOS and Linux, register the scheme and open a link: =xdg-open 'agent-harbor://portal/account-limits?surface=tui'= (Linux) or =open 'agent-harbor://portal/account-limits?surface=tui'= (macOS) with the app running; success = the app window shows the account limits page and a notification says the page opened in the app. Unchecked.
 
 ** M11: Primary TUI dashboard and host-window focus (AUL-AREQ2)
    :PROPERTIES:
