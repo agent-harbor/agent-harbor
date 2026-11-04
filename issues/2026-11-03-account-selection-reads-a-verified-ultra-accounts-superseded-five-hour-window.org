@@ -71,6 +71,6 @@
 
 * Related
 
-  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL48 (and AL38, =ah accounts rotate=).
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org= AL48, and =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL38 (=ah accounts rotate=).
   - =specs/Credentials-Management.md= § Multi-Account Selection Policy, § Five-hour admission.
   - =specs/Account-Limits-Dashboard.md= Open Question 25.

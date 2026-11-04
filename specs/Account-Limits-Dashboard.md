@@ -2,8 +2,10 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL48 in
-> [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
+> **Status:** ☐ Planned. Milestones AL1-AL38 in
+> [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+> and AL39-AL49 in
+> [2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
 > verified against `agents` @ `c7326da697` on 2026-10-21, and re-checked
@@ -6201,8 +6203,10 @@ status` keeps its table and badges as the credential-centric view;
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL43 in
+All of this document is planned work. Milestones AL1-AL38 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+and AL39-AL49 in
+[2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
 
