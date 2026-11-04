@@ -154,3 +154,29 @@
 
   Both readings are live. The measurement is recorded so the next run is read
   against it rather than from scratch.
+
+* A fourth, different shape: a GC took a test's own derivation (run 41802581961)
+
+  =lint= failed at =Verify Cargo registry policy=, a step that passed in both
+  runs before it (41742045171, 41772877444). Its uploaded log ends:
+
+  #+begin_example
+  ContractError: offline buildRustPackage compile/install failed:
+  don't know how to build these paths:
+    /nix/store/anxiirxcgdjcaj8l8xr5k303gy7zmhp7-cargo-registry-contract-0.1.0.drv
+  error: failed to obtain derivation of '...cargo-registry-contract-0.1.0.drv'
+  #+end_example
+
+  "Don't know how to build" a =.drv= the step itself instantiated is what a
+  store GC between instantiate and build looks like. The same log carries the
+  GC: =finding garbage collector roots...= at line 781, then *39833* =deleting
+  ...= lines. =tests/cargo_registry_contract.py= contains no GC call of its
+  own -- grep for =delete=, =gc=, =collect-garbage= finds nothing -- so that
+  collection came from outside the test, on runner =agent-harbor-002=.
+
+  Four infrastructure failures of required gates across three consecutive
+  runs now, in three different shapes: a host stopping (=lint=, =Postgres=),
+  a runner stopping mid-step (=Sandbox isolation=), and a store GC deleting a
+  running step's derivation (=lint= again). None of the four says anything
+  about the tree, and each one reads, on the checks page, exactly like a test
+  that failed.
