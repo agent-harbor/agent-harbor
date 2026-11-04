@@ -1,0 +1,62 @@
+#+TITLE: The platform pin =74819ee= carries a stale =platform/Cargo.lock=, so the pre-commit gate refuses every commit on =agents= that touches =Cargo.lock=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor agents @ 529b4afca (platform pin 74819eedc71), platform checked out at the pin; platform agents @ b569015
+  :area: the =platform= gitlink (moved by aca15a9bd); =cargo-lock-is-locked= (=scripts/hooks/check-cargo-lock.py=)
+  :END:
+
+* Observed
+
+  With =platform/= checked out at the commit =agents= pins (=74819ee=), any
+  commit whose index stages =Cargo.lock= is refused by the pre-commit hook:
+
+  #+begin_example
+  FAIL: cargo metadata --locked (…/agent-harbor/platform/Cargo.toml; complete graph)
+      error: cannot update the lock file …/platform/Cargo.lock because --locked was passed to prevent this
+      @@ -448,6 +448,8 @@
+        "serde_json",
+        "sqlx",
+        "tokio",
+      + "tracing",
+      + "tracing-subscriber",
+        "url",
+  #+end_example
+
+  The stanza is =ah-migrate-hosted=. Platform =74819ee= ("install a tracing
+  subscriber in the one-shot migrator") added both dependencies to
+  =crates/ah-migrate-hosted/Cargo.toml= without the lock refresh; platform
+  =05cc42e= ("refresh Cargo.lock for the migrator's tracing deps") adds exactly
+  those two lines. =aca15a9bd= moved the product's pin to =74819ee=, before the
+  refresh existed, so the pinned platform is not =--locked=-consistent. The
+  product's own =Cargo.lock= is consistent at that pin; only the platform
+  workspace's lock is stale.
+
+  Commits that touched =Cargo.lock= after the bump (=529b4afca=) passed only
+  because their authors' =platform/= checkouts were not at the pin — the
+  hook reads the checked-out =platform=, the defect recorded in
+  =issues/2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org=.
+  A checkout that does follow the pin cannot commit a dependency change at
+  all. Found while landing Public-Telemetry-Badges M1, whose new crate
+  necessarily changes =Cargo.lock=.
+
+* Expected
+
+  =agents= pins a =platform= commit whose =Cargo.lock= satisfies
+  =cargo metadata --locked= (the =cargo-lock-is-locked= hook's contract, and
+  the rule =issues/2026-11-02-2307a385f-…= restated for the product lock).
+
+* Direction
+
+  Move the pin to a platform commit that contains =05cc42e=. Platform
+  =b569015= (its =agents= head as of this record) does, and builds: with it
+  checked out, =cargo metadata --locked --offline= passes for both
+  workspaces and the product =Cargo.lock= needs no change. The move must
+  update all six places =scripts/hooks/check-platform-pin-agreement.py=
+  checks (gitlink, =flake.lock= with its =narHash=, and the oracles in
+  =tests/devops_modules_ci_contract.py=,
+  =tests/ah_migrate_reproducibility_contract.py=,
+  =tests/nix_flake_output_contract.py= and =milestones/Org-Team.milestones.org=),
+  as =aca15a9bd= did.
