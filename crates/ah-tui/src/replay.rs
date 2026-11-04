@@ -13,6 +13,7 @@ use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_mod
 use ah_recorder::replay_ahr_file;
 use anyhow::{Context, Result};
 use clap::Parser;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -134,7 +135,6 @@ async fn print_metadata(ahr_path: &PathBuf) -> Result<()> {
 }
 
 /// Perform fast-forward replay and display final terminal state
-#[allow(clippy::disallowed_methods)]
 async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
     let replay_result = replay_ahr_file(ahr_path).context("Failed to replay recording")?;
 
@@ -156,19 +156,48 @@ async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
         }
     }
 
-    // Display the final terminal state
-    for line_idx in 0..terminal_state.line_count() {
-        let line_content = terminal_state.line_content(ah_recorder::InMemoryLineIndex(line_idx));
-        if no_colors {
-            // Strip ANSI sequences for plain text output
-            let plain_text = strip_ansi_codes(&line_content);
-            println!("{}", plain_text);
-        } else {
-            // Output with ANSI colors preserved
-            println!("{}", line_content);
-        }
-    }
+    let mut stdout = std::io::stdout().lock();
+    write_final_state(&terminal_state, no_colors, &mut stdout)
+        .and_then(|()| stdout.flush())
+        .context("Failed to print the final terminal state")?;
 
+    Ok(())
+}
+
+/// Ends every coloured line, so the attributes a line ends in reach neither the
+/// next line (whose formatted bytes assume default attributes) nor the shell
+/// prompt after the output.
+const SGR_RESET: &[u8] = b"\x1b[0m";
+
+/// Write the final state `ah agent replay --fast` prints: every held line,
+/// oldest to newest, with the agent's colours and attributes unless
+/// `no_colors` (`specs/ah-agent-record.md`, `--fast` and `--no-colors`).
+///
+/// The held lines are walked in the absolute numbering and `TerminalState`
+/// converts to its in-memory index (`specs/ah-agent-record.md` section 7.7),
+/// as `branch-points` does.
+pub fn write_final_state(
+    terminal_state: &ah_recorder::TerminalState,
+    no_colors: bool,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    let first_held = terminal_state.first_line_index_in_memory().as_usize();
+    let end_held = terminal_state.total_output_lines();
+    for line_idx in (first_held..end_held).map(ah_recorder::LineIndex) {
+        // Every index in the held range has content; the fallback only guards
+        // against the range and the accessor ever disagreeing.
+        if no_colors {
+            let plain = terminal_state.line_content_by_line_index(line_idx).unwrap_or_default();
+            out.write_all(plain.as_bytes())?;
+        } else {
+            let formatted = terminal_state
+                .line_content_by_line_index_formatted(line_idx)
+                .unwrap_or_default();
+            out.write_all(&formatted)?;
+            out.write_all(SGR_RESET)?;
+        }
+        out.write_all(b"\n")?;
+    }
     Ok(())
 }
 
@@ -258,6 +287,7 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
 }
 
 /// Strip ANSI escape sequences from text
+#[cfg(test)]
 fn strip_ansi_codes(text: &str) -> String {
     // Simple ANSI escape sequence stripper
     // This is a basic implementation - a more robust version would use a proper ANSI parser
@@ -289,6 +319,138 @@ fn strip_ansi_codes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A terminal of `rows` x 40 that has processed `data`, with `scrollback`
+    /// lines of scrollback above the screen.
+    fn terminal_after(rows: u16, scrollback: usize, data: &[u8]) -> ah_recorder::TerminalState {
+        let mut terminal_state =
+            ah_recorder::TerminalState::new_with_scrollback(rows, 40, scrollback);
+        terminal_state.process_data(data);
+        terminal_state
+    }
+
+    /// What `--fast` prints for `terminal_state`, with or without colours.
+    fn final_state(terminal_state: &ah_recorder::TerminalState, no_colors: bool) -> String {
+        let mut out = Vec::new();
+        write_final_state(terminal_state, no_colors, &mut out).expect("write to a Vec");
+        String::from_utf8(out).expect("final state is UTF-8")
+    }
+
+    const RED_AND_DIM: &[u8] =
+        b"plain start\r\n\x1b[31mred words\x1b[0m then plain\r\n\x1b[2mdim hint\x1b[0m\r\n";
+
+    /// Without `--no-colors`, `--fast` prints the agent's colours and
+    /// attributes; with it, the same text and no escape at all.
+    ///
+    /// @spec specs/ah-agent-record.md#--fast
+    /// @spec specs/ah-agent-record.md#--no-colors
+    #[test]
+    fn fast_replay_keeps_colours_unless_no_colors_is_given() {
+        let terminal_state = terminal_after(4, 100, RED_AND_DIM);
+
+        let coloured = final_state(&terminal_state, false);
+        assert!(
+            coloured.contains("\x1b[31mred words"),
+            "red must reach the output: {coloured:?}"
+        );
+        assert!(
+            coloured.contains("\x1b[2mdim hint"),
+            "dim must reach the output: {coloured:?}"
+        );
+
+        let plain = final_state(&terminal_state, true);
+        assert!(
+            !plain.contains('\x1b'),
+            "--no-colors emits no escape: {plain:?}"
+        );
+        assert!(
+            plain.starts_with("plain start\nred words then plain\ndim hint\n"),
+            "{plain:?}"
+        );
+        assert_eq!(
+            strip_ansi_codes(&coloured),
+            plain,
+            "colours are the only difference"
+        );
+    }
+
+    /// Every coloured line ends in an SGR reset, so an attribute a line ends
+    /// in reaches neither the next line nor the shell prompt after the
+    /// output. Here the red is never reset by the agent.
+    ///
+    /// @spec specs/ah-agent-record.md#--fast
+    #[test]
+    fn fast_replay_resets_attributes_at_the_end_of_every_line() {
+        let terminal_state = terminal_after(3, 100, b"\x1b[31mred, never reset\r\n");
+
+        let coloured = final_state(&terminal_state, false);
+        let lines: Vec<&str> = coloured.split_terminator('\n').collect();
+        assert_eq!(lines.len(), 3, "one line per screen row: {coloured:?}");
+        for line in lines {
+            assert!(
+                line.ends_with("\x1b[0m"),
+                "line must end in a reset: {line:?}"
+            );
+        }
+    }
+
+    /// `--fast` prints every held line, oldest to newest, in the absolute
+    /// numbering of section 7.7: past the scrollback cap the oldest held line
+    /// is no longer the first line the session printed, and the screen's last
+    /// line is still printed. The cases sit below the cap, exactly at it (the
+    /// scrollback full but nothing dropped), and one and four lines past it.
+    ///
+    /// @spec specs/ah-agent-record.md#77-line-numbering-and-the-scrollback-cap
+    #[test]
+    fn fast_replay_prints_every_held_line_past_the_scrollback_cap() {
+        // 3 screen rows + 4 scrollback lines hold 7 lines. `n` lines of output
+        // ending in a newline leave `n + 1` lines, the last one blank.
+        for (lines_printed, dropped) in [(5, 0), (6, 0), (7, 1), (10, 4)] {
+            let data: String = (0..lines_printed).map(|n| format!("line {n}\r\n")).collect();
+            let terminal_state = terminal_after(3, 4, data.as_bytes());
+            assert_eq!(
+                terminal_state.first_line_index_in_memory().as_usize(),
+                dropped,
+                "lines dropped past the cap after {lines_printed} lines"
+            );
+
+            let expected: String = (dropped..lines_printed)
+                .map(|n| format!("line {n}\n"))
+                .chain(["\n".to_string()])
+                .collect();
+            for no_colors in [true, false] {
+                let printed = strip_ansi_codes(&final_state(&terminal_state, no_colors));
+                assert_eq!(
+                    printed, expected,
+                    "{lines_printed} lines, no_colors={no_colors}"
+                );
+            }
+        }
+    }
+
+    /// A gap the agent skipped with a cursor move is spaces with
+    /// `--no-colors` and the same cursor move with colours, and a wide
+    /// character is printed once, not once per cell it covers.
+    ///
+    /// @spec specs/ah-agent-record.md#--fast
+    /// @spec specs/ah-agent-record.md#--no-colors
+    #[test]
+    fn fast_replay_keeps_gaps_and_wide_characters() {
+        let terminal_state = terminal_after(
+            2,
+            100,
+            "a\x1b[5Cb \u{65e5}\u{672c}\x1b[31m\u{8a9e}\x1b[0m!\r\n".as_bytes(),
+        );
+
+        let plain = final_state(&terminal_state, true);
+        assert_eq!(plain, "a     b \u{65e5}\u{672c}\u{8a9e}!\n\n");
+
+        let coloured = final_state(&terminal_state, false);
+        assert!(
+            coloured.starts_with("a\x1b[5Cb \u{65e5}\u{672c}\x1b[31m\u{8a9e}\x1b[m!\x1b[0m\n"),
+            "the gap is a cursor-forward and the red covers one wide character: {coloured:?}"
+        );
+    }
 
     /// Verifies ANSI escape codes are stripped from text output.
     #[test]

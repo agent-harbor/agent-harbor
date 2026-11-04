@@ -3638,6 +3638,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-authenticator",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",
@@ -3713,6 +3714,7 @@ dependencies = [
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
+ "ciborium",
  "clap",
  "config-core",
  "dashmap 6.2.1",
@@ -4613,7 +4615,9 @@ dependencies = [
 name = "ah-vm-recipe"
 version = "0.6.16"
 dependencies = [
+ "ah-proc-contain",
  "ah-source-snapshot",
+ "ah-test-process-tree",
  "ah-vm",
  "anyhow",
  "chrono",

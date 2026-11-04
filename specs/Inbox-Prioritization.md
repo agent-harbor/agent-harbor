@@ -411,6 +411,20 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
+**Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
+default, a per-surface option). As soon as the item on screen leaves its
+waiting state because of the operator's own action (an instruction sent, a
+question answered, a permission granted, so the session is working again), the
+surface moves on to the next item and puts the focus in that item's input box.
+The operator keeps typing or speaking to get one session after another out of
+its idle state, without pressing Next. Why: the developer wants the most
+efficient way to unblock many sessions. Observed: with auto-switch on, sending
+an instruction to an idle session brings up the next waiting item with its
+input box focused; with it off, nothing moves. Auto-switch never moves while
+the operator is typing, never moves for a change the operator did not cause
+(the [Stability](#stability) rule still holds), and stops at the end of the
+inbox.
+
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
 under the header while the operator arrived through Next, with the position
 ("2 of 5").

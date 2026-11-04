@@ -48,7 +48,7 @@ impl ProbeCheck {
 }
 
 /// What one run of the new executable through the scenario showed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct ProbeObservation {
     pub version_answers: bool,
     pub turn_end_fired: bool,
@@ -94,7 +94,7 @@ pub fn evaluate(
     if declaration.observability.tool_executions && !observation.tool_is_relay_child {
         return failed(ProbeCheck::ToolRelayChild);
     }
-    if declaration.sub_agent_report.is_some() && observation.sub_agent_reported == Some(false) {
+    if declaration.sub_agent_report.is_some() && observation.sub_agent_reported != Some(true) {
         return failed(ProbeCheck::SubAgentReport);
     }
     if declaration.observability.background && !observation.background_seen {

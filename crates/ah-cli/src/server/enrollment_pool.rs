@@ -2247,6 +2247,15 @@ async fn advertised_features(
     let session_root = session_root.to_feature();
     features.retain(|f| f.name != session_root.name);
     features.push(session_root);
+    // How this executor runs its sessions (Executor-Enrollment §3.1.1, K2):
+    // on the host itself until the guest-session runtime exists (K2c). Only a
+    // managed-class issuance's shape is trusted (D4), and placement reads it
+    // for nothing else; appended after the manifest merge so a manifest
+    // cannot claim a guest runtime the daemon does not run.
+    let session_shape =
+        ah_domain_types::executor_features::session_shape::SessionShape::Bare.to_feature();
+    features.retain(|f| f.name != session_shape.name);
+    features.push(session_shape);
     features
 }
 

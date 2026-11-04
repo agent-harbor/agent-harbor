@@ -559,6 +559,21 @@ struct CoveredPtySource {
 
 const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
+        // `ah claude --detach` on a real pseudo-terminal (`native_pty_system`).
+        path: "crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs",
+        filter_fragments: &["package(ah-cli) & binary(direct_sessions_reach_hub_m20)"],
+    },
+    CoveredPtySource {
+        // `run_in_pty` launches `ah` on its own `openpty` pair.
+        path: "crates/ah-cli/tests/modified_migration_launch.rs",
+        filter_fragments: &["package(ah-cli) & binary(modified_migration_launch)"],
+    },
+    CoveredPtySource {
+        // The recorder runs on a real pseudo-terminal (`native_pty_system`).
+        path: "crates/ah-cli/tests/recorder_relay_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(recorder_relay_e2e)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs",
         filter_fragments: &["package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)"],
     },
@@ -4353,11 +4368,17 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
 fn xvfb_cleanup_only_stops_wezterm_mux_servers_on_its_private_socket() {
     const FAKE_WEZTERM_MUX_SERVER: &str = r#"
 import ctypes
+import sys
 import time
 
 libc = ctypes.CDLL(None)
 if libc.prctl(15, b"wezterm-mux-ser", 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "prctl(PR_SET_NAME) failed")
+# Readiness, as an event: whoever started this reads the line, or EOF if the
+# interpreter died first. Polling the name with a 2s bound failed under load,
+# where python3's own start-up alone can take longer.
+sys.stdout.write("ready\n")
+sys.stdout.flush()
 time.sleep(60)
 "#;
 
@@ -4375,14 +4396,25 @@ time.sleep(60)
     let mut protected = Command::new("python3")
         .args(["-c", FAKE_WEZTERM_MUX_SERVER])
         .env("WEZTERM_UNIX_SOCKET", &protected_socket)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn protected fake WezTerm mux server");
-    if !wait_for_linux_process_name(protected.id(), "wezterm-mux-ser") {
+    let mut ready = String::new();
+    let readiness = protected
+        .stdout
+        .take()
+        .map(|stdout| io::BufRead::read_line(&mut io::BufReader::new(stdout), &mut ready));
+    if ready != "ready\n"
+        || !fs::read_to_string(format!("/proc/{}/comm", protected.id()))
+            .is_ok_and(|name| name.trim() == "wezterm-mux-ser")
+    {
         let _ = protected.kill();
-        let _ = protected.wait();
-        panic!("protected fake WezTerm mux server did not initialize");
+        let status = protected.wait();
+        panic!(
+            "protected fake WezTerm mux server did not initialize: read {readiness:?} \
+             {ready:?}, exit {status:?}"
+        );
     }
 
     // The wrapper command starts an identically named detached process. It
@@ -4393,25 +4425,23 @@ time.sleep(60)
             "bash",
             "-c",
             r#"
-python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >/dev/null 2>&1 &
+mkfifo "$3"
+python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >"$3" 2>/dev/null &
 owned_pid=$!
 printf '%s\n' "$owned_pid" >"$1"
 printf '%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" >"$2"
 printf 'wezterm-test-runtime-root=%s xdg-runtime=%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" "${XDG_RUNTIME_DIR:-}"
 test -d "$WEZTERM_TEST_RUNTIME_ROOT"
 test "$WEZTERM_TEST_RUNTIME_ROOT" != "${XDG_RUNTIME_DIR:-}"
-for _ in {1..100}; do
-  if [[ "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]; then
-    exit 0
-  fi
-  sleep 0.01
-done
-exit 1
+# The fake server's readiness line, or EOF if it died: no fixed clock.
+IFS= read -r ready <"$3" || exit 1
+[[ "$ready" == ready && "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]
 "#,
             "bash",
         ])
         .arg(&owned_pid_file)
         .arg(&runtime_evidence_file)
+        .arg(temp.path().join("owned-ready.fifo"))
         .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
         .output();
     let log = write_xvfb_cleanup_log(&root, &wrapper_output);
@@ -4466,27 +4496,40 @@ exit 1
     );
 }
 
-#[cfg(target_os = "linux")]
-fn wait_for_linux_process_name(pid: u32, expected: &str) -> bool {
-    for _ in 0..200 {
-        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == expected)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
+/// Wait for `pid` to exit, as an event: a pidfd becomes readable when the
+/// process terminates. The caller has already had the process signalled
+/// (`xvfb-run-test.sh` ends with SIGKILL for an owned server that ignored
+/// SIGTERM), so this does not wait on a clock; nextest bounds the test. A
+/// 2s polling bound used to fail here when the reaper of the orphaned fixture
+/// was not scheduled in time.
 #[cfg(target_os = "linux")]
 fn wait_for_linux_process_exit(pid: u32) -> bool {
-    for _ in 0..200 {
-        if !linux_process_is_running(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        // ESRCH: the process is already gone (and reaped).
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
-    false
+    let fd = fd as libc::c_int;
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let exited = loop {
+        // SAFETY: one valid pollfd; -1 waits for the event.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        if ready > 0 {
+            break true;
+        }
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break !linux_process_is_running(pid);
+    };
+    // SAFETY: `fd` is the descriptor pidfd_open returned above.
+    unsafe { libc::close(fd) };
+    exited
 }
 
 #[cfg(target_os = "linux")]
@@ -9796,11 +9839,10 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
 
         // The ONE build in this test: every mutation target's binary, listed in a
         // single cargo invocation, so the package-cache lock is taken once.
-        // Deliberately NO `CARGO_INCREMENTAL` override: changing it changes the
-        // rustc fingerprint, so a value that differs from the ambient build would
-        // force a full recompile of these targets instead of reusing the
-        // artifacts the surrounding suite has already produced — the opposite of
-        // what this memoization is for.
+        // Deliberately NO `CARGO_INCREMENTAL` override, so recompiles keep
+        // the ambient incremental setting. (Cargo leaves `-C incremental` out
+        // of its fingerprints, so the override never split the build; the
+        // package selection does, see `nested_cargo_selection`.)
         let list_output = nested_cargo(root)
             .args([
                 "nextest",
@@ -9817,7 +9859,7 @@ fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetad
             // `--cargo-metadata`, and the command already runs in the workspace
             // root, so the manifest resolves from the working directory.
             .arg(&cargo_metadata)
-            .args(union_pgcrypto_cargo_args())
+            .args(nested_cargo_selection(&union_pgcrypto_cargo_args()))
             .output()
             .unwrap_or_else(|error| {
                 panic!("failed to execute cargo nextest list for the shared authority: {error}")
@@ -9985,6 +10027,32 @@ fn nested_cargo(root: &Path) -> Command {
     command
 }
 
+/// The cargo package and target selection for a nested `cargo nextest` call.
+///
+/// Inside a full `just test-rust` the outer run has already built every test
+/// binary for its own selection (`--workspace --exclude agentharborfs-fuse-host`
+/// on Linux) and publishes it as `AH_TEST_OUTER_CARGO_SELECTION`. A nested call
+/// that selects the same packages resolves the same features, so cargo finds
+/// those artifacts fresh; `narrow` (`-p ah-cli --lib`, ...) resolves 53-76
+/// packages differently (`cargo tree`, 2026-10-31: `test-support` /
+/// `test-doubles` features other members' dev-dependencies enable, and
+/// registry features such as crossterm's `event-stream` or nix's `ptrace`),
+/// and used to compile a second copy of the whole ah-* stack. Every selector
+/// these checks pass with `-E` names its package and binary, so the wider
+/// selection lists the same tests.
+///
+/// Without the variable (a `cargo nextest run -p cargo-test-catalog`) nothing
+/// has been built, and `narrow` keeps the nested build to the targets the
+/// check needs.
+fn nested_cargo_selection(narrow: &[&str]) -> Vec<String> {
+    match std::env::var("AH_TEST_OUTER_CARGO_SELECTION") {
+        Ok(outer) if !outer.trim().is_empty() => {
+            outer.split_whitespace().map(str::to_owned).collect()
+        }
+        _ => narrow.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
 /// Not a check: the body of the `prebuild-nested-cargo-catalog-targets` nextest
 /// setup script (`scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh`).
 /// It runs, once and before any test starts, exactly the nested cargo
@@ -10044,13 +10112,8 @@ fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
             "--manifest-path",
         ])
         .arg(root.join("Cargo.toml"))
-        .args([
-            "-p",
-            "ah-cli",
-            "--lib",
-            "-E",
-            PRODUCTION_LAYER4_BUDGET_SELECTOR,
-        ])
+        .args(nested_cargo_selection(&["-p", "ah-cli", "--lib"]))
+        .args(["-E", PRODUCTION_LAYER4_BUDGET_SELECTOR])
         .output()
 }
 
@@ -10064,14 +10127,13 @@ fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Res
             "--manifest-path",
         ])
         .arg(root.join("Cargo.toml"))
-        .args([
+        .args(nested_cargo_selection(&[
             "-p",
             "ah-vm-recipe",
             "--test",
             "agent_harbor_recipe",
-            "-E",
-            PRODUCTION_NIX_EVALUATION_SELECTOR,
-        ])
+        ]))
+        .args(["-E", PRODUCTION_NIX_EVALUATION_SELECTOR])
         .output()
 }
 
@@ -10094,11 +10156,11 @@ fn run_nextest_test_group_semantics_check(
     // assertions below still validate the live nextest config because
     // show-config reads `.config/nextest.toml` independent of build state.
     //
-    // No `CARGO_INCREMENTAL` override, for the reason given at
-    // `pgcrypto_resolution_metadata`: a value other than the ambient one is a
-    // different profile, so this call kept a private, non-incremental copy of
-    // every crate it builds and rebuilt it from scratch after any change below
-    // `ah-command-trace-e2e-tests`.
+    // No `CARGO_INCREMENTAL` override: it took this call's recompiles of the
+    // workspace crates off incremental compilation. It does not split the build
+    // (Cargo leaves `-C incremental` out of its fingerprints; see the
+    // CARGO_DEBUG_ENV comment in the Justfile); what does is the package
+    // selection, see `nested_cargo_selection`.
     nested_cargo(root)
         .args([
             "nextest",
@@ -10112,16 +10174,14 @@ fn run_nextest_test_group_semantics_check(
             "--manifest-path",
         ])
         .arg(&manifest_path)
-        .args([
-            "-P",
-            profile,
+        .args(["-P", profile])
+        .args(nested_cargo_selection(&[
             "-p",
             package,
             "--test",
             test_target,
-            "-E",
-            selector,
-        ])
+        ]))
+        .args(["-E", selector])
         .output()
 }
 

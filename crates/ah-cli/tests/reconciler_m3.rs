@@ -426,6 +426,7 @@ async fn intend_lease(store: &LeaseStore<'_>, lease_id: &str, kind: LeaseKind, o
             shard_id: None,
             region: Some("us-east-1".to_string()),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend");
@@ -1404,4 +1405,178 @@ async fn restore_runbook_inventories_a_lease_gated_orchestrator_without_leases()
         "{report:?}"
     );
     assert!(!report.reconciliation_complete, "{report:?}");
+}
+
+/// Record a session-scoped SVID issued for `lease_id` (what a per-session VM's
+/// redemption writes, Executor-Enrollment §3.1.1).
+async fn record_session_svid(pool: &AnyPool, serial: &str, lease_id: &str, session_id: &str) {
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(pool)
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: "tenant-1".to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: format!("vm-of-{lease_id}"),
+            spiffe_id: format!("spiffe://ah.local/ah/executor/vm-of-{lease_id}"),
+            issued_at: now - 10,
+            expires_at: now + 3_000,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: session_id.to_string(),
+                lease_id: Some(lease_id.to_string()),
+                deadline: Some(now + 3_000),
+            }),
+            managed: None,
+        })
+        .await
+        .expect("record the session SVID");
+}
+
+async fn svid_revoked(pool: &AnyPool, serial: &str) -> bool {
+    ah_local_db::IssuedSvidStore::new(pool)
+        .get_by_serial(serial)
+        .await
+        .expect("read the SVID")
+        .expect("the SVID exists")
+        .revoked_at
+        .is_some()
+}
+
+/// K2b (Executor-Enrollment §3.1.1, decision D5): a `session_instance` lease
+/// ends at its hard deadline even while its executor is live. Past it the
+/// reaper sets the goal to `terminated`, reaps the resource and revokes every
+/// SVID issued for the lease. A lease recorded with a later deadline, and one
+/// recorded with none whose `created_at` plus the maximum session lifetime is
+/// still ahead, are left running; one with none whose `created_at` is past
+/// that lifetime is ended too. Its revocation does not wait for the provider:
+/// with the inventory unavailable (exit 47) the SVIDs are revoked anyway.
+#[tokio::test]
+async fn a_session_instance_ends_at_its_deadline_and_its_svids_are_revoked() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let now = chrono::Utc::now().timestamp();
+
+    // Four live, enrolled session instances, each with its executor live.
+    let cases = [
+        ("lease-past", Some(now - 5), 0_i64),
+        ("lease-ahead", Some(now + 3_600), 0),
+        ("lease-legacy-fresh", None, 0),
+        ("lease-legacy-old", None, -2 * 3_600),
+    ];
+    for (lease_id, deadline, created_offset) in cases {
+        store
+            .intend(&IntendParams {
+                lease_id: lease_id.to_string(),
+                org_id: "tenant-1".to_string(),
+                team_id: None,
+                orchestrator: "aws-ec2".to_string(),
+                lease_kind: LeaseKind::SessionInstance,
+                session_id: Some(format!("session-{lease_id}")),
+                session_group_id: None,
+                shard_id: None,
+                region: None,
+                attributes: None,
+                expires_at: deadline.map(ah_local_db::unix_to_lease_timestamp),
+            })
+            .await
+            .expect("intend");
+        if created_offset != 0 {
+            store.set_created_at_for_test(lease_id, created_offset).await.expect("backdate");
+        }
+        store
+            .record_substrate_id(lease_id, Some(&format!("vm-{lease_id}")), None)
+            .await
+            .unwrap();
+        store.mark_running(lease_id, Some(&format!("exec-{lease_id}"))).await.unwrap();
+        cloud.seed_tagged(&format!("vm-{lease_id}"), lease_id, VmState::Running);
+        record_session_svid(
+            &pool,
+            &format!("serial-{lease_id}"),
+            lease_id,
+            &format!("session-{lease_id}"),
+        )
+        .await;
+    }
+    let live: Vec<String> = cases.iter().map(|(id, _, _)| format!("exec-{id}")).collect();
+    let live: Vec<&str> = live.iter().map(String::as_str).collect();
+    // A one-hour maximum lifetime: the legacy lease created two hours ago is
+    // past it, the fresh one is not.
+    let config = config().with_max_session_lifetime(Duration::from_secs(3_600));
+
+    // First pass with the inventory unavailable: the identities still end.
+    cloud.set_unknown(true);
+    let r = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        StubLiveness::new(&live),
+        config.clone(),
+    );
+    let report = r.reconcile_once().await;
+    let mut expired = report.deadline_expired.clone();
+    expired.sort();
+    assert_eq!(
+        expired,
+        vec!["lease-legacy-old".to_string(), "lease-past".to_string()],
+        "exactly the leases past their deadline end; report={report:?}"
+    );
+    for lease_id in ["lease-past", "lease-legacy-old"] {
+        assert!(
+            svid_revoked(&pool, &format!("serial-{lease_id}")).await,
+            "{lease_id}'s SVID"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().desired.as_str(),
+            "terminated",
+            "{lease_id}'s goal"
+        );
+    }
+    for lease_id in ["lease-ahead", "lease-legacy-fresh"] {
+        assert!(
+            !svid_revoked(&pool, &format!("serial-{lease_id}")).await,
+            "{lease_id}'s SVID"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().desired.as_str(),
+            "running"
+        );
+    }
+
+    // With the inventory back, the ended instances are reaped and the others
+    // renewed, even though every executor is live.
+    cloud.set_unknown(false);
+    let r = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        StubLiveness::new(&live),
+        config,
+    );
+    let report = r.reconcile_once().await;
+    for lease_id in ["lease-past", "lease-legacy-old"] {
+        assert!(
+            report.reaped.contains(&lease_id.to_string()),
+            "{lease_id}; report={report:?}"
+        );
+        assert!(
+            !cloud.present(&format!("vm-{lease_id}")),
+            "{lease_id}'s VM is gone"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Terminated
+        );
+    }
+    for lease_id in ["lease-ahead", "lease-legacy-fresh"] {
+        assert!(
+            cloud.present(&format!("vm-{lease_id}")),
+            "{lease_id}'s VM stays"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Running
+        );
+    }
 }

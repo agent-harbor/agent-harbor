@@ -701,6 +701,28 @@ pub struct DesktopGrantsResponse {
     pub error: Vec<u8>,
 }
 
+/// GA8 / DMI-AREQ1: ask the daemon to raise the OS prompt for one grant, so the
+/// OS attributes the grant to the daemon's identity (Agent Harbor), whatever
+/// process ran `ah health fix-accessibility`. Only the user's own attested
+/// client may send it.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantRequest {
+    pub request_id: u64,
+    /// The grant's name, [`crate::desktop_input::Grant::as_str`]. UTF-8.
+    pub grant: Vec<u8>,
+}
+
+/// Reply to [`DesktopRequestGrantRequest`]: the outcome's name (a
+/// [`crate::desktop_input::RequestOutcome`]) when `ok`, the refusal in `error`
+/// otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub outcome: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
 /// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, the
 /// `MintSessionCapability` pattern. Only the user's own attested client may
 /// send it. The capability is bound to `session_id`, allows `verbs`
@@ -809,6 +831,8 @@ pub enum ControlRequest {
     Desktop(DesktopRequest),
     DesktopGrants(DesktopGrantsRequest),
     MintDesktopCapability(MintDesktopCapabilityRequest),
+    // GA8 / DMI-AREQ1: the grant prompt the health fix raises. Appended.
+    DesktopRequestGrant(DesktopRequestGrantRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -861,6 +885,8 @@ pub enum ControlResponse {
     Desktop(DesktopResponse),
     DesktopGrants(DesktopGrantsResponse),
     MintDesktopCapability(MintDesktopCapabilityResponse),
+    // GA8 / DMI-AREQ1: the reply to `DesktopRequestGrant`. Appended.
+    DesktopRequestGrant(DesktopRequestGrantResponse),
 }
 
 impl ControlRequest {
@@ -899,6 +925,7 @@ impl ControlRequest {
             ControlRequest::Desktop(r) => r.request_id,
             ControlRequest::DesktopGrants(r) => r.request_id,
             ControlRequest::MintDesktopCapability(r) => r.request_id,
+            ControlRequest::DesktopRequestGrant(r) => r.request_id,
         }
     }
 
@@ -1126,6 +1153,23 @@ mod tests {
             grants_json: br#"{"accessibility":"granted"}"#.to_vec(),
             error: Vec::new(),
         }))
+        .await;
+        // GA8: the health fix raises a grant prompt through the daemon.
+        round_trip_request(ControlRequest::DesktopRequestGrant(
+            DesktopRequestGrantRequest {
+                request_id: 24,
+                grant: b"screen-recording".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::DesktopRequestGrant(
+            DesktopRequestGrantResponse {
+                request_id: 24,
+                ok: true,
+                outcome: b"prompt-raised".to_vec(),
+                error: Vec::new(),
+            },
+        ))
         .await;
         let minted = MintDesktopCapabilityResponse {
             request_id: 23,

@@ -271,6 +271,17 @@
       schedules do not), the restart capture with redaction and draft
       exclusion, and the discrepancy rules (38a57e490). Fed by live signals
       in the items below.
+    - [ ] Wire compatibility across builds (LU-AREQ7): the successor decodes
+      every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
+      =Failed to decode inner SessionEvent from SessionEventSeq ...
+      OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
+      Golden bytes of every =SessionEvent= variant the previous pin sends;
+      test =old_runner_events_decode_in_the_successor=.
+      Progress: the awaiting-input frame of the older three-field build (the
+      gpu-server-001 case) decodes since e3b7735bf; the park and its kind are
+      kept locally and only the park goes upstream, so the sequence stays
+      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=). Open:
+      golden bytes for every other variant the previous pin sends.
     - [ ] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).

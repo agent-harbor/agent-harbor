@@ -582,6 +582,9 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // Self-Hosted-Fleet §3.9: the WebUI password sign-in authenticates its
         // own caller (the password, through its throttle).
         || path == crate::webui_password::PASSWORD_SESSION_PATH
+        || path == crate::webui_passkey::SIGN_IN_METHODS_PATH
+        || path == crate::webui_passkey::PASSKEY_SIGN_IN_OPTIONS_PATH
+        || path == crate::webui_passkey::PASSKEY_SIGN_IN_PATH
         || path == "/api/v1/auth/token"
         || path == "/api/v1/auth/oauth/github"
         || path == "/api/v1/auth/oauth/github/callback"

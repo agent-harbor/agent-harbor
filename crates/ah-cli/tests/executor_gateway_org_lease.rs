@@ -794,6 +794,7 @@ impl HostedCell {
                     expires_at: now + 3_600,
                     revoked_at: None,
                     session: None,
+                    managed: None,
                 })
                 .await
                 .expect("record the organization's SVID for the instance");
@@ -1614,6 +1615,7 @@ async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
             expires_at: now + 3_600,
             revoked_at: None,
             session: None,
+            managed: None,
         })
         .await
         .expect("record the executor's SVID as the local enrollment service does");
@@ -1693,7 +1695,9 @@ async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
             session: Some(ah_local_db::SvidSessionScope {
                 session_id: "vm-own".to_string(),
                 lease_id: None,
+                deadline: None,
             }),
+            managed: None,
         })
         .await
         .expect("record the VM's session-scoped SVID");
@@ -1890,6 +1894,7 @@ impl LocalDaemon {
                 session: None,
                 feature_set_hint: Vec::new(),
                 expires_at: None,
+                managed: None,
             })
             .expect("mint the daemon's bootstrap token");
         let enrolled: serde_json::Value = http

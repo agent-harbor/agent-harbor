@@ -38,6 +38,7 @@ use crate::data_auth::web_session_set_cookie;
 use crate::error::ServerError;
 use crate::handlers::api_key_session::error as json_error;
 use crate::state::AppState;
+use crate::webui_passkey::{Purpose, b64};
 
 /// The route of the sign-in, `POST /api/v1/auth/password/session`.
 pub const PASSWORD_SESSION_PATH: &str = "/api/v1/auth/password/session";
@@ -375,7 +376,7 @@ impl std::fmt::Debug for PasswordSessionRequest {
 /// from the user typing the address (`none`). A request without the header
 /// (not a browser that sends Fetch Metadata) is allowed, as the cookie checks
 /// allow it; the rest of the password's protection does not depend on it.
-fn sign_in_fetch_is_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn sign_in_fetch_is_allowed(headers: &HeaderMap) -> bool {
     match headers.get("sec-fetch-site") {
         None => true,
         Some(value) => matches!(value.to_str(), Ok("same-origin" | "none")),
@@ -402,6 +403,18 @@ pub async fn password_session(
             StatusCode::FORBIDDEN,
             "cross_site_sign_in",
             "the WebUI password sign-in is refused for a request another site made",
+        );
+    }
+    let sign_in = state.ui_auth.passkey_sign_in();
+    let mode = sign_in.config.mode;
+    // In `password+passkey` the password only hands out a ticket for the passkey
+    // step. With no passkey offered (no home name) that step would refuse, so the
+    // password is refused here and no ticket is issued.
+    if !mode.offers_password() || (mode.needs_ticket() && !sign_in.config.passkey_offered()) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "sign_in_method_not_offered",
+            "password sign-in is not offered by this hub",
         );
     }
     let address = peer.map(|ConnectInfo(addr)| addr.ip());
@@ -435,6 +448,27 @@ pub async fn password_session(
             "the password was not recognized",
         );
     }
+    if mode.needs_ticket() {
+        // Both factors are required: the password step only hands over a
+        // single-use ticket, and the passkey step mints the session.
+        let ticket =
+            match state.ui_auth.passkey_sign_in().book.issue(Purpose::Ticket, Instant::now()) {
+                Ok(ticket) => ticket,
+                Err(error) => return ServerError::Internal(error.to_string()).into_response(),
+            };
+        attempt.succeeded();
+        tracing::info!(
+            target: "ah_audit",
+            event = "webui_password_accepted_passkey_pending",
+            client = ?client,
+            "a WebUI password was accepted; a passkey is required to finish"
+        );
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"ticket": b64(&ticket), "next": "passkey"})),
+        )
+            .into_response();
+    }
     let secret = match state.ui_auth.open_password_session() {
         Ok(secret) => secret,
         Err(error) => return error.into_response(),
@@ -463,7 +497,7 @@ pub async fn password_session(
 
 /// The `429` answer of a throttled attempt, with its `Retry-After` in whole
 /// seconds (rounded up, at least one).
-fn throttled(wait: Duration) -> Response {
+pub(crate) fn throttled(wait: Duration) -> Response {
     let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
     let mut response = json_error(
         StatusCode::TOO_MANY_REQUESTS,

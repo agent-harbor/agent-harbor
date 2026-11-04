@@ -25,6 +25,7 @@
 
 pub mod account_limits;
 pub mod iid;
+pub mod managed;
 pub mod persistent;
 pub mod pickup;
 pub mod svid;
@@ -39,6 +40,8 @@ use sha2::{Digest, Sha256};
 use self::iid::{AwsIidVerifier, GenericIidVerifier};
 use self::svid::SvidIssuer;
 use self::tokens::BootstrapTokenIssuer;
+
+pub use self::managed::ManagedHostTokenMinter;
 
 /// Default TTL applied to issued SVID leaf certs (1 hour, matching the
 /// "≤ 1h" budget the verification test asserts on).
@@ -242,6 +245,7 @@ mod hosted_tests {
                 feature_set_hint: Vec::new(),
                 expires_at: None,
                 session: None,
+                managed: None,
             })
             .expect("mint token on replica a");
         let claims = replica_b

@@ -169,6 +169,7 @@ pub mod use_cmd;
 pub mod vm;
 pub mod voice;
 pub mod webui;
+pub mod webui_sign_in;
 pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;

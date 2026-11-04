@@ -162,9 +162,10 @@ pub use delegated_agents::{
 /// and second-stage pickup staging. M14 adds [`IssuedSvidStore`] for the
 /// rotation eligibility / revocation table.
 pub use enrollment::{
-    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
-    SvidSessionScope, session_is_live_on,
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EXECUTOR_CLASS_MANAGED,
+    EXECUTOR_CLASS_STANDARD, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
+    ManagedExecutorClass, ManagedHostOs, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR,
+    SVID_SCOPE_SESSION, SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
@@ -245,8 +246,10 @@ pub use executor_features::{
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
 /// `ah-owner=<deployment-id>` tag-stamping helpers.
 pub use instance_leases::{
-    AH_LEASE_TAG, AH_OWNER_TAG, DesiredState, InstanceLease, IntendParams, LeaseError, LeaseKind,
-    LeaseResult, LeaseState, LeaseStore, lease_tags, owner_tags,
+    AH_LEASE_TAG, AH_OWNER_TAG, DEFAULT_MAX_SESSION_LIFETIME_SECS, DesiredState, InstanceLease,
+    IntendParams, LeaseError, LeaseKind, LeaseResult, LeaseState, LeaseStore,
+    MAX_SESSION_LIFETIME_CEILING_SECS, lease_tags, owner_tags, session_instance_deadline,
+    unix_to_lease_timestamp,
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};

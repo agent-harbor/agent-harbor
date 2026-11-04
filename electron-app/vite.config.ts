@@ -86,6 +86,8 @@ export default defineConfig(({ command }) => ({
         // Preload script entry point
         input: {
           preload: 'src/renderer/preload.ts',
+          // The Health window's own preload (M9): three calls, no other bridge.
+          'health-preload': 'src/renderer/health/preload.ts',
         },
         vite: {
           build: {
