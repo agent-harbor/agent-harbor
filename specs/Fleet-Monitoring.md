@@ -169,9 +169,41 @@ presence, and information flows in both directions over them.
 A reader sees a session only when it can access **all** of the session's resources
 (its repositories and the other sensitive resources defined in
 [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)). In the open-source hub the
-access rules are written by the hub's administrator as configuration; deriving them
-from a VCS forge is commercial-platform work and not part of this open spec. The
-spec defines the decision seam and the rule set (§ Session visibility).
+access rules are the administrator's organization configuration, on top of team
+membership; deriving them from a VCS forge is commercial-platform work and not part
+of this open spec. The spec defines the decision seam and extends the existing
+team and org-role model (§ Session visibility).
+
+### FMON-AREQ17: An ended session is not gone (operator, 2026-11-04)
+
+A session that ended with `outcome: done` can still be resurrected. It is cleared
+from the standard UX views after a while, its resources may be cleaned up after some
+additional delay, and its AHR recordings persist even longer. The delays and their
+names are author proposals (D3).
+
+### FMON-AREQ18: A launcher sees what it launched (operator, 2026-11-04)
+
+A reader always sees the sessions it launched, directly or transitively, whatever
+their resource set (§ Session visibility, the launcher exception).
+
+### FMON-AREQ19: The user controls whether agents may complete (operator, 2026-11-04)
+
+The user controls whether **agents** may complete sessions, by a setting that applies
+to calls made from inside a session (a capability-token or `AH_SESSION_ID` caller)
+and not to a human user. The default is launcher-chain only, which the operator approved (§ Completing a session).
+
+### FMON-AREQ20: Completion is a privilege in team workspaces (operator, 2026-11-04)
+
+In a team workspace not every user may mark sessions complete. Completion is its own
+request category, separate from driving a session, granted through the existing team
+and org-role model ([Organizational-Context.md](Organizational-Context.md) request
+categories, [Organizations-and-Teams.md](Organizations-and-Teams.md) team roles). The
+category is `session.complete` (operator-approved name).
+
+### FMON-AREQ21: Extend the team access model, do not invent one (operator, 2026-11-04)
+
+Access control extends the existing team ACL specs: team membership gate, org-role
+request-category grants scoped by `projects`, and the consent boundary for agents.
 
 ### FMON-AREQ13: One combined stream, or focused streams (operator, 2026-11-04)
 
@@ -338,9 +370,10 @@ campaign leaves the fleet quiet (author proposal, D3): an `ended` session whose
 **not** actionable. It is reported once as an event and is absent from default
 snapshots. The abnormal endings (`failed`, `crashed`, `lost`, and `completed` with
 an outcome other than `done`) stay actionable until `ah session complete`
-(§ Completing a session). A state otherwise stops being actionable when its
-condition clears. A reader that wants the finished sessions too asks
-`ah session list --status ended`.
+(§ Completing a session) or until the view-clearing delay passes (§ After a session
+ends). An ended session is not gone: it stays resumable. A state otherwise stops
+being actionable when its condition clears. A reader that wants the finished sessions
+too asks `ah session list --status ended`.
 `attention` appears as `activity.attention` in the session wire object on every
 server, so `ah session list|show --json` agree with the stream; `awaiting_input`
 stays and equals `state == input`.
@@ -730,8 +763,9 @@ visible(reader identity, session) -> visible | hidden
   inside a session) the principal the session runs as, which is the launching user
   carrying the session's capability token. A session never gains rule grants of its
   own; it presents its launching user's.
-- **Rule 1 (operator).** A reader sees a session only when the rules grant it access
-  to **all** of the session's resources.
+- **Rule 1 (operator).** A reader sees a session only when it can access **all** of
+  the session's resources, as the access model below defines it (team gate,
+  `session.observe` for every project, `data_sources` scope).
 - **Rule 2 (operator).** A session whose resource set is empty is visible to every
   reader that can reach the workspace under the existing org and team membership
   ([Organizations-and-Teams.md](Organizations-and-Teams.md)), unless it is
@@ -743,7 +777,7 @@ visible(reader identity, session) -> visible | hidden
   chain, or may drive it) **and** Rule 1", except for the launcher exception below.
   A driver who is not granted the session's resources therefore does not see an
   incognito resource-bearing session.
-- **Launcher exception (author proposal, D1).** A reader always sees the sessions it
+- **Launcher exception (operator requirement, FMON-AREQ18).** A reader always sees the sessions it
   launched, directly or transitively, whatever their resource set: it created them
   and may already drive them, so Rule 1 cannot hide a worker from the manager that
   started it, and a zero-setup manager need not be granted every resource its
@@ -759,34 +793,61 @@ visible(reader identity, session) -> visible | hidden
   alternative, evaluation at the origin, is stricter but harder to keep consistent
   (D1).
 
-**The rule set.** The hub reads an administrator-written rule set that grants a
-reader (a person or a role) access to named resources. It reuses the existing
-organization configuration rather than a parallel model: readers are the `id`s of
-`[[org.people]]` and `[[org.roles]]` in
-[Configuration.md](Configuration.md#organization-people-and-grants-as-configuration)
-(a person is matched by `ah-user-ids`, the authenticated user the hub already
-knows), and the rules are ordinary configuration, so layering and pins apply: in a
-self-managed hub the in-tree `[org]` sections are the source, and an org that wants
-rules developers cannot alter pins them. Minimal shape (format and location are
-D2):
+**The access model.** The decision reuses the existing team and organization
+authority model and adds to it; it does not introduce a parallel rule table. The
+model was read in [Organizations-and-Teams.md](Organizations-and-Teams.md)
+(§ Membership and Access: team roles `team_admin | member | viewer`; access to a
+team-owned resource needs team membership **in addition to** the org-context grant
+and share/RBAC, and team membership never widens org authority),
+[Organizational-Context.md](Organizational-Context.md) (§ `org` configuration schema
+and § Request categories: grants on `[[org.roles]]`, scoped by `projects = [...]`,
+people in `[[org.people]]`; the effective permission is the intersection of the
+session's consent boundary and the person's role grants) and
+[Session-Sharing.md](Session-Sharing.md) (§ Access Control, Baseline: Drive needs
+`task.steer` for the session's project, and an under-granted caller is capped at
+Suggest). The operator approved this design (2026-11-04, FMON-AREQ21): a reader may see a session when all three hold:
+
+1. **Team gate.** The reader is a member of the session's team at `viewer` or above
+   (`team_members`, resolved at the `grantee_resolver` seam). A session with no team
+   (a personal workspace) passes this gate for its own user.
+2. **Observation grant.** The reader's org role holds the request category
+   **`session.observe`** (new) for **every project** the session touches. The
+   session's projects come from its repositories (`HistoryExposedRepos(S)`), mapped to
+   projects by the existing `projects = [...]` scope of the role; no new scope key is
+   needed for repositories. An existing category does not fit: `task.steer` is the
+   authority to act on a session (Drive, and mint), so reusing it would let every
+   viewer who may observe also steer, and it would deny a reviewer who may watch but
+   not steer; `task.create` and `feedback.answer` are narrower acts again. Observation
+   is a distinct, weaker grant.
+3. **Sensitive-source scope.** For each sensitive resource in the session's
+   `data-sources` grant, the reader's role names it in a parallel scope key
+   **`data_sources = [...]`** (new, operator-approved name) on the same role, with the
+   same glob matching as `projects`. A role with no `data_sources` key sees no session
+   that touches a data source.
+
+"All of its resources" is therefore evaluated per resource with the roles' existing
+scoping: a session is visible only if no repository or data source it touches falls
+outside the reader's grants. Incognito and the launcher exception (below) apply on
+top. The intersection rule holds: a role's `session.observe` is bounded by the
+org-context authority, and team membership only gates which team's sessions are
+reachable.
 
 ```toml
-[[org.access]]
-readers   = ["role:developers", "person:zahary"]   # ids from [[org.roles]] / [[org.people]]
-resources = ["repo:agent-harbor/agent-harbor", "repo:agent-harbor/third-party-*",
-             "data-source:team-mail"]              # repositories as in [repositories]; data sources by name; globs
+[[org.roles]]
+id = "reviewer"
+grants = ["session.observe"]
+projects = ["reprobuild", "reproos"]     # existing scope key, for repositories
+data_sources = ["team-mail"]             # new scope key, for sensitive data sources
 ```
 
-- A reader is granted a resource if **any** `[[org.access]]` entry names one of the
-  reader's ids (the person, or a role the person holds) and a resource pattern that
-  matches. The result is the union; there are no deny entries.
-- **A missing rule means deny.** A resource no entry grants to the reader hides
-  every session that touches it.
-- The `grants` vocabulary of `[[org.roles]]` (the fixed `RequestCategory` set) is
-  unchanged: it grants authority to act, these rules grant the right to see.
-- The hub re-reads the rules when its configuration changes; the next event or
-  snapshot uses them, and a reader that loses access to a resource of a running
-  session gets the `session.hidden` line below.
+- A missing grant means deny: a resource no role grants the reader hides every
+  session that touches it.
+- **OSS hub.** The rules are the administrator's organization configuration (the same
+  `[[org.roles]]` and `[[org.people]]`, layered and pinnable like the rest of
+  [Configuration.md](Configuration.md#organization-people-and-grants-as-configuration));
+  team membership comes from `team_members`. The hub evaluates the decision per
+  event from these, and re-reads them when configuration changes; a reader that loses
+  access to a resource of a running session gets the `session.hidden` line below.
 
 **Forge-derived rules** (deriving the same rule set from what a VCS forge grants each
 person on each repository) are supplied by the platform repository, if at all, as a
@@ -808,13 +869,17 @@ are not specified here.
   never saw the session gets nothing. When the reader can see it again, the session
   re-enters through an `attention.snapshot` line.
 
-**The incognito flag** (a proposal, and a pending amendment to
-[CLI/session.md](CLI/session.md) launch flags and the REST launch fields). The only
-existing use of the word is `ah ask --incognito`, an ephemeral provider conversation
-([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)), a
-different notion; no session visibility flag exists. This draft proposes exactly
-one: `--incognito` on `ah session new` and the launchers sharing its options,
-recorded on the session. Whether to reuse that name given the clash is D1.
+**The incognito flag** (a pending amendment to [CLI/session.md](CLI/session.md)
+launch flags and the REST launch fields). No session visibility flag exists today.
+The spelling is the operator's decision (2026-11-04): the session launch flag is
+`--incognito` on `ah session new` and the launchers sharing its options, recorded on
+the session. The only earlier use of the word, `ah ask --incognito` (an ephemeral
+provider conversation, [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)),
+is **renamed `ah ask --private`**, so the two never clash; the old spelling is
+retired. The code ships the old spelling (`AskArgs` in `crates/ah-cli/src/ask.rs`,
+with `--no-incognito` and `resolve_incognito_with_env`), so the rename is a pending
+code change that this spec does not make; none of the specs promises compatibility
+for it, so no deprecated alias is specified.
 
 Serves: FMON-AREQ12, FMON-AREQ16.
 
@@ -983,23 +1048,76 @@ ah session complete <SESSION_ID>...
 ```
 
 The operator needs a way to mark a session complete so its resources can be cleaned
-up (FMON-AREQ14). The semantics below are an author proposal (D3):
+up (FMON-AREQ14). Because an ended session can be resurrected (FMON-AREQ17),
+complete is a **mark, not a destruction**. The semantics below are an author
+proposal (D3):
 
 - It applies to a session whose state is `ended`, whether or not its attention is
-  actionable (a finished session that is not shown can still be completed to release
-  its resources). A session that has not ended is refused, naming its state (stop it
+  actionable. A session that has not ended is refused, naming its state (stop it
   first with `ah agent kill`).
-- It needs the drive privilege on the session, or being its launcher (the launcher
-  chain may complete what it launched, so a plain manager can release its workers;
-  D2).
-- It records who completed it and when, ends the session's attention (the session
-  leaves every snapshot), and emits an informational `session.completed`.
-- It marks the session's resources (workspace view, branch, recordings' working
-  state) as **released by their owner**, so the reaper
-  ([Task-Resource-Management.md](Task-Resource-Management.md)) reclaims them
-  without waiting for the abandonment threshold. It deletes nothing itself.
+- **Who may call it** (FMON-AREQ19, FMON-AREQ20, FMON-AREQ21; the category name, the flag and its
+  default are operator-approved). Completion is the new request category **`session.complete`**, added
+  to the categories of [Organizational-Context.md](Organizational-Context.md):
+  - **A human user** needs the grant on their org role for the session's project
+    (`projects = [...]` scope, intersected as for every category); in a team
+    workspace the person must also be a member of the session's team, and which team
+    roles may be granted it follows the role grants (a `team_admin` or `member`
+    role, by configuration), separate from `task.steer` (the Drive authority).
+  - **An agent** (a capability-token or `AH_SESSION_ID` caller) is controlled by the
+    **consent boundary**, not by a grant of its own: a new flag
+    `allow_session_complete` on the `ConsentBoundary` of
+    [Manager-Agent.md](Manager-Agent.md), with the effective permission the
+    intersection of that flag and the grants of the person it acts for. Its value is
+    `launched` (an agent may complete only sessions it launched, transitively; the
+    approved default), `none`, or `any`. It is set like the `--auto-answer` knobs:
+    `--allow-session-complete <launched|none|any>` / `AH_ALLOW_SESSION_COMPLETE`, a
+    precedence-participating setting.
+- **Refusal.** A call that is not allowed fails with a message naming the missing
+  category or the boundary flag, exits non-zero (status 2) and changes nothing: the
+  session stays actionable and in the standard views.
+- It records who completed it and when, ends the session's attention, takes the
+  session out of the standard views and default snapshots at once instead of after
+  the view-clearing delay, and emits an informational `session.completed`.
+- It destroys nothing and is reversible: resuming the session clears the mark
+  (§ After a session ends). It tells the reaper the owner has finished with the
+  session's resources, so the cleanup delay starts from the mark when that is
+  earlier than the session's end plus the delay; the reaper
+  ([Task-Resource-Management.md](Task-Resource-Management.md) § 4, which already
+  publishes cleanup candidates as level-triggered inbox notifications) decides when
+  and how, and this spec does not redefine its mechanism.
 
-Serves: FMON-AREQ14.
+Answering a modal menu (`prompt --select|--keys`) keeps **Drive**, which is
+`task.steer` for the session's project per
+[Session-Sharing.md](Session-Sharing.md) (an under-granted caller is capped at
+Suggest), and is unchanged here.
+
+Serves: FMON-AREQ14, FMON-AREQ17, FMON-AREQ19, FMON-AREQ20, FMON-AREQ21.
+
+### After a session ends
+
+An ended session passes through three stages, each later than the last (FMON-AREQ17).
+The delays are configuration (§ Configuration) and their defaults are open (D3).
+
+| Stage                 | What happens                                                                                                                                                                                                                                 | Owned by                                                                                       |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Ended                 | `ended` attention (actionable only for abnormal endings), in the standard views                                                                                                                                                              | this spec                                                                                      |
+| View clearing         | After `view_clear_after` from the end, or at once on `ah session complete`, the session leaves the default `ah session list`, default snapshots and `--status ended` unless the caller asks (`--all`, or `--status ended --include-cleared`) | this spec                                                                                      |
+| Resource cleanup      | After `resource_cleanup_after`, the reaper may reclaim the workspace view, branch and other working state, offered as cleanup candidates                                                                                                     | [Task-Resource-Management.md](Task-Resource-Management.md) § 4; this spec only names the delay |
+| Recording persistence | The AHR recording outlives both. Retention is whatever the recording store's policy says; this spec adds none                                                                                                                                | the recording store (assumption: no spec for AHR recording retention was found; see D3)        |
+
+**Resurrection.** `ah session resume <SESSION_ID>`
+([CLI/session.md](CLI/session.md#ah-session-resume)) works on a session at any of
+these stages while a recording exists; if the resources were cleaned up, resume
+rebuilds the working state from the recording, as it does for an imported session. A
+resumed session returns to live: it emits an ordinary `session.resumed` lifecycle
+event (an informational kind, keyed like every event by the origin's queue, epoch and
+id, so a monitor that had settled the ended session treats it as new and needs no
+special case), clears the complete mark and the cleared-from-views state, re-enters
+snapshots with its current attention, and the visibility rules apply to it again as
+to any session. A monitor sees the session reappear as an event; there is no replay
+of the earlier ending.
+
+Serves: FMON-AREQ17.
 
 ### Acting on events
 
@@ -1085,6 +1203,8 @@ burst_fold     = 5       # same-kind-same-cause events folded into one line
 fold_window    = "2s"
 disk_low       = "5GiB"  # executor.problem threshold per session volume
 menu_settle    = "100ms" # quiet time on the PTY before the next menu key (at most 2s)
+view_clear_after       = "24h"      # ended sessions leave the default views after this
+resource_cleanup_after = "7d"       # the reaper's delay after the end; owned by Task-Resource-Management
 ```
 
 There is no retention setting (FMON-AREQ15). The answering-timeline knobs
@@ -1119,9 +1239,19 @@ request for the verified key send, beside the requests of Auto-Daemonization ite
 the widened list of what a server learns in that item (resource ids, launcher id,
 incognito flag; § Architecture, step 2); the capability-token route in
 `Sensitive-Data-Sources.md`; the full synopsis of `ah agent monitor` in the channel
-spec; the hook protocol bump; new kinds in the Triggers table's immediate list; the
-`[[org.access]]` rule set in `Configuration.md` (D2); the `--incognito` launch flag
-in `CLI/session.md` and the REST launch fields (D1); and the extended meaning of
+spec; the hook protocol bump; new kinds in the Triggers table's immediate list; four
+amendments to the team ACL specs, none made here: [Organizational-Context.md](Organizational-Context.md)
+(§ Request categories gains `session.observe` and `session.complete`; § Consent-boundary
+mapping gains their rows; § `org` configuration schema gains the `data_sources` scope key
+on `[[org.roles]]`), [Manager-Agent.md](Manager-Agent.md) (§ The consent boundary gains
+`allow_session_complete`, default launcher chain only, with its `--allow-session-complete`
+knob), [Session-Sharing.md](Session-Sharing.md) (§ Access Control, Baseline: `session.observe`
+gates observation, `task.steer` still gates Drive) and
+[Organizations-and-Teams.md](Organizations-and-Teams.md) (§ Membership and Access: the
+fleet stream's viewer-or-above gate); the `--incognito` launch flag
+in `CLI/session.md` and the REST launch fields; the rename of `ah ask --incognito` to
+`ah ask --private`, made in the specs that name it and pending in the code
+(`crates/ah-cli/src/ask.rs`); and the extended meaning of
 `--since` (a cursor, beside the inbox's event id) and of `--executor` (globs,
 repeatable, beside `attach --executor <ID>`), noted in `CLI/inbox.md` and
 `CLI/session.md`.
@@ -1144,35 +1274,43 @@ _(recommended; the alternative is origin evaluation, stricter and harder to keep
 consistent)_; a set that grows or a session that turns incognito hides it from
 affected readers with one reason-free `session.hidden` line; a session-bound
 monitor presents its launching user's principal; a reader always sees what it
-launched, transitively, whatever the resource set (the **launcher exception**, so a
-zero-setup manager need not be granted its workers' resources; the alternative is
-strict Rule 1, under which a manager can lose sight of its own worker); incognito
-narrows the audience and still requires Rule 1 of drivers; and the flag is spelled
-`--incognito` on `ah session new`, although `ah ask --incognito` means an ephemeral
-provider conversation (a different name, such as `--private`, avoids the clash).
+launched, transitively, whatever the resource set (the **launcher exception**, now
+the operator's requirement FMON-AREQ18 and no longer open); and incognito narrows the
+audience and still requires Rule 1 of drivers. The flag name is settled (the
+operator's decision): `--incognito` on `ah session new`, with `ah ask --incognito`
+renamed `ah ask --private`.
 
-**D2. Format and location of the access rule set.** The existing organization
-configuration has a home for readers (`[[org.people]]`, `[[org.roles]]`, pinnable,
-layered) but none for resource access: a role's `projects` scope names workspace
-projects and `grants` is the fixed request-category set. Proposed: a new
-`[[org.access]]` array in the `org` fragment, readers by person or role id,
-resources as `repo:` and `data-source:` patterns, union semantics, missing means
-deny _(recommended)_. Alternatives: a `resources` key on `[[org.roles]]` (shorter,
-but only role-keyed); or a separate file read only by the hub. Also open: whether a
-team workspace needs privileges beyond the drive privilege for `prompt --select|--keys`
-and `complete` (this draft uses the drive privilege, per
-[Organizations-and-Teams.md](Organizations-and-Teams.md), and lets the launcher
-chain complete what it launched).
+**D2. Details of the approved access design.** The design itself is approved
+(FMON-AREQ21): team membership gate, `session.observe` over every project, a
+`data_sources` scope key, incognito and the launcher exception on top, evaluated by
+the hub per event from the organization configuration. What remains are details:
+which team roles count as the "viewer or above" gate for a session whose team has
+custom roles; how a repository maps to a project when it belongs to several (this
+draft requires the grant for every project it maps to); whether `session.observe`
+is implied by `task.steer` (this draft says no, for the reason in § Session
+visibility, so a role that may steer must also be granted `session.observe`); and
+whether a team workspace needs privileges beyond Drive for `prompt --select|--keys`
+(this draft keeps Drive = `task.steer` per Session-Sharing.md).
 
-**D3. Semantics of `ah session complete`, and what stays actionable.** (a) Only for
-an `ended` session; ends its attention; releases its resources to the reaper; emits
-`session.completed` _(recommended)_. (b) Also usable on a running session, which
-then stops it. (c) Complete is a lifecycle feature specified elsewhere and this spec
-only references it. Related: a normal ending (`completed` with `outcome: done`, or
-`killed`) is **not** actionable and appears once as an event; only abnormal endings
-wait for `complete` _(recommended: otherwise a 200-worker campaign leaves 200
-entries in every snapshot)_. Alternative: every ending is actionable until
-completed, or auto-completion once the report is read.
+**D3. Semantics of `ah session complete`, the ending lifecycle and its delays.**
+Approved by the operator and no longer open: completion is the request category
+`session.complete` for humans, bounded by the consent-boundary flag for agents whose
+default is launcher-chain only. Still open author proposals: (a) `complete` is a
+reversible mark on an `ended` session: attention ends, the session leaves the
+standard views at once, the reaper is told the owner has finished, nothing is
+destroyed, `session.completed` is emitted _(recommended)_; (b) also usable on a
+running session, which then stops it; (c) complete is a lifecycle feature specified
+elsewhere and this spec only references it. A normal ending (`completed` with
+`outcome: done`, or `killed`) is **not** actionable and appears once as an event; only
+abnormal endings wait for `complete` or the view-clearing delay _(recommended:
+otherwise a 200-worker campaign leaves 200 entries in every snapshot)_. Delay names
+and defaults: `view_clear_after` 24h, `resource_cleanup_after` 7d (owned by the
+reaper; Task-Resource-Management.md has no per-session default and may prefer its own
+name), and recording retention left to the recording store, because no spec for AHR
+recording retention was found (assumption: one is needed, or the operator knows where
+it lives). Also open: the `--all` and `--include-cleared` spellings, the flag
+spelling `allow_session_complete` and its CLI form, and whether `resume` of a
+cleaned-up session may rebuild from the recording alone.
 
 **D4. Outside-session scope and reader-name joining.** The command refuses without
 `--launched-by` or `--session` (as drafted). Alternative: also accept a lone
@@ -1311,12 +1449,15 @@ says so.
     every in-repo parser (`monitor_bootstrap_harness`, `agent_monitor`) passes
     `--format json` and still decodes one object per line; the bootstrap command
     string is unchanged.
-16. **Visibility:** with an `[[org.access]]` fixture a reader sees a session only
-    when the rules grant it every resource; one not granted resource hides it; a
-    resource no entry names is denied; a role grant and a person grant both work;
-    a session with an empty resource set is visible to every reader admitted to the
-    workspace and an incognito one only to its launcher chain and drivers who also
-    satisfy Rule 1; the launcher exception: a manager sees its worker although the
+16. **Visibility:** with `[[org.roles]]`/`[[org.people]]` fixtures and `team_members`
+    a reader sees a session only when it is a `viewer` or above on the session's team
+    **and** its role holds `session.observe` for every project the session's
+    repositories map to **and** names every data source the session's grant touches in
+    `data_sources`; one missing project, one missing data source, a non-member with
+    all grants, and a member with `task.steer` but no `session.observe` each hide it;
+    a role grant and a person's role both work; a session with an empty resource set
+    is visible to every reader admitted to the workspace and an incognito one only to
+    its launcher chain and drivers who also satisfy Rule 1; the launcher exception: a manager sees its worker although the
     manager's principal is not granted the worker's resource, and a bootstrapped
     session-bound monitor presents its launching user's principal; when a session
     reads a restricted source or turns incognito, the affected reader gets exactly
@@ -1348,11 +1489,29 @@ says so.
     cannot cause a send (the daemon uses its own screen); `unsettled` and
     `no_such_option` fail closed.
 19. **Complete:** `ah session complete` on an `ended` session removes it from the
-    snapshot, emits `session.completed`, marks its resources released to the reaper
-    and requires the drive privilege or the launcher chain; on a running session it
-    is refused. **Quiet fleet:** two hundred workers finishing with `outcome: done`
+    snapshot, emits `session.completed`, tells the reaper the owner has finished and
+    requires the `session.complete` grant; on a running session it is refused.
+    **Quiet fleet:** two hundred workers finishing with `outcome: done`
     leave an empty default snapshot and `--until-event` blocked; a crashed worker
     stays until completed.
+    19a. **Who may complete:** an agent caller (capability token) is refused when
+    `allow_session_complete = none`, and under `launched` for a session it did not
+    launch, with a message naming the boundary flag, exit status 2, and the session
+    still actionable and in the views; the same agent completes a session its
+    launcher chain reaches under `launched`, and any session under `any`; a human
+    user whose role holds `session.complete` completes any ended session whatever
+    the agent flag; a human without the grant is refused although they may drive the
+    session (`task.steer`); in a team workspace a non-member with the grant is
+    refused; the effective permission is the intersection of the flag and the
+    acting person's grants.
+    19b. **Ending lifecycle:** a `done` session older than `view_clear_after` is absent
+    from default `ah session list`, snapshots and `--status ended`, and present with
+    the inclusion flag; `complete` clears it at once and deletes nothing (the
+    workspace, branch and recording are intact; the reaper is only told); `complete`
+    is reversible by `ah session resume`; resuming a cleared-out `done` session whose
+    resources were already cleaned up emits `session.resumed` with a fresh key, which
+    a monitor that had settled the ending delivers, and the session re-enters
+    snapshots under the visibility rules (including the launcher exception).
 20. **Refusals:** no selector outside a session lists the options; `--database` with
     a fleet scope other than the lone own-session form; a bare integer `--since`
     with a selector.

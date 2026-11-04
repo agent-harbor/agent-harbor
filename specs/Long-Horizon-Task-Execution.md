@@ -240,7 +240,7 @@ rigid tools for each mechanical step:
 2. The bundle is reviewed by **≥2 independent angles in isolation** — the
    discovery facets (MARKET / TECHNICAL / COMPETITIVE / USER_EXPECTATIONS) are a
    built-in **multi-modal sweep**; each runs in an isolated session (a browser
-   no-memory conversation, `ah ask --incognito`, or a fresh local-agent session)
+   no-memory conversation, `ah ask --private`, or a fresh local-agent session)
    in a chosen modality (deep-research | deep-think | plain ask), blind to the
    others, and is asked to:
    - Name feature/coverage gaps a real user would expect (per its facet)

@@ -2088,9 +2088,9 @@ OPTIONS
 Launch (`ah session new` and every launcher sharing its options):
 
 ```text
-  --incognito            Proposal: hide this session from everyone but its launcher and those who may drive it
+  --incognito            Hide this session from everyone but its launcher and those who may drive it
                          (only a session with no resources is otherwise visible to all; see Fleet-Monitoring.md
-                         § Session visibility). Distinct from `ah ask --incognito`.
+                         § Session visibility). `ah ask --incognito` was renamed `ah ask --private`.
 ```
 
 No owner or label is recorded: selection uses the mechanically tracked launcher and
@@ -2115,8 +2115,12 @@ ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --select <N|LABEL>
 ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --keys <KEY>...
 ```
 
-`complete` marks an `ended` session complete (drive privilege, or being its launcher):
-its attention ends, it leaves snapshots, and its resources are released to the reaper.
+`complete` marks an `ended` session complete (the `session.complete` grant for a human; for
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
+its attention ends, it leaves the standard views at once, and the reaper is told the owner
+has finished. It destroys nothing and `ah session resume` reverses it; an ended session
+otherwise leaves the standard views after `view_clear_after`
+([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends).
 `prompt --select|--keys` answers a modal menu a text prompt cannot dismiss.
 `--prompt-id` is required and is the `p=` token the monitor line (or `ah session show`)
 printed; this is not the `--prompt <TEXT>` of the resume and summarize forms.
