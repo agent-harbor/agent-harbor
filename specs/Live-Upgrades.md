@@ -275,7 +275,11 @@ The runner owns only what cannot be rebuilt by another process:
 1. the agent's process tree and its termination policy;
 2. the agent PTY (or stdio) and the input writer;
 3. the follower (session) socket and its screen backlog, including the
-   cursor and terminal modes, so a new viewer repaints exactly;
+   cursor and terminal modes, so a new viewer repaints exactly (the
+   snapshot format is `ah_recorder::screen_snapshot`, which the server's
+   terminal hub already serves to browser and CLI followers:
+   REST-Service/API.md § "Attach Session Terminal", added 2026-11-04 by the
+   WebUI terminal bridge);
 4. the recorder IPC socket, the takeover socket and the command-trace socket
    the agent's children were told about at spawn, which cannot be renamed
    later;
@@ -1214,6 +1218,9 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 ## Fleet Procedure
 
 Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
+
+☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
+fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))

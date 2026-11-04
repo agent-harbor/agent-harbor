@@ -1036,6 +1036,37 @@ impl RunSessions {
         }
     }
 
+    /// Append the badge attribution events a session's Git finalization
+    /// produced (`specs/Public-Telemetry-Badges.md`) to its durable event log,
+    /// in the canonical durable form every other session event uses, where
+    /// the analytics replay reads them.
+    async fn record_badge_attribution(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+        events: Vec<ah_rest_api_contract::SessionEvent>,
+    ) {
+        let log = ah_local_db::SessionEventStore::for_database(
+            self.db.database(),
+            tenant.org_id().as_str(),
+        );
+        for event in events {
+            let appended = match ah_rest_api_contract::durable_session_event(&event) {
+                Ok((kind, payload)) => log
+                    .append(session_id, &kind, Some(&payload))
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = appended {
+                Self::complain(format_args!(
+                    "could not record the session's Git attribution: {error:#}"
+                ));
+            }
+        }
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
@@ -1048,16 +1079,19 @@ impl RunSessions {
         if ended {
             if let Ok(Some(record)) = store.get(session_id).await {
                 if let Some(workspace) = record.workspace_path.as_deref() {
-                    if let Err(error) = ah_rest_server::session_git::record_end(
+                    match ah_rest_server::session_git::record_end(
                         &store,
                         Path::new(workspace),
                         session_id,
                     )
                     .await
                     {
-                        Self::complain(format_args!(
+                        Ok(events) => {
+                            self.record_badge_attribution(&tenant, session_id, events).await
+                        }
+                        Err(error) => Self::complain(format_args!(
                             "could not freeze the session's Git diff: {error:#}"
-                        ));
+                        )),
                     }
                 }
             }

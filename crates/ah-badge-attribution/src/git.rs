@@ -1,0 +1,498 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Reading the Git facts a badge attribution needs, through Git's plumbing.
+//!
+//! Every command runs with the same hardening as `session_git`'s capture
+//! (`crates/ah-rest-server/src/session_git.rs`): no system or global config,
+//! no hooks, no fsmonitor, no replacement objects, no lazy fetch, and none of
+//! the caller's `GIT_*` environment — so neither the session's agent nor the
+//! user's configuration can redirect what is read. Commands only *read*: no
+//! object or ref is written.
+//!
+//! Only metadata leaves this module: object ids, timestamps and line counts.
+//! Commit messages, author names, branch names and file contents are never
+//! read into a returned value.
+
+use crate::identity::{RepoIdentity, canonicalize_remote, is_object_id};
+use crate::paths::{
+    INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
+    is_commit_doc_path,
+};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// The most commits one attribution reads. A session that rewrote more
+/// history than this in one repository is attributed its newest commits
+/// only; the bound keeps a pathological range from stalling finalization.
+pub const MAX_ATTRIBUTED_COMMITS: usize = 10_000;
+
+/// Errors reading a repository.
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    /// Git could not be started or its I/O failed.
+    #[error("git {command}: {source}")]
+    Io {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Git exited unsuccessfully.
+    #[error("git {command} exited with {status}: {stderr}")]
+    Failed {
+        command: String,
+        status: String,
+        stderr: String,
+    },
+    /// Git printed something this module does not understand.
+    #[error("git {command}: unexpected output: {detail}")]
+    Parse { command: String, detail: String },
+}
+
+/// A hardened `git -C <repo>` command (see the module documentation).
+fn command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.stdin(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+        ])
+        .arg("-C")
+        .arg(repo);
+    command
+}
+
+/// The outcome of one Git command: its stdout, and whether it succeeded.
+struct Output {
+    stdout: String,
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+    let name = args.first().copied().unwrap_or_default().to_string();
+    let mut command = command(repo);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let io = |source| GitError::Io {
+        command: name.clone(),
+        source,
+    };
+    let mut child = command.spawn().map_err(io)?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // rev-list reads all of stdin before it prints, so writing first
+        // cannot deadlock against a full stdout pipe.
+        pipe.write_all(input).map_err(io)?;
+    }
+    let output = child.wait_with_output().map_err(io)?;
+    Ok(Output {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        status: output.status,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
+}
+
+/// Run a command that must succeed.
+fn checked(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, GitError> {
+    let output = run(repo, args, stdin)?;
+    if !output.status.success() {
+        return Err(GitError::Failed {
+            command: args.first().copied().unwrap_or_default().to_string(),
+            status: output.status.to_string(),
+            stderr: output.stderr,
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// The commit `HEAD` names, or `None` on an unborn branch or outside a
+/// repository.
+pub fn head(repo: &Path) -> Option<String> {
+    let output = run(
+        repo,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        None,
+    )
+    .ok()?;
+    let head = output.stdout.trim();
+    (output.status.success() && is_object_id(head)).then(|| head.to_string())
+}
+
+/// The working-tree root of the repository containing `path`.
+pub fn toplevel(path: &Path) -> Option<std::path::PathBuf> {
+    let output = run(path, &["rev-parse", "--show-toplevel"], None).ok()?;
+    let top = output.stdout.trim();
+    (output.status.success() && !top.is_empty()).then(|| std::path::PathBuf::from(top))
+}
+
+/// The repository's identity: its `origin` remote, else its first other
+/// remote (by name) with a network URL, canonicalized; else its root commit
+/// (the smallest id when the history has several roots). `None` for a
+/// repository with neither — an unborn repository with no remote.
+///
+/// The remote is read from the repository's own config (`remote.<name>.url`),
+/// not through `url.<base>.insteadOf` rewriting, which is user configuration
+/// this module does not load.
+pub fn repository_identity(repo: &Path) -> Option<RepoIdentity> {
+    let remotes = checked(
+        repo,
+        &["config", "--get-regexp", r"^remote\..*\.url$"],
+        None,
+    )
+    .unwrap_or_default();
+    let mut urls: Vec<(String, String)> = remotes
+        .lines()
+        .filter_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name.to_string(), url.to_string()))
+        })
+        .collect();
+    // `origin` first, then the others by name: the choice must be stable so
+    // the same repository always yields the same fingerprint.
+    urls.sort_by(|(a, _), (b, _)| (a != "origin", a).cmp(&(b != "origin", b)));
+    if let Some(remote) = urls.iter().find_map(|(_, url)| canonicalize_remote(url)) {
+        return Some(RepoIdentity::Remote(remote));
+    }
+    let roots = checked(repo, &["rev-list", "--max-parents=0", "HEAD"], None).ok()?;
+    roots
+        .lines()
+        .map(str::trim)
+        .filter(|id| is_object_id(id))
+        .min()
+        .map(|root| RepoIdentity::RootCommit(root.to_string()))
+}
+
+/// The commits every ref of the repository points at (peeling annotated
+/// tags), deduplicated: the "history that already existed" a session's
+/// attribution range excludes. Refs to trees or blobs (such as the session
+/// inspection's own `refs/ah/session-git/*` endpoint refs) are skipped.
+pub fn ref_tips(repo: &Path) -> Result<Vec<String>, GitError> {
+    let listing = checked(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname)",
+        ],
+        None,
+    )?;
+    let mut tips: Vec<String> = listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let kind = fields.next()?;
+            let id = fields.next()?;
+            let peeled_kind = fields.next().unwrap_or_default();
+            let peeled_id = fields.next().unwrap_or_default();
+            match (kind, peeled_kind) {
+                ("commit", _) => Some(id.to_string()),
+                ("tag", "commit") => Some(peeled_id.to_string()),
+                _ => None,
+            }
+        })
+        .filter(|id| is_object_id(id))
+        .collect();
+    tips.sort();
+    tips.dedup();
+    Ok(tips)
+}
+
+/// One attributed commit's metadata and line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitStats {
+    /// The commit id.
+    pub sha: String,
+    /// Its parents, in order.
+    pub parents: Vec<String>,
+    /// The author date, RFC 3339 (`%aI`).
+    pub authored_at: String,
+    /// The committer date, Unix seconds (`%ct`).
+    pub committed_at: i64,
+    /// Added lines against the first parent (the empty tree for a root
+    /// commit); 0 for a merge (see [`commit_stats`]).
+    pub lines_added: u64,
+    /// Removed lines, likewise.
+    pub lines_removed: u64,
+    /// Net added minus removed lines in documentation paths.
+    pub doc_lines_delta: i64,
+}
+
+/// Read one commit's metadata and `git diff-tree --numstat` line counts.
+///
+/// Counts follow `git diff-tree -r -M --numstat --root`: binary files
+/// (`-` counts) are excluded, renames are detected so a moved file counts
+/// only its edits, and a root commit counts its whole tree as added. A merge
+/// commit counts **zero** lines: `diff-tree` prints no diff for a merge
+/// without `-m`/`-c`, and diffing it against its first parent would count
+/// every line the merged branch brought in — lines its own commits already
+/// count, or lines written outside the session.
+pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
+    if !is_object_id(sha) {
+        return Err(GitError::Parse {
+            command: "show".into(),
+            detail: "not an object id".into(),
+        });
+    }
+    let header = checked(
+        repo,
+        &[
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%H%x00%P%x00%aI%x00%ct",
+            sha,
+            "--",
+        ],
+        None,
+    )?;
+    let fields: Vec<&str> = header.trim_end_matches('\n').split('\0').collect();
+    let [id, parents, authored_at, committed_at] = fields.as_slice() else {
+        return Err(GitError::Parse {
+            command: "show".into(),
+            detail: format!("{} header fields", fields.len()),
+        });
+    };
+    let committed_at = committed_at.trim().parse::<i64>().map_err(|_| GitError::Parse {
+        command: "show".into(),
+        detail: "committer date".into(),
+    })?;
+    let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
+    let mut stats = CommitStats {
+        sha: id.trim().to_string(),
+        parents,
+        authored_at: authored_at.trim().to_string(),
+        committed_at,
+        lines_added: 0,
+        lines_removed: 0,
+        doc_lines_delta: 0,
+    };
+    let numstat = checked(
+        repo,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "-r",
+            "-M",
+            "--root",
+            "--numstat",
+            "-z",
+            sha,
+            "--",
+        ],
+        None,
+    )?;
+    let mut records = numstat.split('\0').filter(|part| !part.is_empty());
+    while let Some(record) = records.next() {
+        let mut columns = record.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            return Err(GitError::Parse {
+                command: "diff-tree".into(),
+                detail: "numstat record".into(),
+            });
+        };
+        // A rename prints an empty path, then the old and new paths as
+        // separate NUL-terminated fields (`git diff --numstat -z`).
+        let path = if path.is_empty() {
+            let _old = records.next();
+            records.next().unwrap_or_default()
+        } else {
+            path
+        };
+        let (Ok(added), Ok(removed)) = (added.parse::<u64>(), removed.parse::<u64>()) else {
+            // `-` / `-`: a binary file, excluded from line counts.
+            continue;
+        };
+        stats.lines_added = stats.lines_added.saturating_add(added);
+        stats.lines_removed = stats.lines_removed.saturating_add(removed);
+        if is_commit_doc_path(path) {
+            let delta = i64::try_from(added).unwrap_or(i64::MAX)
+                - i64::try_from(removed).unwrap_or(i64::MAX);
+            stats.doc_lines_delta = stats.doc_lines_delta.saturating_add(delta);
+        }
+    }
+    Ok(stats)
+}
+
+/// The commits reachable from `include` and from none of `exclude`, oldest
+/// first, whose committer date is at or after `since` (Unix seconds) when
+/// given — at most [`MAX_ATTRIBUTED_COMMITS`] of them (the newest).
+///
+/// This is the session's `start..end` range
+/// (`specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR
+/// Attribution"): `exclude` holds the launch `HEAD` and every ref tip that
+/// existed at launch, so no commit that already existed when the session
+/// started — on any branch, tag or remote-tracking ref — is ever attributed;
+/// `since` additionally drops commits another party created before the
+/// session started and the session merely fetched.
+pub fn range_commits(
+    repo: &Path,
+    include: &str,
+    exclude: &[String],
+    since: Option<i64>,
+) -> Result<Vec<CommitStats>, GitError> {
+    if !is_object_id(include) {
+        return Ok(Vec::new());
+    }
+    let mut input = format!("{include}\n");
+    for tip in exclude.iter().filter(|tip| is_object_id(tip)) {
+        input.push('^');
+        input.push_str(tip);
+        input.push('\n');
+    }
+    let max_count = format!("--max-count={MAX_ATTRIBUTED_COMMITS}");
+    let listing = checked(
+        repo,
+        &["rev-list", &max_count, "--stdin"],
+        Some(input.as_bytes()),
+    )?;
+    let mut commits = Vec::new();
+    for sha in listing.lines().map(str::trim).filter(|sha| is_object_id(sha)) {
+        let stats = commit_stats(repo, sha)?;
+        if since.is_none_or(|since| stats.committed_at >= since) {
+            commits.push(stats);
+        }
+    }
+    commits.reverse();
+    Ok(commits)
+}
+
+/// The commits a single traced Git command created: `HEAD`'s first-parent
+/// chain, newest back to the first commit committed before `since` (the
+/// command's start, Unix seconds), oldest first. A command that created no
+/// commit (a fast-forward `git merge`, a failed `git commit`) yields none:
+/// the commits `HEAD` moved onto were committed before the command ran.
+pub fn commits_created_since(repo: &Path, since: i64) -> Result<Vec<CommitStats>, GitError> {
+    let Some(head) = head(repo) else {
+        return Ok(Vec::new());
+    };
+    let max_count = format!("--max-count={MAX_ATTRIBUTED_COMMITS}");
+    let listing = checked(
+        repo,
+        &["rev-list", "--first-parent", &max_count, &head, "--"],
+        None,
+    )?;
+    let mut commits = Vec::new();
+    for sha in listing.lines().map(str::trim).filter(|sha| is_object_id(sha)) {
+        let stats = commit_stats(repo, sha)?;
+        if stats.committed_at < since {
+            break;
+        }
+        commits.push(stats);
+    }
+    commits.reverse();
+    Ok(commits)
+}
+
+/// A repository's tracked size at one tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Inventory {
+    /// Non-blank lines outside documentation and vendored paths.
+    pub code_loc: u64,
+    /// Non-blank documentation lines (outside vendored paths).
+    pub doc_loc: u64,
+    /// Test definitions found by [`TEST_MARKER_PATTERN`] in code paths.
+    pub test_count: u64,
+}
+
+/// One extended regular expression (POSIX ERE, as `git grep -E` takes it)
+/// matching the line that declares one test in the languages most sessions
+/// touch: Rust `#[test]` / `#[tokio::test]` / `#[rstest]`, Python
+/// `def test_…`, Go `func Test…`, and JavaScript/TypeScript `it(`/`test(`.
+/// This is the discovered test count when no test runner reported one
+/// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event Payloads").
+pub const TEST_MARKER_PATTERN: &str = concat!(
+    r"^[[:space:]]*#\[(tokio::|async_std::)?test([^[:alnum:]_]|$)|",
+    r"^[[:space:]]*#\[rstest([^[:alnum:]_]|$)|",
+    r"^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_|",
+    r"^func[[:space:]]+Test[A-Z_0-9]|",
+    r#"^[[:space:]]*(it|test)\([[:space:]]*['"`]"#
+);
+
+/// Measure the tree `tree` of `repo`: non-blank tracked lines in code and in
+/// documentation, and test definitions. Binary files are skipped (`-I`).
+pub fn inventory(repo: &Path, tree: &str) -> Result<Inventory, GitError> {
+    if !is_object_id(tree) {
+        return Err(GitError::Parse {
+            command: "grep".into(),
+            detail: "not an object id".into(),
+        });
+    }
+    let doc_exclusions = inventory_doc_exclusions();
+    let mut code_specs: Vec<&str> = vec!["."];
+    code_specs.extend(doc_exclusions.iter().map(String::as_str));
+    code_specs.extend(VENDORED_EXCLUDE_PATHSPECS.iter().copied());
+    let mut doc_specs: Vec<&str> = INVENTORY_DOC_PATHSPECS.to_vec();
+    doc_specs.extend(VENDORED_EXCLUDE_PATHSPECS.iter().copied());
+    let non_blank = r"[^[:space:]]";
+    Ok(Inventory {
+        code_loc: grep_count(repo, tree, non_blank, &code_specs)?,
+        doc_loc: grep_count(repo, tree, non_blank, &doc_specs)?,
+        test_count: grep_count(repo, tree, TEST_MARKER_PATTERN, &code_specs)?,
+    })
+}
+
+/// Sum `git grep -c` over a tree: the number of lines matching `pattern`.
+/// Exit status 1 is "no line matched", which is a count of zero.
+fn grep_count(repo: &Path, tree: &str, pattern: &str, pathspecs: &[&str]) -> Result<u64, GitError> {
+    let mut args = vec![
+        "grep",
+        "--no-color",
+        "--no-textconv",
+        "-I",
+        "-c",
+        "-E",
+        "-e",
+        pattern,
+        tree,
+        "--",
+    ];
+    args.extend_from_slice(pathspecs);
+    let output = run(repo, &args, None)?;
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) if output.stderr.is_empty() => return Ok(0),
+        _ => {
+            return Err(GitError::Failed {
+                command: "grep".into(),
+                status: output.status.to_string(),
+                stderr: output.stderr,
+            });
+        }
+    }
+    // Each line is `<tree>:<path>:<count>`; the count is the last field.
+    Ok(output
+        .stdout
+        .lines()
+        .filter_map(|line| line.rsplit_once(':')?.1.trim().parse::<u64>().ok())
+        .fold(0u64, u64::saturating_add))
+}

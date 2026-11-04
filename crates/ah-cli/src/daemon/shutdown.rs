@@ -54,6 +54,10 @@ const TEST_STALL_MS_ENV: &str = "AH_DAEMON_TEST_SHUTDOWN_STALL_MS";
 /// still names this daemon) or `after-pid-release` (PID file and instance lock
 /// released, process not yet exited, as when runtime teardown hangs).
 const TEST_STALL_PHASE_ENV: &str = "AH_DAEMON_TEST_SHUTDOWN_STALL_PHASE";
+/// Test hook: register an `atexit` handler that never returns when shutdown
+/// starts, modelling an exit handler that wedges (a library cleanup waiting on
+/// a lock another thread holds). The daemon must still exit.
+const TEST_HANG_IN_EXIT_HANDLER_ENV: &str = "AH_DAEMON_TEST_HANG_IN_EXIT_HANDLER";
 
 /// Where [`ShutdownWatchdog::test_stall_if_requested`] is being called from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +127,7 @@ impl ShutdownWatchdog {
             deadline_ms = deadline.as_millis() as u64,
             "daemon shutdown started"
         );
+        test_hang_in_exit_handler_if_requested();
         if deadline.is_zero() {
             warn!("daemon shutdown watchdog disabled by {SHUTDOWN_DEADLINE_ENV}=0");
         } else {
@@ -161,7 +166,7 @@ impl ShutdownWatchdog {
                     // systemd Restart=on-failure) start a second daemon racing
                     // a hot-upgrade successor. A shutdown caused by a failure
                     // keeps its failing status.
-                    std::process::exit(exit_code);
+                    exit_now(exit_code);
                 });
             if let Err(err) = spawned {
                 warn!(%err, "could not start the shutdown watchdog; shutdown is unbounded");
@@ -218,6 +223,53 @@ impl ShutdownWatchdog {
             "test hook: stalling daemon shutdown"
         );
         std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// End the process at once, running no exit handlers.
+///
+/// The watchdog fires because the shutdown is stuck, and the stuck step may be
+/// the process's own `exit`: glibc's `exit` runs every `atexit` handler under
+/// a process-wide lock, so when one handler wedges (a library cleanup waiting
+/// on a lock a stuck thread holds), a second `exit` from this thread blocks on
+/// that lock and the daemon never exits, with its PID file and instance lock
+/// already released. `_exit` takes no lock and runs no handler
+/// (<https://man7.org/linux/man-pages/man2/_exit.2.html>); the endpoints were
+/// released and the log given its moment to drain above. What it skips beyond
+/// `std::process::exit` is C `atexit`/ELF fini handlers and C `FILE*` buffers
+/// (and coverage dumps of an instrumented build). On Windows the process ends
+/// with `std::process::exit` (`ExitProcess`), which can still wedge in DLL
+/// detach; that is not covered here.
+fn exit_now(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        // SAFETY: `_exit` takes an integer and never returns.
+        unsafe { libc::_exit(code) }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::exit(code)
+    }
+}
+
+/// See [`TEST_HANG_IN_EXIT_HANDLER_ENV`]. Inert unless it is set to `1`.
+fn test_hang_in_exit_handler_if_requested() {
+    if std::env::var(TEST_HANG_IN_EXIT_HANDLER_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" fn hang_forever() {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        warn!("test hook: registering an exit handler that never returns");
+        // SAFETY: `hang_forever` is a plain `extern "C" fn()` with no
+        // captured state, as `atexit` requires.
+        unsafe {
+            libc::atexit(hang_forever);
+        }
     }
 }
 

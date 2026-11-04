@@ -836,3 +836,37 @@
 
    Until both are done, this gate cannot pass, and that is not a statement
    about the tree.
+
+** Run 41826591051: 90 minutes is not enough either, and that is the answer
+
+   Shard 2/3 hit the 90-minute bound exactly -- 90.1 minutes -- on the same
+   step it *passed* at 78.4 minutes one run earlier.
+
+   The series for =Set up the Reprobuild dev environment=, by contention:
+
+   | run        | shards racing | step  | outcome        |
+   |------------+---------------+-------+----------------|
+   | 4174204517 | 3             | 30.1  | killed at 30   |
+   | 4177287744 | 1 (least)     | 51.4  | *passed*       |
+   | 4180258196 | 2             | 78.4  | *passed*       |
+   | 4180258196 | 2             | 77.5  | *passed*       |
+   | 4182659105 | 2             | 90.1  | killed at 90   |
+
+   51 minutes alone, 78 with a sibling, 90+ with a sibling on a worse day.
+   The cost is not a constant the bound can be set above; it is cache misses
+   multiplied by whatever else is running.
+
+   *So this is the last word on the bound, and it is not "raise it again."*
+   The two raises this campaign made were worth making: 30 -> 60 turned a step
+   that reported the clock into one that could report its own verdict, and
+   60 -> 90 let two shards actually finish it and prove the work completes.
+   Both were justified by measurement. A third raise would be justified by
+   nothing -- the figure it chases has no ceiling while the runners substitute
+   nothing, and each raise buys one more run of the same discovery at four
+   hours of scarce Windows runner time apiece.
+
+   The two operator actions at the top of this file are the whole remedy. With
+   the caches serving, this step is minutes and the bound is irrelevant;
+   without them, no bound is large enough, because the shards also cannot
+   reach their tests inside the 240-minute *job* budget (238.5 of it went on
+   setup in run 41772877444).

@@ -1,0 +1,89 @@
+#+TITLE: A packaged build embeds no commit, so ah --version and a hub cannot tell two fleet pins apart
+
+* Issue
+  :PROPERTIES:
+  :status: decided, not implemented
+  :recorded: 2026-11-04
+  :observed_in: the installed agent-harbor-cli 0.6.16 on nixos-ci-bare-002 (fleet pin), and agent-harbor @ agents
+  :area: nix/packages.nix (the release and dev channel environments), crates/ah-cli/build.rs, crates/ah-cli/src/version.rs, specs/Versioning-Strategy.md § Version String Formats and § Build Metadata, specs/Fleet-Observability.md D6
+  :END:
+
+* Observed
+
+  The installed, Nix-packaged =ah= on a fleet host prints:
+
+  #+begin_example
+  $ ah --version
+  ah 0.6.16-dev (channel release)
+  #+end_example
+
+  No commit, no build profile and no build date. Every fleet pin since the
+  version was last bumped prints the same string, whatever commit it was
+  built from.
+
+  The cause: =crates/ah-cli/build.rs= deliberately embeds no git metadata
+  (its comment: deriving it forced a rebuild on every commit), and reads
+  =GIT_SHA=, =GIT_BRANCH=, =GIT_DESCRIBE=, =BUILD_PROFILE= and
+  =BUILD_TIMESTAMP= through =option_env!= so a release or CI build can
+  inject them. =nix/packages.nix= injects none of them: the dev channel
+  sets only =AH_BUILD_CHANNEL= and =AH_BUILD_CHECKOUT_REVISION=, and the
+  release channel sets only =AH_BUILD_CHANNEL= and drops the checkout id.
+
+  Since the operator's D6 decision (2026-11-04,
+  =specs/Fleet-Observability.md=), every session registration names the
+  daemon's version and, when the build embeds one, its commit, so that a
+  hub can tell a session recorded by an old build. On the fleet the
+  version is the same string for every pin and no commit is sent, so the
+  hub cannot tell two pins apart. It can tell only a daemon from before D6
+  (which sends nothing) and the daemon's instance (primary, isolated, or a
+  worktree suffix). This is how the stale worktree daemon of
+  =2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon=
+  had to be found through =/proc= instead.
+
+* Expected
+
+  specs/Versioning-Strategy.md § Version String Formats: a development
+  build prints =X.Y.Z-dev+SHA.branch (profile, date, channel C)=, and
+  § Build Metadata lists =GIT_SHA= ("Short commit hash") as embedded at
+  compile time. A packaged build of a commit that is not a release tag is a
+  development build in that table, so it should carry its commit.
+
+  Fleet-Observability.md D6 (a): a registration carries the daemon's
+  version and commit, so the hub settles "is this host on an older daemon".
+
+* Decision
+
+  Operator, 2026-11-04: fleet builds bump the build number, without going
+  through a full release workflow, so each pin has its own version and
+  =daemonVersion= tells pins apart. The packaged build does not embed a
+  commit. Two pins built without a bump still look the same, so every
+  fleet build must bump it.
+
+* Options that were considered
+
+  Injecting =GIT_SHA= (=inputs.self.rev=) into the packaged builds makes
+  every release derivation differ per commit, including commits that change
+  nothing the binary is built from. That costs cache hits, which may be why
+  the release environment drops the checkout id today. The options as I see
+  them:
+
+  1. Inject =GIT_SHA= (and =BUILD_TIMESTAMP= from the commit date) into the
+     packaged builds and accept a rebuild per commit.
+  2. Inject it only into the small crate that holds the version constants,
+     so the rebuild per commit is that crate and a relink.
+  3. Leave builds as they are and amend Versioning-Strategy.md; D6 (a) then
+     stays undelivered for the fleet, and the hub relies on the instance.
+
+* Evidence
+
+  - =ah --version= on nixos-ci-bare-002 (installed from
+    =/nix/store/...-agent-harbor-cli-0.6.16=): =ah 0.6.16-dev (channel release)=.
+  - =crates/ah-cli/build.rs=, module comment; =crates/ah-cli/src/version.rs=,
+    =GIT_SHA= = =option_env!("GIT_SHA")=, empty when unset.
+  - =nix/packages.nix=: =devChannelEnv= and =releaseChannelEnv= set no
+    =GIT_SHA=.
+
+* Related
+
+  - =specs/Fleet-Observability.md= D6 and § 8.
+  - =issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org=

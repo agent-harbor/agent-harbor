@@ -41,14 +41,46 @@ use crate::tui::FsSnapshotsType;
 pub const CONTINUOUS_SNAPSHOTS_ENV: &str = "AH_CONTINUOUS_SNAPSHOTS";
 
 /// The `fs-snapshots` value the configuration layers resolved to (files,
-/// `AH_FS_SNAPSHOTS`, and the global `--fs-snapshots` flag), as the `ah` entry
-/// point loaded it. Unset in a library caller that never loaded configuration.
+/// `AH_FS_SNAPSHOTS`, and the global `--fs-snapshots` flag unless it says
+/// `auto`; [`opt_in_selector_from_layers`]), as the `ah` entry point loaded
+/// it. Unset in a library caller that never loaded configuration.
 static CONFIGURED_FS_SNAPSHOTS: OnceLock<Option<String>> = OnceLock::new();
 
 /// Record the configured `fs-snapshots` value. The first call wins; the `ah`
 /// entry point makes it once, after loading the configuration.
 pub fn set_configured_fs_snapshots(value: Option<String>) {
     let _ = CONFIGURED_FS_SNAPSHOTS.set(value);
+}
+
+/// The `fs-snapshots` value that can opt a launch in, from the configuration
+/// layers' change history for the key (`Provenance::changes["fs-snapshots"]`,
+/// lowest precedence first): the last value any layer set, except an `auto`
+/// set by the command-line flags layer.
+///
+/// That exception is what makes a configured provider an opt-in at all. Every
+/// direct launcher and `ah agent start` declares its own `--fs-snapshots` with
+/// the default `auto`, and clap propagates that default into the global
+/// `--fs-snapshots` the flags layer is built from, so the flags layer says
+/// `auto` on every launch whether or not anyone typed it. Taken as the
+/// winner, it would mask the configuration file and `AH_FS_SNAPSHOTS`, and the
+/// configured opt-in would never fire. `auto` on the flag defers to the
+/// configuration (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+/// snapshots are opt-in": "when the flag is absent or `auto` — the
+/// `fs-snapshots` configuration key (or `AH_FS_SNAPSHOTS`) naming one"), so
+/// dropping it loses nothing; a provider or `disable` on the flag still
+/// outranks every file, as `specs/Configuration.md` ranks CLI flags.
+pub fn opt_in_selector_from_layers(
+    changes: &[(config_core::provenance::Scope, serde_json::Value)],
+) -> Option<String> {
+    changes
+        .iter()
+        .rev()
+        .filter_map(|(scope, value)| Some((*scope, value.as_str()?)))
+        .find(|(scope, value)| {
+            !(*scope == config_core::provenance::Scope::Flags
+                && parse_selector(value) == Some(FsSnapshotsType::Auto))
+        })
+        .map(|(_, value)| value.to_string())
 }
 
 /// The configured `fs-snapshots` selector, when one was set and parses.
@@ -275,6 +307,49 @@ mod tests {
             }),
             SnapshotCommandDecision::Skip(_)
         ));
+    }
+
+    /// D3: the flags layer's `auto` — the launcher's propagated default —
+    /// never masks a configured or environment provider; a provider or
+    /// `disable` on the flag still wins; with nothing but `auto` there is no
+    /// opt-in.
+    #[test]
+    fn the_flags_layers_auto_does_not_mask_a_configured_provider() {
+        use config_core::provenance::Scope;
+        use serde_json::json;
+        let pick = |changes: &[(Scope, serde_json::Value)]| opt_in_selector_from_layers(changes);
+        assert_eq!(
+            pick(&[(Scope::User, json!("zfs")), (Scope::Flags, json!("auto"))]).as_deref(),
+            Some("zfs")
+        );
+        assert_eq!(
+            pick(&[(Scope::Env, json!("git")), (Scope::Flags, json!("AUTO"))]).as_deref(),
+            Some("git")
+        );
+        assert_eq!(
+            pick(&[
+                (Scope::User, json!("zfs")),
+                (Scope::Flags, json!("disable"))
+            ])
+            .as_deref(),
+            Some("disable")
+        );
+        assert_eq!(
+            pick(&[
+                (Scope::User, json!("disable")),
+                (Scope::Flags, json!("git"))
+            ])
+            .as_deref(),
+            Some("git")
+        );
+        assert_eq!(pick(&[(Scope::Flags, json!("auto"))]), None);
+        assert_eq!(pick(&[]), None);
+        // A file's own `auto` is kept: it is what the user configured, and it
+        // does not opt in.
+        assert_eq!(
+            pick(&[(Scope::System, json!("zfs")), (Scope::User, json!("auto"))]).as_deref(),
+            Some("auto")
+        );
     }
 
     #[test]

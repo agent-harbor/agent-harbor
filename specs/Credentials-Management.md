@@ -5076,6 +5076,12 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 > ([Account-Limits-Dashboard.md § AL-AREQ8](Account-Limits-Dashboard.md#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)).
 > Routing issue:
 > `issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org`.
+>
+> **Update (operator, 2026-11-04): ☐ to be implemented by the account-limits campaign**, as
+> milestone AL52 (planned), under the rule [AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
+> below and the conditions agreed with the credential-acquisition campaign. The text of this
+> subsection is unchanged; AL48-SEL is what AL52 builds, and its open choices are in its own
+> decision table.
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
 relayed by the operator on 2026-11-03. It has not been verified live.
@@ -5128,6 +5134,69 @@ stored rows, or read the served object
    window (`pacing.basis: "weekly"`). If selection adopts `ah_account_limits::pacing`, as
    [Account-Limits-Dashboard.md § Pacing](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)
    proposes, it should call `pacing_with` with the 5-hour state.
+
+### AL48-SEL: account selection reads an absent 5-hour limit (account-limits AL52)
+
+> **Status:** ☐ Planned: milestone AL52 of the account-limits campaign
+> ([2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)),
+> decided by the operator on 2026-11-04. The rule below is the decision; the
+> [decision table](#al48-sel-decisions) holds what is still proposed. This subsection is
+> append-only with respect to the Multi-Account Selection Policy: it edits no `MAS-INV*` wording,
+> no row of the [operator decisions](#mas-operator-decisions) table, and no `MAS-AREQ*`.
+
+Serves: MAS-AREQ2 (no 5-hour stall), through the account-limits fact of
+[Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03).
+
+**The rule, AL48-SEL.** It is a separately labelled rule of its own. It is independent of, and
+taken ahead of, the pending decisions OD-5 (admission on the binding window of 24 hours or less)
+and OD-10 (the hard 5-hour gate's ceiling and hysteresis): it holds whichever way they are
+decided, and it presupposes neither.
+
+1. **Input.** Each candidate carries its account's 5-hour state, `present`, `absent` or
+   `unknown`, derived by `ah_account_limits::five_hour_limit_state` from the stored 5-hour-limit
+   markers and the account-wide `rolling_5h` row, the same derivation the account-limits REST
+   server serves (`AccountLimits.five_hour_limit` in `crates/ah-credentials`, from the
+   `LimitSnapshotSource`). The default is `unknown`.
+2. **Order.** AL48-SEL acts after stage 1 of `MAS-INV1` (eligibility: the hard exclusions, the
+   named account, affinity, repository policy and tenant scope, and the entitlement exclusion of
+   `MAS-AREQ6`, rule 0 of [Integration into selection](#mas-integration)), and after the
+   banked-reset rules ([Banked reset credits](#mas-reset-credits): a reset-backed depleted
+   account is supply, and a candidate only after its claim completed and a fresh reading shows the
+   restored windows). It changes only what the later stages read for a candidate those rules kept.
+3. **Never re-admits.** An `absent` state never adds a candidate. An account that stage 1, rule 0,
+   the banked-reset rules, the registry status, a back-off, an expired credential, the
+   per-account cap or a held limit of another window excludes stays excluded.
+4. **Absent.** For a candidate whose state is `absent`, the superseded `rolling_5h` row is not
+   read:
+   - `five_hour_risk` is 0: an absent limit is not a 0 % window and not a 100 % one, and it has no
+     5-hour term at all;
+   - the superseded row is no held limit (`AccountLimits::limited_until` and the exhausted-window
+     rule leave it out); a held weekly window still excludes the account;
+   - the [Five-hour admission](#mas-admission) stage (stage 2 of `MAS-INV1`) does not apply: the
+     candidate passes it as "not applicable", with no 5-hour capacity to fit into. That stage has
+     no code yet; when it is built, it applies this clause;
+   - `weekly_pressure`, `new_window_bonus` and the reserve planner's weekly inputs are unchanged,
+     and are the account's only limit terms;
+   - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports
+     its 5-hour state, not the superseded share.
+5. **Present and unknown.** `present`, and `unknown` with either reason (`no_evidence`,
+   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table).
+
+<a id="al48-sel-decisions"></a>
+
+**AL48-SEL decisions (proposed — pending operator).** A table of its own, not rows of the MAS
+operator decisions table. Approving a row as written is enough; an override names the row. Until
+row 2 or row 3 is approved, AL52 keeps today's behaviour for it.
+
+| Row | Decision                                                   | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                 | Why                                                                                                                                                               | Cost of the alternative                                                                                                                                            |
+| --- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | How `unknown` is read                                      | Exactly as before AL48: the 5-hour window, when there is one, is read as present, and signals that disagree are `unknown`                                                                                                                                                         | Absent is a positive verdict; no evidence, or evidence that disagrees, must not lift the 5-hour protection                                                        | Reading `unknown` as absent would drop the 5-hour terms for every account the markers never covered                                                                |
+| 2   | Prefer a verified Ultra account for multi-slot launches    | A bounded bonus for an `absent` candidate in a launch of two or more slots (`select_assignments` with several slots, `ah review codebase`), only among the candidates stages 1 to 3 kept and only while its weekly share allows (no bonus once `weekly_pressure` is at its floor) | Its only binding is weekly, so it absorbs a burst that would stall a 5-hour-capped account; bounded, so it never outbids the 5-hour constraint of another account | Without it, parallel work may land on a 5-hour-capped account while a verified one idles; an unbounded bonus would drain the verified account's weekly share first |
+| 3   | The per-account concurrency cap of 2 for an absent account | Keep 2 until a measurement on a verified account shows how many concurrent sessions its weekly share sustains; then a separate, configurable cap for `absent` accounts                                                                                                            | The cap of 2 stands in for the 5-hour gate (Five-hour admission); with no 5-hour limit it may be too tight, but no fixture or live reading of one exists yet      | Raising it now spends weekly share on parallel sessions with no evidence of the account's real burst limits                                                        |
+
+Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among them
+`test_al52_an_absent_state_never_readmits_an_excluded_account` for clause 3 and
+`test_al52_unknown_reads_exactly_as_before_al48` for row 1.
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 
