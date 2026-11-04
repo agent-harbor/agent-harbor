@@ -101,6 +101,7 @@ struct Fixture {
     pid_file: PathBuf,
     /// The session id the agent learned from `AH_SESSION_ID`.
     session_file: PathBuf,
+    size_file: PathBuf,
     agent: PathBuf,
     scripts: PathBuf,
 }
@@ -123,6 +124,8 @@ impl Fixture {
 
         let pid_file = base.join("agent.pid");
         let session_file = base.join("agent.session");
+        let size_file = base.join("agent.size");
+        let agent_body = agent_body.replace("SIZE_FILE", &size_file.display().to_string());
         let agent = scripts.join("fake-claude");
         write_script(
             &agent,
@@ -143,6 +146,7 @@ impl Fixture {
             repo,
             pid_file,
             session_file,
+            size_file,
             agent,
             scripts,
         }
@@ -457,6 +461,171 @@ fn foreground_launch_exit_status_is_the_agents() {
         status,
         "7",
         "the viewer must exit with the agent's status (see {})",
+        log.path().display()
+    );
+}
+
+/// Start a foreground launch in `keep`, wait for the agent to run, and return
+/// the launch's pane, the session id and the agent's pid.
+fn start_launch(
+    keep: &PrivateTmux,
+    fixture: &Fixture,
+    log: &mut FailureLog,
+) -> (String, String, u32) {
+    let launch = spawn_pane(keep, &fixture.launch_script());
+    let started = wait_for(Duration::from_secs(60), || {
+        read_trimmed(&fixture.session_file).is_some() && read_trimmed(&fixture.pid_file).is_some()
+    });
+    assert!(
+        started,
+        "the agent never started (see {})",
+        log.path().display()
+    );
+    let session_id = read_trimmed(&fixture.session_file).expect("session id");
+    let agent_pid: u32 = read_trimmed(&fixture.pid_file)
+        .expect("agent pid")
+        .parse()
+        .expect("agent pid is a number");
+    log.note(&format!("session {session_id}, agent pid {agent_pid}"));
+    (launch, session_id, agent_pid)
+}
+
+/// Ctrl-C typed into an attached viewer reaches the agent (LU-M3 deliverable:
+/// the viewer forwards keys, and Ctrl-C is one of them). The agent traps INT and
+/// prints a marker, so the marker on the attach screen proves the byte went
+/// through the viewer, the runner and the agent's terminal.
+#[test]
+fn ctrl_c_in_the_viewer_reaches_the_agent() {
+    let mut log = FailureLog::new(SUITE, "ctrl-c-reaches-the-agent");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("trap 'echo CTRLC-SEEN' INT\nwhile :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-ctrlc", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    let shown = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+    });
+    assert!(
+        shown,
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-c"]);
+    let seen = wait_for(Duration::from_secs(20), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("CTRLC-SEEN")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("attach screen after Ctrl-C:\n{screen}"));
+    assert!(
+        seen,
+        "Ctrl-C typed in the viewer never reached the agent (see {})",
+        log.path().display()
+    );
+}
+
+/// Resizing the viewer's window resizes the agent's terminal (LU-M3 deliverable:
+/// `SIGWINCH` in the viewer becomes a resize frame, and the runner applies it).
+/// The agent records its terminal size when the kernel signals a resize.
+#[test]
+fn resizing_the_viewer_resizes_the_agents_terminal() {
+    let mut log = FailureLog::new(SUITE, "resize-reaches-the-agent");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new(
+        "trap 'stty size > SIZE_FILE' WINCH\nstty size > SIZE_FILE\nwhile :; do sleep 0.2; done",
+    );
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-resize", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    tmux_out(
+        &keep,
+        &["resize-window", "-t", &attach, "-x", "100", "-y", "30"],
+    );
+    let resized = wait_for(Duration::from_secs(30), || {
+        read_trimmed(&fixture.size_file).as_deref() == Some("30 100")
+    });
+    let size = read_trimmed(&fixture.size_file).unwrap_or_default();
+    log.note(&format!("agent terminal size: {size:?}"));
+    assert!(
+        resized,
+        "the agent's terminal stayed at {size:?}, not 30 100 (see {})",
+        log.path().display()
+    );
+}
+
+/// The close command (`Ctrl+^` then `F10`, as the in-process viewer has it)
+/// stops the session from an attached viewer: the agent exits, and the
+/// viewer reports the session ended (LU-M3 deliverable; OD-1 keeps closing a
+/// *pane* from stopping anything, so only this command stops).
+#[test]
+fn close_command_in_the_viewer_stops_the_session() {
+    let mut log = FailureLog::new(SUITE, "close-command-stops-the-session");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("while :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-close", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    let shown = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+    });
+    assert!(
+        shown,
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    // The viewer exits when the session ends; keep its window so its last screen,
+    // with the report of the end, can still be read.
+    tmux_out(
+        &keep,
+        &["set-option", "-w", "-t", &attach, "remain-on-exit", "on"],
+    );
+    // Ctrl+^ is 0x1e; F10 is ESC [ 2 1 ~ in the xterm encoding the viewer reads.
+    tmux_out(
+        &keep,
+        &[
+            "send-keys",
+            "-t",
+            &attach,
+            "-H",
+            "1e",
+            "1b",
+            "5b",
+            "32",
+            "31",
+            "7e",
+        ],
+    );
+    let stopped = wait_for(Duration::from_secs(30), || !process_alive(agent_pid));
+    let ended_report = format!("Session {session_id} ended");
+    let reported = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(&ended_report)
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("attach screen after the close command:\n{screen}"));
+    assert!(
+        stopped,
+        "the close command did not stop the agent (see {})",
+        log.path().display()
+    );
+    assert!(
+        reported,
+        "the viewer must report that the session ended (see {})",
         log.path().display()
     );
 }
