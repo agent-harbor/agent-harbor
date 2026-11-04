@@ -4280,6 +4280,15 @@ impl TaskExecutor {
         self.task_socket_hub.subscribe_from_floor(session_id).await
     }
 
+    /// [`Self::subscribe_pty_from_floor`] with the hub's screen snapshot
+    /// ([`crate::task_socket::TaskSocketHub::subscribe_screen`]).
+    pub async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> crate::task_socket::ScreenSubscription {
+        self.task_socket_hub.subscribe_screen(session_id).await
+    }
+
     /// Start the task executor
     ///
     /// This begins the background task processing loop.

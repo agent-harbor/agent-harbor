@@ -9032,6 +9032,25 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             None => (args.command, args.args),
         };
 
+    // The recording's control connection to the task manager, which carries
+    // its terminal to the task manager's followers (the WebUI terminal panel,
+    // `/pty`) and their input back (`passthrough_control_bridge`).
+    let control_bridge = match (
+        args.task_manager_socket.as_ref(),
+        args.session_id.as_ref(),
+        args.session_socket.as_ref(),
+    ) {
+        (Some(task_manager_socket), Some(session_id), Some(session_socket)) => {
+            Some(crate::passthrough_control_bridge::BridgeConfig {
+                task_manager_socket: PathBuf::from(task_manager_socket),
+                session_id: session_id.clone(),
+                session_socket: PathBuf::from(session_socket),
+                pty_size: (pty_cols, pty_rows),
+            })
+        }
+        _ => None,
+    };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -9424,8 +9443,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // Only the producers retain feed senders during finalization.
     drop(feed_tx);
+    let control_bridge_task =
+        control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
+    // The bridge ends with the session socket; give its link the time to
+    // deliver what is queued, but never hold the recording's exit for it.
+    if let Some(task) = control_bridge_task {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     hook_server.shutdown().await;
     let _ = hook_task.await;
@@ -10625,6 +10651,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         session_socket: args.session_socket.as_ref().map(PathBuf::from),
                         capability,
                         start_offset: 0,
+                        initial_size: Some((pty_cols, pty_rows)),
                     },
                     crate::recorder_control_link::InboundRoutes {
                         inject: tm_inject_tx.clone(),
