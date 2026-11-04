@@ -202,11 +202,28 @@ impl Fixture {
 
     /// `ah session attach <id>` as a viewer in its own pane.
     fn attach_script(&self, session_id: &str) -> PathBuf {
+        self.attach_script_inner(session_id, None)
+    }
+
+    /// The same viewer, with `tui` as the program `Ctrl+^ F4` runs.
+    fn attach_script_with_tui(&self, session_id: &str, tui: &Path) -> PathBuf {
+        self.attach_script_inner(session_id, Some(tui))
+    }
+
+    fn attach_script_inner(&self, session_id: &str, tui: Option<&Path>) -> PathBuf {
         let path = self.scripts.join("attach.sh");
+        let tui_export = tui
+            .map(|tui| {
+                format!(
+                    "export AH_ATTACH_TUI_COMMAND={}\n",
+                    shell_quote(&tui.display().to_string())
+                )
+            })
+            .unwrap_or_default();
         write_script(
             &path,
             &format!(
-                "{prelude}exec {ah} session attach {id}\n",
+                "{prelude}{tui_export}exec {ah} session attach {id}\n",
                 prelude = self.env_prelude(),
                 ah = shell_quote(&ah_bin().display().to_string()),
                 id = shell_quote(session_id),
@@ -554,13 +571,13 @@ fn resizing_the_viewer_resizes_the_agents_terminal() {
         &["resize-window", "-t", &attach, "-x", "100", "-y", "30"],
     );
     let resized = wait_for(Duration::from_secs(30), || {
-        read_trimmed(&fixture.size_file).as_deref() == Some("30 100")
+        read_trimmed(&fixture.size_file).as_deref() == Some("29 100")
     });
     let size = read_trimmed(&fixture.size_file).unwrap_or_default();
     log.note(&format!("agent terminal size: {size:?}"));
     assert!(
         resized,
-        "the agent's terminal stayed at {size:?}, not 30 100 (see {})",
+        "the agent's terminal stayed at {size:?}, not 29 100 (see {})",
         log.path().display()
     );
 }
@@ -628,6 +645,159 @@ fn close_command_in_the_viewer_stops_the_session() {
     assert!(
         reported,
         "the viewer must report that the session ended (see {})",
+        log.path().display()
+    );
+}
+
+/// Write an executable stand-in for the AH TUI, which the viewer runs for
+/// `Ctrl+^ F4`. `AH_ATTACH_TUI_COMMAND` names it (the production default is
+/// `ah tui`).
+fn tui_stand_in(fixture: &Fixture, body: &str) -> PathBuf {
+    let path = fixture.scripts.join("tui-stand-in");
+    write_script(&path, body);
+    path
+}
+
+/// The attached viewer draws its status row on the last line, outside the
+/// agent's scrolling area (LU-M3: viewer command parity).
+#[test]
+fn attach_viewer_shows_the_leader_status_row() {
+    let mut log = FailureLog::new(SUITE, "attach-viewer-status-row");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("while :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-status", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    let shown = wait_for(Duration::from_secs(30), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+    });
+    assert!(
+        shown,
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    let last = screen.lines().last().unwrap_or_default();
+    log.note(&format!("last screen line: {last:?}"));
+    assert!(
+        last.contains("Ctrl+^ to execute AH commands"),
+        "the status row must be the last line (see {}):\n{screen}",
+        log.path().display()
+    );
+}
+
+/// `Ctrl+^ ?` opens the palette over the agent's screen. Keys typed while the
+/// palette is open go to the palette, not the agent; after Esc, keys go to the
+/// agent again (LRK-AREQ4 in the in-process viewer; the same rule here).
+#[test]
+fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
+    let mut log = FailureLog::new(SUITE, "attach-viewer-palette");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    // `cat` echoes what the agent receives, so the agent's input is visible.
+    let fixture = Fixture::new("cat");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-palette", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+        }),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
+    let opened = wait_for(Duration::from_secs(20), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("Switch to AH TUI")
+    });
+    assert!(
+        opened,
+        "Ctrl+^ ? must open the palette (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "z", "z"]);
+    tmux_out(&keep, &["send-keys", "-t", &attach, "Escape"]);
+    let closed = wait_for(Duration::from_secs(20), || {
+        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("Switch to AH TUI")
+    });
+    assert!(
+        closed,
+        "Esc must close the palette (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "o", "k", "Enter"]);
+    let echoed = wait_for(Duration::from_secs(20), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("ok")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("screen after the palette:\n{screen}"));
+    assert!(
+        echoed,
+        "keys after the palette must reach the agent (see {})",
+        log.path().display()
+    );
+    assert!(
+        !screen.contains("zz"),
+        "keys typed while the palette was open reached the agent (see {})",
+        log.path().display()
+    );
+}
+
+/// `Ctrl+^ F4` opens the AH TUI in this terminal; when it exits, the viewer is
+/// back on the agent's screen, repainted (LU-M3: F4 into ah tui and back).
+#[test]
+fn leader_f4_opens_the_tui_and_returns_to_the_attach_view() {
+    let mut log = FailureLog::new(SUITE, "attach-viewer-f4");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    let fixture = Fixture::new("while :; do sleep 0.2; done");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let tui = tui_stand_in(&fixture, "echo TUI-STAND-IN\nsleep 2\n");
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-f4", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script_with_tui(&session_id, &tui));
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(MARKER)
+        }),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "F4"]);
+    let switched = wait_for(Duration::from_secs(20), || {
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains("TUI-STAND-IN")
+    });
+    assert!(
+        switched,
+        "Ctrl+^ F4 must run the TUI (see {})",
+        log.path().display()
+    );
+
+    let back = wait_for(Duration::from_secs(30), || {
+        let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+        screen.contains(MARKER) && !screen.contains("TUI-STAND-IN")
+    });
+    let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    log.note(&format!("screen after the TUI exited:\n{screen}"));
+    assert!(
+        back,
+        "the viewer must return to the agent's screen (see {})",
         log.path().display()
     );
 }

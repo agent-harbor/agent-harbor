@@ -3426,6 +3426,22 @@ pub struct SessionView {
     /// on ambient credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_affinity: Option<SessionAccountAffinity>,
+    /// For a session another machine's daemon registered
+    /// (`PUT /api/v1/sessions/{id}/direct`), what this server knows of that
+    /// origin; `None` for every other session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DirectSessionOrigin>,
+}
+
+/// What a server knows of the machine that registered a direct session
+/// (`specs/Fleet-Observability.md` § 4.2). Today only the daemon that
+/// registers it (D6); the rest of § 4.2 waits for decision D11.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSessionOrigin {
+    /// The daemon that last registered the session. Empty when that daemon
+    /// predates these fields.
+    #[serde(flatten)]
+    pub daemon: crate::DirectSessionDaemon,
 }
 
 /// What a session's account affinity looks like to a reader (`RAR6`):
@@ -3497,6 +3513,7 @@ impl SessionView {
             session,
             liveness,
             account_affinity: None,
+            origin: None,
         }
     }
 
@@ -3504,6 +3521,13 @@ impl SessionView {
     #[must_use]
     pub fn with_account_affinity(mut self, affinity: SessionAccountAffinity) -> Self {
         self.account_affinity = Some(affinity);
+        self
+    }
+
+    /// Record what this server knows of a direct session's origin.
+    #[must_use]
+    pub fn with_origin(mut self, origin: DirectSessionOrigin) -> Self {
+        self.origin = Some(origin);
         self
     }
 }

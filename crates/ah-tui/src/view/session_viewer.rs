@@ -8,7 +8,7 @@
 //! keeping all presentation logic isolated from event handling and state
 //! updates.
 
-use crate::view::draft_card::render_draft_card;
+use crate::view::draft_card::{DRAFT_CARD_MIN_HEIGHT, render_draft_card_in};
 use crate::view::{HitTestRegistry, Theme};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::session_viewer_model::{
@@ -19,6 +19,7 @@ use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, Pan
 use ah_plugin_protocol::compositor::cell_modifiers;
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -248,10 +249,15 @@ pub fn render_session_viewer_frame(
         if let Some(task_entry_area) = draft_card_area {
             if view_model.task_entry_visible {
                 frame.render_widget(Clear, task_entry_area);
-                let entry_cursor =
-                    render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                let entry_cursor = render_clipped_instruction_entry(
+                    frame,
+                    task_entry_area,
+                    &view_model.task_entry,
+                    theme,
+                );
                 if task_entry_focused {
-                    overlay_cursor = Some(OverlayCursor::at(entry_cursor));
+                    overlay_cursor =
+                        Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
                 }
             }
         }
@@ -383,14 +389,14 @@ fn render_changes_modal(
     );
 }
 
-/// Draw the instruction entry and return where its text cursor is.
+/// Draw the instruction entry into `buf` and return where its text cursor is.
 fn render_instruction_entry(
-    frame: &mut Frame<'_>,
+    buf: &mut Buffer,
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
 ) -> Position {
-    let layout = render_draft_card(frame, area, task_entry, theme, true);
+    let layout = render_draft_card_in(buf, area, task_entry, theme, true);
 
     // Position cursor in the textarea
     let (cursor_row, cursor_col) = task_entry.description.cursor();
@@ -402,6 +408,48 @@ fn render_instruction_entry(
     let cursor_x = inner_rect.x + cursor_col as u16;
     let cursor_y = inner_rect.y + cursor_row as u16;
     Position::new(cursor_x, cursor_y)
+}
+
+/// Draw the instruction entry into `area` and return where its text cursor
+/// is, or `None` when the cursor is in rows the area cuts off.
+///
+/// An area shorter than the entry (a pane too short for it,
+/// `specs/ah-agent-record.md` §6.0.1) gets the draft card's own squeezed
+/// layout, a shorter text area above the action bar, down to the card's
+/// minimum height. The card draws nothing in an area below that, so there the
+/// entry is drawn at its minimum height into a scratch buffer and its top
+/// `area.height` rows are copied into the frame: its title and the row the
+/// user types into stay, and the rest is cut off.
+fn render_clipped_instruction_entry(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    task_entry: &TaskEntryViewModel,
+    theme: &Theme,
+) -> Option<Position> {
+    if area.height >= DRAFT_CARD_MIN_HEIGHT {
+        return Some(render_instruction_entry(
+            frame.buffer_mut(),
+            area,
+            task_entry,
+            theme,
+        ));
+    }
+    if area.is_empty() {
+        return None;
+    }
+
+    let card_area = Rect::new(0, 0, area.width, DRAFT_CARD_MIN_HEIGHT);
+    let mut scratch = Buffer::empty(card_area);
+    let cursor = render_instruction_entry(&mut scratch, card_area, task_entry, theme);
+    let target = frame.buffer_mut();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            if let Some(cell) = target.cell_mut((area.x + x, area.y + y)) {
+                cell.clone_from(&scratch[(x, y)]);
+            }
+        }
+    }
+    (cursor.y < area.height).then(|| Position::new(area.x + cursor.x, area.y + cursor.y))
 }
 
 /// Render a span of terminal lines, one per row, starting at `start_row` of
@@ -634,12 +682,8 @@ fn render_terminal_content(
 
         // Render task entry
         frame.render_widget(Clear, terminal_chunk);
-        cursors.task_entry_cursor = Some(render_instruction_entry(
-            frame,
-            terminal_chunk,
-            &view_model.task_entry,
-            theme,
-        ));
+        cursors.task_entry_cursor =
+            render_clipped_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
 
         current_row += task_entry_height;
     }

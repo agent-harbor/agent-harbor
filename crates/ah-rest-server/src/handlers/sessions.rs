@@ -4693,7 +4693,39 @@ pub async fn get_session(
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
     // `liveness` field (it is `#[serde(flatten)]`ed).
-    Ok(Json(SessionView::new(internal_session.session)))
+    // A session another machine's daemon registered names that daemon
+    // (`specs/Fleet-Observability.md` D6). Only such a session withholds
+    // anything (only `direct_sessions::runtime_config` sets `withheld`; the
+    // record's round trip keeps it), so no other session pays for the extra
+    // read. The origin
+    // is supplementary: a failed read leaves it out rather than failing the
+    // whole answer.
+    let origin = if internal_session.session.withheld.is_empty() {
+        None
+    } else {
+        use ah_local_db::models::SessionStore as DbSessionStore;
+        match DbSessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&session_id)
+            .await
+        {
+            Ok(record) => record.and_then(|record| {
+                super::direct_sessions::stored_origin(record.runtime_config.as_deref())
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %format!("{error:#}"),
+                    "cannot read a direct session's origin; answering without it"
+                );
+                None
+            }
+        }
+    };
+    let view = SessionView::new(internal_session.session);
+    Ok(Json(match origin {
+        Some(origin) => view.with_origin(origin),
+        None => view,
+    }))
 }
 
 /// Why a branch is being created, and therefore what it owes (M35).

@@ -1215,6 +1215,9 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 
 Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 
+☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
+fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
+
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
 (the agent-harbor Home Manager module's activation, which the dotfiles must

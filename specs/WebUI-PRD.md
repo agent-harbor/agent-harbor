@@ -1087,8 +1087,9 @@ allowing users to see and change the active workspace context.
 > check on the operator's app is pending. **Remit:** this is app-wide
 > navigation, done in the account-limits campaign at the operator's request of
 > 2026-11-02 ("the account-limits page AND the rest of the PORTAL pages are NOT
-> discoverable from the app HOME screen"). Ownership may move to the WebUI
-> shell's owner; the rules below hold whoever owns them.
+> discoverable from the app HOME screen"). The operator decided on 2026-11-04
+> that it stays in the account-limits campaign; the rules below hold whoever
+> owns them.
 
 The tasks view (`/`) is the app's home screen, in the browser (a WebUI
 served by `ah webui`, a daemon or a hub) and in the desktop app

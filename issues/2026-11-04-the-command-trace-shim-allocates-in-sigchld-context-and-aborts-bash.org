@@ -1,0 +1,96 @@
+#+TITLE: The command-trace shim allocates inside bash's SIGCHLD handler, and bash aborts with "Fatal glibc error: malloc.c (sysmalloc)"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: nixos-ci-bare-003, recorded agent sessions on ah 03fbvq7y (=LD_PRELOAD=…/03fbvq7y…-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=); the code path is unchanged at agents @ 016571ce0
+  :area: =crates/ah-command-trace-shim/src/posix.rs= (=my_waitpid=, =process_wait_result=, =send_command_end=, =with_client=, =build_self_command_start=); =scripts/run-test-suite.sh= (cleanup helpers run with =|| true=)
+  :END:
+
+* Observed
+
+  Under a recorded session the shim is preloaded into every child process.
+  bash reaps children from its =SIGCHLD= handler (=sigchld_handler= →
+  =waitchld= → =waitpid=). The shim's =waitpid= hook then sends a
+  =CommandEnd=. On its first connection it builds a self =CommandStart=
+  (=build_self_command_start=, which collects the environment), and that
+  allocates. When the signal has interrupted bash inside its own
+  =malloc=/=realloc=, glibc aborts:
+
+  #+begin_example
+  Fatal glibc error: malloc.c:2610 (sysmalloc): assertion failed
+  #+end_example
+
+  Core of pid 768921 (=bash scripts/cleanup-test-processes.sh startup=,
+  2026-11-04 00:03:42 EET), abridged:
+
+  #+begin_example
+  #5  sysmalloc (libc.so.6)
+  #8  realloc (libc.so.6)
+  #11 std::sys::env::unix::env (libah_command_trace_shim.so)
+  #12 ah_command_trace_shim::posix::build_self_command_start
+  #13 ah_command_trace_shim::posix::send_command_end
+  #14 ah_command_trace_shim::posix::my_waitpid
+  #15 __stackable_dispatch_waitpid (libah_command_trace_shim.so)
+  #16 waitchld (bash)
+  #17 sigchld_handler (bash)
+  #18 __restore_rt (libc.so.6)
+  #19 _int_malloc (libc.so.6)
+  #21 realloc (libc.so.6)
+  #22 xrealloc (bash)
+  #23 expand_word_internal (bash)
+  #+end_example
+
+  The host has 285 bash cores since 2026-11-03 (=coredumpctl list --since
+  2026-11-03=). A sample of them shows this stack; others abort later in
+  plain bash allocation (=malloc_printerr=), which fits heap corruption left
+  behind by an earlier interrupted allocation. The victims are mostly
+  =scripts/cleanup-test-processes.sh startup|exit=, but also
+  =scripts/cleanup-agent-harbor-test-tempdirs.sh=,
+  =scripts/check-test-tmux-servers.sh exit= and shell hooks outside the
+  repository. It is timing-dependent: 3 of 18 recent =run-test-suite.sh= logs
+  show the line, and plain reruns did not reproduce it.
+
+  Effects:
+  - =run-test-suite.sh= runs the startup cleanup and the temp-dir sweep with
+    =|| true=, so a cleanup cut short goes unnoticed and stale test processes
+    or directories are left behind.
+  - An abort in =check-test-tmux-servers.sh exit= makes =cleanup_test_suite=
+    report a green run as failed.
+
+* Expected
+
+  A preloaded hook that can run inside a signal handler does only
+  async-signal-safe work there (POSIX signal-safety(7):
+  https://man7.org/linux/man-pages/man7/signal-safety.7.html). Tracing a
+  command must never crash or corrupt the traced process.
+
+* Evidence
+
+  - =coredumpctl info 768921= on nixos-ci-bare-003 gives the stack above.
+  - Code at agents @ 016571ce0: =posix.rs:183= (=with_client=), the lazy
+    =client.send_command_start(build_self_command_start())= at =posix.rs:249=,
+    =send_command_end= at =:387=, =build_self_command_start= at =:457=,
+    =process_wait_result= at =:1365=, and the wait-family hooks after it.
+  - The sample logs are the =run-test-suite.sh= outputs of this session's
+    autostart and login test runs. Each prints the line during environment
+    setup, before any test reports.
+
+* Suggested direction
+
+  Do no allocation, locking or lazy connection on the wait-hook path. For
+  example, record the reaped (pid, status) in a preallocated buffer and send
+  the =CommandEnd= later from ordinary context, or send only over an
+  already-connected client with a preformatted frame and a raw =write=. Add a
+  regression test: a bash loop under the shim that forks many children while
+  doing heavy word expansion, which must finish without an abort.
+
+* Related
+
+  - [[file:2026-11-03-two-hot-upgrade-integration-tests-fail-deterministically-on-agents.org]]
+    and
+    [[file:2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host-independent-of-the-signing-change.org]]
+    report the same glibc assertion in test binaries with no root cause.
+    Those tests were also run under a recorded session, so this may be the
+    same cause; that is not verified.

@@ -439,7 +439,7 @@ processes of launches that never start an `ah` daemon (an in-place,
 unsandboxed `ah claude`), and a GC that ran only in the daemon collected
 nothing on such hosts: thousands of retained snapshots of a home dataset, each
 attributed to a dead hook process and past the count bound, stayed
-([issue](../issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org)).
+([milestone HSL1](../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org)).
 The opportunistic pass is the same selection with the same protections, limited
 to retained snapshots this user's owner registry attributes: it collects no
 session workspace and no unattributed retained snapshot. Those two tiers rely

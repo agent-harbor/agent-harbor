@@ -15,10 +15,11 @@
 //! DBISO-M1 (rollout step 1 of
 //! [§ Rollout order](../../../specs/Local-State-Channels.md#rollout-order)):
 //! the channel is reported by `--version`, the daemon's PID file and the
-//! daemon handshake. The one resolver that reads it is
-//! [`crate::workspace::get_worktree_suffix`]: a `release` build never takes
-//! the `AH_DEV_MODE` worktree suffix. Otherwise both channels still use the
-//! release roots.
+//! daemon handshake. The one decision that reads it is
+//! [`crate::workspace::dev_mode_applies`]: a `release` build ignores
+//! `AH_DEV_MODE`, so it never takes the worktree suffix and resolves the
+//! fs-snapshots socket as production does. Otherwise both channels still use
+//! the release roots.
 
 use std::fmt;
 
