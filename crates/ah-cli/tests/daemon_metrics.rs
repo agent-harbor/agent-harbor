@@ -157,7 +157,7 @@ impl TestEnv {
 
     fn serve_args(&self, idle_timeout: u64, target: Option<f64>) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),

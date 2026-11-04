@@ -1946,12 +1946,13 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
-    /// Idle-shutdown timer in seconds, forwarded to the unified
-    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
-    /// Hidden — only the auto-daemonization spawner sets this; end
-    /// users hit the 24-hour default.
-    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
-    pub idle_timeout: u64,
+    /// Idle-shutdown timer in seconds of the per-user daemon
+    /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
+    /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
+    /// shutdown). Ignored by the full server, which never idles out.
+    /// Hidden — `ah acp --idle-timeout` and tests set it.
+    #[arg(long = "idle-timeout", hide = true)]
+    pub idle_timeout: Option<u64>,
 
     /// Upstream URL the daemon's ACP gateway forwards to when
     /// `--no-access-point-loop` is set (matches
@@ -2469,7 +2470,10 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            // The full server is the fleet access point: its work arrives over
+            // the fleet transport, which no idle timer observes, so it never
+            // idles out (Auto-Daemonization.md §_Activity and idle shutdown_).
+            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::Never,
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2589,7 +2593,9 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            },
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -7688,7 +7694,7 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
             pid_file: None,
@@ -7745,7 +7751,7 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
             pid_file: None,

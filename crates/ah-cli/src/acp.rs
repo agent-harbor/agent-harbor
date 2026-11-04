@@ -174,9 +174,12 @@ pub struct AcpServerArgs {
     #[arg(long, default_value = "auto", value_enum)]
     pub daemonize: DaemonizeMode,
 
-    /// Idle shutdown timer when daemonized (seconds)
-    #[arg(long, default_value = "86400")]
-    pub idle_timeout: u64,
+    /// Idle shutdown timer when daemonized (seconds). When given, it is
+    /// forwarded to the daemon this command spawns and overrides
+    /// `daemon.idle-timeout-secs` there; otherwise the daemon takes the key
+    /// (default 86400).
+    #[arg(long)]
+    pub idle_timeout: Option<u64>,
 
     /// Internal: run as daemon child (spawned by `--daemonize=auto`)
     #[arg(long, hide = true)]
@@ -263,6 +266,10 @@ impl AcpServerArgs {
             return serve.run().await;
         }
 
+        // Inline paths use the flag or the default; only a spawned daemon reads
+        // `daemon.idle-timeout-secs`, so only it is handed the bare flag.
+        let idle_timeout =
+            self.idle_timeout.unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
         let transport = self.resolve_transport()?;
         match transport {
             ResolvedTransport::WebSocket(url) => forward_websocket(&url).await,
@@ -282,20 +289,14 @@ impl AcpServerArgs {
                 forward_uds(
                     &path,
                     self.daemonize,
-                    self.idle_timeout,
+                    idle_timeout,
                     self.remote_server.clone(),
                     self.session.as_deref(),
                 )
                 .await
             }
             ResolvedTransport::RestBridge(base) => {
-                run_rest_bridge(
-                    &base,
-                    self.session.as_deref(),
-                    self.daemonize,
-                    self.idle_timeout,
-                )
-                .await
+                run_rest_bridge(&base, self.session.as_deref(), self.daemonize, idle_timeout).await
             }
         }
     }
@@ -387,7 +388,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -408,7 +409,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -429,7 +430,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -451,7 +452,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         };
 
@@ -469,7 +470,7 @@ mod tests {
             remote_server: None,
             session: None,
             daemonize: DaemonizeMode::Auto,
-            idle_timeout: 10,
+            idle_timeout: Some(10),
             daemon_child: false,
         }
     }
@@ -1093,14 +1094,15 @@ where
 async fn run_acp_thin_client(
     user_endpoint: PathBuf,
     mode: DaemonizeMode,
-    idle_timeout: u64,
+    idle_timeout_flag: Option<u64>,
     remote_server: Option<String>,
     preload_session: Option<&str>,
 ) -> Result<()> {
+    let idle_timeout = idle_timeout_flag.unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
     let default_acp = default_uds_path();
     let acp_sock_path = if user_endpoint == default_acp {
         // Default endpoint: route through the unified daemon.
-        match ensure_unified_daemon(idle_timeout, remote_server.as_deref(), mode).await {
+        match ensure_unified_daemon(idle_timeout_flag, remote_server.as_deref(), mode).await {
             Ok(p) => p,
             Err(err) if matches!(mode, DaemonizeMode::Never) => {
                 // Fall back to inline mode below.
@@ -1149,7 +1151,7 @@ async fn run_inline_fallback(
 /// run.
 #[cfg(unix)]
 async fn ensure_unified_daemon(
-    idle_timeout: u64,
+    idle_timeout: Option<u64>,
     remote_server: Option<&str>,
     mode: DaemonizeMode,
 ) -> Result<PathBuf> {
@@ -1189,9 +1191,13 @@ async fn ensure_unified_daemon(
         "server".into(),
         "start".into(),
         "--no-access-point-loop".into(),
-        "--idle-timeout".into(),
-        idle_timeout.to_string().into(),
     ];
+    // Only an explicit `--idle-timeout` is forwarded: without one the daemon
+    // reads `daemon.idle-timeout-secs` itself.
+    if let Some(secs) = idle_timeout {
+        spawn_args.push("--idle-timeout".into());
+        spawn_args.push(secs.to_string().into());
+    }
     if let Some(url) = remote_server {
         spawn_args.push("--remote-server".into());
         spawn_args.push(url.into());

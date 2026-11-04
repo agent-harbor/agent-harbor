@@ -31,7 +31,7 @@
 //! §2.4.2 is explicit that a self-enrollment failure "is recorded on the
 //! enrollment row and surfaced by `ah enroll status`, but it **never** fails
 //! the user's actual command". A process-local error would not survive the
-//! daemon, and the daemon idles out — so the row carries
+//! daemon, which may stop or be restarted at any time — so the row carries
 //! [`EnrollmentEntry::last_error`] and `ah enroll status` reads it back off
 //! disk.
 

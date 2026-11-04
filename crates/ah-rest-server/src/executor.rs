@@ -3709,6 +3709,13 @@ impl TaskExecutor {
         }
     }
 
+    /// How many sessions this executor launched whose agent process is
+    /// registered as running (a launch registers it, its completion or
+    /// retirement removes it).
+    pub async fn running_session_count(&self) -> usize {
+        self.running_tasks.read().await.len()
+    }
+
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
