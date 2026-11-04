@@ -427,9 +427,13 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               auto-daemonization spawn target so the
                               spawned process behaves identically to
                               the pre-SC2 `ah daemon serve`.
-  --idle-timeout <SECS>       Idle-shutdown timer forwarded to the
-                              unified server's accept loop.
-                              Default: 86400 (24 h).
+  --idle-timeout <SECS>       Idle-shutdown timer of the per-user
+                              daemon (`--no-access-point-loop`);
+                              overrides `daemon.idle-timeout-secs`
+                              for this process. `0` disables it.
+                              Default: the key, else 86400 (24 h).
+                              Ignored without `--no-access-point-loop`:
+                              the full server never idles out.
   --remote-server <URL>       Upstream URL the daemon's ACP gateway
                               forwards to when `--no-access-point-loop`
                               is set. Matches `ah daemon serve
@@ -633,8 +637,10 @@ SHARED NOTES
     `unmanaged`.
   - Both off is a supported configuration. Nothing in the product treats it as
     an error state to nag about.
-  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
-    the daemon at login and still let it idle out.
+  - `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may
+    start the daemon at login and still let it idle out once it holds no
+    active fleet enrollment. An enrolled daemon does not idle out
+    (Auto-Daemonization.md § Activity and idle shutdown).
 ```
 
 ### ah server enrollment-agent

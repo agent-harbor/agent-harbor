@@ -1028,9 +1028,9 @@ Quitting the app does not stop these processes. The app runs `ah webui`, which
 starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
-every `ah` client and exits by itself only after its idle timeout (24 h by
-default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
-the spawned daemon always takes the `--idle-timeout` default). The app's quit
+every `ah` client and exits by itself only after its idle timeout
+(`daemon.idle-timeout-secs`, 24 h by default), and not at all while it holds an
+active fleet enrollment ("start tasks from anywhere" on and signed in). The app's quit
 handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
 child has already exited, so quitting stops nothing. Until activation lands, a
 replacement must stop and wait for every process that runs from the bundle,

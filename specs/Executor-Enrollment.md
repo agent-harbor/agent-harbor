@@ -465,10 +465,19 @@ used only for that one exchange and is never written into the session store.
 #### 2.4.1 What "as long as the daemon is running" means
 
 The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
-When the daemon idles out, is killed, or the machine sleeps or shuts down, the
+When the daemon stops or is killed, or the machine sleeps or shuts down, the
 executor stops heartbeating and the server walks it through the normal presence
 state machine (§6.7.1) to `Lost` and then `Reaped`. Nothing is left behind
-claiming the machine is available. When the daemon comes back — because the
+claiming the machine is available.
+
+The daemon does **not** idle out while it holds an active auto-enrollment
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_;
+approved by the product owner on 2026-11-04, "Enrolled stays up"). Keeping the
+machine reachable is what the enrollment is for, so the enrollment is itself
+the activity that keeps the daemon up. The daemon's idle timeout
+(`daemon.idle-timeout-secs`) therefore never ends an enrollment: the enrollment
+ends first (`ah logout`, "start tasks from anywhere" turned off), and only then
+can the daemon idle out. When the daemon comes back — because the
 user ran another `ah` command, opened the GUI, or the machine booted with
 the "start automatically" mode enabled — it re-enrolls and the executor
 reappears.
@@ -490,8 +499,8 @@ during onboarding as two checkboxes, **both checked by default**:
 The first governs whether the daemon is resident, and therefore whether the
 enrollment comes back after a reboot; the second governs whether an automatic
 enrollment is kept at all. They are independent: a machine can be resident but
-decline remote work, or accept remote work only while the user is actively
-using Agent Harbor.
+decline remote work, or accept remote work only once the user has started
+Agent Harbor since the computer last started.
 
 Neither checkbox installs anything. The service artifacts are laid down once by
 the installer or the OS package with the privileges that step already has;

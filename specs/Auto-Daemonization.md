@@ -573,46 +573,61 @@ that never itself waits for the child.
 
 ### Activity and idle shutdown
 
-The daemon's main loop is the same accept-vs-idle-timer
-`tokio::select!` already at
-[`acp.rs:1163–1184`](../crates/ah-cli/src/acp.rs):
+The per-user daemon — `ah server start --no-access-point-loop`, the argv both
+the on-demand spawn and the resident registration start — shuts itself down
+once it has been idle for `daemon.idle-timeout-secs`. A full `ah server start`,
+the access point a self-hosted fleet's executors connect to, never idles out:
+its work arrives over the fleet transport, which no idle timer observes.
 
-```rust
-let idle = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
-tokio::pin!(idle);
-loop {
-    tokio::select! {
-        accepted = listener.accept()                => { /* reset idle, handle */ }
-        accepted = task_manager_listener.accept()   => { /* reset idle, handle */ }
-        accepted = acp_listener.accept()            => { /* reset idle, handle */ }
-        rest_event = rest_axum.recv()               => { /* reset idle, handle */ }
-        _ = &mut idle                               => { break; }
-    }
-}
-```
+**An enrolled daemon stays up.** While the daemon holds an **active fleet
+enrollment** — at least one `source = "auto"` row in its enrollment pool
+(_Automatic fleet enrollment_ below) whose connection loop is running and not
+paused; connecting, connected and reconnecting all count — it never idles out.
+That enrollment is the user's statement that work may be placed on this
+machine (the "Accept remote tasks" mode, _The mode matrix_), and a daemon that
+idled out would take the machine out of the user's fleet without anyone asking.
+When the last active enrollment ends (`ah logout`, `ah server remote-tasks
+disable`, `ah enroll pause`, a revocation the daemon may not recover), the
+daemon is subject to the timer again, and the window starts in full at that
+moment. _Approved by the product owner on 2026-11-04 ("Enrolled stays up"),
+replacing the earlier rule that the daemon idled out after 24 h even while
+enrolled._
 
-**What counts as activity** (any one resets the timer to a fresh
-`idle_timeout_secs`):
+**What counts as activity.** The daemon is idle only while **none** of the
+following holds, and the timer restarts a full `daemon.idle-timeout-secs`
+window when the last of them ends:
 
-- A new connection on any of the four endpoints.
-- A REST request received (including SSE keep-alive ticks from a
-  long-lived tray client).
-- A foreground agent reporting via `task_manager_sock`.
-- An active recording write.
+- An open connection on any of its IPC endpoints (control, task-manager, ACP),
+  from accept until it closes. This covers a foreground agent reporting via
+  `task_manager_sock` and the recording writes it makes.
+- A REST request, from its arrival until its response body has been sent or
+  dropped. A long-lived SSE subscription (the tray's, the WebUI's) therefore
+  counts for as long as it is open.
+- A session the daemon's own REST executor launched whose agent process is
+  still running. Those sessions end with the daemon (_Graceful shutdown_), so
+  idling out under them would end them.
+- An active fleet enrollment (above).
 
-**Default timeout**: 86 400 s (24 h), matching ACP today
-([`acp.rs:184`](../crates/ah-cli/src/acp.rs)). Configurable via
-`daemon.idleTimeoutSecs` (Configuration.md key, see
-[Configuration.md](Configuration.md)). The right _policy_ default
-(short timeout, infinite, or split-tier) depends on the daemon's
-measured resident-set size — see _Memory footprint and idle
-strategy_ below.
+REST counts in its own right because REST traffic never touches the IPC
+sockets. A daemon that timed only its IPC accepts once removed its PID file
+while a review's observers were polling its sessions over REST, so for a time a
+REST-enabled daemon did not idle out at all; the rule above restores idle
+shutdown without losing that guarantee.
+
+**Timeout.** `daemon.idle-timeout-secs` ([Configuration.md](Configuration.md)),
+read from the host's own configuration layers when the daemon starts. Default
+86 400 s (24 h), matching ACP ([`acp.rs`](../crates/ah-cli/src/acp.rs)); `0`
+disables idle shutdown. The hidden `--idle-timeout <SECS>` flag of
+`ah server start` overrides it for one process (`ah acp --idle-timeout`
+forwards it when given; tests use it for short windows). The right _policy_
+default (short timeout, infinite, or split-tier) depends on the daemon's
+measured resident-set size — see _Memory footprint and idle strategy_ below.
 
 **GUI behavior**: the Electron tray (
 [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Data source_) holds a
-long-lived SSE subscription to the daemon. Each SSE event (or
-keep-alive ping) resets the idle timer, so the daemon stays warm as
-long as the GUI is open. This is the desired interaction.
+long-lived SSE subscription to the daemon. That open subscription is
+activity, so the daemon stays warm as long as the GUI is open. This is the
+desired interaction.
 
 ### Graceful shutdown
 
@@ -666,7 +681,7 @@ daemon what an enrolled executor is to a remote server.
 | Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../crates/ah-core/src/task_manager_wire.rs)) |
 | Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                            |
 | Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                        |
-| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                               |
+| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout unless enrolled                                                                               |
 
 The coordinator → worker direction is a session's interactive input, so only
 the session's own recorder may carry it. No socket a recorder registers on is
@@ -1311,7 +1326,9 @@ sensible — owner of the machine's membership in the user's fleet.
 
 **Rule:** while the daemon is running and a platform session exists for a server
 (established by `ah login`), the daemon keeps this host enrolled as an executor
-of that server. The enrollment comes up with the daemon and goes away with it.
+of that server. The enrollment comes up with the daemon and goes away with it,
+and while it is active the daemon does not idle out (_Activity and idle
+shutdown_).
 The full mechanism — self-minted bootstrap token, stable device identity,
 `source = "auto"` rows, the `executor.self_enroll` permission, and the presence
 semantics for a machine that sleeps — is normative in
@@ -1394,7 +1411,7 @@ are per-user registrations and configuration.
 | Mode                       | What it means                                                                                                                          | Default                                                        | Off behavior                                                                      |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                     | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
-| **Start at startup**       | The per-user resident registration is active, so the daemon (and the Tier-1 launcher / tray it hosts) comes up without the user asking | **On** after onboarding                                        | Pure on-demand: the daemon appears when used and idles out                        |
+| **Start at startup**       | The per-user resident registration is active, so the daemon (and the Tier-1 launcher / tray it hosts) comes up without the user asking | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                           |
 | **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                     | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
 | **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                              | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
 | **Always-on voice**        | Leader-keyword listening                                                                                                               | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
@@ -1406,10 +1423,12 @@ are real:
   ready for local work and shows its own sessions in the dashboard, but that
   nobody's scheduler may place work on. A common preference for a personal
   machine on a metered connection or a battery.
-- _Start at startup off, accept remote tasks on_ — the machine contributes
-  capacity while the user is actively working and disappears from the fleet
-  when the daemon idles out. Honest, and occasionally exactly what someone
-  wants on a shared desk.
+- _Start at startup off, accept remote tasks on_ — the machine joins the
+  fleet the first time the user runs `ah` after signing in to the computer,
+  and stays in it until the daemon stops (a reboot, signing out of the
+  computer, `ah logout`): an enrolled daemon does not idle out (_Activity and
+  idle shutdown_). Honest, and occasionally exactly what someone wants on a
+  shared desk.
 
 ### The two choices onboarding presents
 
@@ -1493,10 +1512,13 @@ Four properties are non-negotiable:
   off, every local feature still works through on-demand spawn. Nothing in the
   product may treat "off" as an error state to nag about.
 
-`autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start the
-daemon at login and still let it idle out, in which case the executor goes
-offline and any `ah` command (or an incoming dispatch, per the socket-activation
-path in [REST-Service/API.md](REST-Service/API.md)) brings it back.
+`autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may start
+the daemon at login and still let it idle out once it holds no active fleet
+enrollment. While "accept remote tasks" keeps an enrollment live the daemon
+does not idle out (_Activity and idle shutdown_), so the executor stays online.
+A daemon that has idled out is brought back by any `ah` command (or an incoming
+dispatch, per the socket-activation path in
+[REST-Service/API.md](REST-Service/API.md)).
 
 ## Tray-icon data feed
 
@@ -1564,7 +1586,7 @@ user-visible cold-start latency on the next CLI invocation.
 
 In this regime:
 
-- `daemon.idleTimeoutSecs` defaults to `0` (never idle-shut down)
+- `daemon.idle-timeout-secs` defaults to `0` (never idle-shut down)
   rather than 24 h. Users who want a hard timeout set it
   explicitly.
 - The tray icon is **visually hidden** — not the daemon process —
