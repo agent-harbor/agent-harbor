@@ -792,6 +792,30 @@ fn daemon_is_isolated() -> bool {
         || ah_domain_types::workspace::get_worktree_suffix().is_some()
 }
 
+/// The daemon every registration with a connected server names
+/// (`specs/Fleet-Observability.md` D6, operator decision of 2026-11-04): the
+/// version `ah --version` prints, the commit the build embeds (none for a
+/// build that embeds no `GIT_SHA`), and which daemon of the machine this is.
+///
+/// `primary` is the machine's primary daemon, the one that holds the reverse
+/// stream ([`holds_reverse_stream`]); any other daemon names its worktree
+/// suffix, or `isolated` when it has none (an `AH_HOME`, an `AH_SOCKET_DIR`
+/// or a custom `--acp-uds`), so it is never mistaken for the primary one.
+fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon {
+    let commit = crate::version::GIT_SHA;
+    ah_rest_api_contract::DirectSessionDaemon {
+        version: Some(ah_rest_api_contract::daemon_version(
+            &crate::version::version_string(),
+        )),
+        commit: (!commit.is_empty()).then(|| commit.to_string()),
+        instance: Some(ah_rest_api_contract::daemon_instance(
+            ah_domain_types::workspace::get_worktree_suffix().as_deref(),
+            !primary,
+        )),
+    }
+    .sanitized()
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -2822,6 +2846,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 )),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
+                    daemon: registered_daemon(reverse_stream),
                     ..ah_server::direct_upstream::DirectUpstreamConfig::default()
                 },
             )
@@ -3644,6 +3669,34 @@ mod tests {
         // A daemon on the default socket but in an isolated state root, and one with no socket.
         assert!(!holds_reverse_stream(Some(default), default, true));
         assert!(!holds_reverse_stream(None, default, false));
+    }
+
+    /// What a registration names of this daemon (Fleet-Observability.md D6):
+    /// the version `ah --version` prints, and an instance that is `primary`
+    /// only for the daemon holding the reverse stream. A secondary daemon (a
+    /// custom `--acp-uds`) never claims to be the primary one.
+    #[test]
+    fn a_registration_names_this_daemon_and_only_the_primary_claims_primary() {
+        let primary = registered_daemon(true);
+        assert_eq!(
+            primary.version.as_deref(),
+            Some(ah_rest_api_contract::daemon_version(&crate::version::version_string()).as_str())
+        );
+        assert!(primary.validate().is_ok(), "{primary:?}");
+        let secondary = registered_daemon(false);
+        assert_ne!(
+            secondary.instance.as_deref(),
+            Some(ah_rest_api_contract::DAEMON_INSTANCE_PRIMARY),
+            "{secondary:?}"
+        );
+        assert!(secondary.instance.is_some(), "{secondary:?}");
+        // The primary daemon names itself primary unless a dev shell gave it a
+        // worktree suffix, which then names it.
+        let expected = ah_domain_types::workspace::get_worktree_suffix().map_or_else(
+            || ah_rest_api_contract::DAEMON_INSTANCE_PRIMARY.to_string(),
+            |suffix| ah_rest_api_contract::daemon_instance(Some(&suffix), true),
+        );
+        assert_eq!(primary.instance.as_deref(), Some(expected.as_str()));
     }
 
     fn create_test_log(test_name: &str) -> PathBuf {

@@ -1372,6 +1372,7 @@ dependencies = [
  "ah-mux-core",
  "ah-native-root",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",

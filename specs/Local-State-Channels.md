@@ -8,8 +8,8 @@ last_updated: 2026-11-04
 
 > **Status:** 🚧 In progress: the build channels, the checkout id and the
 > release refs exist (DBISO-M1, rollout step 1: no state-root resolver reads
-> the channel yet; a `release` build ignores the `AH_DEV_MODE` worktree
-> suffix); the state roots, test processes and the handshake refusal are
+> the channel yet; a `release` build ignores `AH_DEV_MODE` when it resolves
+> paths); the state roots, test processes and the handshake refusal are
 > planned. Part of the DBISO initiative: the requirements, the
 > lineages and the store classes are in
 > [Local-State-Isolation.md](Local-State-Isolation.md); the milestones are
@@ -76,8 +76,11 @@ DBISO-AREQ2 rules out. The checkout id replaces it. Until then a `release`
 build ignores the suffix whatever its environment, so an installed `ah` run
 from a shell that loaded a dev environment uses the user's primary daemon and
 state; the suffix is for dev builds and explicit dev-build tests only.
-`AH_DEV_MODE` keeps its other meanings in both channels (the FS-snapshots
-daemon's dev socket and `--unrestricted` gate).
+For the same reason a `release` build resolves the FS-snapshots daemon socket
+as if `AH_DEV_MODE` were unset, in the client and in every daemon it starts.
+`AH_DEV_MODE` keeps one other meaning in both channels: the FS-snapshots
+daemon's `--unrestricted` default, which applies only behind a per-user
+socket, never on the system-wide one a `release` build may now serve.
 
 Decisions of 2026-11-04
 ([issue](../issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org)):

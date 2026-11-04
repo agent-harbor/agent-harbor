@@ -814,6 +814,120 @@ fn the_fake_backend_reports_the_grants_it_was_given() {
 }
 
 // ---------------------------------------------------------------------------
+// GA8: the grant prompt the health fix raises, through the daemon
+// ---------------------------------------------------------------------------
+
+/// The user's client asks the daemon to raise the prompt. The request is made
+/// by the daemon's own process (the OS attributes the grant to Agent Harbor),
+/// and a grant given by the answer is reported as `already-granted` next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_prompt_is_raised_by_the_daemon_for_the_users_client() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Granted);
+    backend.grant_on_prompt(Grant::Accessibility);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let first = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            1,
+            "accessibility",
+        )
+        .await
+        .expect("the daemon answers the grant prompt request");
+        assert!(first.ok, "{first:?}");
+        assert_eq!(String::from_utf8_lossy(&first.outcome), "prompt-raised");
+
+        let second = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            2,
+            "accessibility",
+        )
+        .await
+        .expect("the daemon answers again");
+        assert_eq!(String::from_utf8_lossy(&second.outcome), "already-granted");
+    })
+    .await;
+    let requests = backend.grant_requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r.caller_pid == std::process::id()),
+        "the OS prompt must be raised by the daemon's process: {requests:?}"
+    );
+}
+
+/// A second request while the grant is still missing does not raise a second
+/// dialog: the answer is `os-suppressed`, which the health fix turns into a
+/// System Settings pane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_for_a_still_missing_grant_is_os_suppressed() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend, true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let first = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            1,
+            "screen-recording",
+        )
+        .await
+        .expect("answer");
+        assert_eq!(String::from_utf8_lossy(&first.outcome), "prompt-raised");
+        let second = ah_server::rpc::client::desktop_request_grant_on_stream(
+            &mut stream,
+            2,
+            "screen-recording",
+        )
+        .await
+        .expect("answer");
+        assert_eq!(String::from_utf8_lossy(&second.outcome), "os-suppressed");
+    })
+    .await;
+}
+
+/// A sandboxed caller (an agent) cannot make the daemon raise a prompt, and
+/// an unknown grant name is refused. Neither reaches the backend.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_caller_cannot_raise_a_grant_prompt() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let reply = sandboxed::request(
+            &socket,
+            ControlRequest::DesktopRequestGrant(
+                ah_core::control_plane_wire::DesktopRequestGrantRequest {
+                    request_id: 4,
+                    grant: b"accessibility".to_vec(),
+                },
+            ),
+        )
+        .await;
+        match reply {
+            ControlResponse::DesktopRequestGrant(r) => assert!(!r.ok, "{r:?}"),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    })
+    .await;
+    assert!(backend.grant_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_grant_name_is_refused_without_a_prompt() {
+    let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Denied);
+    let daemon = Daemon::with_backend(backend.clone(), true);
+    with_socket(Some(daemon.service.clone()), true, |socket| async move {
+        let mut stream = connect(&socket).await;
+        let reply =
+            ah_server::rpc::client::desktop_request_grant_on_stream(&mut stream, 1, "terminal")
+                .await
+                .expect("answer");
+        assert!(!reply.ok, "{reply:?}");
+    })
+    .await;
+    assert!(backend.grant_requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
 // GA7 (second slice): the observation and capture classes
 // ---------------------------------------------------------------------------
 //

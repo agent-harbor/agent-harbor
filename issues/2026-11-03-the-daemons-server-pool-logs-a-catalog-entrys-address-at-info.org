@@ -55,4 +55,4 @@
 
   - =specs/Self-Hosted-Fleet.md= §3.10, "Identity".
   - =issues/2026-11-03-the-servers-catalog-loader-does-not-validate-fallback-urls.org=.
-  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL49.
+  - =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org= AL49.

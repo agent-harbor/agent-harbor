@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>Agent Harbor Health</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --fg: #1a1a1a;
+        --muted: #4a4a4a;
+        --border: #c8c8c8;
+        --error: #a40000;
+        --warning: #7a4b00;
+        --info: #1f4e8c;
+        --accent: #1f4e8c;
+        --accent-fg: #ffffff;
+        --focus: #0a58ca;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          --bg: #1b1b1f;
+          --fg: #f2f2f2;
+          --muted: #c8c8c8;
+          --border: #4a4a52;
+          --error: #ff8a80;
+          --warning: #ffcc80;
+          --info: #9ecbff;
+          --accent: #9ecbff;
+          --accent-fg: #14141a;
+          --focus: #9ecbff;
+        }
+      }
+      :root[data-theme='dark'] {
+        --bg: #1b1b1f;
+        --fg: #f2f2f2;
+        --muted: #c8c8c8;
+        --border: #4a4a52;
+        --error: #ff8a80;
+        --warning: #ffcc80;
+        --info: #9ecbff;
+        --accent: #9ecbff;
+        --accent-fg: #14141a;
+        --focus: #9ecbff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--fg);
+        font-family:
+          system-ui,
+          -apple-system,
+          'Segoe UI',
+          sans-serif;
+        line-height: 1.45;
+      }
+      h1 {
+        font-size: 1.4rem;
+        margin: 0;
+      }
+      h2.summary {
+        font-size: 1rem;
+        margin: 4px 0;
+      }
+      .health-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .health-issues {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .health-issue {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        margin-bottom: 10px;
+      }
+      .severity {
+        margin: 0;
+        font-weight: 600;
+      }
+      .severity-error .severity {
+        color: var(--error);
+      }
+      .severity-warning .severity {
+        color: var(--warning);
+      }
+      .severity-info .severity {
+        color: var(--info);
+      }
+      .remedy,
+      .status,
+      .health-empty,
+      .health-footer {
+        color: var(--muted);
+        margin: 6px 0;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      button {
+        font: inherit;
+        padding: 6px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: var(--accent-fg);
+        cursor: pointer;
+      }
+      button[aria-disabled='true'] {
+        opacity: 0.6;
+        cursor: default;
+      }
+      button:focus-visible,
+      [tabindex='-1']:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

@@ -219,6 +219,10 @@ pub struct DirectUpstreamConfig {
     /// again on the server. A finalized recording is complete
     /// (`recording/finalize`): the server takes no more of it.
     pub adoption_window: Duration,
+    /// The daemon every registration names (`specs/Fleet-Observability.md`
+    /// D6): its version, commit and instance. The runtime fills it in;
+    /// [`Default`] names nothing.
+    pub daemon: ah_rest_api_contract::DirectSessionDaemon,
 }
 
 impl Default for DirectUpstreamConfig {
@@ -232,6 +236,7 @@ impl Default for DirectUpstreamConfig {
             max_backoff: Duration::from_secs(30),
             reverse_stream: true,
             adoption_window: DEFAULT_ADOPTION_WINDOW,
+            daemon: ah_rest_api_contract::DirectSessionDaemon::default(),
         }
     }
 }
@@ -809,6 +814,12 @@ fn log_registered(
         .agent_version
         .as_deref()
         .map_or_else(|| NOT_REPORTED.to_string(), |version| scrubbed(&version));
+    // Validated by `sanitized` (ASCII letters, digits and `.`, `+`, `-` or
+    // `_`; a commit only hexadecimal digits), so none forges a field.
+    let daemon = &registration.daemon;
+    let daemon_version = daemon.version.as_deref().unwrap_or(NOT_REPORTED);
+    let daemon_commit = daemon.commit.as_deref().unwrap_or(NOT_REPORTED);
+    let daemon_instance = daemon.instance.as_deref().unwrap_or(NOT_REPORTED);
     let status = &registration.status;
     let ended = registration.ended_at.is_some();
     if local_record {
@@ -821,6 +832,9 @@ fn log_registered(
             host = %host,
             agent = %agent,
             agent_version = %agent_version,
+            daemon_version = %daemon_version,
+            daemon_commit = %daemon_commit,
+            daemon_instance = %daemon_instance,
             local_record,
             recovered,
             "the server accepted the session's registration"
@@ -835,6 +849,9 @@ fn log_registered(
             host = %host,
             agent = %agent,
             agent_version = %agent_version,
+            daemon_version = %daemon_version,
+            daemon_commit = %daemon_commit,
+            daemon_instance = %daemon_instance,
             local_record,
             recovered,
             "the server accepted the session's registration, but this daemon has no record of \
@@ -1203,9 +1220,12 @@ async fn pay_session(
     // bare: no host, agent or description. `local_record` says which.
     let described = inner.local.describe(session_id).await;
     let local_record = described.is_some();
-    let mut registration = described
-        .unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
-        .sanitized();
+    // Either way it names this daemon (Fleet-Observability.md D6).
+    let mut registration = DirectSessionRegistration {
+        daemon: inner.config.daemon.clone(),
+        ..described.unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
+    }
+    .sanitized();
     // Its recorder is gone and the daemon has not caught up yet: the
     // session's own events say how it ended.
     if !live && !registration.status.is_terminal() {
@@ -1982,6 +2002,8 @@ pub fn registration_of(
         status: session.status.clone(),
         started_at: session.started_at.or(Some(session.created_at)),
         ended_at: session.ended_at,
+        // The daemon is not the session's: the upload names it.
+        daemon: ah_rest_api_contract::DirectSessionDaemon::default(),
     }
     .sanitized()
 }

@@ -1,0 +1,41 @@
+#+TITLE: =ah server autostart enable= starts the login unit even when a daemon is already running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: crates/ah-cli/tests/autostart_beside_running_daemon_e2e.rs (5df925e1a), and code at agents @ 0f0854de6
+  :area: =crates/ah-core/src/resident/autostart.rs= (=enable_linux=)
+  :END:
+
+* Observed
+
+  =enable_linux= ends with =systemctl --user start <unit>= unconditionally
+  (=autostart.rs:1597=). Beside a running daemon that start waits for the
+  instance lock and then exits 3 ("another daemon is already running"). Since
+  5df925e1a the unit lists 3 in =SuccessExitStatus=, so it ends inactive
+  instead of looping, but the start is still pointless: it costs the lock
+  wait, logs an error-looking line to the journal, and leaves a unit that
+  reads inactive right after =enable= said it was enabled.
+
+* Expected
+
+  specs/Auto-Daemonization.md § "Toggling afterwards": enabling makes the
+  daemon start at login. When a daemon already runs, there is nothing to
+  start now; =enable= should register the unit and say that the running
+  daemon keeps serving, and start the unit only when no daemon is running.
+
+* Evidence
+
+  - =autostart_beside_running_daemon_e2e.rs= runs exactly that start and
+    asserts the "already running" message and exit 3.
+
+* Suggested direction
+
+  Before the start, check for a live daemon the way =ah server status= does,
+  and skip the start when one answers. Report it in =enable='s output and
+  =--json=.
+
+* Related
+
+  - [[file:2026-11-04-ah-server-autostart-status-does-not-report-that-the-unit-is-failing.org]]

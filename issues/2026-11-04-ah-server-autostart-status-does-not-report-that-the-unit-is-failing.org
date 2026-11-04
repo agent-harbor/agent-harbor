@@ -1,0 +1,45 @@
+#+TITLE: =ah server autostart status= reports "enabled" for a login unit that is failing or restarting in a loop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: nixos-ci-bare-003 (2026-11-03), and code at agents @ 0f0854de6
+  :area: =crates/ah-core/src/resident/autostart.rs= (=status_linux=, =AutostartStatus=)
+  :END:
+
+* Observed
+
+  Before 5df925e1a, the Linux login unit started beside a running daemon
+  failed and restarted every ten seconds. Throughout, =ah server autostart
+  status= reported =enabled=: it reads only the registration (the unit file
+  and its =default.target.wants= link, or =systemctl --user is-enabled=) and
+  never the unit's run state. Nothing the user runs shows the loop; it is
+  visible only in =systemctl --user status agent-harbor-daemon= or the
+  journal.
+
+* Expected
+
+  specs/CLI/server.md (=ah server autostart=) requires the status to be
+  honest about the registration. A registration whose unit is failing, or
+  that systemd has given up on, should say so, with the last exit status, so
+  that the user and fleet tooling can see that "start at startup" is not
+  actually starting anything.
+
+* Evidence
+
+  - =AutostartState= (=autostart.rs:656=) has only enabled, disabled,
+    unmanaged and unsupported; =AutostartStatus= (=:722=) carries no run
+    state.
+  - The restart loop itself: issue closed in 4026ac32f (fix 5df925e1a).
+
+* Suggested direction
+
+  Read the unit's =ActiveState=, =Result= and =ExecMainStatus= (=systemctl
+  --user show=), and on macOS =launchctl print='s last exit status, and report
+  them as a separate field in =status= and =--json=. Amend specs/CLI/server.md
+  with the field.
+
+* Related
+
+  - [[file:2026-11-04-ah-server-autostart-enable-starts-the-unit-beside-a-running-daemon.org]]

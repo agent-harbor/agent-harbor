@@ -4,6 +4,56 @@
 
 ---
 
+## Planned Changes
+
+☐ Planned. Operator decision of 2026-11-04
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ6; plan
+[2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
+The rest of this page describes the commands as they are today.
+
+- **The group is renamed `ah sessions`.** Every `ah session <subcommand>`
+  below becomes `ah sessions <subcommand>`. The singular `ah session` is
+  removed, with no alias. (Whether the separate top-level `ah session-file`
+  becomes `ah sessions file` is decided with the rename.)
+- **`ah sessions` with no subcommand is `ah sessions list`**, and it lists
+  every session this machine can see: the sessions its daemon records and the
+  sessions of every connected server, one row per session, naming where it
+  is (`local`, the server's catalog name, or both). Filters:
+
+  ```text
+  ah sessions [list] [OPTIONS]
+
+  OPTIONS:
+    --server <NAME>        Only sessions on this connected server
+    --executor <ID>        Only sessions that run on this executor
+    --repo <URL|NAME>      Only sessions of this repository
+    --upload <STATE>       Only local sessions in this upload state on their server:
+                           owed, registered, failing, finalized, abandoned, not-owed,
+                           unrouted
+    --local | --remote     Only this machine's sessions, or only the servers'
+    --all-origins          With --server <hub>: every connected machine's sessions,
+                           including those the hub never received (admin credential)
+  ```
+
+  The existing options of `ah session list` are kept.
+
+- **`ah sessions show <id>`** adds, for a session this machine records, a
+  `Routed:` line ([Session-Routing.md](../Session-Routing.md)) and one
+  `Upstream:` line per server the session is owed to: upload state, records
+  acknowledged of recorded, last attempt, failing since, last error. With
+  `--server <hub>`, for a session another machine registered, it prints
+  `Origin:` (the device id, connected or not), `Last heard:` and `Daemon:`
+  (✓ `Daemon:` today, as `ah session show`). `--json` carries `upstream`,
+  `route`, `origin` and the live recorder's `relay` state.
+
+The decision names the group, the removal of the singular, the default
+listing of local and upstream sessions and filtering by such criteria as
+servers, executors and repositories. The option names above, and the
+`Routed:` and `Upstream:` lines, are this spec's proposal.
+
+> **Decision Needed:** Does the separate top-level `ah session-file` become
+> `ah sessions file`, or keep its own name?
+
 ## 3) Sessions
 
 ### ah session new
@@ -1388,7 +1438,11 @@ whose working directory, prompt and repository that machine withholds
 its host (runs on <host>)` and `Prompt: not disclosed by its host` and no
 repository lines, and an agent version or model the machine did not report
 prints as `not reported` (`Agent: claude 1.2.3 (model: not reported, count:
-1)`).
+1)`). For a session another machine registered, `show` also prints the daemon
+that recorded it, as the server's `origin` names it: `Daemon: 0.6.16, commit
+3c6591578f8a, instance primary`, with a field the daemon did not report printed
+as `not reported`. A daemon that reported none of them prints `Daemon: not
+reported (registered by a daemon older than this field)`.
 
 `show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
 prints the turns of the session around the turns that match QUERY, from the
@@ -2046,8 +2100,9 @@ agent-written sections of `ah session report`.
 
 ```text
   --waiting              Only sessions with an open inbox item, oldest first
-  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
-  --executor <ID>        Only sessions placed on that executor
+  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively (a manager's campaign)
+  --executor <NAME|ID>   Only sessions placed on that executor (globs on names; repeatable, OR). Extends
+                         `ah session attach --executor <ID>`, which takes one id
   --managers             Only manager sessions (fleet and campaign managers)
 ```
 
@@ -2080,46 +2135,65 @@ OPTIONS
   --json                 Machine-readable output.
 ```
 
-### Planned Changes: Fleet Monitoring Selectors, Attention and Keys
+### Planned Changes: Fleet Monitoring Selectors, Attention, Completion and Keys
 
 ☐ Draft, awaiting operator approval ([Fleet-Monitoring.md](../Fleet-Monitoring.md)).
 
 Launch (`ah session new` and every launcher sharing its options):
 
 ```text
-  --owner <NAME>         Record NAME as the session's owner (else AH_OWNER, else the launcher's owner, else the launcher itself)
-  --label <KEY[=VALUE]>  Record a label (repeatable; also AH_LABELS=k=v,k2)
+  --incognito            Hide this session from everyone but its launcher and those who may drive it
+                         (only a session with no resources is otherwise visible to all; see Fleet-Monitoring.md
+                         § Session visibility). `ah ask --incognito` was renamed `ah ask --private`.
 ```
 
+No owner or label is recorded: selection uses the mechanically tracked launcher and
+executor only.
+
 Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
-same meaning in each:
+same meaning in each. `--launched-by` and `--executor` are defined once, in the
+"ah session list (additions)" block above; this adds:
 
 ```text
-  --owner <NAME>            Sessions owned by NAME, or launched by NAME's session, transitively
-  --launched-by <ALIAS|ID>  Only structural descendants (as above)
   --status <STATUS>         Lifecycle status, evaluated at the time of an event on a stream
-  --host <NAME>             Sessions on a host (globs; repeatable)
-  --label <KEY[=VALUE]>     Sessions with the label (repeatable, AND)
   --actionable              Only sessions whose attention is actionable
 ```
 
-`--json` and `show` carry `owner`, `labels` and `activity.attention`
-(`{state, reason, since, actionable}`); `list` prints the state and reason after
-the status when the session is actionable. `awaiting_input` stays and equals
-`attention.state == input`.
+`--json` and `show` carry `activity.attention` (`{state, reason, since, actionable}`);
+`list` prints the state and reason after the status when the session is actionable.
+`awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session label <SESSION_ID> [--owner <NAME>] [--label <KEY[=VALUE]>]... [--unlabel <KEY>]...
-ah session ack <SESSION_ID>...
-ah session prompt <SESSION_ID> --keys <KEY>... --expect <PROMPT_ID> [--force]
+ah session complete <SESSION_ID>...
+ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
+ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
-`label` changes the record after launch (recorded with the caller and time).
-`ack` marks the session's current attention handled (driver or owner permission; a session-level record, cleared when the state or prompt changes).
-`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`,
-or one printable character) to the session's terminal, so a modal menu a text prompt cannot dismiss
-can be answered; it is sent only if the attention is still `input` (or a `provider` menu) with the `prompt_id` given by `--expect` (`--force`
-skips both checks), needs driver permission, and is recorded with the caller.
+`complete` marks an `ended` session complete (the `session.complete` grant for a human; for
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
+its attention ends, it leaves the standard views at once, and the reaper is told the owner
+has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
+while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
+its launcher and incognito flag are copied from the original and the caller is recorded as
+`resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
+refused until the reconciler confirms it. An ended session otherwise leaves the standard views after `view_clear_after`
+([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
+`prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
+monitor line (or `ah session show`) lists the options as software-issued ids
+(`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
+The daemon on the session's executor remembers the question it detected, translates the
+option into keystrokes through the agent's TUI adapter (navigating from the live
+highlight), and takes the session's input lock (which an attached person's input also
+takes). It re-verifies the remembered question against the live screen before and
+during sending, and otherwise sends nothing, prints the current question with its new
+option ids and exits with status 3, with the reason on stderr like the failed-prompt
+case above. A repeated option id is idempotent. `--text` fills a free-text option (no control characters, at most `answer_text_max` characters, delivered as a bracketed paste where the TUI enables it and verified before Enter);
+`--keys ... --question` is the escape hatch for a TUI with no recognized option list.
+This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
+`task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
+consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
+The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried,
+beside the event id `ah inbox watch --since` takes.
 
 ---
 

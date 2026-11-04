@@ -528,6 +528,98 @@ ah workspace templates show <NAME> [--json]
        guaranteeing zero destructive overwrites on existing repositories.
      - When connected to an enrolled server, reconciles the template's persistent
        agents (`@coordinator`, `@spec-index`) and recurring scheduled tasks.
+- **`ah repo init --template <NAME>`** is an alias for `ah workspace init
+--template <NAME> <PATH>` with the repository as a single-repo workspace
+  (`--path`, `--dry-run`, `--set`, `--with` and `--json` are forwarded; no agent
+  runs). See [CLI → Repo](CLI/repo.md#ah-repo-init).
+
+### Materialization Details
+
+_Added 2026-11-04 during milestone M3 (`crates/ah-cli/src/workspace_template.rs`,
+`workspace_cmd.rs`), where the sections above are silent. The reference for the
+commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
+
+- **Planning is separate from writing.** The command computes a
+  `WorkspaceTemplatePlan` (the `.ah-workspace` action, every managed
+  configuration key marked add / update / unchanged against the current
+  workspace file, the roles, escalation, schedules and triggers, the
+  directories and READMEs to create or keep, and the setup hints) and validates
+  all of it before the first write. `--dry-run` stops there; `--json` prints the
+  plan as `{ "dry_run", "plan", "applied" }`. A refused `--set`, an unknown
+  template, a pinned key, a directory or a managed path (`.agents`,
+  `.agents/workspace.toml`, `.ah-workspace`) that is a symlink leaving the
+  workspace or a merged organization that does not validate (`OrgContext::from_config`)
+  changes nothing.
+- **Keys written** at the workspace-file scope, as a format-preserving
+  compare-and-swap patch:
+
+  | Key                                                  | Source                                                                                                                                                       |
+  | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `extensions.<template>.enabled`, `.options.<key>`    | the template and its resolved `[[options]]`, typed by the option schema (the zero-human contract's values live here)                                         |
+  | `workspace_template.name`, `.autonomy_mode`          | the applied template                                                                                                                                         |
+  | `workspace_template.enabled_practices`               | `enabled_practices`, all of them, resolvable or not                                                                                                          |
+  | `workspace_template.connectors`                      | the union of every `--with` connector requested so far                                                                                                       |
+  | `extensions.<practice>.enabled`, `.options.<option>` | only for a practice whose Extension resolves and carries `categories = ["practice"]`; the option must be declared by the practice and is typed by its schema |
+  | `extensions.<connector>.enabled`                     | `--with`, only for a connector whose Extension resolves                                                                                                      |
+  | `[[org.roles]]`                                      | `roles`: `id`, `description` (the role `title`) and `grants`; merged by `id`                                                                                 |
+  | `org.spend.<role>.monthly-usd`                       | the role's resolved `monthly_spend_usd`                                                                                                                      |
+  | `org.escalation.<category>`                          | `escalation`                                                                                                                                                 |
+  | `schedules.<id>`, `triggers.<id>`                    | `schedules` / `triggers`, one table per id with kebab-case keys (`owner-role`) and `enabled = true`                                                          |
+  | `question_automation.mode`                           | the `question_automation_mode` option of a `zero-human` template (default `oracle-consensus`)                                                                |
+
+  `[[org.roles]]` has no `title` or `department` field, so the role title is its
+  description and the department tag is not carried into the workspace file. A
+  consumer that needs it (the Org-Chart view) reads it from the template
+  manifest named by `workspace_template.name`.
+
+- **Merge semantics.** Template-managed keys are set to their resolved values on
+  every run (a re-run converges, and `--dry-run` shows each `update` before it
+  happens); every other key, comment and `[[org.roles]]` entry in the file is
+  untouched. A role with the template's `id` is updated field by field. A
+  `[org.roles]` written as an inline array instead of `[[org.roles]]` tables is
+  refused rather than rewritten.
+- **Unresolved practices are setup hints, not failures.** The template's
+  practices are named by the template specification and some are not defined by
+  [Enabled Practices](Enabled-Practices.md#the-standard-practice-set) yet. Writing
+  `extensions.<name>.enabled = true` for an Extension that does not exist would
+  make every launch in the workspace refuse, so such a practice (and its
+  `practice_options`) is not enabled; it is recorded in
+  `workspace_template.enabled_practices`, reported as a setup hint, and enabled
+  when the command is re-run after the Extension exists. The template's own
+  options are stored regardless, so `min_review_vendors` and the spend ceilings
+  are readable from `extensions.<template>.options.*` whether or not
+  `cross-vendor-review` exists.
+- **`--set` keys.** A key is a declared `[[options]]` key (validated by
+  `ExtraManifest::resolve_workspace_template`: type, enum membership,
+  interpolation, and the re-checks of spend cap and cron), or
+  `<practice>.<option>` for a practice in `enabled_practices`: validated by the
+  practice's own schema when its Extension resolves, otherwise accepted only
+  when the template's `practice_options` sets that key. Anything else, a pair
+  without `=`, and a key given twice fail closed. Values are never echoed in
+  malformed-pair diagnostics.
+- **`--with <connector>`.** An Extension that resolves (and is not a workspace
+  template) is enabled, and each `[[credentials]]` entry it declares is looked up
+  in the local vault by name without unlocking it: a missing or unverifiable
+  credential becomes a setup hint with the exact `ah credentials add --service
+<connector> --credential <name> --kind <kind>` command. A name that does not
+  resolve is accepted only if the template lists it in `recommended_connectors`
+  (those Extensions are not all shipped yet): it is recorded and hinted, not
+  enabled. Any other name is a typo and fails closed.
+- **`.ah-workspace`.** Written (with `--name`, without an identity: identity
+  comes from `ah workspace enroll`) only when the workspace has none. An
+  existing one is left byte for byte as it is, `--name` included; one that does
+  not parse is refused.
+- **Directories and READMEs.** A directory is created if missing; its `README.md`
+  is written with `create_new` only if absent, so a file that appears between
+  planning and writing is kept. A template directory that is, or passes through,
+  a symlink leaving the workspace or a non-directory is refused. So is `.agents`,
+  `.agents/workspace.toml` or `.ah-workspace` when it is a symlink leaving the
+  workspace, dangling, or of the wrong kind (a directory where a file is needed);
+  a symlink that stays inside the workspace is accepted for all of them. The
+  check runs before anything is read through or written to those paths, in the
+  dry run, and again immediately before writing.
+- **Pins.** A key an admin pinned below the workspace-file scope is refused by
+  the dry run and the real run alike, as `ah config set` refuses it.
 
 ## WebUI Org-Chart and Heartbeat View
 

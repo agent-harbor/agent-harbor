@@ -1,0 +1,29 @@
+#+TITLE: The session viewer panics when a moment's inline task entry is taller than the viewer
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-03)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ origin/agents 2026-11-03 (found while fixing the dropped-moment jump notice)
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs (get_display_structure)
+  :END:
+
+* Observed
+
+  =get_display_structure= computes =viewport_height - task_entry_height=
+  (about line 2109) without checking that the inline task entry fits. A test
+  that jumps to a held moment in a 10-row viewer panicked there with "attempt
+  to subtract with overflow" (debug build). A release build wraps instead,
+  so the display structure is built from a huge height.
+
+* Expected
+
+  The viewer renders any moment in any pane size: a task entry taller than
+  the viewer is clipped or scrolled, and a small pane never crashes the
+  viewer (specs/ah-agent-record.md, the live native view).
+
+* Suggested direction
+
+  Saturate or clamp the subtraction and decide what a too-tall entry shows.
+  Test at the view-model layer: a 10-row viewer, jump to a held moment whose
+  task entry needs more rows, and assert no panic and that the top of the
+  entry is visible.

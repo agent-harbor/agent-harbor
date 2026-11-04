@@ -394,6 +394,20 @@ contents at the snapshot point, which the viewer renders in the main viewport.
 - The timeline: select a moment to move to it
 - The instructions box at the bottom always stays visible
 
+**A pane shorter than the instructions box:** the viewer renders at any pane
+size. An instructions box given fewer rows than it needs first shortens its text
+area, down to the box's shortest layout, keeping its title and its action bar.
+Given fewer rows than that, it shows its top rows, from its title down, and is
+cut off at the bottom: the row the user types into stays visible when the box
+has at least four rows, its action bar is cut off, and the text cursor is
+hidden while its row is cut off. When the box needs at least as many rows as
+the pane has above the status row, no terminal lines are shown beside it; drawn
+inline at the moment's line, it starts on the pane's top row, with the window
+starting at that line even when that is past the newest full screen. A box
+that fits beside terminal lines is drawn inline just above the moment's line,
+which stays visible below it as the branch point, and a jump to the moment
+scrolls until both are on screen.
+
 ### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
 
 The SessionViewer and the Agent Activity TUI (see

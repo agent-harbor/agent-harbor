@@ -7,7 +7,7 @@
 //! place a test asks "which snapshots daemon may I talk to?", and its one
 //! refusal is the machine-wide daemon — the one whose allowlist holds the
 //! host's real datasets, `/home` among them
-//! (`issues/2026-10-31-a-launch-with-fs-snapshots-disable-snapshots-the-whole-home-dataset-on-every-tool-call.org`).
+//! (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`).
 //!
 //! The refusal used to be reachable only on Linux, because the directory it
 //! compares against was `#[cfg(target_os = "linux")]` (2307a385f): off Linux
