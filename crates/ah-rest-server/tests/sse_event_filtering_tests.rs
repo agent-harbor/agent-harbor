@@ -588,6 +588,10 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
         SessionEvent::SessionAwaitingInputKind(_) => "SessionAwaitingInputKind",
+        SessionEvent::SessionGitCommitAttributed(_) => "SessionGitCommitAttributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "SessionPullRequestAttributed",
+        SessionEvent::SessionRepoInventorySample(_) => "SessionRepoInventorySample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "SessionDeepResearchCompleted",
     }
 }
 

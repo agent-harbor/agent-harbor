@@ -4590,6 +4590,25 @@
           "unknown"
         ]
       },
+      "BadgeForgeKind": {
+        "type": "string",
+        "description": "The forge a session-attributed pull/merge request lives on\n(`specs/Public-Telemetry-Badges.md` § \"Recorded `.ahr` Event Payloads\").",
+        "enum": [
+          "github",
+          "gitlab",
+          "gitea",
+          "other"
+        ]
+      },
+      "BadgePullRequestState": {
+        "type": "string",
+        "description": "What a session did to a pull/merge request.",
+        "enum": [
+          "opened",
+          "updated",
+          "merged"
+        ]
+      },
       "BatchFailure": {
         "type": "object",
         "description": "One failed entry in a batch resolve.",
@@ -7146,6 +7165,17 @@
             "description": "The name, unique within the caller's team."
           }
         }
+      },
+      "DeepResearchProvider": {
+        "type": "string",
+        "description": "The deep-research provider that produced a research brief.",
+        "enum": [
+          "chatgpt_pro",
+          "gemini_deep_research",
+          "claude_research",
+          "perplexity",
+          "other"
+        ]
       },
       "DeleteAgentHarborFsBranchResponse": {
         "type": "object",
@@ -16247,6 +16277,56 @@
           }
         }
       },
+      "SessionDeepResearchCompletedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a deep-research run of the session produced a brief.",
+        "required": [
+          "session_id",
+          "provider",
+          "brief_id",
+          "completed_at",
+          "timestamp"
+        ],
+        "properties": {
+          "brief_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Stable hash of the produced brief artifact (never its content)."
+          },
+          "completed_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "When the research completed, RFC 3339."
+          },
+          "provider": {
+            "$ref": "#/components/schemas/DeepResearchProvider",
+            "description": "The research provider."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session that ran the research. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          }
+        }
+      },
       "SessionDelegationEvent": {
         "type": "object",
         "description": "Delegation lifecycle event",
@@ -17680,6 +17760,98 @@
               }
             ],
             "description": "The kind of the wait that the preceding `SessionAwaitingInput` opened\n(LU-M5, `specs/Live-Upgrades.md` § Safe checkpoint). Appended last so\nevery earlier SSZ union index is unchanged. Producers emit it after the\n`SessionAwaitingInput` it refines, so a peer that does not know it still\nsees the park."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitAttributedEvent",
+                "description": "Badge attribution: a Git commit the session created\n(`specs/Public-Telemetry-Badges.md`). This and the three variants after\nit are appended after every earlier variant so their SSZ union indices\nare unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_attributed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a Git commit the session created\n(`specs/Public-Telemetry-Badges.md`). This and the three variants after\nit are appended after every earlier variant so their SSZ union indices\nare unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestAttributedEvent",
+                "description": "Badge attribution: a pull/merge request the session opened, updated or\nmerged through the forge CLI."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_attributed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a pull/merge request the session opened, updated or\nmerged through the forge CLI."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRepoInventorySampleEvent",
+                "description": "Badge attribution: a workspace repository's tracked size at session end."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_repo_inventory_sample"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a workspace repository's tracked size at session end."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionDeepResearchCompletedEvent",
+                "description": "Badge attribution: a deep-research brief the session produced."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_deep_research_completed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: a deep-research brief the session produced."
           }
         ]
       },
@@ -18291,6 +18463,99 @@
             "type": "integer",
             "format": "int64",
             "description": "Total bytes hashed for file and symlink payloads.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionGitCommitAttributedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a Git commit created **inside** an Agent Harbor session\n(`specs/Public-Telemetry-Badges.md` § \"Session-Level Git & PR Attribution\").\n\nEmitted at session finalization for the commits of the session's\n`start..end` range, and by the command-trace observer for commits a traced\n`git` process of the session created. The repository is identified only by\nits blinded `repo_fingerprint`: no repository name, URL, path, branch or\ncommit message is ever carried.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "project_fingerprint",
+          "commit_sha",
+          "parent_shas",
+          "authored_at",
+          "lines_added",
+          "lines_removed",
+          "doc_lines_delta",
+          "timestamp"
+        ],
+        "properties": {
+          "authored_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit's author date, RFC 3339."
+          },
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The created commit's object id (40 or 64 lowercase hex chars)."
+          },
+          "doc_lines_delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Net line delta in documentation paths (`*.md`, `*.org`, `*.rst`,\n`docs/**`, `specs/**`)."
+          },
+          "lines_added": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Added lines (`git diff-tree --numstat`, binary files excluded).",
+            "minimum": 0
+          },
+          "lines_removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Removed lines (`git diff-tree --numstat`, binary files excluded).",
+            "minimum": 0
+          },
+          "parent_shas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The commit's parent object ids, in parent order."
+          },
+          "project_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: `SHA256(\"ah-badge-project-v1:\" || identity)`."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: `SHA256(\"ah-badge-repo-v1:\" || identity)`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that created the commit. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) at which the commit was observed.",
             "minimum": 0
           }
         }
@@ -19630,6 +19895,78 @@
           }
         }
       },
+      "SessionPullRequestAttributedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a pull/merge request a session created, updated or\nmerged through the forge CLI (`gh pr …`, `glab mr …`).",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "state",
+          "observed_at",
+          "timestamp"
+        ],
+        "properties": {
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "head_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit at the tip of the request's branch, when the session's\ncheckout shows it; empty when it is not known (a request merged by\nnumber from another branch)."
+          },
+          "observed_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "When the forge CLI command completed, RFC 3339."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that acted on the request. UTF-8 encoded."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BadgePullRequestState",
+            "description": "What the session did to the request."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          }
+        }
+      },
       "SessionRateLimitWaitCompletedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
@@ -19768,6 +20105,62 @@
           "kind": {
             "type": "string",
             "description": "Reference kind. Always `session`."
+          }
+        }
+      },
+      "SessionRepoInventorySampleEvent": {
+        "type": "object",
+        "description": "Badge attribution: the tracked size of one workspace repository at\nsession end.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "tracked_code_loc",
+          "tracked_doc_loc",
+          "tracked_test_count",
+          "timestamp"
+        ],
+        "properties": {
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars (see [`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session whose end state was sampled. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of the sample.",
+            "minimum": 0
+          },
+          "tracked_code_loc": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tracked non-blank, non-vendored, non-documentation lines.",
+            "minimum": 0
+          },
+          "tracked_doc_loc": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tracked non-blank documentation lines (`docs/`, `specs/`,\n`milestones/`, `*.md`, `*.org`).",
+            "minimum": 0
+          },
+          "tracked_test_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Discovered test count.",
+            "minimum": 0
           }
         }
       },

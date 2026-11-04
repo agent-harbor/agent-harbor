@@ -45,6 +45,24 @@ pub enum Request {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`. The recorder accepts
     /// one per recording.
     TuiInjection(Vec<u8>),
+    /// A deep-research run inside the recorded session produced a brief
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"). The
+    /// recorder records it as its own session's `SessionDeepResearchCompleted`
+    /// event: the sender never names the session. Appended last, so every
+    /// earlier variant keeps its union index.
+    DeepResearchCompleted(DeepResearchCompletedPayload),
+}
+
+/// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
+/// brief id (never the brief) and when the brief completed.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DeepResearchCompletedPayload {
+    /// The research provider.
+    pub provider: ah_rest_api_contract::DeepResearchProvider,
+    /// `hex(SHA256("ah-badge-brief-v1:" || brief))`, UTF-8.
+    pub brief_id: Vec<u8>,
+    /// Unix seconds at which the brief completed.
+    pub completed_at: u64,
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -155,6 +173,17 @@ pub enum IpcCommand {
     /// validates it.
     TuiInjection {
         decision: Vec<u8>,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record a deep-research brief of the recorded session
+    /// ([`Request::DeepResearchCompleted`]).
+    DeepResearchCompleted {
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        /// The blinded brief id. The handler refuses anything that is not a
+        /// 64-character lowercase hex digest, so no brief text, name or path
+        /// a confused sender put there is ever recorded.
+        brief_id: String,
+        completed_at: u64,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -330,6 +359,27 @@ async fn handle_connection(
 
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let command = match request {
+        Request::DeepResearchCompleted(payload) => {
+            match String::from_utf8(payload.brief_id) {
+                Ok(brief_id) if is_brief_id(&brief_id) => IpcCommand::DeepResearchCompleted {
+                    provider: payload.provider,
+                    brief_id,
+                    completed_at: payload.completed_at,
+                    response_tx,
+                },
+                // Answered here: the recorder never sees a brief id that
+                // could be anything other than a blinded digest.
+                _ => {
+                    return write_response(
+                        reader.into_inner(),
+                        &Response::error(
+                            "brief_id is not a 64-character lowercase hex digest".into(),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         Request::Snapshot((snapshot_id, label)) => IpcCommand::Snapshot {
             snapshot_id,
             label: String::from_utf8_lossy(&label).into_owned(),
@@ -357,19 +407,23 @@ async fn handle_connection(
 
     // Wait for recorder to process snapshot and respond
     let response = response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
+    write_response(reader.into_inner(), &response).await
+}
 
-    // Send length-prefixed response
+/// Send one length-prefixed response and flush it.
+async fn write_response(mut stream: BoxedIpcStream, response: &Response) -> io::Result<()> {
     let response_bytes = response.as_ssz_bytes();
     let response_len = response_bytes.len() as u32;
-
-    let mut stream = reader.into_inner();
     stream.write_all(&response_len.to_le_bytes()).await?;
     stream.write_all(&response_bytes).await?;
     stream.flush().await?;
-
-    debug!("Sent snapshot response: success={}", response.is_success());
-
+    debug!("Sent IPC response: success={}", response.is_success());
     Ok(())
+}
+
+/// Whether `value` is a blinded brief id: 64 lowercase hex characters.
+fn is_brief_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// IPC client for sending snapshot notifications
@@ -397,6 +451,25 @@ impl IpcClient {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`).
     pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
         self.send_request(Request::TuiInjection(decision)).await
+    }
+
+    /// Tell the recorder a deep-research run of its session produced the
+    /// brief whose blinded id is `brief_id`
+    /// ([`Request::DeepResearchCompleted`]).
+    pub async fn notify_deep_research_completed(
+        &self,
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        brief_id: &str,
+        completed_at: u64,
+    ) -> io::Result<Response> {
+        self.send_request(Request::DeepResearchCompleted(
+            DeepResearchCompletedPayload {
+                provider,
+                brief_id: brief_id.as_bytes().to_vec(),
+                completed_at,
+            },
+        ))
+        .await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {
@@ -591,5 +664,95 @@ mod tests {
         );
 
         server.shutdown().await;
+    }
+
+    /// The deep-research notification travels the real socket: the recorder
+    /// receives the provider, the blinded brief id and the completion time,
+    /// and its answer reaches the sender. A brief id that is not a blinded
+    /// digest (here, brief text) is refused by the server before the
+    /// recorder sees it, so it can never be recorded.
+    #[tokio::test]
+    async fn deep_research_completed_reaches_the_recorder_and_refuses_unblinded_ids() {
+        use ah_rest_api_contract::DeepResearchProvider;
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+        let brief_id = "ab".repeat(32);
+
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::DeepResearchCompleted {
+                    provider,
+                    brief_id,
+                    completed_at,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(Response::success(0, 7, 9));
+                    (provider, brief_id, completed_at, commands)
+                }
+                other => panic!("expected a deep-research command, got {other:?}"),
+            }
+        });
+
+        let client = IpcClient::new(socket_path);
+        let response = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::GeminiDeepResearch,
+                &brief_id,
+                1_700_000_000,
+            )
+            .await
+            .expect("send");
+        assert!(response.is_success(), "{response:?}");
+        let (provider, received, completed_at, mut commands) =
+            recorder.await.expect("recorder task");
+        assert_eq!(provider, DeepResearchProvider::GeminiDeepResearch);
+        assert_eq!(received, brief_id);
+        assert_eq!(completed_at, 1_700_000_000);
+
+        let refused = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::Other,
+                "Findings: the private roadmap",
+                1,
+            )
+            .await
+            .expect("send");
+        assert!(
+            refused.error_message().is_some_and(|m| m.contains("brief_id")),
+            "an unblinded brief id is refused: {refused:?}"
+        );
+
+        // The refusal was answered before any command was queued.
+        assert!(
+            commands.try_recv().is_err(),
+            "the refused notification never reached the recorder"
+        );
+        server.shutdown().await;
+    }
+
+    /// The new variant is appended: every earlier request keeps its SSZ
+    /// union selector, so a recorder built before it still decodes them.
+    #[test]
+    fn deep_research_completed_is_appended_after_every_earlier_request() {
+        assert_eq!(Request::snapshot(1, String::new()).as_ssz_bytes()[0], 0);
+        assert_eq!(Request::Activity(true).as_ssz_bytes()[0], 2);
+        assert_eq!(Request::TuiInjection(Vec::new()).as_ssz_bytes()[0], 3);
+        let request = Request::DeepResearchCompleted(DeepResearchCompletedPayload {
+            provider: ah_rest_api_contract::DeepResearchProvider::ChatgptPro,
+            brief_id: "0".repeat(64).into_bytes(),
+            completed_at: 5,
+        });
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(bytes[0], 4);
+        assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
     }
 }

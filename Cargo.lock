@@ -1018,6 +1018,7 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.16"
 dependencies = [
+ "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-domain-types",
  "ah-hang-diag",
@@ -1027,6 +1028,7 @@ dependencies = [
  "llm-api-proxy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -1173,6 +1175,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-badge-attribution"
+version = "0.6.16"
+dependencies = [
+ "ah-rest-api-contract",
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-billing"
 version = "0.0.1"
 dependencies = [
@@ -1304,6 +1319,7 @@ dependencies = [
  "ah-automation-pacing",
  "ah-automation-sessions",
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
@@ -1700,6 +1716,7 @@ name = "ah-command-trace-server"
 version = "0.6.16"
 dependencies = [
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
@@ -3636,6 +3653,7 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",

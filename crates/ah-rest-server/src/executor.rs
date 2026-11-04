@@ -994,6 +994,10 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxySilence(_) => "proxy_silence",
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 

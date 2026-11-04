@@ -1243,6 +1243,10 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxySilence(_) => "proxy_silence",
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 
@@ -1420,6 +1424,25 @@ fn event_label(event: &SessionEvent) -> String {
         ),
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
+        }
+        // Badge attribution labels carry counts only: never a repository
+        // name, a commit message or a fingerprint.
+        SessionEvent::SessionGitCommitAttributed(event) => format!(
+            "Commit attributed: +{} / -{} lines",
+            event.lines_added, event.lines_removed
+        ),
+        SessionEvent::SessionPullRequestAttributed(event) => format!(
+            "Pull request attributed: {} #{} {}",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.state.as_str()
+        ),
+        SessionEvent::SessionRepoInventorySample(event) => format!(
+            "Repository inventory: {} code lines, {} doc lines, {} tests",
+            event.tracked_code_loc, event.tracked_doc_loc, event.tracked_test_count
+        ),
+        SessionEvent::SessionDeepResearchCompleted(event) => {
+            format!("Deep research brief completed: {}", event.provider.as_str())
         }
         SessionEvent::InvestigationVerdict(event) => format!(
             "Silence investigation: {}{}",

@@ -134,6 +134,7 @@ config-core = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-badge-attribution = { workspace = true }
 ah-device-id = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
