@@ -1,4 +1,4 @@
-#+TITLE: =ah enroll status= reports a connected automatic (=source=auto=) enrollment as =(daemon offline)=, because it asks only the enrollment-agent's socket and never the per-user daemon that owns =auto= rows
+#+TITLE: =ah enroll status= reports a connected automatic (=source=auto=) enrollment as =(daemon offline)=, because it asks only the enrollment-agent's socket and never the per-user daemon that owns =auto= rows, and =ah enroll pause= / =resume= never reach the =auto= rows either
 
 * Issue
   :PROPERTIES:
