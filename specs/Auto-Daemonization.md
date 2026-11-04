@@ -1407,18 +1407,20 @@ one row per enrollment across both owners.
 
 Agent Harbor's background process is **not** something onboarding installs. The
 service artifacts are laid down once, by the installer or the OS package, using
-the privileges that step already has. What onboarding (and the GUI settings, and
-the CLI) toggles afterwards is **which modes of that already-installed software
-are live**. Every toggle below is a data change plus, at most, a per-user
-registration; none of them prompts for a password, and none of them re-runs an
-installer.
+the privileges that step already has; that includes the per-user startup
+service, which installing Agent Harbor always registers
+([Packaging.md](Packaging.md) § _Installed Services vs. Activated Modes_). What
+onboarding (and the GUI settings, and the CLI) toggles afterwards is **which
+modes of that already-installed software are live**. Every toggle below is a
+data change plus, at most, a per-user registration; none of them prompts for a
+password, and none of them re-runs an installer.
 
 Three scopes, with different owners:
 
 | Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
 | **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
-| **Per-user resident registration** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)           | Written by AH itself, because writing into the user's own login items needs no privilege                                                                                                          | `ah server autostart enable`                                         | **No**                           |
+| **Per-user startup service** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)                 | The installer (Nix modules, packages), or AH itself where no installer did, because writing into the user's own login items needs no privilege                                                    | `daemon.autostart` (`ah server autostart enable`)                    | **No**                           |
 | **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah server remote-tasks`, Tier-1 settings                            | **No**                           |
 
 That split is why onboarding can offer meaningful switches without ever showing
@@ -1427,13 +1429,13 @@ are per-user registrations and configuration.
 
 ### The mode matrix
 
-| Mode                       | What it means                                                                                                                          | Default                                                        | Off behavior                                                                      |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                     | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
-| **Start at startup**       | The per-user resident registration is active, so the daemon (and the Tier-1 launcher / tray it hosts) comes up without the user asking | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                           |
-| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                     | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
-| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                              | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
-| **Always-on voice**        | Leader-keyword listening                                                                                                               | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
+| Mode                       | What it means                                                                                                                           | Default                                                        | Off behavior                                                                      |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                      | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
+| **Start at startup**       | `daemon.autostart` is on, so the startup service brings the daemon (and the Tier-1 launcher / tray it hosts) up without the user asking | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                           |
+| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                      | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
+| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                               | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
+| **Always-on voice**        | Leader-keyword listening                                                                                                                | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
 
 The first four rows are genuinely independent, and the interesting combinations
 are real:
@@ -1492,26 +1494,67 @@ ah server autostart enable|disable|status        # start at startup
 ah server remote-tasks enable|disable|status     # accept remote tasks
 ```
 
-Per-platform registration for `autostart`, reusing the three backends that
-`crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher
-rather than growing a fourth:
+**Run at startup is a setting, not a registration** (product-owner decision of
+2026-11-04). The per-user startup service is always registered: by the
+installer ([Packaging.md](Packaging.md) § _Installed Services vs. Activated
+Modes_), or, where no installer did, by the first `ah server autostart enable`
+or `disable`. One user setting, `daemon.autostart`
+([Configuration.md](Configuration.md)), decides what the service does when it
+starts. The service runs `ah server start --no-access-point-loop --at-startup`,
+and `--at-startup` reads the setting before anything else:
 
-| Platform | Mechanism                                                                                                                                                                                         |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS    | `~/Library/LaunchAgents/<label>.plist` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`                                                                                                             |
-| Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
-| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
+- **Off** (the default on a machine that never ran onboarding): the service
+  exits with status 0 at once. It takes no instance lock, binds nothing and
+  enrolls nothing. The supervisor counts the exit as a success and does not
+  restart it; on Linux the unit ends `inactive`. Nothing runs until the user
+  launches the app or an `ah` command, which spawns a daemon on demand as it
+  always does.
+- **On**: the service starts the daemon, which enrolls the machine
+  (_Automatic fleet enrollment_) when a platform session exists and
+  `daemon.accept-remote-tasks` allows it.
 
-On Linux the unit is started at once, and at every login, whether or not an
-on-demand daemon is already running. Beside a running daemon its own daemon
-finds the instance lock held and exits with status 3
-([CLI/server.md](CLI/server.md) § `ah server start`), which the unit lists in
-`SuccessExitStatus=`: the unit ends inactive instead of restarting in a loop,
-and the running daemon keeps serving. When that daemon later idles out or
-stops, the unit is not started again until the next login; the next `ah`
-command spawns a daemon on demand, as it would with the mode off. A unit
-written without that status reads stale, so the daemon's self-heal rewrites
-it.
+`ah login` does not change the setting: signing in is a separate gesture from
+choosing to run at startup.
+
+The user changes the setting at any time, from the GUI or TUI settings or the
+CLI, and the change takes effect without reinstalling anything:
+
+- `ah server autostart enable` sets `daemon.autostart = true`, registers the
+  startup service if no registration exists yet (or rewrites a stale one that
+  AH registered), and starts the service now **unless a daemon is already
+  running**, in which case that daemon keeps serving and the service starts
+  at the next login.
+- `ah server autostart disable` sets `daemon.autostart = false`, registers the
+  service the same way if no registration exists yet, and leaves it
+  registered. It does not stop a running daemon, which idles out as any
+  on-demand daemon does; at the next login the service exits without starting
+  one.
+
+A registration whose environment names an installer
+(`AH_STARTUP_SERVICE_MANAGER`, [Packaging.md](Packaging.md)) belongs to that
+installer: `enable` and `disable` change only the setting, and neither they
+nor the daemon's self-heal rewrite or remove it.
+
+Per-platform registration, one identity on every channel and reusing the
+backends `crates/ah-background/src/autostart.rs` already implements for the
+Tier-1 launcher rather than growing a fourth:
+
+| Platform | Mechanism                                                                                                                                                                                                                                                                                                                                       |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive` false                                                                                                                                                                                                             |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service` (under `$XDG_CONFIG_HOME/systemd/user/`, or a system-wide user-unit directory when the NixOS module installs it), `WantedBy=default.target`, `Restart=on-failure`, `SuccessExitStatus=3`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor` (no UAC prompt, unlike an SCM service)                                                                                                                                                                                                                                |
+
+At every login the service starts whether or not an on-demand daemon is
+already running. Beside a running daemon, with the setting on, its daemon finds
+the instance lock held and exits with status 3 ([CLI/server.md](CLI/server.md)
+§ `ah server start`). The unit lists 3 in `SuccessExitStatus=`, and the
+LaunchAgent is not kept alive, so the service ends instead of restarting in a
+loop, and the running daemon keeps serving. When that daemon later idles out
+or stops, the service is not started again until the next login; the next
+`ah` command spawns a daemon on demand. A registration AH wrote without that
+status, or without `--at-startup`, reads stale, so the next `enable`,
+`disable` or daemon self-heal rewrites it.
 
 Four properties are non-negotiable:
 
@@ -1523,10 +1566,12 @@ Four properties are non-negotiable:
 - **Idempotent and self-healing.** Enabling twice is a no-op; a registration
   pointing at a stale binary path (after an upgrade or a new Nix generation) is
   rewritten in place on the next `enable` or daemon start.
-- **Honest status.** `status` reports what the platform supervisor actually
-  says, not what AH last wrote — a registration removed behind AH's back reads
-  `disabled`, and a machine whose package never shipped a resident unit reads
-  `unmanaged`.
+- **Honest status.** `status` reports the setting and, separately, what the
+  platform supervisor actually says, not what AH last wrote — a registration
+  removed behind AH's back reads `disabled`, a machine whose package never
+  shipped a resident unit reads `unmanaged`, a registration an installer owns
+  names that installer, and a service whose last run failed says so, with the
+  supervisor's result and exit status.
 - **Off is a supported configuration, not a degraded one.** With both toggles
   off, every local feature still works through on-demand spawn. Nothing in the
   product may treat "off" as an error state to nag about.

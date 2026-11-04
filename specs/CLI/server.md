@@ -439,6 +439,13 @@ OPTIONS (hidden / internal — used by the auto-daemonization spawner)
                               forwards to when `--no-access-point-loop`
                               is set. Matches `ah daemon serve
                               --remote-server`.
+  --at-startup                Set only by the per-user startup service
+                              (`ah server autostart`). Reads the "run at
+                              startup" setting (`daemon.autostart`) first:
+                              unless it is true, exits with status 0 at
+                              once, without taking the instance lock or
+                              starting a daemon. On-demand spawns and
+                              hot-upgrade successors never pass it.
 ```
 
 BEHAVIOR:
@@ -467,9 +474,16 @@ BEHAVIOR:
   predecessor drained exits the same way. A start that fails with any other
   error exits with status 1. The distinct status lets a
   supervisor tell "a daemon is already serving" from "the daemon could not
-  start": the per-user login unit `ah server autostart enable` writes on Linux
-  lists 3 in `SuccessExitStatus=`, so its `Restart=on-failure` does not start
-  it again, every few seconds, beside a daemon that is already running.
+  start": the per-user startup unit lists 3 in `SuccessExitStatus=`, so its
+  `Restart=on-failure` does not start it again, every few seconds, beside a
+  daemon that is already running.
+- With `--at-startup` and the "run at startup" setting off
+  (`daemon.autostart` unset or not `true`), `ah server start` prints
+  "run at startup is off" to standard error and exits with status **0**
+  before it takes the instance lock (product-owner decision of 2026-11-04).
+  The supervisor counts that exit as a success and does not restart the
+  service; on Linux the unit ends `inactive`. The setting is read from the
+  same configuration every `ah` command resolves.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
@@ -577,8 +591,9 @@ DESCRIPTION
   Neither command installs software. Service artifacts are laid down once by
   the installer or the OS package, with the privileges that step already has
   (see Packaging.md). These commands activate *modes* of already-installed
-  software: `autostart` writes a per-user login registration, `remote-tasks`
-  writes a config key and reconciles a data row. Neither prompts for a
+  software: `autostart` writes a config key (and the per-user startup service
+  registration where no installer wrote one), `remote-tasks` writes a config
+  key and reconciles a data row. Neither prompts for a
   password. The full mode model — including the modes onboarding does not ask
   about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
   §"Resident modes".
@@ -586,20 +601,57 @@ DESCRIPTION
 ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  Activates the per-user login registration so the server, and the Tier-1
-  launcher and tray it hosts, come up without the user asking. With it off,
-  every `ah` command still spawns the server on demand — that is the floor, not
-  a degraded mode.
+  The "run at startup" setting, `daemon.autostart`. The per-user startup
+  service is always registered (by the installer, or by the first `enable` or
+  `disable` where no installer did); the setting decides whether that service
+  starts the server, and the Tier-1 launcher and tray it hosts, at login, or
+  exits at once (product-owner decision of 2026-11-04). With it off, every
+  `ah` command still spawns the server on demand — that is the floor, not a
+  degraded mode. Signing in (`ah login`) does not change it.
 
-  Registration per platform, through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements:
-    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
-    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
-    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+  enable   Sets `daemon.autostart = true` in the user configuration.
+           Registers the startup service if there is no registration, or
+           rewrites in place one AH registered that has gone stale. Starts it
+           now only when no daemon is running; beside a running daemon it
+           leaves that daemon serving and the service starts at the next login.
+  disable  Sets `daemon.autostart = false`. Registers the service the same way
+           if there is no registration, and leaves it registered; it does not
+           stop a running daemon. At the next login the service exits with
+           status 0 without starting one.
+  status   Reports the setting and the registration separately.
+
+  A write the configuration pins forbid (a system-scope pin on
+  `daemon.autostart` or on `[daemon]`) is refused with the pin's message, and
+  nothing is registered or written.
+
+  Registration per platform, one identity on every channel, through the same
+  backends `crates/ah-background/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/com.agent-harbor.daemon.plist
+             + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/agent-harbor-daemon.service
+             + systemctl --user enable --now (or the system-wide user unit of
+             the same name the NixOS module installs)
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value
+             "Agent Harbor"
+
+  A registration whose environment carries `AH_STARTUP_SERVICE_MANAGER`
+  (the Nix modules set `home-manager`, `nixos` or `nix-darwin`) belongs to
+  that installer: `enable` and `disable` change only the setting, and report
+  `managed_by` instead of rewriting or removing it.
 
   On Linux with user lingering disabled the command reports that Agent Harbor
   will start at login rather than at boot and prints the `loginctl enable-linger`
   command; it never runs it, because lingering is a system-level policy change.
+
+  The JSON report carries `run_at_startup` (the setting), `state` (the
+  registration: enabled | disabled | unmanaged | unsupported), `registration`,
+  `managed_by` (absent when AH owns the registration), `stale`, `last_run`
+  (what the supervisor last recorded for the service, when it answers: on
+  Linux `systemctl --user show`'s `ActiveState`, `Result` and
+  `ExecMainStatus`; on macOS `launchctl print`'s state and last exit code)
+  and `mode_status`, whose `enabled` is true only when the setting is on and
+  the registration is enabled. When the last run failed, the text output and
+  `notes` say so, with the result and exit status.
 
 ah server remote-tasks
   "Let me start tasks on this computer from anywhere."
@@ -634,8 +686,8 @@ SHARED NOTES
     place on the next `enable` or daemon start.
   - `status` reports what the platform supervisor and the daemon actually say,
     not what AH last wrote — a registration removed behind AH's back reads
-    `disabled`, and a build whose package ships no resident unit reads
-    `unmanaged`.
+    `disabled`, a build whose package ships no resident unit reads
+    `unmanaged`, and a service whose last run failed is reported as failed.
   - Both off is a supported configuration. Nothing in the product treats it as
     an error state to nag about.
   - `autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may
