@@ -119,6 +119,20 @@ pub const DAEMON_APP: AutostartApp = AutostartApp {
 /// `EnvironmentVariables`); launchd has no documented place for metadata.
 pub const STARTUP_SERVICE_MANAGER_ENV: &str = "AH_STARTUP_SERVICE_MANAGER";
 
+/// The `systemd --user` units' start limit: at most
+/// [`STARTUP_SERVICE_START_LIMIT_BURST`] starts in this many seconds, after
+/// which systemd stops restarting the unit and marks it failed
+/// (`Result=start-limit-hit`, which `status` reports). The Nix modules use the
+/// same values.
+pub const STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS: u32 = 300;
+
+/// See [`STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS`].
+pub const STARTUP_SERVICE_START_LIMIT_BURST: u32 = 5;
+
+/// `ThrottleInterval` of a LaunchAgent that is kept alive after failures
+/// ([`AutostartSpec::keep_alive_after_failure`]); launchd's default is 10.
+pub const LAUNCHD_THROTTLE_INTERVAL_SECS: u32 = 300;
+
 /// Platform-specific login autostart backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1004,11 +1018,17 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
             spec.success_exit_statuses.iter().map(ToString::to_string).collect();
         format!("SuccessExitStatus={}\n", statuses.join(" "))
     };
+    // systemd.unit(5) `StartLimitIntervalSec=`/`StartLimitBurst=`: with
+    // `RestartSec=5s`, systemd's default limit (5 starts in 10s) is never
+    // reached, so a start that fails every time would be retried forever.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval>
     Ok(format!(
         "[Unit]\n\
          Description={description}\n\
          Documentation=https://github.com/agent-harbor/agent-harbor\n\
          After=graphical-session.target\n\
+         StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}\n\
+         StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -1044,10 +1064,18 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
     }
     // launchd.plist(5) `KeepAlive`: a dictionary with `SuccessfulExit = false`
     // restarts the job only when it exited unsuccessfully.
+    // launchd has no start limit, only `ThrottleInterval`: the least time
+    // between two spawns of the job (launchd.plist(5)). A crash after the job
+    // ran longer than that restarts at once; a start that fails every time is
+    // retried at that pace rather than every 10 seconds.
     let keep_alive = if spec.keep_alive_after_failure {
-        "\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n"
+        format!(
+            "\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\
+             \t<key>ThrottleInterval</key>\n\
+             \t<integer>{LAUNCHD_THROTTLE_INTERVAL_SECS}</integer>\n"
+        )
     } else {
-        "\t<false/>\n"
+        "\t<false/>\n".to_owned()
     };
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

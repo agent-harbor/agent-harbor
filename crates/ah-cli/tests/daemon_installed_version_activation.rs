@@ -1107,6 +1107,35 @@ fn nix_modules_install_the_startup_service_the_cli_manages() {
         "the LaunchAgent names its installer; {}",
         log.failure_hint()
     );
+
+    // --- Bounded restarts, the same values as the CLI's own unit and plist ---
+    use ah_core::resident::autostart::{
+        LAUNCHD_THROTTLE_INTERVAL_SECS, STARTUP_SERVICE_START_LIMIT_BURST,
+        STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+    };
+    for (installer, unit_section) in [
+        ("Home Manager", &hm["service"]["Unit"]),
+        ("NixOS", &nixos["service"]["unitConfig"]),
+    ] {
+        assert_eq!(
+            unit_section["StartLimitIntervalSec"],
+            STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            unit_section["StartLimitBurst"],
+            STARTUP_SERVICE_START_LIMIT_BURST,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+    }
+    assert_eq!(
+        service_config["ThrottleInterval"],
+        LAUNCHD_THROTTLE_INTERVAL_SECS,
+        "the LaunchAgent paces restarts of a start that keeps failing; {}",
+        log.failure_hint()
+    );
 }
 
 #[cfg(target_os = "macos")]

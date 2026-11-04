@@ -481,7 +481,8 @@ BEHAVIOR:
   exit 0 is the only status launchd's `KeepAlive = { SuccessfulExit = false; }`
   leaves alone, as launchd has no counterpart of systemd's
   `SuccessExitStatus=`. Every deliberate end of the startup service is
-  therefore 0, and its supervisor restarts it only after a crash. The systemd
+  therefore 0, and its supervisor restarts it only after a failure: a crash,
+  or a start that could not complete. The systemd
   unit still lists 3 in `SuccessExitStatus=`, for units an earlier release
   wrote, whose `ExecStart` lacks `--at-startup`.
 - With `--at-startup` and the "run at startup" setting off
@@ -491,6 +492,23 @@ BEHAVIOR:
   The supervisor counts that exit as a success and does not restart the
   service; on Linux the unit ends `inactive`. The setting is read from the
   same configuration every `ah` command resolves.
+- With `--at-startup` and a configuration that cannot be loaded at all (a
+  value the typed configuration refuses; a malformed file is only dropped
+  with a warning, which leaves the setting unset), the setting is unknown and
+  is read as **off**: `ah server start` prints that run at startup is treated
+  as off and why, and exits with status **0**, before anything else. Only the
+  user can fix the file, so a failing exit would only make the supervisor
+  retry a start that cannot succeed.
+- With `--at-startup` and the setting on, a start that then fails (a
+  configured REST port that is already taken, for example) is a
+  real failure and exits with status 1, so `status` reports it. The startup
+  service bounds the retries it causes: the `systemd --user` unit sets
+  `StartLimitIntervalSec=300` and `StartLimitBurst=5`, after which systemd
+  stops restarting it (`Result=start-limit-hit`), and the LaunchAgent sets
+  `ThrottleInterval` to 300 seconds. launchd has no start limit, so a start
+  that keeps failing is retried every five minutes instead of every ten
+  seconds, while a crash of a daemon that ran longer than that is restarted
+  at once.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 

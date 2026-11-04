@@ -222,6 +222,34 @@ pub enum ServerCommands {
 }
 
 impl ServerArgs {
+    /// Whether this is the per-user startup service: `ah server start
+    /// --at-startup`, or the flat form with the same flag.
+    pub fn is_startup_service(&self) -> bool {
+        match &self.command {
+            Some(ServerCommands::Start(args)) => args.at_startup,
+            None => self.access_point.at_startup,
+            Some(_) => false,
+        }
+    }
+}
+
+/// What the startup service prints when the configuration that holds
+/// `daemon.autostart` cannot be loaded, before it exits 0.
+///
+/// The setting is unknown, and the service reads an unknown setting as off,
+/// exactly as it reads an absent one: a malformed file is the user's to fix,
+/// and failing would make a supervisor that restarts failures (launchd's
+/// `KeepAlive = { SuccessfulExit = false; }`, systemd's `Restart=on-failure`)
+/// retry a start that cannot succeed until the file changes.
+pub fn startup_service_unreadable_config_message(error: &anyhow::Error) -> String {
+    format!(
+        "run at startup is treated as off because the configuration could not be loaded \
+         ({error:#}), so the startup service exits without starting a daemon; fix the \
+         configuration, then any `ah` command starts one on demand"
+    )
+}
+
+impl ServerArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
             Some(ServerCommands::Start(args)) => run_server_start(args, config).await,

@@ -1584,4 +1584,53 @@ fn test_launch_agent_keep_alive_after_failure_renders_successful_exit_false() {
         "the dictionary form keeps the plist parseable; {}",
         log.hint()
     );
+    // launchd has no start limit; a start that fails every time is paced by
+    // ThrottleInterval instead of launchd's 10-second default.
+    assert!(
+        kept.contains(&format!(
+            "\t<key>ThrottleInterval</key>\n\t<integer>{}</integer>\n",
+            ah_core::resident::autostart::LAUNCHD_THROTTLE_INTERVAL_SECS
+        )),
+        "a job kept alive after failures carries a ThrottleInterval; {}",
+        log.hint()
+    );
+    assert!(
+        !default.contains("ThrottleInterval"),
+        "a job that is not kept alive needs none; {}",
+        log.hint()
+    );
+}
+
+/// The `systemd --user` unit bounds its restarts: with `RestartSec=5s`,
+/// systemd's default start limit (5 in 10 s) is never reached, so without an
+/// explicit `StartLimitIntervalSec=`/`StartLimitBurst=` in `[Unit]` a start that
+/// fails every time would be retried forever.
+#[test]
+fn test_systemd_unit_bounds_its_restarts_with_a_start_limit() {
+    use ah_core::resident::autostart::{
+        STARTUP_SERVICE_START_LIMIT_BURST, STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+        render_linux_systemd_unit,
+    };
+    let mut log = TestLog::create("test_systemd_unit_bounds_its_restarts_with_a_start_limit");
+    let fixture = Fixture::new();
+    let unit = render_linux_systemd_unit(&fixture.spec()).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let unit_section = unit
+        .split("[Unit]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Unit] section");
+    for line in [
+        format!("StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}"),
+        format!("StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}"),
+    ] {
+        assert!(
+            unit_section.lines().any(|candidate| candidate == line),
+            "[Unit] must carry {line}; {}",
+            log.hint()
+        );
+    }
+    // With RestartSec=5s the burst must fit inside the interval, or the limit
+    // never triggers; checked when the test compiles.
+    const { assert!(STARTUP_SERVICE_START_LIMIT_BURST * 5 < STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS) };
 }

@@ -135,6 +135,11 @@ in
         Description = "Agent Harbor per-user daemon";
         Documentation = "https://github.com/agent-harbor/agent-harbor";
         X-RestartIfChanged = false;
+        # Bound Restart=on-failure: with RestartSec=2 systemd's default limit
+        # is never reached, so a start that fails every time would be retried
+        # forever. Same values as the CLI's unit.
+        StartLimitIntervalSec = 300;
+        StartLimitBurst = 5;
       };
 
       Service = {

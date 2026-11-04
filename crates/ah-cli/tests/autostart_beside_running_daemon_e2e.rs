@@ -26,6 +26,10 @@
 //! * `test_startup_service_with_run_at_startup_on_stays_up` — the setting is
 //!   on (`ah server autostart enable`); the unit's `ExecStart` brings up a
 //!   daemon that publishes its PID file and keeps running.
+//! * `test_startup_service_with_an_unloadable_config_exits_cleanly` — the
+//!   configuration that holds the setting cannot be loaded; the service reads
+//!   that as "off" and exits 0, so a supervisor that restarts failures does
+//!   not retry a start only the user can fix.
 //!
 //! `systemctl` and `loginctl` are stand-ins that only record their arguments.
 //! The real ones would register and start the unit in the developer's own
@@ -365,6 +369,55 @@ async fn test_startup_service_with_run_at_startup_off_exits_cleanly() -> Result<
     assert!(
         !user.pid_file.exists() && user.daemon_pid().is_none(),
         "no daemon may start, so nothing enrolls until the user runs an `ah` command; {}",
+        log.context()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_startup_service_with_an_unloadable_config_exits_cleanly() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_startup_service_with_an_unloadable_config_exits_cleanly",
+    )?;
+    let fixture = Fixture::new()?;
+    let user = &fixture.user;
+
+    // Run at startup on, then a value the typed configuration refuses, which
+    // fails the whole configuration load (a malformed file would only be
+    // dropped with a warning, leaving the setting merely absent).
+    fixture.autostart("enable", &mut log)?;
+    let config_path = user.ah_home.join("config.toml");
+    let mut config = std::fs::read_to_string(&config_path).context("read the configuration")?;
+    config.insert_str(0, "command-execution-shell = 5\n");
+    std::fs::write(&config_path, &config).context("break the configuration")?;
+    log.record(format!("--- config.toml ---\n{config}"));
+
+    let unit = fixture.read_unit(&mut log)?;
+    let unit_stderr = fixture.root.join("unit-stderr.log");
+    let mut unit_process = fixture.start_unit(&unit, &unit_stderr)?;
+    let status = wait_for_exit(&mut unit_process, &log).await?;
+    let stderr = std::fs::read_to_string(&unit_stderr).unwrap_or_default();
+    log.record(format!(
+        "unit ExecStart exited: {status:?}\n--- stderr ---\n{stderr}"
+    ));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "an unloadable configuration leaves the setting unknown, which the service reads as \
+         off: it must exit 0, or launchd's KeepAlive {{SuccessfulExit=false}} retries it \
+         forever; it exited {status:?}; {}",
+        log.context()
+    );
+    assert!(
+        stderr.contains("configuration could not be loaded"),
+        "the service says why it did not start a daemon; {}",
+        log.context()
+    );
+    assert!(
+        !user.pid_file.exists() && user.daemon_pid().is_none(),
+        "no daemon may start; {}",
         log.context()
     );
     Ok(())

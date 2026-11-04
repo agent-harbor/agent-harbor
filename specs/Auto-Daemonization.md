@@ -1541,11 +1541,11 @@ Per-platform registration, one identity on every channel and reusing the
 backends `crates/ah-background/src/autostart.rs` already implements for the
 Tier-1 launcher rather than growing a fourth:
 
-| Platform | Mechanism                                                                                                                                                                                                                                                                                                                                       |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive = { SuccessfulExit = false; }`                                                                                                                                                                                     |
-| Linux    | `systemd --user` unit `agent-harbor-daemon.service` (under `$XDG_CONFIG_HOME/systemd/user/`, or a system-wide user-unit directory when the NixOS module installs it), `WantedBy=default.target`, `Restart=on-failure`, `SuccessExitStatus=3`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
-| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor` (no UAC prompt, unlike an SCM service)                                                                                                                                                                                                                                |
+| Platform | Mechanism                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval` 300 s                                                                                                                                                                                                             |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service` (under `$XDG_CONFIG_HOME/systemd/user/`, or a system-wide user-unit directory when the NixOS module installs it), `WantedBy=default.target`, `Restart=on-failure`, `SuccessExitStatus=3`, `StartLimitIntervalSec=300`, `StartLimitBurst=5`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor` (no UAC prompt, unlike an SCM service)                                                                                                                                                                                                                                                                                  |
 
 At every login the service starts whether or not an on-demand daemon is
 already running. Beside a running daemon, with the setting on, its daemon finds
@@ -1553,8 +1553,12 @@ the instance lock held and, being the startup service, exits with status 0
 rather than the 3 an on-demand start reports ([CLI/server.md](CLI/server.md)
 § `ah server start`). Every deliberate end of the service is thus a success:
 the unit's `Restart=on-failure` and the LaunchAgent's
-`KeepAlive = { SuccessfulExit = false; }` restart it only after a crash, and
-the running daemon keeps serving. The unit also lists 3 in
+`KeepAlive = { SuccessfulExit = false; }` restart it only after a failure,
+and the running daemon keeps serving. A configuration that cannot be loaded
+counts as the setting off, so it exits 0 too. A start that fails for any
+other reason is retried within bounds: at most five starts in five minutes on
+systemd, and no more often than every five minutes on launchd, which has no
+start limit. The unit also lists 3 in
 `SuccessExitStatus=`, for registrations an earlier release wrote. When that daemon later idles out
 or stops, the service is not started again until the next login; the next
 `ah` command spawns a daemon on demand. A registration AH wrote without that

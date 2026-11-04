@@ -181,6 +181,9 @@ in
         KeepAlive = {
           SuccessfulExit = false;
         };
+        # launchd has no start limit: a start that fails every time is paced by
+        # ThrottleInterval (default 10 s) instead. Same value as the CLI's plist.
+        ThrottleInterval = 300;
         ProcessType = "Background";
         StandardOutPath = "${cfg.logDir}/server.out.log";
         StandardErrorPath = "${cfg.logDir}/server.err.log";

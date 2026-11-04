@@ -141,6 +141,14 @@ in
       wantedBy = [ "default.target" ];
       restartIfChanged = false;
 
+      # Bound Restart=on-failure: with RestartSec=2 systemd's default limit is
+      # never reached, so a start that fails every time would be retried
+      # forever. Same values as the CLI's unit.
+      unitConfig = {
+        StartLimitIntervalSec = 300;
+        StartLimitBurst = 5;
+      };
+
       environment = {
         AH_STARTUP_SERVICE_MANAGER = "nixos";
         AH_ACTIVATION_STORE = activationStore;
