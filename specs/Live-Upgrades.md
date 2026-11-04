@@ -140,6 +140,17 @@ controllable (input, resize, stop, attach) and loses or duplicates no event.
 This is [Daemon-Hot-Upgrades.md § Goals](Daemon-Hot-Upgrades.md#goals),
 restated here because every other layer relies on it.
 
+It holds across builds: a recorder of an older build keeps running through
+the hand-over (and, under `new-sessions`, for days), so the successor must
+decode every event an older runner sends. The wire types a runner sends the
+daemon (`SessionEventSeq` and the `SessionEvent` union inside it) change only
+by appending, never by changing an existing variant or field layout, and
+each is pinned by golden bytes from the oldest build a fleet may still run.
+_Observed 2026-11-04 on gpu-server-001:_ after a hand-over to a build with a
+changed layout, the successor logged `Failed to decode inner SessionEvent
+from SessionEventSeq ... OffsetSkipsVariableBytes(13)` for an older
+recorder's session, and those events were lost.
+
 ### LU-AREQ8: A safe checkpoint is the end of a turn
 
 A safe checkpoint is the end of a turn with no sub-agents running and no
@@ -1390,6 +1401,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
 | `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
 | `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ai --ah-lite`-shaped session: the pane, `ai` and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                              | LU-M6     |
+| `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-AREQ7)                                                                                                                                                                                                                           | LU-M5     |
 | `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
 | `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
 | `upgrade_with_two_viewers`                                                                         | two attached viewers both show the placeholder and both repaint after the resume                                                                                                                                                                                                                                                                                                                                                | LU-M6     |

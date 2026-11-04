@@ -249,6 +249,14 @@ Installers and package post-install hooks activate a new version as follows:
    successor fails before takeover, the previous current pointer remains in
    place. If no daemon is active, activation succeeds after publishing the
    current pointer and the next `ah` invocation starts the new version.
+   Except that a live daemon that already runs what the activation would start is kept,
+   and only the current pointer is published: its identity executable is the
+   daemon binary the activation would hand over to and, where the process's
+   environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
+   version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+   every switch, so without this rule an unchanged pin restarted the daemon
+   every time (issue
+   `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 

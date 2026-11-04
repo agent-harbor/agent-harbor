@@ -20,16 +20,24 @@
 
 * Expected
 
-  specs/Live-Upgrades.md § Fleet Procedure: the switch hands the daemon over
-  to a *new* build. specs/Daemon-Hot-Upgrades.md: a hand-over replaces a daemon
-  with another version.
+  A hand-over replaces a daemon with another build; one of the same build
+  gains nothing and costs every recorder a reconnect. The specs said nothing
+  about this case (specs/Packaging.md § activation step 5 described every
+  activation with a live daemon as a hand-over); both it and
+  specs/Daemon-Hot-Upgrades.md § Current implementation now state the rule
+  of the resolution below.
 
 * Resolution
 
-  =run_activate_installed_version= keeps a running daemon whose identity
-  executable lies under the installed-version directory it is asked to
-  activate, and only publishes the current pointer
+  Fixed in 3d836845f and tightened after its review:
+  =run_activate_installed_version= keeps a running daemon only when its
+  identity executable is the daemon binary the activation would start and,
+  on Linux, its =AH_RUNTIME_ROOT= and =AH_ACTIVATION_STORE= name the installed
+  version and the store; otherwise it hands over as before. A daemon of the
+  right build started without the activation's environment is handed over,
+  which gives it the live reference and GC root it lacked
   (=daemon_runs_installed_version=, crates/ah-cli/src/daemon/activate.rs).
-  Test: =activating_the_version_the_daemon_runs_keeps_the_daemon=
-  (crates/ah-cli/tests/daemon_live_upgrade_m2.rs), which fails with the check
-  disabled.
+  Tests (crates/ah-cli/tests/daemon_live_upgrade_m2.rs):
+  =activating_the_version_the_daemon_runs_keeps_the_daemon=,
+  =activating_another_version_still_hands_over=,
+  =a_daemon_without_the_activation_environment_is_handed_over=.

@@ -153,7 +153,8 @@ impl Env {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexport AH_BIN=\"${{AH_BIN:-$0}}\"\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\nexport AH_BIN=\"${{AH_BIN:-$0}}\"\nexport AH_RUNTIME_ROOT=\"${{AH_RUNTIME_ROOT:-{}}}\"\nexec '{}' \"$@\"\n",
+                runtime_root.display(),
                 self.ah_bin.display()
             ),
         )?;
@@ -236,7 +237,11 @@ fn wait_for_pid_file(env: &Env, timeout: Duration) -> Result<DaemonPidFile> {
 }
 
 fn spawn_daemon(env: &Env, program: &Path) -> Result<Owned> {
-    let mut cmd = env.command(program);
+    spawn_daemon_with(env, env.command(program))
+}
+
+/// [`spawn_daemon`] from a prepared `cmd` (the program and environment).
+fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
     cmd.args([
         "server",
         "start",
@@ -538,4 +543,82 @@ fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
     );
     env.passed();
     Ok(())
+}
+
+/// The activation of another installed version under the same running daemon
+/// still hands over: the check keeps only a daemon that already runs what the
+/// activation would start.
+#[test]
+fn activating_another_version_still_hands_over() -> Result<()> {
+    let env = Env::new()?;
+    let running = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon(&env, &running)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let other_root = env.root.join("other-root");
+    let other = env.wrapper_in(&other_root)?;
+    let after = activate(&env, &other, &other_root)?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "the activation of another version kept the daemon; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// A daemon of the installed version that runs without the activation's
+/// environment (no `AH_ACTIVATION_STORE`: started before the Home Manager
+/// module was enabled) records no live reference and no GC root. The
+/// activation hands it over, which repairs that, rather than keeping it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_without_the_activation_environment_is_handed_over() -> Result<()> {
+    let env = Env::new()?;
+    let launcher = env.wrapper_in(&env.current_root())?;
+    let mut cmd = env.command(&launcher);
+    cmd.env_remove("AH_ACTIVATION_STORE");
+    let _daemon = spawn_daemon_with(&env, cmd)?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let after = activate(&env, &launcher, &env.current_root())?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "a daemon without the activation environment was kept; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// Run `ah server activate-installed-version` of `root` with `launcher`, and
+/// return the PID file after it.
+fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
+    let output = env
+        .command(launcher)
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(root)
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file)
+        .output()
+        .context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    if !output.status.success() {
+        bail!(
+            "activation failed: {}; {}",
+            String::from_utf8_lossy(&output.stderr),
+            env.hint()
+        );
+    }
+    read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")
 }
