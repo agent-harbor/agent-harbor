@@ -1,0 +1,86 @@
+#+TITLE: =Run Linux sandbox isolation suites= takes 3-5x longer than when it was green, and its own code did not change
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: CI =Sandbox isolation | x86_64-linux=, runs 41742045171, 41772877444, 41802581961 (three different runners)
+  :area: just test-sandbox-isolation -> -p sandbox-fs -p sandbox-core -p sandbox-integration, and ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest
+  :window: f077db27a5 (green, 19.7 min) .. 0c1b9169eb (first slow, 99.6 min)
+  :END:
+
+* Observed
+
+  | run        | runner             | isolation suites | job / 180 | conclusion        |
+  |------------+--------------------+------------------+-----------+-------------------|
+  | 4136227443 | garm-uigsjdr0ngfy  |        27.4 min  |      81.0 | success           |
+  | 4165792547 | garm-ogy0nllllzzj  |        19.7 min  |      51.8 | success           |
+  | 4174204517 | garm-ogy6leqexfdi  |        99.6 min  |     181.8 | cancelled (budget)|
+  | 4177287744 | garm-qiwxb5auhdyq  |   ~98 min, killed|     142.2 | failure (host)    |
+  | 4180258196 | (this run)         |   75.3 min, still running |  |                   |
+
+  Three consecutive runs at 75-99 minutes for a step that took 19.7 and 27.4
+  minutes in the two runs that passed, on three different runners.
+
+* What is established
+
+  *The suite's own code did not change.* No commit between f077db27a5 and
+  0c1b9169eb touches =crates/sandbox-fs=, =crates/sandbox-core=,
+  =crates/sandbox-integration=, =crates/ah-cli/tests/sandbox_isolation_linux.rs=
+  or =crates/ah-cli/tests/sandbox_jobs_rest.rs= -- the five things
+  =just test-sandbox-isolation= runs. =git log= over those paths for that range
+  is empty.
+
+  So the tests are the same tests. What they exercise, or what they run on,
+  changed.
+
+* Two readings, and how the evidence has moved
+
+  I have read this both ways during the campaign and should be explicit about
+  that rather than present one.
+
+  *Degraded runners.* Supported initially by run 41742045171, where every step
+  of the job was 4-5x its own normal (=Setup Nix= 60.5, plugin-host 19.2) --
+  a uniformly slow host. Supported generally by the state of the fleet on
+  these days: five infrastructure failures of required gates across four runs
+  (see the companion file), a host stopping, a store GC deleting a step's
+  derivation, a runner missing a daemon, and the macOS workstation hitting
+  its system-wide file-descriptor ceiling.
+
+  *A real slowdown in what the suite drives.* Supported by run 41772877444,
+  where plugin-host took a normal 6.2 minutes in the same job whose isolation
+  step ran ~98 -- not a uniformly slow host. Supported more strongly by this
+  run being the third in a row, on the third runner: three independent
+  machines producing the same five-fold figure is hard to call coincidence.
+
+  I called it "tracking the healthy profile" earlier in this run at 17
+  minutes, which was premature -- the healthy range *ends* at 27.4, so a
+  17-minute reading carried no information. At 75.3 it is clearly the slow
+  profile.
+
+  On balance the second reading now looks likelier, and the first is not
+  excluded.
+
+* The candidate I could not confirm
+
+  =bd68cff901 fix(proc-contain): reap the helpers long-lived ah processes spawn
+  and drop= is the one commit in the window that touches what these tests
+  exercise rather than the tests themselves. It adds =reap_on_drop.rs= and a
+  =RecorderProcess { pid, start_ticks }= liveness check to
+  =session_adoption.rs=. A suite that spawns and tears down many process trees
+  is exactly where a change to reaping would show up as wall time.
+
+  Against it: =reap_on_drop.rs= uses a non-blocking =try_wait= on a reaper
+  thread, with no sleep or bounded wait paid per drop. The obvious mechanism
+  is not there, so I am naming it as a candidate and not as the cause.
+
+* What would settle it
+
+  Running =just test-sandbox-isolation= at f077db27a5 and at 0c1b9169eb on the
+  same Linux host, and comparing. This campaign works from a macOS
+  workstation; the suite is Linux-only (namespaces, cgroups, mounts) and
+  cannot be run here at all. Someone with a Linux host can answer it in two
+  runs.
+
+  If it is the runners, the figure should return to ~20 minutes on a quiet
+  one. If it is the dependency, it will not.
