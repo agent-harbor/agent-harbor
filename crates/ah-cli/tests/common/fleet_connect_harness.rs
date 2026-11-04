@@ -741,6 +741,11 @@ pub struct UserHost {
     /// and the ambient value would both pollute the developer's real roaming
     /// profile and hide the log from the test.
     pub appdata: PathBuf,
+    /// Isolated `$XDG_CONFIG_HOME`. The user configuration file is
+    /// `$AH_HOME/config.toml` (`AH_HOME` wins), but the ambient value would
+    /// still reach every other XDG config lookup, such as the `systemd --user`
+    /// unit directory.
+    pub config_home: PathBuf,
     pub pid_file: PathBuf,
     pub control_sock: PathBuf,
     pub db_path: PathBuf,
@@ -789,7 +794,8 @@ impl UserHost {
         let state = root.join("user-state");
         let runtime = root.join("user-run");
         let appdata = root.join("user-appdata");
-        for dir in [&ah_home, &home, &state, &runtime, &appdata] {
+        let config_home = root.join("user-config");
+        for dir in [&ah_home, &home, &state, &runtime, &appdata, &config_home] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let shim = root.join("ah-shim");
@@ -810,6 +816,7 @@ impl UserHost {
             state,
             runtime,
             appdata,
+            config_home,
             pid_file: root.join("client.pid"),
             control_sock: root.join("c.sock"),
             db_path: root.join("client.sqlite"),
@@ -852,6 +859,7 @@ impl UserHost {
             .env("AH_HOME", &self.ah_home)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_CONFIG_HOME", &self.config_home)
             // The daemon resolves its log under XDG_DATA_HOME when set and
             // under $HOME/.local/share otherwise (Linux), and under %APPDATA%
             // (Windows). Strip the ambient XDG override so the Linux path is
@@ -899,6 +907,12 @@ impl UserHost {
             String::from_utf8_lossy(&output.stderr)
         ));
         Ok(output)
+    }
+
+    /// The user configuration file every `ah` this host runs reads
+    /// (`$AH_HOME/config.toml`, because the host exports `AH_HOME`).
+    pub fn user_config_path(&self) -> PathBuf {
+        self.ah_home.join("config.toml")
     }
 
     pub fn enroll_state_dir(&self) -> PathBuf {
