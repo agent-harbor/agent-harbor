@@ -175,6 +175,7 @@ pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
 /// (`ah_core::async_entrypoint::run_on_entrypoint_stack`, 16 MiB), for a
