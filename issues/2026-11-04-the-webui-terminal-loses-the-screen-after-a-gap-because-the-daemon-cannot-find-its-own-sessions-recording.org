@@ -1,0 +1,76 @@
+#+TITLE: The WebUI terminal loses the screen after a gap in a daemon-launched session's stream: the daemon looks for the session's =recording.ahr= only in its =--recordings-dir=, which by default is not where its recorders write it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-04)
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor agents at 96d08c393 (with the terminal bridge, d9982f68e); isolated workstation daemon (own AH_HOME, --recordings-dir outside it, as the WebUI e2e harness launches it); by code reading, every Linux or Windows daemon without AH_HOME
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (session_recording_path), crates/ah-rest-server/src/handlers/recording_rpc.rs, crates/ah-rest-server/src/terminal_snapshot.rs
+  :evidence: webui/e2e-tests/webui-term/test_webui_terminal_bridge_real_session.spec.ts (failed 2 of 4 repeats and 1 of 2 before the fix); recording_rpc::tests
+  :END:
+
+* Observed
+
+  =test_webui_terminal_bridge_real_session= failed intermittently: the
+  browser's terminal showed the agent's last lines but not the header it drew
+  at its start. Instrumenting the daemon's terminal hub showed the sequence:
+  the browser attached while the daemon's copy of the stream stood at 4.4 MB
+  (the agent had written 6.3 MB), and its first snapshot held the header; the
+  stream from the headless recorder then skipped 3825 bytes under the flood
+  (=BacklogFloor= 5248559 with the hub at 5244734), so the hub's screen model
+  correctly stopped being trusted; the panel's repaint after the jump then
+  painted only the retained frames, which start mid-stream.
+
+  The repaint should have rebuilt the screen from the session's
+  =recording.ahr=. The daemon looked for it only in its =--recordings-dir=
+  (=held_recording_path=), which holds each session's =events.ahr=; the
+  session's recorder writes =recording.ahr= elsewhere
+  (=ah_core::AgentExecutor::get_recordings_dir=). No rebuild happened and
+  nothing was logged.
+
+  The two directories are resolved by different functions. The daemon's
+  default =--recordings-dir= is =AH_RECORDINGS_DIR=, else
+  =AH_HOME/recordings=, else the platform *data* directory
+  (=ah_server::recorder::default_recordings_dir=); the recorders' is
+  =AH_HOME/recordings=, else the platform *state* directory
+  (=ah_domain_types::ah_state_base_dir=). So they differ on every daemon
+  without =AH_HOME= on Linux (=~/.local/share= vs =~/.local/state=) and
+  Windows (Roaming vs Local AppData), as well as wherever =--recordings-dir=
+  or =AH_RECORDINGS_DIR= is set, as the e2e harness does. They match on macOS
+  and on the fleet hub's NixOS module, which sets both.
+
+  Every reader of a session's terminal recording went through
+  =--recordings-dir= alone: =/api/v1/sessions/{id}/pty= (its fill in front
+  of the in-memory backlog, and the whole stream of an ended session), the
+  recording RPCs (=load_local_recording=: the moment index, seek, history),
+  and the terminal output in =/logs= of an ended session.
+
+* Expected
+
+  REST-Service/API.md § "Stream Session PTY" and § "Attach Session Terminal":
+  what lies in front of the in-memory backlog is replayed from the session's
+  =recording.ahr=; a model that joined the stream late is rebuilt from it.
+
+* Resolved
+
+  =ServerConfig.local_recordings_dir= (set by the daemon from
+  =AgentExecutor::get_recordings_dir=) names the recorders' directory, and
+  =recording_rpc::session_recording_on= looks in the server's recordings
+  directory and then there. The snapshot rebuild, =/pty=, the recording RPCs
+  and the terminal-log reader all use it. When the retained frames start
+  mid-stream and there is no recording to rebuild from, the server logs a
+  warning. API.md says where the recording is looked for. Regression test:
+  =terminal_ws.rs= =test_webui_terminal_ws_rebuilds_a_gap_from_the_recorders_recording=
+  (fails with the second directory unset).
+
+* Still open
+
+  - A launch whose agent environment carries its own =AH_HOME= makes the
+    recorder write under that home (=recording_path_from_agent_env=), which
+    neither directory covers.
+  - The recorder flushes =recording.ahr= at 256 KiB or 250 ms (checked on
+    the next write), so a rebuild requested right after a gap can find the
+    recording short of the gap and fall back to the retained frames (now
+    with a warning).
+  - The two resolvers should be one, as the direct launcher already shares
+    =session_recordings_root=; that is a larger change, not made here.
