@@ -576,7 +576,11 @@ When the canonical Manager session's accumulated context reaches
      disk and in the `*-pm` / workspace Git repo for on-demand `grep` or file reads).
 2. Once the replacement session completes its initial cache-warming turn, the server
    atomically re-points the `@fleet-manager` or `@<plan-slug>` alias to the new
-   session and retires the old one.
+   session and retires the old one. (Draft, awaiting operator approval, for
+   [Fleet-Monitoring.md](Fleet-Monitoring.md): the replacement is also recorded as the
+   **successor** of the retired session, so a selector on the alias expands to the
+   whole successor chain and the sessions the retired manager launched stay in the
+   replacement's `--launched-by` scope.)
 3. No LLM summarization tokens are ever spent on compaction, no facts are distorted by
    lossy summarization, and the system pays only an occasional uncached input read at
    rollover boundaries.

@@ -214,13 +214,30 @@ visible only to its launcher and to those who may drive it.
 ### Membership
 
 Session S is _mine_ when I launched S, directly or through sessions I launched.
-This is the existing structural `launched_by` relation the inbox already filters
-on (`--launched-by`); no new field is added to a session for it. A manager that
-re-points its alias to a replacement session (rolling restart,
-[Manager-Agent.md](Manager-Agent.md) FM-AREQ24) keeps the sessions the previous
-session launched: the selector resolves the alias to its current session and the
-launcher chain is followed from the sessions' recorded ancestry, which survives
-the swap.
+The launcher chain may pass through sessions the reader cannot see (§ Session
+visibility): membership is computed on the full chain, and only the visible
+members are delivered.
+
+**What exists today, and what is assumed.** The relation is specified as the
+`--launched-by` selector in [CLI/inbox.md](CLI/inbox.md) and
+[CLI/session.md](CLI/session.md), both still proposals. The shipped code does not
+record it as a session field that the REST contract carries: the only
+`launched-by` in the crates is `AH_AGENT_LAUNCHED_BY`
+(`crates/ah-command-trace-proto/src/agent_launch.rs`), a process-id marker for
+telling an agent from its launch wrapper, and `parentSessionIds` links an imported
+sub-agent or fork to its parent, a different relation. This spec therefore
+**assumes** that the session registration records the launching session's id
+(taken from `AH_SESSION_ID` of the launching process, the same source the
+notification channel uses for its recipient rules), and lists that as a pending
+amendment (§ Dependencies).
+
+**Rolling restart (assumption).** A manager that re-points its alias to a
+replacement session ([Manager-Agent.md](Manager-Agent.md) FM-AREQ24) keeps the
+sessions the previous session launched only if the replacement is recorded as the
+**successor** of the retired session and the selector expands an alias to the whole
+successor chain. FM-AREQ24 re-points the alias and retires the old session; it does
+not record a successor, so this is a pending amendment to that requirement. Without
+it, sessions launched by the retired manager are not "mine" of the replacement.
 
 Membership has one definition, used by the selector, the default scope and the
 snapshot. Each reader has its own position, so a session visible to two readers
@@ -233,15 +250,18 @@ Serves: FMON-AREQ1, FMON-AREQ2, FMON-AREQ10.
 One table, identical on `ah session list`, `ah inbox list|watch` and
 `ah agent monitor`:
 
-| Flag                        | Selects                                                                                                                           | Purpose                                              |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `--launched-by <ALIAS\|ID>` | sessions that session launched, directly or transitively (existing flag)                                                          | everything a manager launched                        |
-| `--executor <NAME\|ID>`     | sessions running on the executor (globs on names; repeatable, OR). Same flag and meaning as `ah session attach --executor`        | an executor problem, an executor going down          |
-| `--status <STATUS>`         | lifecycle status as `ah session list --status`, **at the time of the event**, so `ended` events of formerly running sessions pass | drop ended sessions from a list; follow running ones |
+| Flag                        | Selects                                                                                                                            | Purpose                                              |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `--launched-by <ALIAS\|ID>` | sessions that session launched, directly or transitively (proposed in the inbox and session CLI specs)                             | everything a manager launched                        |
+| `--executor <NAME\|ID>`     | sessions running on the executor (globs on names; repeatable, OR). Extends `ah session attach --executor <ID>`, which takes one id | an executor problem, an executor going down          |
+| `--status <STATUS>`         | lifecycle status as `ah session list --status`, **at the time of the event**, so `ended` events of formerly running sessions pass  | drop ended sessions from a list; follow running ones |
 
 `ah agent monitor` also takes `--session <ID>` (below). Different flags combine
 with AND. Membership is live. `ah session list` alone also has `--actionable`
 (only sessions whose attention is actionable); `monitor`'s default already is.
+Selectors match only sessions the reader may see (§ Session visibility): an
+executor name that hosts no visible session selects nothing, which is
+indistinguishable from an executor that does not exist.
 
 **Selection changes.** When a session _enters_ a reader's selection (launched, or
 the reader's visibility of it begins, § Session visibility) and its attention is
@@ -253,12 +273,22 @@ Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
 ### Attention
 
 ```json
-{ "state": "input", "reason": "menu", "since": "2026-11-04T11:03:22Z", "actionable": true }
+{
+  "state": "input",
+  "reason": "menu",
+  "prompt_id": "p7",
+  "since": "2026-11-04T11:03:22Z",
+  "actionable": true,
+  "also": [{ "state": "executor", "reason": "disk_low" }]
+}
 ```
+
+`also` lists the other conditions that hold (each `{state, reason}`), and `idle`
+adds `inbox` (below). Both are omitted when empty.
 
 | `state`    | Means                                           | `reason`                                                                                                       | Detected by (§ Detectors)    |
 | ---------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `ended`    | Terminal, not yet completed                     | `completed`, `failed`, `crashed`, `killed`, `lost`                                                             | lifecycle, reconciliation    |
+| `ended`    | Terminal (see below for when it is actionable)  | `completed`, `failed`, `crashed`, `killed`, `lost`                                                             | lifecycle, reconciliation    |
 | `executor` | Its executor has a problem that will stop it    | `disk_low`, `daemon_restarted`, `terminal_gone`, `other`                                                       | daemon self-checks           |
 | `unknown`  | Its source is unreachable                       | `source_unreachable`                                                                                           | hub                          |
 | `input`    | Waiting for a reply it cannot get itself        | `question`, `approval`, `menu`, `trust`, `login_prompt`                                                        | inbox item, hook, recognizer |
@@ -268,15 +298,22 @@ Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
 | `idle`     | Turn ended; an inbox item is open for it        | `done_reported`, `no_report`; `inbox` (below)                                                                  | the inbox item               |
 | `ok`       | Working                                         | —                                                                                                              | —                            |
 
-Rows are in **precedence order**: the first that holds is the primary state, and
-the other conditions that hold are listed in `also`. `reason` `other` carries no
-free text. Overlaps are fixed, not left to the order: a prompt screen the
-classifier recognises as a provider matter (a usage-limit menu, a login screen) is
-`provider` with `menu: true`, not `input`; `executor` and `unknown` never hide a
-live prompt, they appear in `also` while a prompt is open. `unknown` replaces a
-previously known state once the session's source has been silent for
+Rows are in **precedence order** with one stated exception, so the table and the
+rule agree: the primary state is the first row that holds, **except** that
+`executor` and `unknown` never displace a live prompt. While a prompt is open
+(`input`, or `provider` with `menu: true`) it stays primary and `executor` or
+`unknown` appear in `also`; once the prompt is gone they are primary. Every other
+condition that holds is listed in `also`. `reason` `other` carries no free text.
+A prompt screen the classifier recognises as a provider matter (a usage-limit
+menu, a login screen) is `provider` with `menu: true`, not `input`. `unknown`
+replaces a previously known state once the session's source has been silent for
 `source_timeout`, so a session that was `input` when its executor died stops
-showing `input`. Whenever the state is `input`, or `provider` with `menu: true`,
+showing `input`: a live prompt is one the source can currently confirm.
+
+A transition into or out of a condition in `also` emits that condition's own
+event when its kind needs a reply or is an alarm (`idle`, `input`,
+`executor.problem`); other changes only update the stored level. Whenever the
+state is `input`, or `provider` with `menu: true`,
 attention carries a `prompt_id`: an opaque identity of the prompt, stable while the
 same prompt is on screen (cursor movement inside a menu does not change it) and
 different for every new prompt, even when state and reason are equal.
@@ -295,9 +332,15 @@ the item, attention returns to `ok` and an informational line records how
 automatic path to run does nothing; one that wants to act first uses
 `ah session prompt`.
 
-`actionable` is true for every state but `ok`. A state stops being actionable
-when its condition clears. The one state that persists after it has been handled
-is `ended`, which stays until `ah session complete` (§ Completing a session).
+`actionable` is true for every state but `ok`, with one carve-out so a finished
+campaign leaves the fleet quiet (author proposal, D3): an `ended` session whose
+`reason` is `completed` with `outcome: done`, or `killed` (a deliberate stop), is
+**not** actionable. It is reported once as an event and is absent from default
+snapshots. The abnormal endings (`failed`, `crashed`, `lost`, and `completed` with
+an outcome other than `done`) stay actionable until `ah session complete`
+(§ Completing a session). A state otherwise stops being actionable when its
+condition clears. A reader that wants the finished sessions too asks
+`ah session list --status ended`.
 `attention` appears as `activity.attention` in the session wire object on every
 server, so `ah session list|show --json` agree with the stream; `awaiting_input`
 stays and equals `state == input`.
@@ -331,9 +374,15 @@ on text that may be a suggested prompt, and a recognizer that cannot decide yiel
 no event rather than a wrong one. Kinds above marked ☐ are requested for classes 1
 and 2 and registered only with their detector.
 
-Control lines are not session events, ignore the selector and are always delivered:
-`feed.snapshot` begin/end, `attention.snapshot`, `feed.gap` (events may have been
-lost; a snapshot follows), `source.degraded {server, since}` and its retraction.
+Control lines are not session events and ignore the selector, but **never the
+visibility decision**: `feed.snapshot` begin/end, `attention.snapshot`, `feed.gap`
+(events may have been lost; a snapshot follows), `source.degraded {server, since}`
+and its retraction. A `feed.gap` is computed per reader and names no session: the
+hub never forwards a per-session gap (for example an origin's outbox overflow) to a
+reader that fails the visibility decision for that session, and to a reader that
+passes it the gap says only that a snapshot follows. `source.degraded` names the
+server, never a session. Whenever scope is narrowed instead of failing, the stream
+says so with `scope.narrowed` (§ The command, Sandbox).
 
 ### Events
 
@@ -343,33 +392,37 @@ ignores them; hook and drain-endpoint shapes are unchanged.
 
 ```json
 {
-  "cursor": "c1:…",
+  "cursor": "c1.8f3a2",
   "id": 41,
   "epoch": 1,
+  "queue": "session:ses_01JD8A4CQ7M2X9V5N3T6H8KBWE",
   "late": false,
   "ts": "2026-11-04T11:03:22Z",
   "kind": "session.awaiting_input",
   "severity": "warning",
   "source": "executor:exec-a",
   "session": {
-    "id": "ses_01JD8Z…",
+    "id": "ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE",
     "alias": "@worker-1",
     "executor": "exec-a",
     "server": "hub",
-    "launched_by": "ses_01JD8A…"
+    "launched_by": "ses_01JD8A4CQ7M2X9V5N3T6H8KBWE"
   },
   "attention": {
     "state": "input",
     "reason": "menu",
     "prompt_id": "p7",
-    "since": "…",
+    "since": "2026-11-04T11:03:22Z",
     "actionable": true
   },
   "summary": "worker-1 is waiting on a menu with 3 options",
-  "follow_up": "ah session show ses_01JD8Z…",
+  "follow_up": "ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE",
   "trust": "substrate"
 }
 ```
+
+`launched_by` is present only if the reader may see that launcher session;
+otherwise it is omitted (§ Session visibility).
 
 - **Subject and queue.** `session` is the **subject** (the session the event is
   about). `queue` is the id sequence the event was written to: a subject's own
@@ -383,31 +436,56 @@ ignores them; hook and drain-endpoint shapes are unchanged.
   to the subject's own queue, hook or proxy note, so a worker is not woken by its
   own state. Existing kinds keep their recipients and are additionally relayed to
   the feed.
-- **Identity.** An event's key is `queue` + `epoch` + `id`. `cursor` is opaque.
-  The own-queue part and the fleet part of one reader report the keys they deliver
-  to the same dedup state, so a same-executor child's `session.finished` reaches a
-  manager once, not once per part.
+- **Identity.** An event's key is `queue` + `epoch` + `id`, **assigned once, by the
+  origin, at the moment the event is written**, and the same key rides on every path
+  the event takes. `cursor` is opaque. A same-executor child's `session.finished` is
+  written to its launcher's queue (today's recipient rule), is relayed to the feed
+  under that same key, and so reaches a manager once, whether through the own-queue
+  part or the fleet part of its monitor. When the recipient's queue lives on another
+  executor, the origin cannot write into it (a queue lives in one executor's
+  database), so the event is written to the **subject's attention journal** and
+  relayed under that key; there is no second, parent-queue copy and so no second key.
 - **Epoch.** Assigned by the server the session registers with (the local daemon for
   the local feed) at each registration. When a session re-registers (moves executor,
-  restarts from scratch) the previous registrant's unsent outbox is still
-  accepted for `source_timeout` x 10, so nothing is lost across the move.
+  restarts from scratch) the previous registrant's **unsent events** are still
+  accepted for `source_timeout` x 10, so nothing is lost across the move; this is
+  the one exception to the registrar-only rule (§ Architecture, step 3). Attention
+  upserts carry `(epoch, version)` and the hub keeps the greatest by epoch, then
+  version, so a late upsert from the previous registrant never overwrites the new
+  registrant's level.
 - **Dedup.** Per (queue, epoch) the reader's daemon keeps a delivered prefix and the
   delivered ids above it, and drops an event whose key it holds. A late event with a
   lower id than one already delivered is **delivered**. Ids this reader will never
-  see (not selected, informational, folded, dropped on overflow) would stall the
-  prefix, so the origin and hub emit a `settled_through` watermark per (queue,
-  epoch) that advances it; the set is bounded to 10 000 keys, past which the reader
-  gets `feed.gap` and a snapshot rather than unbounded state.
+  see (not selected, hidden, informational, dropped on overflow) would stall the
+  prefix, so a `settled_through` watermark per (queue, epoch) advances it. Only the
+  **origin** issues watermarks, and only for ids it has either had acknowledged by
+  the hub or deliberately dropped (an overflow, which also relays a `feed.gap`); the
+  hub never invents one from what it happened to receive, because an event still in
+  an origin's outbox below a hub-computed watermark would be lost. The hub forwards
+  the origin's watermark to each reader **after** its per-reader filtering: ids it
+  withheld from this reader (selector, focus, visibility) count as settled for this
+  reader. Folded ids are delivered, not settled. The set is bounded to 10 000 keys,
+  past which the reader gets `feed.gap` and a snapshot rather than unbounded state.
 - **Executor events.** `executor.*` events are about no session. Their schema is
   `{kind, executor, affects: {count, ids}, exec_seq}`; the key is `executor` + hub
   epoch + `exec_seq`, a sequence the hub (or, for `executor.problem`, the executor's
-  daemon) assigns.
+  daemon) assigns. They pass the visibility decision like any event: `affects` is
+  computed **per reader** from the sessions that reader may see, and an executor
+  event is delivered to a reader only when at least one of its visible sessions runs
+  on that executor. A reader that can see none receives nothing about that executor,
+  not even a count-free line, so neither an executor's name nor the number of
+  sessions it hosts leaks.
 - **Ordering.** Within a queue, `id`. Across queues and sources there is **no**
   order: lines appear in the order the reader's daemon received them. `ts` is the
   origin's clock, and a drained outbox event is `late: true`. Nothing infers
   causality from `ts`.
 - **Cursor.** A line's `cursor` encodes the positions of **every** source at that
-  line (a vector of source to `seq`), so resuming from any line is sound.
+  line (a vector of source to `seq`), so resuming from any line is sound. It is
+  printed on every line (`c=` in the line format) so a caller can resume from it
+  and recognise a repeat. It uses only `[A-Za-z0-9._:-]`, stays short for a few
+  sources, and when the vector would exceed 64 characters the daemon stores it and
+  prints a handle valid on that daemon; an unknown handle yields `feed.gap` and a
+  snapshot, never a silent skip.
 - Retraction and supersession are the channel spec's; the line format marks them.
 
 ### Focus
@@ -430,6 +508,18 @@ filter on this command, merged into the same stream, not a second command.
 Whether the workspace feed ([Workspace-Feed.md](Workspace-Feed.md)) joins as
 another focus is D8.
 
+**The own-queue part.** Without `--focus` the own-queue part is delivered unfiltered,
+exactly as today's stream (so `session.slow` and the like still arrive there). With
+`--focus` the own-queue events are filtered by the same groups: an event passes if its
+kind belongs to a selected group (`session.slow` and the other non-actionable kinds are
+`info`). One rule, stated once: `--focus` applies to both parts.
+
+**Journal entries** are not session events and have their own visibility rule: an
+entry is delivered to a reader only if the reader may see the journal's owning
+session (the Manager; its resource set is checked as for any session), and an entry
+that names a session the reader may not see is withheld. Entries are never delivered
+to every monitor by default.
+
 Serves: FMON-AREQ13.
 
 ### Cost control
@@ -438,23 +528,30 @@ The aim is the fewest tokens the agent must read (FMON-AREQ8).
 
 By default a fleet-scope stream delivers events that enter or change an actionable
 state, their retractions, and control lines; the own-queue part of the default
-stream is unfiltered as today.
+stream is unfiltered as today (§ Focus).
 
 Folding is **presentation only**: it never changes which keys count as delivered.
+It is computed **per reader, after the visibility filter**, so a fold never counts
+or names a session the reader may not see. Buffering model: an event of a foldable
+kind (one that needs no reply, rule 3) is held for at most `fold_window` (2 s). At
+the end of the window, if at least `burst_fold` events of one kind and cause are
+held they print as one fold line; otherwise each prints on its own line then. Events
+that need a reply are never held.
 
 1. **Per session.** Events of one session within the fold window (2 s) fold into
    the last one _of the same kind_; a different kind is never folded away.
 2. **Across sessions.** When at least `burst_fold` (default 5) events of the **same
    kind and the same cause** arrive within the fold window, they are presented as
    one line listing the session ids:
-   `AH fold <ts> <severity> <kind>/<cause> n=<N> sessions=<ids…> [+K] -> <follow_up>`,
+   `AH fold <ts> <severity> <kind>/<cause> n=<N> sessions=<ids> [+K] c=<cursor> -> <follow_up>`,
    for example
-   `AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_a1,ses_b2,ses_c3,+9 resumes_at=14:30 -> ah session list --actionable --launched-by @main`.
+   `AH fold 2026-11-04T11:03:24Z warning provider/usage_limit n=12 sessions=ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE,ses_01JD8Z4CR1F7A2B9C4D6E8GHJK,ses_01JD8Z4CS5K3M7P9Q2R4T6VWXY,+9 resumes_at=14:30 c=c1.8f3b1 -> ah session list --actionable --launched-by @main`.
    The cause is the part of the event that makes the fix the same: the `reason`
-   and, where it applies, `resumes_at`, the executor, or the `outcome`. The ids are
-   listed in full up to the line cap and then counted (`+K`); the `follow_up` lists
-   the rest. The folded keys count as delivered and their state stays in the
-   snapshot.
+   and, where it applies, `resumes_at`, the executor, or the `outcome`. Ids are never
+   truncated individually: the list stops at the line cap and the rest are counted
+   as `+K`. The `follow_up` is the reader's own actionable listing, which shows each
+   session's state and reason and so includes the ones the line did not name. The
+   folded keys count as delivered and their state stays in the snapshot.
 3. **Never folded.** Events of different kinds; and every session that needs a
    reply: `input` states, any state carrying a `prompt_id`, and `idle` items keep
    their own line, so a question is never hidden inside a count.
@@ -465,6 +562,10 @@ Folding is **presentation only**: it never changes which keys count as delivered
    the reader once per session.
 5. **Late members.** An event of a fold's kind and cause arriving after the fold
    line was written prints as its own line.
+6. **A session that stops being visible.** Lines are immutable: an earlier fold line
+   that named the session is not rewritten. The reader gets the session's
+   `session.hidden` line, which names only the session id and carries no reason
+   (§ Session visibility), and the session is removed from later folds and snapshots.
 
 Serves: FMON-AREQ8.
 
@@ -475,11 +576,14 @@ session, `feed.snapshot` end. It is the level the edges lead to and replaces
 history on first attach, after a gap, and for a session joining the selection. It
 is computed from per-session attention, which the relay carries as a level-triggered
 upsert, so it is correct even when the events behind it are gone.
-`--snapshot` prints it and exits. In the line format it is collapsed to one
-`AH-CTL … snapshot` line giving the count per state and the `follow_up`
+`--snapshot` prints it and exits (its purpose, below). In the line format it is
+collapsed to one `AH-CTL … snapshot` line giving the count per state, the cursor the
+stream would continue from, and the `follow_up`
 `ah session list --actionable <selector>`, so a restart does not wake the reader once
 per session; the same folding rule (§ Cost control) applies to sessions that share a
-state and cause.
+state and cause. Sessions that need a reply (those with a `prompt_id`) are listed
+individually in it, with their ids and prompt ids, so they can be answered without a
+second command.
 
 Serves: FMON-AREQ5, FMON-AREQ8.
 
@@ -503,15 +607,39 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    its existing outbound hub connection ([Auto-Daemonization.md](Auto-Daemonization.md)
    § AHR streaming upstream), deleting a row on the hub's acknowledgement. Nothing
    is withheld from the hub. An outage only grows the outbox; on overflow it drops
-   the oldest non-actionable rows and relays a `feed.gap` for the session. On a
-   clean shutdown the daemon deregisters. The topology is the federated-hub star:
-   executors and readers never connect to one another, only to the hub, and
-   information flows both ways on those connections (events up, feed and commands
-   down).
+   the oldest non-actionable rows, relays a `feed.gap` for the session (which the
+   hub forwards only to readers that pass the visibility decision for it) and
+   advances its watermark past the dropped ids. On a clean shutdown the daemon
+   deregisters. The topology is the federated-hub star: executors and readers never
+   connect to one another, only to the hub, and information flows both ways on those
+   connections (events up, feed and commands down).
+
+   **Relation to the existing daemon channel.** Auto-Daemonization item 6 already
+   keeps `GET /api/v1/daemon-channel` open as a reverse stream on which the server
+   sends the daemon requests for its sessions (attach, diff, logs, files).
+   The relay is the opposite direction on the same connection (events and attention
+   upserts up, with the outbox and acknowledgements); the daemon-verified key send
+   (§ Acting on events) is one more request type on the daemon channel. No second
+   connection is opened.
+
+   **Registration metadata.** For the visibility decision the hub needs, per
+   session and kept current by upserts: the launcher session id, the executor, the
+   `incognito` flag, the launching user, and the resource set (repository ids and
+   data-source names, never paths or contents). Auto-Daemonization item 6 says a
+   server learns only the agent, machine name, description, times, status and
+   events, "never its working directory or prompt"; sending resource ids and the
+   launcher id widens that list, which the operator's decision that everything goes
+   to the hub permits and which is a pending amendment to that item (§ Dependencies).
+   Summaries are produced by the substrate from fixed templates; a
+   `trust: external` summary is relayed because the hub holds everything, and is
+   marked wherever it is shown.
+
 3. **Hub feed.** The hub appends each event (assigning `seq`) and keeps the latest
    attention per session. It **accepts events and attention for a session only from
    the daemon that registered it** and rejects a mismatch, so one daemon cannot
-   preempt by dedup or forge another's session. It serves `GET /api/v1/feed/events`
+   preempt by dedup or forge another's session; the one exception is the previous
+   registrant's unsent events during an epoch handover (§ Events, Epoch), and its
+   attention upserts lose to the new registrant by `(epoch, version)`. It serves `GET /api/v1/feed/events`
    (SSE, `Last-Event-ID`/`since`, selector and focus as query parameters) and `GET
 /api/v1/feed/attention`. Every delivery passes the session visibility decision
    (below), never trusting the event. `ah session list` reads the same attention.
@@ -519,25 +647,40 @@ Serves: FMON-AREQ5, FMON-AREQ8.
 4. **Merge.** The reader's local daemon serves the same endpoints for its own
    sessions and, in Connected Servers Mode, subscribes to each server's feed with
    the hub's events for its own origin excluded, so each session has exactly one
-   source. It stores one position per source and the dedup state under the reader's
-   name, and advances them after the line is written (at-least-once on a crash
-   between write and store; the key makes the repeat recognizable).
+   source. **The local part obeys the same visibility decision**: the local daemon
+   evaluates it with the last rule set and session metadata it received from the hub
+   (cached, so a revocation reaches the local part as soon as the daemon is
+   connected, and a daemon that has never connected has no rules to apply). With no
+   hub configured (a single-user setup) the local daemon serves the local user's own
+   sessions to that user, the only reader there is; `--local` never contacts a
+   server and applies the cached rules. It stores one position per source and the
+   dedup state under the reader's name, and advances them after the line is written
+   in streaming mode (at-least-once on a crash between write and store; the key makes
+   the repeat recognizable). `--until-event` positions are different (below).
 5. **Reader.** `ah agent monitor` talks to its local daemon, auto-spawned as for
    every `ah session` command. **Sandboxed readers:** a sandbox hides the daemon
    database and serves a monitor only its own session (channel spec § The command).
    A fleet scope therefore needs a daemon route authorized by the session's
    capability token ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) § Daemon
    authentication) and limited to sessions the caller launched; this spec requires
-   it (§ Dependencies). Where it is absent the command fails **in-band** naming what
-   is missing and keeps streaming the own queue; it never silently narrows.
+   it (§ Dependencies). Where it is absent the command **never narrows silently**: it
+   keeps streaming the own queue and says so in-band with an
+   `AH-CTL … scope.narrowed` line naming what is missing (once per start); an
+   explicit selector additionally fails with exit 2.
 
 **Resumption.** With a stored position the command continues. A first attach
 receives the snapshot, then live events. `--since start` replays what the retained
 stores below still hold; `--since now` skips the snapshot; `--since <cursor>`
 resumes from a cursor a line carried. A cursor from another feed, or pointing
 before what those stores retain, yields `feed.gap` and a snapshot, never a silent
-skip. `--until-event` commits its position at the **next** invocation's start, not
-on printing, so an agent that died before reading the output sees the event again.
+skip. **`--until-event` never commits a position by itself.** Printing an event
+does not prove the agent read it, and a restarted invocation is exactly what
+follows an agent that died. The position advances only when the caller passes
+`--since <cursor>` with the cursor of the last line it read (every line carries one),
+which is an explicit acknowledgement and is stored. A re-run without `--since`
+replays from the last stored position, so an event whose reader died is printed
+again with the same cursor, recognizable as a repeat. The one-liners (below) re-arm
+with the last line's cursor.
 
 **No retention of its own.** The monitor keeps no store of results. The stream is
 derived from data Agent Harbor retains anyway: the per-session queues (at the
@@ -581,6 +724,12 @@ visible(reader identity, session) -> visible | hidden
   [Credentials-Management.md](Credentials-Management.md)) together with the
   sensitive resources in the session's `data-sources` grant
   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)).
+- **Reader identity (author proposal, D1).** The decision's first argument is the
+  authenticated principal of the reader: for a person at a terminal, the user; for a
+  **session-bound monitor** (the bootstrapped one, or any `ah agent monitor` run
+  inside a session) the principal the session runs as, which is the launching user
+  carrying the session's capability token. A session never gains rule grants of its
+  own; it presents its launching user's.
 - **Rule 1 (operator).** A reader sees a session only when the rules grant it access
   to **all** of the session's resources.
 - **Rule 2 (operator).** A session whose resource set is empty is visible to every
@@ -589,11 +738,26 @@ visible(reader identity, session) -> visible | hidden
   **incognito**; an incognito session is visible only to its launcher and to those
   who may drive it. A session that later becomes resource-bearing is governed by
   Rule 1 from then on.
+- **Incognito composes with Rule 1 (author proposal, D1).** Incognito narrows the
+  audience, it never widens it: visibility is "in the incognito audience (launcher
+  chain, or may drive it) **and** Rule 1", except for the launcher exception below.
+  A driver who is not granted the session's resources therefore does not see an
+  incognito resource-bearing session.
+- **Launcher exception (author proposal, D1).** A reader always sees the sessions it
+  launched, directly or transitively, whatever their resource set: it created them
+  and may already drive them, so Rule 1 cannot hide a worker from the manager that
+  started it, and a zero-setup manager need not be granted every resource its
+  workers touch. Incognito never hides a session from its launcher chain. Anyone
+  else follows Rules 1 and 2.
 - **Where it runs:** at the hub, **per event** and per snapshot delivered to a reader,
   so a reader never receives what it could not have read at the source. The
-  selector, the snapshot, `attention` in `ah session list`, `follow_up` and the feed
-  endpoints all call the one decision. The alternative, evaluation at the origin,
-  is stricter but harder to keep consistent (D1).
+  selector, the snapshot, `attention` in `ah session list`, `follow_up`, `launched_by`,
+  executor events, folds, gap notices, journal entries and the feed endpoints all call
+  the one decision, and the local daemon applies it to the local feed (§ Architecture,
+  step 4). A field that would name a session the reader may not see is omitted:
+  `launched_by` is dropped when the launcher is hidden from that reader. The
+  alternative, evaluation at the origin, is stricter but harder to keep consistent
+  (D1).
 
 **The rule set.** The hub reads an administrator-written rule set that grants a
 reader (a person or a role) access to named resources. It reuses the existing
@@ -631,15 +795,18 @@ are not specified here.
 
 **Edge cases** (author proposals, D1):
 
-- A session **turning incognito mid-run** is hidden from everyone but its launcher
-  and those who may drive it, by the same `session.hidden` line.
+- A session **turning incognito mid-run** is hidden from everyone outside its
+  incognito audience (launcher chain, and drivers who also satisfy Rule 1), by the
+  same `session.hidden` line.
 - A session **becoming resource-bearing** (it reads a restricted source, so its set
   grows) is governed by Rule 1: a reader whose rules do not grant every resource
   now loses it.
 - When a reader that could see a session no longer can, it gets one `session.hidden`
-  line carrying only the session id, the session leaves its snapshots, and later
-  events are not sent. When the reader can see it again, the session re-enters
-  through an `attention.snapshot` line.
+  line carrying only the session id and **no reason** (a reader cannot tell whether
+  the session went incognito, grew a resource, or the rules changed), the session
+  leaves its snapshots and later folds, and later events are not sent. A reader that
+  never saw the session gets nothing. When the reader can see it again, the session
+  re-enters through an `attention.snapshot` line.
 
 **The incognito flag** (a proposal, and a pending amendment to
 [CLI/session.md](CLI/session.md) launch flags and the REST launch fields). The only
@@ -655,24 +822,26 @@ Serves: FMON-AREQ12, FMON-AREQ16.
 
 ```text
 ah agent monitor [SELECTOR] [--session <ID>...] [--local | --server <NAME|URL>]
-                 [--focus <FOCUS>...] [--name <READER>]
+                 [--focus <FOCUS>...] [--name <READER>] [--takeover]
                  [--since <CURSOR|start|now>] [--snapshot | --until-event]
-                 [--format line|json] [--database <PATH>]
+                 [--format line|json | --json] [--database <PATH>]
 ```
 
-| Flag                           | Purpose                                                                                                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| selector flags                 | § The selector flags                                                                                                                                                           |
-| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                            |
-| `--local`                      | This executor's sessions only, never contacting a server                                                                                                                       |
-| `--server <NAME\|URL>`         | One server's feed, resolved as for `ah session --server`; default: the federated view                                                                                          |
-| `--focus <FOCUS>`              | Narrow the combined stream to these groups (§ Focus); comma-separated or repeated                                                                                              |
-| `--name <READER>`              | Name the stored position; two readers of one scope (a stream and a scheduled wake) need two names                                                                              |
-| `--since <CURSOR\|start\|now>` | Override the stored position. A bare integer is an **own-queue event id** (so existing re-arm instructions keep working) and is refused with a selector or several `--session` |
-| `--snapshot`                   | Print the actionable set, exit 0: for agents that wake on a timer                                                                                                              |
-| `--until-event`                | Print the next event or batch, exit 0: the blocking form for a background command whose exit wakes its caller                                                                  |
-| `--format line\|json`          | `line` (default; § Line format) or `json`, one object per line                                                                                                                 |
-| `--database <PATH>`            | As today; single `--session` on this executor only, refused with a fleet scope                                                                                                 |
+| Flag                           | Purpose                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| selector flags                 | § The selector flags                                                                                                                                                                                                                                                                                                                                                            |
+| `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                                                                                                                                                                                                                             |
+| `--local`                      | This executor's sessions only, never contacting a server                                                                                                                                                                                                                                                                                                                        |
+| `--server <NAME\|URL>`         | One server's feed, resolved as for `ah session --server`; default: the federated view                                                                                                                                                                                                                                                                                           |
+| `--focus <FOCUS>`              | Narrow the combined stream to these groups (§ Focus); comma-separated or repeated                                                                                                                                                                                                                                                                                               |
+| `--name <READER>`              | Name the stored position; two readers of one scope (a stream and a scheduled wake) need two names                                                                                                                                                                                                                                                                               |
+| `--takeover`                   | Replace the monitor that holds this reader name (§ Reader names), for a wedged one. Without it a second attach joins instead                                                                                                                                                                                                                                                    |
+| `--since <CURSOR\|start\|now>` | Resume from a cursor a line carried (and, with `--until-event`, acknowledge it). A bare integer is an **own-queue event id** (so existing re-arm instructions keep working) and is refused with a selector or several `--session`. Extends the id-only `--since` of `ah inbox watch`                                                                                            |
+| `--snapshot`                   | The actionable set in the stream's own line format, **plus** executor-level alarms, with the cursor to continue from. Stateless: it reads and writes no reader position and is idempotent. This is what `ah session list --actionable` cannot give: a cursor consistent with the stream, so a scheduled agent can follow it with `--until-event --since <cursor>` without a gap |
+| `--until-event`                | Print the next event or batch, exit 0: the blocking form for a background command whose exit wakes its caller. It stores no position until acknowledged with `--since`                                                                                                                                                                                                          |
+| `--format line\|json`          | `line` (default; § Line format) or `json`, one object per line                                                                                                                                                                                                                                                                                                                  |
+| `--json`                       | Alias of `--format json`, so the flag reads as in `ah session` and `ah inbox`                                                                                                                                                                                                                                                                                                   |
+| `--database <PATH>`            | As today; single `--session` on this executor only. Refused with a fleet scope **except** the lone own-session form below                                                                                                                                                                                                                                                       |
 
 (`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-AREQ23 filters Manager Journal
 entries inside the `journal` focus; the selector uses other names so the two never
@@ -690,8 +859,12 @@ what the proxy bootstrap and re-arm commands already run
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
 command), so they need no change, and the monitor they start becomes a manager's
 fleet monitor the moment it launches a session. The process evaluates membership
-continuously, also while it has launched nothing. `--name` and the stored position
-apply to the fleet part only. A session that launched nothing sees today's own
+continuously, also while it has launched nothing, but **lazily**: while the set of
+sessions it launched is empty it holds no feed subscription, only a local check
+that wakes when its daemon records a launch by this session, so a leaf worker's
+monitor costs what today's does. This is the one case where `--database` is
+accepted beside a fleet scope: it only locates the own queue. `--name` and the
+stored position apply to the fleet part only. A session that launched nothing sees today's own
 stream (in the new default framing, below). The default scope ends when the own
 session ends, as today.
 
@@ -700,23 +873,35 @@ the full automation may use explicit or non-standard parameters; the default
 exists for agents that were told to drive Agent Harbor after reading its skill
 files.
 
-**Sandbox.** Where the capability-token route is absent, the _default_ scope is
-exactly today's own-queue stream, silently (one `debug` log line), because no
-fleet scope was asked for; an _explicit_ selector fails in-band, naming the missing
-route. Until the route ships, a sandboxed manager therefore gets no fleet part
-(§ Dependencies).
+**Sandbox.** Where the capability-token route is absent, the _default_ scope falls
+back to exactly today's own-queue stream but **says so in-band**, once per start:
+`AH-CTL <ts> scope.narrowed fleet part unavailable: no daemon route for this sandbox; own queue only`
+(and the same line on `--json` as a control object). A manager that believes it is
+monitored its fleet is therefore never left unaware. An _explicit_ selector fails
+with exit 2, naming the missing route. Until the route ships, a sandboxed manager
+gets no fleet part, so the first slice includes the route or accepts that the
+sandboxed common case reports `scope.narrowed` (§ Implementation gap).
 
 Exit: `0` after `--snapshot`/`--until-event` or when a single `--session` ends; `2`
-usage; `75` the stream cannot be maintained (restart it), also when a newer attach
-with the same reader name supersedes this one. An explicit-selector stream
+usage; `75` the stream cannot be maintained (restart it), also when a `--takeover` attach
+with the same reader name replaces this one. An explicit-selector stream
 otherwise never ends. `--until-event` with nothing actionable blocks until there is
 an event; it never exits immediately. `--snapshot` with nothing actionable prints
 nothing and exits 0.
 
 **Reader names** are scoped to the authenticated principal, so no session can read
-or advance another's position. One reader name has one attached monitor: a newer
-attach takes over and the older exits 75, so a re-arm racing a stale process cannot
-corrupt the position.
+or advance another's position. One reader name has one attached monitor, and a
+second attach **joins** rather than competes (author proposal, D4): while a monitor
+holds the name with a live presence record (the heartbeat the channel spec already
+defines, stale after 30 seconds), a second invocation of the same scope and name
+prints one `AH-CTL <ts> already_monitored reader=<name>` line and exits 0 without
+touching the position. This is what stops the proxy-bootstrapped monitor and a
+monitor an agent started by hand from taking each other over in a loop, and a
+re-arm after the old process died (presence stale) simply attaches. A wedged
+monitor is replaced deliberately with `--takeover`, which makes the old one exit 75.
+A deliberately second stream of the same scope uses another `--name`. Because the
+bootstrapped monitor already covers a session in Agent Harbor, the agent has nothing
+to start by hand there.
 
 **The default format changes.** Today the command defines only `json`, as its
 default. The default becomes `line` for every scope, because the plain-text line is
@@ -744,26 +929,31 @@ For harnesses that wake on each stdout line (Claude Code's Monitor tool) and age
 that read text. Stable, prefix-greppable, one event per line:
 
 ```text
-AH <ts> <severity> <state>/<reason> <session-id> <alias|-> <executor>: <summary> -> <follow_up>
-AH <ts> <severity> <kind> <session-id> <alias|-> <executor>: <summary> -> <follow_up>
-AH fold <ts> <severity> <kind>/<cause> n=<N> sessions=<ids…> [+K] -> <follow_up>
+AH <ts> <severity> <state>/<reason> <session-id> <alias|-> <executor> c=<cursor> [p=<prompt_id>]: <summary> -> <follow_up>
+AH <ts> <severity> <kind> <session-id> <alias|-> <executor> c=<cursor>: <summary> -> <follow_up>
+AH fold <ts> <severity> <kind>/<cause> n=<N> sessions=<ids> [+K] c=<cursor> -> <follow_up>
 AH-CTL <ts> <kind> <detail>
 ```
 
 The first form is for an event with an attention state; the second for one
-without (own-queue events such as `session.slow`).
+without (own-queue events such as `session.slow`). Every event line carries `c=`,
+its cursor, so a caller can resume from it (`--since <cursor>`) and recognise a
+repeat; a line with a prompt carries `p=`, its `prompt_id`, which is what
+`ah session prompt --prompt-id` takes.
 
 ```text
-AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4C… @worker-1 exec-a: waiting on a menu with 3 options -> ah session show ses_01JD8Z4C…
+AH 2026-11-04T11:03:22Z warning input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.8f3a2 p=p7: waiting on a menu with 3 options -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
+AH~ 2026-11-04T11:04:10Z info input/menu ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE @worker-1 exec-a c=c1.8f3c0 of=c1.8f3a2: the menu was answered -> ah session show ses_01JD8Z4CQ7M2X9V5N3T6H8KBWE
 AH-CTL 2026-11-04T11:09:00Z source.degraded hub unreachable since 11:08:30Z; local sessions only
 ```
 
 - The session id and `server` are printed in full (JSON and line agree) and only if
   they match `[A-Za-z0-9._:-]+` (else the line is dropped and counted in a
   `source.degraded` detail), since `follow_up` is built from them and an agent may
-  run it.
+  run it. The cursor and prompt id use the same character set.
 - A line whose event supersedes an earlier one is prefixed `AH~` for a retraction
-  (the earlier need is over) and `AH=` for a replacement (it still holds, restated);
+  (the earlier need is over) and `AH=` for a replacement (it still holds, restated),
+  and carries `of=<cursor>` naming the earlier line it retracts or replaces;
   `late` events carry a trailing `[late]`. `AH-CTL` lines carry a `follow_up` where
   one exists.
 - `alias` and `executor` are printed only if they match `[A-Za-z0-9._@-]+` (else
@@ -778,11 +968,11 @@ AH-CTL 2026-11-04T11:09:00Z source.degraded hub unreachable since 11:08:30Z; loc
 
 | Harness                                           | Command                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code in Agent Harbor                       | Nothing: the bootstrapped monitor covers the sessions it launched. By hand: Monitor tool, `ah agent monitor`, persistent                                                                                                                                                                                                                     |
+| Claude Code in Agent Harbor                       | Nothing: the bootstrapped monitor covers the sessions it launched. A hand-started `ah agent monitor` of the same scope joins it (`already_monitored`, exit 0); `--name <other>` makes a deliberate second stream                                                                                                                             |
 | Claude Code outside Agent Harbor                  | Monitor tool, `ah agent monitor --launched-by <ALIAS\|ID>`, persistent                                                                                                                                                                                                                                                                       |
 | Hook-delivered agents (Codex, Gemini CLI, Cline…) | Nothing: `ah agent notification-hook` drains the same scope as reader `hook:<session>`, and defers to an attached monitor stream of that session by its presence record (fleet notices are a distinct projection added to the hook with a protocol bump, since the drain notice refuses unknown keys; the hook needs the same sandbox route) |
-| Any agent with a background-command facility      | Background command `ah agent monitor --launched-by <ALIAS\|ID> --until-event`; its exit wakes the agent, which re-runs it                                                                                                                                                                                                                    |
-| Any agent with a scheduler                        | Each wake: `ah agent monitor --launched-by <ALIAS\|ID> --snapshot`                                                                                                                                                                                                                                                                           |
+| Any agent with a background-command facility      | Background command `ah agent monitor --launched-by <ALIAS\|ID> --until-event [--since <cursor of the last line read>]`; its exit wakes the agent, which re-runs it with the new last cursor (without `--since` the same event is printed again)                                                                                              |
+| Any agent with a scheduler                        | Each wake: `ah agent monitor --launched-by <ALIAS\|ID> --snapshot`; to follow on without a gap, `--until-event --since <cursor on the snapshot line>`                                                                                                                                                                                        |
 
 Serves: FMON-AREQ1.
 
@@ -795,9 +985,13 @@ ah session complete <SESSION_ID>...
 The operator needs a way to mark a session complete so its resources can be cleaned
 up (FMON-AREQ14). The semantics below are an author proposal (D3):
 
-- It applies to a session whose attention is `ended`. A session that has not ended
-  is refused, naming its state (stop it first with `ah agent kill`).
-- It needs the drive privilege on the session (D2).
+- It applies to a session whose state is `ended`, whether or not its attention is
+  actionable (a finished session that is not shown can still be completed to release
+  its resources). A session that has not ended is refused, naming its state (stop it
+  first with `ah agent kill`).
+- It needs the drive privilege on the session, or being its launcher (the launcher
+  chain may complete what it launched, so a plain manager can release its workers;
+  D2).
 - It records who completed it and when, ends the session's attention (the session
   leaves every snapshot), and emits an informational `session.completed`.
 - It marks the session's resources (workspace view, branch, recordings' working
@@ -813,51 +1007,72 @@ Every line carries the session's full server id and executor; session commands o
 that id route through the local daemon to the right executor
 ([CLI/session.md](CLI/session.md#ah-session-list)).
 
-| Attention                       | `follow_up`                       | Then                                                                                         |
-| ------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------- |
-| `input`, `provider` with a menu | `ah session show <id>`            | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --keys …` |
-| `provider`                      | `ah session show <id>`            | prompt to resume after the cause clears                                                      |
-| `stalled`                       | `ah agent evidence show <bundle>` | `ah session logs <id> --tail`, `ah agent kill`                                               |
-| `idle`                          | `ah session report <id>`          | wait for the draft/answer timeline, or `ah session prompt` first                             |
-| `ended`                         | `ah session report <id>`          | new work via `ah session prompt`, or `ah session complete <id>`                              |
-| `degraded`                      | `ah session tree <id> --observed` |                                                                                              |
-| `executor`, `unknown`           | `ah executor show <executor>`     |                                                                                              |
+| Attention                       | `follow_up`                       | Then                                                                                                             |
+| ------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `input`, `provider` with a menu | `ah session show <id>`            | text: `ah session prompt <id> "<text>"`; menu or approval: `ah session prompt <id> --prompt-id <p> --select <n>` |
+| `provider`                      | `ah session show <id>`            | prompt to resume after the cause clears                                                                          |
+| `stalled`                       | `ah agent evidence show <bundle>` | `ah session logs <id> --tail`, `ah agent kill`                                                                   |
+| `idle`                          | `ah session report <id>`          | wait for the draft/answer timeline, or `ah session prompt` first                                                 |
+| `ended` (abnormal)              | `ah session report <id>`          | new work via `ah session prompt`, or `ah session complete <id>`                                                  |
+| `degraded`                      | `ah session tree <id> --observed` |                                                                                                                  |
+| `executor`, `unknown`           | `ah executor show <executor>`     |                                                                                                                  |
 
 `ah session attach <id>` works for a person at any time.
 
 **Answering a modal menu.** A text prompt cannot dismiss a modal menu, so:
 
 ```text
-ah session prompt <SESSION_ID> --keys <KEY>... [--prompt <PROMPT_ID>]
+ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --select <N|LABEL>
+ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --keys <KEY>...
 ```
 
-`--keys` takes `Enter Up Down Left Right Escape Tab Space` or a single printable
-character. The safety is the daemon's, not the agent's. The daemon on the session's
-executor, which owns the PTY and the recognizer:
+Both forms need `--prompt-id`, the `p=` token the line (or `ah session show`)
+printed for the menu the agent is looking at. `--select` picks an option of the
+menu by its number or label as `ah session show` lists them. `--keys` takes
+`Escape` or a single printable character, which act the same wherever the cursor
+is; navigation and confirmation keys (`Up`, `Down`, `Left`, `Right`, `Tab`, `Space`,
+`Enter`) are not accepted, because their effect depends on the highlighted option,
+which a person attached to the session may have moved after the agent looked. To
+move and confirm, the agent uses `--select`, and the **daemon** works out the key
+sequence from the highlight it sees at send time. The safety is the daemon's, not
+the agent's. The daemon on the session's executor, which owns the PTY and the
+recognizer (the prompt id is minted there and is not a secret; the hub relays it
+opaquely, so a forged or stale id can only cause a refusal):
 
-1. **Compares to what the caller was shown.** For each (caller, session) it records
-   the `prompt_id` it last delivered to that caller (in a stream line, a snapshot,
-   or `ah session show`). Keys are applied only if the prompt on screen now is that
-   one. The agent does not pass a token for this; `--prompt` exists only to name a
-   prompt explicitly (scripted use).
-2. **Decides under a lock.** It takes the session's terminal-input lock, first
-   processes the PTY output it has already received, then reads the current prompt
-   from its own screen model (never from the hub's relayed copy), and checks that a
-   modal prompt (state `input`, or `provider` with `menu: true`) exists and matches.
+1. **Compares to the id the caller names.** There is no implicit "last shown" mark
+   (delivery to a pipe is not reading, and several readers of one principal would
+   overwrite one another's mark). The keys are applied only if the prompt on screen
+   now has the named `prompt_id`. The `--select` form also checks that the option
+   exists with that number and label in the live menu.
+2. **Decides under the terminal-input lock.** Every writer of the session's PTY takes
+   the same per-session input lock: `prompt --keys|--select`, a person's `attach`
+   input (which the daemon relays), and the other prompt paths. A person's keystroke
+   that arrives while a sequence holds the lock waits behind it (bounded by the
+   sequence's length), and one that arrived before it changed the screen, which the
+   check below sees. Under the lock the daemon first processes the PTY output it has
+   already received, then reads the current prompt from its own screen model (never
+   from the hub's relayed copy), and checks that a modal prompt (state `input`, or
+   `provider` with `menu: true`) exists and matches.
 3. **Checks before every key.** The check and the write of each key happen under
-   that lock, and the next key is sent only after the screen settles and the same
-   `prompt_id` is still on screen (cursor movement inside the menu keeps it).
-4. **Fails closed.** On any mismatch (`stale_prompt`: a different prompt; `no_prompt`:
-   none) it sends nothing further, and answers with the keys already sent (if any)
-   and the **current** prompt in the monitor's line format, marking it as shown to
-   the caller. The agent reads it and adapts; the command exits non-zero (status 3,
-   D7). There is no retry and no `--force`.
+   that lock, and the next key is sent only after the screen **settles** (no PTY output
+   for 100 ms, at most 2 s, else `unsettled`) and the same `prompt_id` is still on
+   screen (cursor movement inside the menu keeps it, and `--select` recomputes the
+   remaining moves from the highlight it reads then).
+4. **Fails closed and tells the agent.** On any mismatch (`stale_prompt`: a different
+   prompt; `no_prompt`: none; `unsettled`; `no_such_option`) it sends nothing
+   further, and answers with the keys already sent (if any) and the **current** prompt
+   in the monitor's line format, with its new `p=`. The agent reads it and adapts; the
+   command exits non-zero (status 3, D7). There is no retry and no `--force`.
 5. **Records.** Driver permission is required; the keys, the `prompt_id`, the caller
    and the result are recorded in the session history.
 
 A residual window remains by nature (the agent's UI is a separate process): output
 arriving between the final screen read and the write of one key. Per-key
 verification and the lock bound it to that single key; the spec does not claim zero.
+`ah agent send-keys <COMMAND_ID>` ([CLI/server.md](CLI/server.md#ah-agent-send-keys))
+is a different, existing command that types into a background command; this one
+addresses a session's own terminal and is verified against its prompt. The request
+travels to the executor on the daemon channel (§ Architecture, step 2).
 
 Serves: FMON-AREQ6.
 
@@ -869,6 +1084,7 @@ source_timeout = "90s"   # silence after which an executor or feed is unknown
 burst_fold     = 5       # same-kind-same-cause events folded into one line
 fold_window    = "2s"
 disk_low       = "5GiB"  # executor.problem threshold per session volume
+menu_settle    = "100ms" # quiet time on the PTY before the next menu key (at most 2s)
 ```
 
 There is no retention setting (FMON-AREQ15). The answering-timeline knobs
@@ -884,16 +1100,31 @@ executor and a label
 and the hub-session-identity work); aliases
 ([CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
 as how a manager is named (until they ship, its id); the capability-token daemon
-route of § Architecture, point 5, which does not exist today; and the inbox item for
-an ended turn and its answering timeline
-([Agent-Question-Automation.md](Agent-Question-Automation.md), proposed).
+route of § Architecture, point 5, which does not exist today.
+
+**Depends on proposed specs.** Several things this spec leans on are themselves
+unapproved, so they are assumptions until those are approved:
+[Inbox-Prioritization.md](Inbox-Prioritization.md) and [CLI/inbox.md](CLI/inbox.md)
+(both `☐ Proposed`; `--launched-by` and the inbox item for an ended turn come from
+them) and [Agent-Question-Automation.md](Agent-Question-Automation.md) (the answering
+timeline, proposed 2026-10-21). Until they are approved the `idle` row of the
+attention table has no detector and `--launched-by` has no recorded relation; the
+first slice (§ Implementation gap) is written to need neither idle nor the inbox.
 
 **Pending amendments** (not yet made, each needed before implementation): REST
-`/api/v1/feed/*` in `REST-Service/API.md`; a daemon-channel operation for sending
-keys with the checks above; the capability-token route in
+`/api/v1/feed/*` in `REST-Service/API.md`; the recorded launcher session id (and the
+alias successor of a rolling restart, [Manager-Agent.md](Manager-Agent.md)
+FM-AREQ24) on the session registration and the REST session object; a daemon-channel
+request for the verified key send, beside the requests of Auto-Daemonization item 6;
+the widened list of what a server learns in that item (resource ids, launcher id,
+incognito flag; § Architecture, step 2); the capability-token route in
 `Sensitive-Data-Sources.md`; the full synopsis of `ah agent monitor` in the channel
 spec; the hook protocol bump; new kinds in the Triggers table's immediate list; the
-the `[[org.access]]` rule set in `Configuration.md` (D2); the `--incognito` launch flag in `CLI/session.md` and the REST launch fields (D1).
+`[[org.access]]` rule set in `Configuration.md` (D2); the `--incognito` launch flag
+in `CLI/session.md` and the REST launch fields (D1); and the extended meaning of
+`--since` (a cursor, beside the inbox's event id) and of `--executor` (globs,
+repeatable, beside `attach --executor <ID>`), noted in `CLI/inbox.md` and
+`CLI/session.md`.
 
 Amendments made with this draft, all marked draft: the channel spec (many-session
 form; new kinds; delivery to a launcher on another executor is by the feed, since a
@@ -907,13 +1138,18 @@ The operator's 2026-11-04 decisions are in § Authoritative Requirements and are
 longer open. What remains are author proposals the operator should confirm or
 change; the draft implements the first option of each.
 
-**D1. Visibility edge cases and the incognito flag.** The operator's Rules 1 and 2
-are fixed. Proposed: the hub evaluates per event _(recommended; the alternative is
-origin evaluation, stricter and harder to keep consistent)_; a set that grows or a
-session that turns incognito hides it from affected readers with one
-`session.hidden` line; and the flag is spelled `--incognito` on `ah session new`,
-although `ah ask --incognito` means an ephemeral provider conversation (a different
-name, such as `--private`, avoids the clash).
+**D1. Visibility edge cases, reader identity and the incognito flag.** The
+operator's Rules 1 and 2 are fixed. Proposed: the hub evaluates per event
+_(recommended; the alternative is origin evaluation, stricter and harder to keep
+consistent)_; a set that grows or a session that turns incognito hides it from
+affected readers with one reason-free `session.hidden` line; a session-bound
+monitor presents its launching user's principal; a reader always sees what it
+launched, transitively, whatever the resource set (the **launcher exception**, so a
+zero-setup manager need not be granted its workers' resources; the alternative is
+strict Rule 1, under which a manager can lose sight of its own worker); incognito
+narrows the audience and still requires Rule 1 of drivers; and the flag is spelled
+`--incognito` on `ah session new`, although `ah ask --incognito` means an ephemeral
+provider conversation (a different name, such as `--private`, avoids the clash).
 
 **D2. Format and location of the access rule set.** The existing organization
 configuration has a home for readers (`[[org.people]]`, `[[org.roles]]`, pinnable,
@@ -923,19 +1159,29 @@ projects and `grants` is the fixed request-category set. Proposed: a new
 resources as `repo:` and `data-source:` patterns, union semantics, missing means
 deny _(recommended)_. Alternatives: a `resources` key on `[[org.roles]]` (shorter,
 but only role-keyed); or a separate file read only by the hub. Also open: whether a
-team workspace needs privileges beyond the drive privilege for `complete` and
-`prompt --keys` (this draft uses the drive privilege, per
-[Organizations-and-Teams.md](Organizations-and-Teams.md)).
+team workspace needs privileges beyond the drive privilege for `prompt --select|--keys`
+and `complete` (this draft uses the drive privilege, per
+[Organizations-and-Teams.md](Organizations-and-Teams.md), and lets the launcher
+chain complete what it launched).
 
-**D3. Semantics of `ah session complete`.** (a) Only for an `ended` session; ends
-its attention; releases its resources to the reaper; emits `session.completed`
-_(recommended)_. (b) Also usable on a running session, which then stops it. (c)
-Complete is a lifecycle feature specified elsewhere and this spec only references
-it.
+**D3. Semantics of `ah session complete`, and what stays actionable.** (a) Only for
+an `ended` session; ends its attention; releases its resources to the reaper; emits
+`session.completed` _(recommended)_. (b) Also usable on a running session, which
+then stops it. (c) Complete is a lifecycle feature specified elsewhere and this spec
+only references it. Related: a normal ending (`completed` with `outcome: done`, or
+`killed`) is **not** actionable and appears once as an event; only abnormal endings
+wait for `complete` _(recommended: otherwise a 200-worker campaign leaves 200
+entries in every snapshot)_. Alternative: every ending is actionable until
+completed, or auto-completion once the report is read.
 
-**D4. Outside-session scope.** The command refuses without `--launched-by` or
-`--session` (as drafted). Alternative: also accept a lone `--executor` or `--status`
-as a fleet-wide scope, relying on the visibility decision to bound it.
+**D4. Outside-session scope and reader-name joining.** The command refuses without
+`--launched-by` or `--session` (as drafted). Alternative: also accept a lone
+`--executor` or `--status` as a fleet-wide scope, relying on the visibility decision
+to bound it. A second attach with a live reader name **joins** (prints
+`already_monitored`, exit 0) and `--takeover` replaces a wedged monitor _(recommended:
+stops the bootstrapped and hand-started monitors flapping)_; the alternative is the
+newer attach taking over, which flaps when both are restarted by their own
+supervisors.
 
 **D5. Focus groups.** `attention`, `executor`, `journal`, `info`, with the default
 `attention,executor,journal`, and `--focus` replacing the retired `--include-info`.
@@ -946,9 +1192,13 @@ a second shape for events without attention and an `[external]` marker for
 agent-produced text. Parsers need `--format json`; release notes announce it.
 Alternative: keep `json` the default where the output is not a tool result.
 
-**D7. Menu answering details.** The "last shown to this caller" default, the
-optional `--prompt`, per-key verification under a lock, exit status 3 on a refusal,
-no retry and no `--force`. Alternative: one retry against the new prompt.
+**D7. Menu answering details.** The agent names the prompt (`--prompt-id`, copied
+from the line's `p=`), there is no implicit "last shown" mark, `--select <n|label>`
+makes the daemon compute navigation from the live highlight, `--keys` is limited to
+cursor-independent keys (`Escape`, printable characters), per-key verification under
+the input lock that also covers attached people, settle of 100 ms (at most 2 s),
+exit status 3 on a refusal, no retry and no `--force`. Alternatives: one retry
+against the new prompt, or allowing navigation keys with a highlighted-index check.
 
 **D8. Workspace feed as a focus.** (a) Keep session attention a separate feed with
 the workspace feed (commits, plans, issues) unchanged, and add it later as a
@@ -961,11 +1211,26 @@ is the fewest tokens; a lower threshold folds more.
 
 **D10. Proposed numbers and vocabularies.** `source_timeout` 90 s, `disk_low`
 5 GiB, the 400-character line cap, exit status 75, the 10 000-key dedup bound, the
-attention precedence order and the reason vocabularies are the author's proposals.
+100 ms settle, the 64-character cursor handle threshold, the attention precedence
+order and the reason vocabularies are the author's proposals.
 
 **D11. Idle presentation.** An ended turn shows as `idle` attention carrying the
 inbox item's stage (`waiting|drafted`), with an informational line when it is
 answered. Alternative: report it only as the inbox item, with no `idle` state.
+
+**D12. Command surface choices.** `--json` is an alias of `--format json` (to match
+`ah session` and `ah inbox`); `--prompt-id` replaces `--prompt` because `--prompt
+<TEXT>` already means a text prompt in `CLI/session.md`; `--snapshot` stays because
+it is the only way to get a cursor consistent with the stream (stateless,
+idempotent), otherwise `ah session list --actionable` would replace it; `--takeover`
+exists only for a wedged monitor; `--until-event` stores a position only when
+acknowledged with `--since <cursor>`. The extended meaning of `--since` (cursor)
+and `--executor` (globs, repeatable) is noted in the other CLI specs.
+
+**D13. Assumed prerequisites.** The recorded launcher session id (and an alias's
+successor chain across a rolling restart) is assumed, not shipped; so is the daemon
+route for sandboxed fleet scope. The draft lists both as pending amendments. The
+alternative is to specify them first as their own change.
 
 ## Tests to add
 
@@ -997,12 +1262,22 @@ says so.
    answer ends it at any stage; no timer other than the inbox's exists.
 6. **Relay under outage (property test):** two daemons and a hub, random kills and
    restores; every emitted key is delivered at least once and every repeat shares
-   its key; a late lower id is delivered, not dropped; a daemon posting for a
-   session it did not register is rejected; connections are only ever outbound to
-   the hub.
+   its key; a late lower id is delivered, not dropped, including when higher ids
+   from the same origin already reached the hub and the reader (no hub-computed
+   watermark may pass an id still in an origin outbox); watermarks come only from the
+   origin; a daemon posting for a session it did not register is rejected; connections
+   are only ever outbound to the hub. **Epoch handover:** a session moved to another
+   executor with unsent events in the old outbox: those events are accepted once,
+   and a late attention upsert from the old registrant never overwrites the new
+   level (`(epoch, version)`). **Cross-executor parent:** a child on one executor
+   and its launcher on another: the event is written to the child's journal under
+   one key and the launcher's reader gets it once; the same-executor child's
+   `session.finished` reaches the manager once across the own-queue and fleet parts.
 7. **Resume (property test):** kill the reader at random points, including between
-   write and position store and, for `--until-event`, before the output is read:
-   no loss; repeats recognizable.
+   write and position store: no loss; repeats recognizable by cursor. For
+   `--until-event`: kill the agent after the event printed and before it was read,
+   re-run without `--since`, and the same event (same cursor) prints again; only
+   `--since <cursor>` advances the stored position.
 8. **Gaps:** wiped hub database, a cursor pointing before the retained history, a
    cursor from another feed: each yields `feed.gap` then a snapshot; no replay is
    promised beyond the retained stores.
@@ -1022,12 +1297,16 @@ says so.
     gets the same events as today's stream, line-framed; `--since <int>` still works
     in the default scope.
 13. **Sandbox:** a sandboxed manager reaches launched sessions only through the
-    capability-token route and gets an in-band error, not a silent narrowing, where
-    the route is absent.
-14. **Line format:** golden lines for all four shapes; an alias with newlines, ANSI
-    escapes or an instruction-like sentence prints `?`; an `[external]` summary is
-    marked; a 10 KB summary keeps ids and `follow_up`; the snapshot collapses to one
-    line.
+    capability-token route; where the route is absent the default scope prints
+    exactly one `scope.narrowed` line and streams the own queue, and an explicit
+    selector exits 2 naming the route; no case narrows silently.
+14. **Line format:** golden lines for all shapes, each carrying `c=` (and `p=` where
+    a prompt is open; `AH~` and `AH=` carry `of=` naming the line they retract or
+    replace); an alias with newlines, ANSI escapes or an instruction-like sentence
+    prints `?`; an `[external]` summary is marked; a 10 KB summary keeps ids and
+    `follow_up`; a cursor or prompt id outside `[A-Za-z0-9._:-]` drops the line; the
+    snapshot collapses to one line carrying the continue-from cursor; a repeat after
+    a crash prints the same `c=`.
 15. **Default format migration:** with no `--format` the output is line text and
     every in-repo parser (`monitor_bootstrap_harness`, `agent_monitor`) passes
     `--format json` and still decodes one object per line; the bootstrap command
@@ -1036,33 +1315,77 @@ says so.
     when the rules grant it every resource; one not granted resource hides it; a
     resource no entry names is denied; a role grant and a person grant both work;
     a session with an empty resource set is visible to every reader admitted to the
-    workspace and an incognito one only to its launcher and drivers; when a session
+    workspace and an incognito one only to its launcher chain and drivers who also
+    satisfy Rule 1; the launcher exception: a manager sees its worker although the
+    manager's principal is not granted the worker's resource, and a bootstrapped
+    session-bound monitor presents its launching user's principal; when a session
     reads a restricted source or turns incognito, the affected reader gets exactly
-    one `session.hidden` line and loses it from snapshots; a configuration change
-    that removes a grant does the same; the decision is evaluated at the hub per
-    event, and a stub policy swapped in through the seam changes the outcome.
+    one reason-free `session.hidden` line and loses it from snapshots and later folds;
+    a configuration change that removes a grant does the same; the decision is
+    evaluated at the hub per event, and a stub policy swapped in through the seam
+    changes the outcome. **No leaks through side channels:** an `executor.*` event
+    `affects` count and ids cover only the sessions that reader may see, and an
+    executor with no visible session produces nothing for that reader; a per-session
+    `feed.gap` is not forwarded to a reader that fails the decision; `launched_by`
+    is omitted when the launcher is hidden from that reader; a fold line never names
+    or counts a hidden session; a journal entry naming a hidden session is withheld;
+    `--executor <hidden-executor>` selects nothing; the local feed and `--local`
+    apply the cached rules so a revoked reader does not see the session through them.
 17. **Cross-executor action:** event on executor A, `show|logs|prompt|attach` from
     executor B by the id in the line.
-18. **Modal menu:** in the scripted TUI, `prompt --keys` dismisses the menu the
-    caller was shown; when the screen changed before the call it sends nothing,
-    exits 3 and prints the new prompt, after which a second call with the same keys
-    succeeds; a change between two keys of a sequence stops the sequence and reports
-    the keys already sent; cursor movement inside the menu does not count as a
-    change; a caller never shown a prompt is refused and shown it; a hub-relayed
-    stale `prompt_id` cannot cause a send (the daemon uses its own screen).
+18. **Modal menu:** in the scripted TUI, `prompt --prompt-id <p> --select <n>`
+    dismisses the menu the line named; when the screen changed before the call it
+    sends nothing, exits 3 and prints the new prompt with its new `p=`, after which a
+    second call with that id succeeds; a change between two keys of a sequence stops
+    the sequence and reports the keys already sent; **a menu delivered but not yet
+    read:** p8 is delivered to the pipe, the agent answers with p7, and nothing is
+    sent; **a person moves the cursor:** an attached person moves the highlight
+    between the agent's read and its call, and `--select 2` still selects option 2
+    because the daemon navigates from the live highlight (and `--keys Up|Down|Enter` is
+    refused as cursor-dependent); two readers of one principal do not affect each
+    other; a person's attach keystroke during a sequence waits behind the input lock;
+    a missing `--prompt-id` is refused; a hub-relayed stale or forged `prompt_id`
+    cannot cause a send (the daemon uses its own screen); `unsettled` and
+    `no_such_option` fail closed.
 19. **Complete:** `ah session complete` on an `ended` session removes it from the
     snapshot, emits `session.completed`, marks its resources released to the reaper
-    and requires the drive privilege; on a running session it is refused.
+    and requires the drive privilege or the launcher chain; on a running session it
+    is refused. **Quiet fleet:** two hundred workers finishing with `outcome: done`
+    leave an empty default snapshot and `--until-event` blocked; a crashed worker
+    stays until completed.
 20. **Refusals:** no selector outside a session lists the options; `--database` with
-    a fleet scope; a bare integer `--since` with a selector.
+    a fleet scope other than the lone own-session form; a bare integer `--since`
+    with a selector.
+21. **Reader names:** the bootstrapped monitor holds `<session>`; a hand-started
+    `ah agent monitor` of the same scope prints `already_monitored` and exits 0 and
+    neither is restarted in a loop; `--takeover` makes the old one exit 75; after the
+    first dies (stale presence) a new attach succeeds; `--name other` yields an
+    independent stream.
+22. **Attention precedence:** a session with an open menu and `disk_low` is `input`
+    with `also: executor/disk_low`; the same session after the prompt is answered is
+    `executor`; `unknown` replaces a stale `input` after `source_timeout`; a
+    transition of `idle` in `also` emits its own event.
+23. **Focus:** `--focus` filters the own-queue part by the same groups; without it the
+    own queue is unfiltered; journal entries follow the journal's owning session's
+    visibility.
+24. **Folding timing:** four same-kind events inside the window print individually
+    when it closes, five fold; events that need a reply are never held; a fold's
+    ids are full and capped with `+K` at the line cap.
+25. **Lazy fleet part:** a leaf worker's monitor opens no feed subscription until it
+    launches a session.
 
 ## Implementation gap
 
 Everything above is unimplemented. The first slice making the common case work:
 the local feed and merge in the daemon, the default scope, `session.awaiting_input`
-and `session.finished` attention, `--format line` as the default. The hub relay and
-the visibility decision, provider and idle detectors, executor events, `complete`,
-the sandbox route and daemon-verified `--keys` follow.
+and `session.finished` attention (existing kinds, so no idle detector or inbox
+dependency), `--format line` as the default with cursors in the lines, and the
+`scope.narrowed` line wherever the sandbox route is missing. The sandbox route is
+the item that decides whether that slice works for sandboxed managers at all; it is
+either part of the first slice or the slice documents that sandboxed managers get
+`scope.narrowed` until it ships. The hub relay and the visibility decision, provider
+and idle detectors, executor events, `complete` and daemon-verified `--select`
+and `--keys` follow.
 
 ## Cross-links
 

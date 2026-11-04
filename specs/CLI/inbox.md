@@ -64,6 +64,12 @@ OPTIONS
   --server <NAME|URL>        Target server
 ```
 
+`--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
+and `ah agent monitor` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
+operator approval). `--executor` is repeatable and takes globs on names, which extends
+`ah session attach --executor <ID>`, and `--since` here takes an inbox event id, while
+`ah agent monitor --since` also takes a cursor its own lines carry.
+
 Event shape (the item object is the same as `ah inbox list --json`):
 
 ```json

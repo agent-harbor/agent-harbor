@@ -2046,8 +2046,9 @@ agent-written sections of `ah session report`.
 
 ```text
   --waiting              Only sessions with an open inbox item, oldest first
-  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
-  --executor <ID>        Only sessions placed on that executor
+  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively (a manager's campaign)
+  --executor <NAME|ID>   Only sessions placed on that executor (globs on names; repeatable, OR). Extends
+                         `ah session attach --executor <ID>`, which takes one id
   --managers             Only manager sessions (fleet and campaign managers)
 ```
 
@@ -2096,11 +2097,10 @@ No owner or label is recorded: selection uses the mechanically tracked launcher 
 executor only.
 
 Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
-same meaning in each:
+same meaning in each. `--launched-by` and `--executor` are defined once, in the
+"ah session list (additions)" block above; this adds:
 
 ```text
-  --launched-by <ALIAS|ID>  Sessions that session launched, directly or transitively (existing)
-  --executor <NAME|ID>      Sessions running on the executor (globs on names; repeatable); same flag as `attach --executor`
   --status <STATUS>         Lifecycle status, evaluated at the time of an event on a stream
   --actionable              Only sessions whose attention is actionable
 ```
@@ -2111,17 +2111,24 @@ same meaning in each:
 
 ```text
 ah session complete <SESSION_ID>...
-ah session prompt <SESSION_ID> --keys <KEY>... [--prompt <PROMPT_ID>]
+ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --select <N|LABEL>
+ah session prompt <SESSION_ID> --prompt-id <PROMPT_ID> --keys <KEY>...
 ```
 
-`complete` marks an `ended` session complete (drive privilege): its attention ends,
-it leaves snapshots, and its resources are released to the reaper.
-`prompt --keys` sends named keys (`Enter Up Down Left Right Escape Tab Space`, or one
-printable character) to the session's terminal, so a modal menu a text prompt cannot
-dismiss can be answered. The daemon on the session's executor sends them only if the
-prompt on screen is the one the caller was last shown (or `--prompt`), checks before
-every key, and otherwise sends nothing, prints the current prompt and exits with
-status 3. It needs driver permission and is recorded with the caller.
+`complete` marks an `ended` session complete (drive privilege, or being its launcher):
+its attention ends, it leaves snapshots, and its resources are released to the reaper.
+`prompt --select|--keys` answers a modal menu a text prompt cannot dismiss.
+`--prompt-id` is required and is the `p=` token the monitor line (or `ah session show`)
+printed; this is not the `--prompt <TEXT>` of the resume and summarize forms.
+`--select` picks an option by number or label and the daemon works out the key sequence
+from the live highlight; `--keys` takes only cursor-independent keys (`Escape` or one
+printable character). The daemon on the session's executor sends keys only if the prompt
+on screen now has the named id, checks before every key under the session's input lock
+(which an attached person's input also takes), and otherwise sends nothing, prints the
+current prompt with its new id and exits with status 3. Like the failed-prompt case
+above it prints the reason on stderr. It needs driver permission and is recorded with
+the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried, beside
+the event id `ah inbox watch --since` takes.
 
 ---
 

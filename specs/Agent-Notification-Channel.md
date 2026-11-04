@@ -928,8 +928,10 @@ session's queue to a selected set of sessions across executors (`--launched-by`,
 `attention` state per session and a one-line `--format line` that becomes the
 default format (`--format json` stays available). With no flag inside a session the
 command streams this session's own queue, merged with the sessions it launched,
-transitively. Event ids stay per session; the global key of an
-event is its queue, epoch and id.
+transitively. Event ids stay per queue; the global key of an event is its queue, epoch
+and id, assigned once by the origin when the event is written. Each line carries its
+cursor, a second attach with the same reader name joins the first (the presence record
+above decides), and a missing fleet route is reported in-band (`scope.narrowed`).
 
 ### Event shape
 
@@ -1364,7 +1366,10 @@ A queue lives in one executor's database, so a producer on another executor cann
 write into the queue of a launcher that does not run there. The recipient rules above decide whose queue an
 event is published to on the producer's executor; delivery to a launcher elsewhere is by
 the feed of [Fleet-Monitoring.md](Fleet-Monitoring.md) § Architecture and data
-flow, which relays the same event, with the same ids, to the launcher's reader.
+flow. Such an event is written to the subject's attention journal and relayed under
+that one key; there is no second copy in the launcher's queue and so no second key,
+and when the launcher is on the producer's executor the event keeps the key of the
+launcher's queue on both the own-queue and the fleet path.
 
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way
