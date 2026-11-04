@@ -601,9 +601,26 @@ pub struct SessionJoinArgs {
 pub struct SessionAttachArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The session to attach to (omitted with `--running`).
-    #[arg(required_unless_present = "running", conflicts_with = "running")]
+    /// The session to attach to (omitted with `--running` or `--launched`).
+    #[arg(
+        required_unless_present_any = ["running", "launched"],
+        conflicts_with_all = ["running", "launched"]
+    )]
     pub session_id: Option<String>,
+    /// The viewer of a launch whose run was started detached: `ah <agent>` in a
+    /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
+    /// viewer still owes the person who launched it).
+    ///
+    /// The viewer attaches like `ah session attach <ID>`, through this machine's
+    /// daemon when the runner has no socket of its own, and when the session
+    /// ends it exits with the agent's exit status. Closing the viewer leaves the
+    /// session running.
+    #[arg(
+        long = "launched",
+        value_name = "SESSION_ID",
+        conflicts_with_all = ["running", "split", "title"]
+    )]
+    pub launched: Option<String>,
     /// Watch without typing.
     ///
     /// Enforced on the machine running the session, not merely in this client
@@ -1101,6 +1118,14 @@ pub async fn handle_session_command(
             } else {
                 for line in session_list_lines(&response.items) {
                     write_stdout_line(line)?;
+                }
+                if response.items.is_empty() {
+                    crate::rest_cli::write_stderr_line(empty_session_list_note(
+                        !args.rest.has_configured_base_url(config),
+                        target.base_url().as_str(),
+                        &args,
+                        response.total,
+                    ))?;
                 }
                 Ok(())
             }
@@ -2133,15 +2158,19 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     if let Some(split) = args.split {
         return crate::session_attach_placement::attach_placed(config, &args, split.into()).await;
     }
+    let launched = args.launched.is_some();
     let session_id = args
-        .session_id
+        .launched
         .clone()
+        .or_else(|| args.session_id.clone())
         .context("a session id is required unless --running is given")?;
 
     let server = attach_server_choice(config, &args.rest);
 
     // Local first, and answered without any network call: an explicit socket,
-    // or one discoverable under this machine's session-socket directory.
+    // or one discoverable under this machine's session-socket directory. A
+    // detached run has none (its viewers attach through the daemon), so a miss
+    // falls through to the daemon route, as for any other attach.
     let local_socket = discover_session_socket(&session_id, None).ok();
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
@@ -2334,8 +2363,39 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
     };
 
+    // A session that ended without a status the recorder reported exits 1: it
+    // must not look like the agent succeeded. A detach keeps the command's own 0.
+    let status = match &exit {
+        crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
+            Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        crate::session_attach_terminal::AttachExit::Detached => None,
+    };
     report_attach_exit(&session_id, exit);
+    if launched {
+        exit_as_the_agent_did(status);
+    }
     Ok(())
+}
+
+/// The exit status of a launched viewer whose session ended with no status the
+/// recorder reported: a failure, never a success the agent did not show.
+const UNREPORTED_STATUS_EXIT: u32 = 1;
+
+/// Exit with the agent's status, so a launch behaves in its pane as the agent
+/// ran in it (`specs/Live-Upgrades.md` § What the foreground viewer still owes).
+///
+/// Exits the process rather than returning: the viewer is the whole of this
+/// process, and the status must reach the shell that ran `ah <agent>`. The
+/// terminal guard has already been dropped by the time the attach returned.
+/// Without a status (the viewer detached) this returns and the command exits 0,
+/// as an ordinary attach does.
+fn exit_as_the_agent_did(status: Option<u32>) {
+    if let Some(code) = status {
+        // Shell exit statuses are a byte; a larger recorded value has no
+        // faithful form in one, so it is truncated as the shell would.
+        std::process::exit((code & 0xff) as i32);
+    }
 }
 
 /// Say which of the two things happened. "Detached" and "the session ended"
@@ -2352,7 +2412,7 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
                 session_id
             );
         }
-        AttachExit::SessionEnded => {
+        AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
         }
     }
@@ -5071,6 +5131,58 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
     }
 }
 
+/// What `ah session list` says on stderr when it lists no rows
+/// (`specs/CLI/session.md` § "ah session list").
+///
+/// An empty stdout alone reads the same as "asked the wrong daemon or server"
+/// and as "a filter or page excluded everything", so the note names where it
+/// looked (`local_daemon` and `base_url`: the target the request went to), the
+/// filters given, and — when the server reports matches that the page did not
+/// reach — the page. The flags are spelled as typed, so the note can be
+/// re-run with one of them dropped.
+fn empty_session_list_note(
+    local_daemon: bool,
+    base_url: &str,
+    args: &SessionListArgs,
+    total: Option<u32>,
+) -> String {
+    let place = if local_daemon {
+        format!("the local daemon at {base_url}")
+    } else {
+        format!("the server at {base_url}")
+    };
+    let filters: Vec<String> = [
+        ("--status", &args.status),
+        ("--agent", &args.agent),
+        ("--project-id", &args.project_id),
+        ("--tenant-id", &args.org_id),
+        ("--task", &args.task_id),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
+    .collect();
+    let mut subject = format!("sessions on {place}");
+    if !filters.is_empty() {
+        subject.push_str(" that match ");
+        subject.push_str(&filters.join(" "));
+    }
+    // `--all` and `--per-page 0` ask for one unbounded page (the server ignores
+    // `--page` then), and the first page cannot be past the end, so only a
+    // later page of a bounded listing is ever the reason a list is empty.
+    let paged_past_end = !args.all && args.per_page != 0 && args.page > 1;
+    match total {
+        Some(total) if total > 0 && paged_past_end => format!(
+            "Page {} of the {subject} is empty: {total} in all, {} per page.",
+            args.page, args.per_page
+        ),
+        None if paged_past_end => format!(
+            "No {subject} on page {} ({} per page).",
+            args.page, args.per_page
+        ),
+        _ => format!("No {subject}."),
+    }
+}
+
 fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&str>) -> String {
     let mut url = format!(
         "/api/v1/sessions/{}/files/content/{}",
@@ -6050,6 +6162,75 @@ mod tests {
         assert_eq!(filters.agent.as_deref(), Some("codex"));
         assert_eq!(filters.page, None);
         assert_eq!(filters.per_page, Some(0));
+    }
+
+    fn unfiltered_list_args() -> SessionListArgs {
+        SessionListArgs {
+            status: None,
+            agent: None,
+            project_id: None,
+            org_id: None,
+            task_id: None,
+            ..sample_list_args()
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_names_the_local_daemon_it_asked() {
+        assert_eq!(
+            empty_session_list_note(
+                true,
+                "http://127.0.0.1:4545/",
+                &unfiltered_list_args(),
+                Some(0)
+            ),
+            "No sessions on the local daemon at http://127.0.0.1:4545/."
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_names_a_remote_server_and_every_filter() {
+        assert_eq!(
+            empty_session_list_note(false, "https://ah.example/", &sample_list_args(), None),
+            "No sessions on the server at https://ah.example/ that match --status running \
+             --agent codex --project-id project-1 --tenant-id tenant-1 --task task-1."
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn empty_session_list_note_says_a_page_past_the_end_is_the_cause() {
+        let mut args = unfiltered_list_args();
+        args.status = Some("failed".to_string());
+        args.page = 3;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(12)),
+            "Page 3 of the sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed is empty: 12 in all, 50 per page."
+        );
+        // Without a total, the page is still named, since it may be the cause.
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, None),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed on page 3 (50 per page)."
+        );
+        // `--all` has no page, so none is named.
+        args.all = true;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed."
+        );
+        // Nor has `--per-page 0`, which the server also serves as one page.
+        args.all = false;
+        args.per_page = 0;
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, None),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --status failed."
+        );
     }
 
     fn sample_session() -> Session {

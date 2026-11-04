@@ -137,6 +137,11 @@ pub struct FollowerOptions {
     /// pre-backlog seek floor (`earliest_buffered_byte`). `None` for consumers
     /// that don't scrub (e.g. `ah show-sandbox-execution`).
     pub backlog_floor_tx: Option<crossbeam_channel::Sender<u64>>,
+    /// Live-Upgrades LU-M3: sink for the recorded command's exit status, when
+    /// the session ends. The reader forwards the first [`ServerToFollower::ExitCode`]
+    /// or [`ServerToFollower::ExitStatus`] here, so a viewer can exit with the
+    /// agent's status. `None` for consumers that only display output.
+    pub exit_status_tx: Option<crossbeam_channel::Sender<u32>>,
     /// Fleet-Connect M11: out-of-band frames the CLIENT needs to send that are
     /// not keystrokes — in practice `Resize`, when the user's window changes.
     ///
@@ -156,6 +161,7 @@ impl Default for FollowerOptions {
             prediction_threshold: Duration::from_millis(15),
             prediction_rtt_timeout: Duration::from_millis(500),
             backlog_floor_tx: None,
+            exit_status_tx: None,
             control_rx: None,
         }
     }
@@ -320,6 +326,7 @@ where
     let reader_stdout = local_stdout.clone();
     let reader_echo = predictive_echo.clone();
     let reader_floor_tx = options.backlog_floor_tx.clone();
+    let reader_exit_tx = options.exit_status_tx.clone();
     let mut reader_task = tokio::spawn(async move {
         for frame in buffered_frames {
             if handle_server_frame(
@@ -328,6 +335,7 @@ where
                 &reader_stdout,
                 clock_origin,
                 &reader_floor_tx,
+                &reader_exit_tx,
             )
             .await
             {
@@ -342,6 +350,7 @@ where
                 &reader_stdout,
                 clock_origin,
                 &reader_floor_tx,
+                &reader_exit_tx,
             )
             .await
             {
@@ -450,6 +459,7 @@ async fn handle_server_frame<O>(
     stdout: &Arc<Mutex<O>>,
     clock_origin: StdInstant,
     backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
+    exit_status_tx: &Option<crossbeam_channel::Sender<u32>>,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
@@ -487,9 +497,17 @@ where
         }
         ServerToFollower::ExitCode(code) => {
             debug!(exit_code = code, "Received PtyExit from recorder");
+            if let Some(tx) = exit_status_tx {
+                let _ = tx.send(code);
+            }
             true
         }
-        ServerToFollower::ExitStatus(_) => true,
+        ServerToFollower::ExitStatus(status) => {
+            if let Some(tx) = exit_status_tx {
+                let _ = tx.send(status);
+            }
+            true
+        }
         ServerToFollower::Pong(_) | ServerToFollower::Other(_) => {
             // Non-output frames are ignored after the startup RTT probe.
             false

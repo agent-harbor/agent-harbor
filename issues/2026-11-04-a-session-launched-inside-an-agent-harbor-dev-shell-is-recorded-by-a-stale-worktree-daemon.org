@@ -1,0 +1,76 @@
+#+TITLE: A session launched inside an agent-harbor dev shell is recorded by a worktree daemon that never upgrades, so the hub gets it without a host
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-04
+  :observed_in: fleet pin d1cc792b, read-only on two Linux fleet hosts
+  :area: the daemon socket and home suffix of a dev shell (=AH_DEV_MODE=, the worktree-suffixed =agent-harbor-<hash>= directories), crates/ah-cli/src/daemon/runtime.rs (=holds_reverse_stream=, =daemon_is_isolated=), the pin rollout's daemon hand-over, specs/Auto-Daemonization.md
+  :END:
+
+* Observed
+
+  The four live sessions on L3 that the hub lists with no host (2c827615,
+  334c6d28, 707e8c3d, 269ade17; see
+  [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][the restart issue]],
+  "Across the fleet") are not recorded by L3's primary daemon:
+
+  - They were launched on 2026-11-02 between 08:55 and 09:02 with the
+    installed =ah=, from a shell whose direnv had loaded an agent-harbor
+    checkout (=AH_DEV_MODE=1=). That environment gives the daemon a
+    worktree suffix. So the launch started its own daemon,
+    =agent-harbor-db613607=, with its own database, recordings and socket.
+  - Each session's =events.ahr= and its hub outbox are under
+    =agent-harbor-db613607/recordings/<id>/=. They are still uploading,
+    unsettled, with 6 to 189 records acknowledged. Only the terminal
+    recording (=recording.ahr=) is written under the primary
+    =recordings/<id>/=. That is why the primary directory held a
+    =recording.ahr= and nothing else.
+  - That daemon has run since 2026-11-02 08:55 on the build it was started
+    with, which predates 6b292044f5. So it registers its sessions without a
+    host or agent version. The pin rollouts since then replaced only the
+    primary daemon (L3's moved to the d1cc792b build on 2026-11-03 at
+    21:25Z). A worktree daemon is reached only by launches from that same
+    environment, so nothing upgrades it.
+  - Per 75385edbaa it holds no reverse stream, so watching these sessions
+    through the hub cannot work either.
+
+  The same shape is on another Linux host. A launch at 2026-11-03 21:20Z
+  from a dev shell in another agent-harbor checkout started
+  =agent-harbor-eb701c09= on that day's build, and its live session
+  c65d680f is recorded there. L3 also runs a third daemon,
+  =agent-harbor-obs-bdccddef=, from 2026-11-01.
+
+  None of this loses a session: each one reaches the hub. But the hub's
+  record of it is as old as the worktree daemon's build, and the primary
+  daemon's =ah session list= does not show it.
+
+* Decisions needed (not made here)
+
+  1. Should the installed =ah=, launched from a shell that has loaded an
+     agent-harbor dev environment, use that environment's isolated daemon?
+     The isolation exists so tests and development builds do not touch the
+     operator's daemon. An operator's session launched from such a shell is
+     neither.
+  2. If it should, who upgrades a long-lived worktree daemon that holds
+     live sessions? Should a pin rollout hand them over too, or should
+     their build be visible somewhere (for example in the hub's record of
+     each session), so a stale one is noticed?
+
+  Making the daemon and its build visible is D6 in
+  specs/Fleet-Observability.md § 7: whether a registration carries the
+  daemon's version, commit and =daemon_instance= (primary, or the worktree
+  suffix). Decisions 1 and 2 stay here.
+
+* Evidence
+
+  - L3: =find ~/.local/share/agent-harbor -maxdepth 3 -name '<id>*'= finds
+    each session under both =recordings/= (=recording.ahr= only) and
+    =agent-harbor-db613607/recordings/= (=events.ahr= and the outbox).
+  - L3: =/proc/<pid>/environ= of the =db613607= daemon has =AH_DEV_MODE=1=
+    and a direnv directory in an agent-harbor checkout. Its executable is
+    the store path of a build from before 6b292044f5. It was started
+    2026-11-02 08:55.
+  - Other host: the =eb701c09= daemon was started 2026-11-03 21:20:36Z
+    with =PWD= in an agent-harbor checkout and =AH_DEV_MODE=1=, one second
+    after the session c65d680f's =ah= started.

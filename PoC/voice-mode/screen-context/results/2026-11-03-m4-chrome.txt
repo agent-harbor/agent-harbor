@@ -1,0 +1,19 @@
+  stage                                                         med ms    p90 ms   cpu ms       mJ tokens
+[chrome]
+  screen_recording: True
+  screen_locked: False
+  window_size_pt: [1400.0, 1000.0]
+  truth_lines: 29
+  capture_blank: False
+  SCScreenshotManager (Chrome window, in-memory CGImage)         35.88     39.40     0.88     2.22         pixels=[2800, 2000]
+  CGWindowListCreateImage (Chrome window, deprecated)            13.07     13.47     0.39     0.86         pixels=[2800, 2000]
+  OCR fast (Chrome window)                                       34.73     37.09    33.60   144.37    506  recall 0.83 ids 0.94
+  OCR accurate (Chrome window)                                  186.88    188.62   193.77   806.10    482  recall 0.97 ids 1.00
+  pipeline: Chrome window -> capture -> OCR fast -> summary      79.70     90.53    37.85   170.24    107
+  pipeline: Chrome window -> capture -> OCR accurate -> summary    245.58    254.42   201.42   830.06    105
+  example_summary: app: Google Chrome
+window: screen.py — chrome-probe
+focus: chrome-probe/screen.py:42
+visible: seen limit ranked order STOP MAX_IDENT_CHARS title m.group screen.py chrome-probe Identifier-like code-like snake_case CamelCase a.b kebab-case commit-hash-like IDENT.findall m.lower m.isdigit HASHLIKE.match order.setdefault CODE_LIKE.search focus_from_title dir/file:line file.py re.match A-Za-z0-9 re.search ln.group tokens first than Counter Col strip identifiers deduplicated Rank occurrences
+
+wrote results/2026-11-03-m4-chrome.json

@@ -544,7 +544,12 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   names, truncate), Gemini against a mock exchange. `tests/test_live_cloud.py`
   runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set. Model names
   (`gpt-realtime`, `gemini-2.5-flash-native-audio-preview-09-2025`) may need
-  `--talker-model`.
+  `--talker-model`. The Gemini key is read from the environment only and
+  sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
+  handshake error or log that repeats the URL carries it. Keep the key in
+  the process environment for one run; do not write it to a file here.
+  As of 2026-11-03 the operator's vault holds no Gemini API key (VMP-M8 in
+  `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s
   to finish a `response.cancel`, and once began the reply after a cancel

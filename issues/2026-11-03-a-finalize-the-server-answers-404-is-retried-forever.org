@@ -1,0 +1,84 @@
+#+TITLE: A finalize the server answers 404 is retried on every pass, forever, and never resends the recording
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 2abe089055 (agents), by code reading during the Fleet-Observability logging fix
+  :area: crates/ah-server/src/direct_upstream.rs (=pay_session=, step 3)
+  :END:
+
+* Observed
+
+  When an ended session's records are all acknowledged, =pay_session= asks
+  the server to finalize it. If the finalize answers =404= (the server lost
+  the session, for example after its database was reset), the worker only
+  clears =sent.registration=. On the next pass it registers the session
+  again, finds =outbox.acked >= total= unchanged (the outbox still says the
+  server holds every record), sends no records, and finalizes again: =404=
+  again. Nothing increments =outbox.reregistrations= on this path and
+  nothing bounds it, so the cycle repeats every poll interval for as long as
+  the daemon runs, and the server never receives the recording back.
+
+  The append path handles the same answer differently: it counts the
+  re-registration, resets =outbox.acked= to 0 so everything is resent, and
+  gives up after =max_reregistrations=.
+
+  Before the Fleet-Observability change the loop was silent. That change
+  logs it once per streak (=upstream_session_reregistering=, INFO, then
+  DEBUG) and does not change the behaviour.
+
+* Expected
+
+  specs/Auto-Daemonization.md AD-AREQ3: the server's copy of a session
+  "equals the local one" after the server restarts. A server that lost the
+  session should be sent it again, as the append path does, and the retries
+  should be bounded like the append's.
+
+  Proposed: treat a finalize =404= as the append path treats an append
+  =404=: increment =reregistrations=, reset =acked= to 0, and give up past
+  =max_reregistrations=.
+
+* Evidence
+
+  =direct_upstream.rs=, step 3 of =pay_session=: the
+  =Err(err) if status_of(&err) == Some(NOT_FOUND)= arm, compared with the
+  append's arm of step 1.
+
+* Resolution
+
+  Fixed by 8c96ce90f8 (fix(direct-sessions): resend a session the server
+  lost at finalize), as proposed. Both 404 arms of =pay_session=, the
+  append's and the finalize's, now go through =server_lost_session=:
+  - it counts the loss in the outbox's persisted =reregistrations=, one
+    bound shared by both requests;
+  - past =max_reregistrations= it gives the upload up
+    (=upstream_session_abandoned=);
+  - otherwise it resets =acked= to 0 and drops the registration, so the
+    next pass registers the session and appends every record before it
+    finalizes again.
+
+  Each re-registration is logged at INFO, at most =max_reregistrations=
+  times per session. The =upstream_session_reregistering= row of
+  specs/Fleet-Observability.md says so.
+
+  Before the fix the loop also never resent the recording. A stand-in hub
+  that accepts any finalize sealed an empty one. The hub answers a finalize
+  whose sequence it does not hold with 409, which the daemon took as a
+  refusal and gave the upload up. Either way the server never got the
+  recording back. Two tests in =crates/ah-server/tests/direct_upstream_m20.rs=
+  cover a server that loses the session once and one that always loses it.
+  Both failed on the old code; the second made 155 registrations and 155
+  lost finalizes in 10 s.
+
+  Left open:
+  - If the outbox cannot be written when the loss is counted, the file
+    still says every record is acknowledged, and the unbounded finalize
+    returns, with a WARN every pass. This needs a broken recordings
+    directory.
+  - If the local =events.ahr= is gone, the resend finds no records and the
+    session is finalized empty. The append's 404 arm behaved the same way
+    before.
+  - The re-registration count is never reset, so a session that a hub loses
+    more than =max_reregistrations= times over its whole life is given up.
+    The append path was already bounded that way.

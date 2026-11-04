@@ -122,6 +122,7 @@ fn scope(vm: &str, tenant: &str) -> BootstrapTokenScope {
         feature_set_hint: vec![],
         expires_at: None,
         session: None,
+        managed: None,
     }
 }
 

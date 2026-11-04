@@ -45,9 +45,10 @@ class FakeAgent:
         self.reply = reply
         self.prompts = []
 
-    def open_turn(self, text):
+    def open_turn(self, text, listeners=()):
         self.prompts.append(text)
         turn = brain.Turn(text)
+        turn.listeners.extend(listeners)
         turn.note("prompt_sent")
         turn.chunks.put(self.reply)
         turn.chunks.put(None)

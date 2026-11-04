@@ -1605,7 +1605,6 @@ jobs:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1622,6 +1621,26 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
+
+      # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
+      # reprobuild sibling is cloned beside this checkout, in the parent of
+      # GITHUB_WORKSPACE. It cannot be spelled `${{ github.workspace }}/../reprobuild`
+      # in the job `env:`: repro v0.2.10 and later refuse a path with a `..`
+      # segment ("normalized path must not contain '..'"), which failed the
+      # v0.6.17 dry run (41732659870) in "Set up the Reprobuild dev
+      # environment". The `runner` context that names the parent directory is
+      # not available in a job `env:`, so export the absolute path here. The
+      # sibling does not exist yet (setup-dev-env clones it), so this joins
+      # the path instead of resolving it; the junction step below re-exports
+      # the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
+      # keeps a `..` out of every REPROBUILD_* value.
+      - name: Export the reprobuild sibling path
+        shell: pwsh
+        run: |
+          $parentWs = Split-Path -Parent $env:GITHUB_WORKSPACE
+          $reproRoot = (Join-Path $parentWs "reprobuild") -replace '\\', '/'
+          Write-Host "REPROBUILD_REPO_ROOT=$reproRoot"
+          "REPROBUILD_REPO_ROOT=$reproRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # Pin the repro CLI release in BOTH places that install one. The pin
       # below is for the standalone installer; `setup-dev-env` runs a nested

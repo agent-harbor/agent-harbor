@@ -86,6 +86,7 @@ async fn enroll(pool: &AnyPool, executor_id: &str, org: &str, team: Option<&str>
             expires_at: 10_000,
             revoked_at: None,
             session: None,
+            managed: None,
         })
         .await
         .unwrap();
@@ -519,6 +520,7 @@ async fn test_owner_predicate_admits_connected_executors_without_inventory() {
                 expires_at: 10_000,
                 revoked_at: None,
                 session: None,
+                managed: None,
             })
             .await
             .unwrap();

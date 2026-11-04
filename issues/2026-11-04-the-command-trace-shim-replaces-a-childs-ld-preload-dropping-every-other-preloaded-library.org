@@ -1,0 +1,56 @@
+#+TITLE: The command-trace shim replaces a child's =LD_PRELOAD= with itself, dropping every other library the parent asked to preload
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded by an =ai --ah-lite claude= session) on nixos-ci-bare-002 (NixOS, Linux 6.18.55, x86_64); source checked at agent-harbor =origin/agents= 15e69c837
+  :area: crates/ah-command-trace-shim (environment handed to exec / posix_spawn children)
+  :END:
+
+* Observed
+
+  Inside an ah-launched session, every command runs with
+  =LD_PRELOAD=…/libah_command_trace_shim.so=. When a process in that session
+  starts a child with its own =LD_PRELOAD= value, the child does not receive
+  that value: it receives the shim's path alone. Libraries the parent put
+  there are silently dropped. The shim also comes back after the variable
+  has been unset in a shell.
+
+  #+begin_src sh
+  M=/nix/store/3bvxjkkmwlymr0fssczhgi39c3aj1l7i-glibc-2.40-36/lib/libm.so.6
+  LD_PRELOAD="$M:$LD_PRELOAD" sh -c 'echo "$LD_PRELOAD"'   # prints only the shim path
+  LD_PRELOAD="$M" sh -c 'echo "$LD_PRELOAD"'               # prints only the shim path
+  sh -c 'unset LD_PRELOAD; sh -c "echo \$LD_PRELOAD"'     # prints the shim path again
+  env -u LD_PRELOAD sh -c 'echo "$LD_PRELOAD"'            # empty: the only way out
+  #+end_src
+
+  The same happens through =posix_spawn=: a child spawned with
+  =LD_PRELOAD=<libm>:<shim>= arrived with =<shim>= alone.
+
+* Impact
+
+  Any tool that works by preloading its own library into the processes it
+  starts breaks when run from an agent session. Measured 2026-11-04 while
+  stabilising io-mon (a filesystem monitor that injects its shim with
+  =LD_PRELOAD=): =test_io_mon_cli_evidence_scope= failed, and 54 tests failed
+  in one =repro test= run. All of them passed once the commands were started
+  with =env -u LD_PRELOAD -u AH_*=. The failure looks like a defect in the tool
+  under test, not in the session, so it costs a misdiagnosis first. The same
+  applies to reprobuild's =librepro_monitor_shim=, sanitizer runtimes and rr's
+  preload library (compare
+  [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]).
+
+* Expected
+
+  Not specified. Proposed: the shim keeps itself in a child's =LD_PRELOAD= by
+  *adding* its path to the value the parent passed when it is missing, and
+  keeps every other entry and their order. An explicit removal by the parent
+  (an exec whose environment has no =LD_PRELOAD=) is already respected for
+  =env -u=. Re-injection after a shell =unset= should follow the same rule as
+  the rest of the session's opt-out policy (=ENV_HIDE_PRELOAD=).
+
+* Workaround
+
+  Run preload-dependent tools with =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET=
+  (the command then goes untraced).

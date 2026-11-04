@@ -2541,6 +2541,15 @@ impl SessionStore {
     /// current daemon are not present yet when this runs, so this only affects
     /// stale rows left behind by an unclean shutdown.
     pub async fn mark_running_sessions_stopped(&self, ended_at: &str) -> crate::Result<u64> {
+        Ok(self.mark_running_sessions_stopped_returning_ids(ended_at).await?.len() as u64)
+    }
+
+    /// [`Self::mark_running_sessions_stopped`], answering the ids of the
+    /// sessions it stopped (in id order), so the caller can log each one.
+    pub async fn mark_running_sessions_stopped_returning_ids(
+        &self,
+        ended_at: &str,
+    ) -> crate::Result<Vec<String>> {
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
@@ -2550,16 +2559,68 @@ impl SessionStore {
                 ended_at = COALESCE(ended_at, ?)
             WHERE CAST(org_id AS TEXT) = ?
               AND status = 'running'
+            RETURNING id
             "#,
         );
-        let result = sqlx::query(&sql)
+        let rows = sqlx::query(&sql)
             .bind(ended_at)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let mut ids = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// [`Self::mark_running_sessions_stopped`], except for the sessions in
+    /// `spared`: those whose live recorder the daemon may still adopt, and
+    /// whose stop the daemon's grace-aware recording reconciliation decides
+    /// (`specs/Auto-Daemonization.md` § Foreground reconnection). Answers the
+    /// ids of the sessions it stopped, in id order.
+    pub async fn mark_running_sessions_stopped_except(
+        &self,
+        ended_at: &str,
+        spared: &std::collections::HashSet<String>,
+    ) -> crate::Result<Vec<String>> {
+        if spared.is_empty() {
+            return self.mark_running_sessions_stopped_returning_ids(ended_at).await;
+        }
+        let mut stopped = Vec::new();
+        for row in self.list_by_status("running").await? {
+            if spared.contains(&row.id) {
+                continue;
+            }
+            if self.publish_terminal_status(&row.id, "stopped", ended_at).await? {
+                stopped.push(row.id);
+            }
+        }
+        stopped.sort();
+        Ok(stopped)
+    }
+
+    /// Make a `stopped` session `running` again and clear its end: the daemon
+    /// adopted it when its recorder reconnected after a daemon restart, and
+    /// only the restart's reconciliation had stopped it
+    /// (`specs/Auto-Daemonization.md` § Foreground reconnection). Leaves any
+    /// other status alone. Returns whether the row changed.
+    pub async fn revive_stopped_session(&self, session_id: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = 'running', ended_at = NULL \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'stopped'",
+        );
+        let result = sqlx::query(&sql)
+            .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
-        let rows_affected = result.rows_affected();
         tx.commit().await?;
-        Ok(rows_affected)
+        Ok(result.rows_affected() == 1)
     }
 
     /// Mark active VM/devcontainer launch sessions for this tenant as failed.
@@ -7832,6 +7893,81 @@ mod tests {
         assert_eq!(
             already_stopped.ended_at.as_deref(),
             Some("2026-06-01T00:00:00Z")
+        );
+    }
+
+    /// The ids answered are exactly the rows stopped, so the daemon's startup
+    /// can log each one.
+    #[tokio::test]
+    async fn mark_running_sessions_stopped_returning_ids_names_the_rows_it_stopped() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for id in ["stale-b", "stale-a", "ended"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id)
+                .await
+                .expect("insert a session row");
+        }
+        session_store
+            .update_status("ended", "completed", Some("2026-06-01T00:00:00Z"))
+            .await
+            .expect("end one session");
+
+        let stopped = session_store
+            .mark_running_sessions_stopped_returning_ids("2026-06-17T05:00:00Z")
+            .await
+            .expect("mark running sessions stopped");
+        assert_eq!(stopped, vec!["stale-a".to_string(), "stale-b".to_string()]);
+        assert!(
+            session_store
+                .mark_running_sessions_stopped_returning_ids("2026-06-17T06:00:00Z")
+                .await
+                .expect("a second pass")
+                .is_empty()
+        );
+    }
+
+    /// The daemon's start spares the rows whose live recorder it may still
+    /// adopt; a spared session revived later is `running` with no end, and a
+    /// row that was not stopped is never revived.
+    #[tokio::test]
+    async fn spared_running_rows_are_left_and_a_stopped_row_can_be_revived() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for id in ["adoptable", "abandoned", "finished"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+        }
+        store
+            .update_status("finished", "completed", Some("2026-06-01T00:00:00Z"))
+            .await
+            .unwrap();
+
+        let spared = std::collections::HashSet::from(["adoptable".to_string()]);
+        let stopped = store
+            .mark_running_sessions_stopped_except("2026-06-17T05:00:00Z", &spared)
+            .await
+            .unwrap();
+        assert_eq!(stopped, vec!["abandoned".to_string()]);
+        assert_eq!(
+            store.get("adoptable").await.unwrap().unwrap().status,
+            "running"
+        );
+        let abandoned = store.get("abandoned").await.unwrap().unwrap();
+        assert_eq!(abandoned.status, "stopped");
+        assert_eq!(abandoned.ended_at.as_deref(), Some("2026-06-17T05:00:00Z"));
+
+        assert!(store.revive_stopped_session("abandoned").await.unwrap());
+        let revived = store.get("abandoned").await.unwrap().unwrap();
+        assert_eq!(revived.status, "running");
+        assert_eq!(revived.ended_at, None);
+        assert!(!store.revive_stopped_session("finished").await.unwrap());
+        assert!(!store.revive_stopped_session("adoptable").await.unwrap());
+        assert_eq!(
+            store.get("finished").await.unwrap().unwrap().status,
+            "completed"
         );
     }
 

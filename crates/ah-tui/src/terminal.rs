@@ -35,6 +35,10 @@ static RAW_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KB_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether this TUI selected a cursor shape (DECSCUSR): [`setup_terminal`] does,
+/// and the live viewer mirrors the agent's (`specs/ah-agent-record.md` §6.0.6).
+/// Cleanup restores the terminal's default shape then.
+static CURSOR_SHAPE_SET: AtomicBool = AtomicBool::new(false);
 static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The DEC private mouse modes the live recorder enabled on the terminal to
 /// mirror its agent's tracking ([`write_mouse_mirror`]); `cleanup_terminal`
@@ -233,6 +237,7 @@ pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::
 
     // Set initial cursor style to bar (for insert mode)
     stdout.execute(crossterm::cursor::SetCursorStyle::SteadyBar)?;
+    CURSOR_SHAPE_SET.store(true, Ordering::SeqCst);
 
     if config.keyboard_enhancement {
         // Setup enhanced keyboard support for better input handling
@@ -305,6 +310,10 @@ pub fn cleanup_terminal() {
     if MOUSE_CAPTURE_ENABLED.load(Ordering::SeqCst) {
         let _ = stdout.execute(DisableMouseCapture);
         MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
+    }
+
+    if CURSOR_SHAPE_SET.swap(false, Ordering::SeqCst) {
+        let _ = stdout.execute(crossterm::cursor::SetCursorStyle::DefaultUserShape);
     }
 
     release_mirrored_mouse_modes();

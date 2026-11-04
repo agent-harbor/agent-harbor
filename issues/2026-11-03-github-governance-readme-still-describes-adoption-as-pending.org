@@ -1,0 +1,45 @@
+#+TITLE: The GitHub governance README still describes completed adoption as pending
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor/infra @ b2367a0 (origin/live)
+  :area: terraform/github/agent-harbor-governance-prod/README.md
+  :END:
+
+* Observed
+
+  The README section =Status: adoption — migration pending= says that
+  =metadata.json= carries ="adoption_pending": true= and excludes the root from
+  steady-state CI. The current metadata instead sets ="adoption_pending": false=
+  and records the completed import-only apply of 2026-09-24 (run 35919144536).
+  The README also directs an operator to perform a state migration that the
+  metadata's =state_migration_note= explicitly says must not be performed.
+
+* Expected
+
+  =metadata.json= is the Terraform CI matrix contract. The README should describe
+  its completed adoption and normal PR plan / merge apply path consistently, and
+  should not instruct an operator to copy Layer-0 secrets state into the managed
+  root. The metadata's =adoption_note= and =state_migration_note= define that
+  boundary.
+
+* Evidence
+
+  Read at the synced =origin/live= commit =b2367a0=:
+
+  #+begin_src sh
+  git -C infra show origin/live:terraform/github/agent-harbor-governance-prod/README.md
+  git -C infra show origin/live:terraform/github/agent-harbor-governance-prod/metadata.json
+  #+end_src
+
+  Found while preparing the new =oq= repository declaration. Current metadata
+  confirms that the stale README is not a blocker to normal governance PRs.
+
+* Related
+
+  - =infra/terraform/github/agent-harbor-governance-prod/metadata.json= defines
+    the completed adoption and managed-root state boundary.
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, FM1:
+    repository governance preparation exposed this documentation mismatch.

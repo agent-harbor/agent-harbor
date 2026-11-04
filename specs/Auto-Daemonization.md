@@ -481,6 +481,81 @@ The new spawn path uses the same primitives. Differences:
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
 
+#### Reaping the spawned daemon
+
+`setsid()` gives the daemon its own session, so the launcher's terminal and
+process group can no longer signal it, but it does not change the daemon's
+parent: the daemon stays a child of the process that spawned it until that
+process exits. On Unix a child that exits stays a zombie until its parent
+waits for it. A launcher is often long-lived — an `ah claude` recorder runs
+for the whole agent session and retries discovery while the daemon is
+unreachable — so the rule is:
+
+- **A process that spawns the daemon reaps it.** No start-up attempt leaves a
+  zombie behind: an attempt that exits during initialisation is reaped before
+  or while the launcher retries, and a daemon that starts and exits later is
+  reaped when it exits. The number of unreaped children a launcher holds does
+  not grow with the number of attempts it makes.
+- **Reaping never ties the daemon to the launcher.** The launcher waits on a
+  thread of its own, so the spawn returns at once; it never kills the daemon
+  to reap it, and the launcher's own exit does not take the daemon down (the
+  daemon is re-parented and keeps serving its other clients).
+
+The detached-spawn primitive (`ah_server::spawn::spawn_detached`) enforces
+both: dropping the handle it returns hands a child that is still running to
+a reaper thread instead of forgetting it. A caller that needs the exit status
+(a detached `ah review` checking that its run started) keeps the handle and
+waits on it itself; once the handle is dropped, the reaper owns the pid and
+nothing else in the process may wait for it. On Windows there is no zombie
+state; dropping the handle only closes it.
+
+This is one instance of the rule below, which holds for every helper a
+long-lived `ah` process starts.
+
+#### Reaping what a long-lived process spawns
+
+The daemon is not the only helper an `ah` process starts and lets go. Others
+outlive the call that started them by design: the session viewer runs
+`sh -c <tmux switch-client …>` for the FocusDashboard key without waiting for
+it, so the viewer never blocks on tmux; a VM session launcher starts an
+`ah vm cleanup-watchdog` that must outlive the launch and exits once teardown
+writes its cancel file; `ah desktop session remote-view start` starts a
+remote-view host that a later `stop` — possibly from another process — ends
+through the pids in the session's registry entry. The processes that start
+them are long-lived too: the daemon, a session viewer, the desktop MCP
+server, an `ah claude` recorder. Each helper such a process started and
+dropped used to stay its zombie from the helper's exit until its own exit:
+one per key press, per VM session, per stopped remote-view host. The rule,
+for every `ah` process:
+
+- **A process reaps every child it spawns.** A child whose exit status the
+  caller needs is waited for through its handle. A child that is let go is
+  spawned into, or wrapped right after the spawn in, the shared reap-on-drop
+  handle (`ah_proc_contain::ReapOnDrop`; `ah_server::spawn::DetachedChild` is
+  the same type); dropping that handle is how it is let go. A bare
+  `std::process::Child` is never dropped unreaped, and a spawn never keeps
+  only the pid.
+- **Letting a child go changes nothing else about it.** Dropping the handle
+  neither kills the child nor blocks the caller: a child that is still
+  running is handed to a small reaper thread that waits for it. A helper
+  designed to outlive its caller still does, and the caller's exit still
+  re-parents it.
+- **Once the handle is dropped, the reaper owns the pid.** Nothing else in the
+  process may `waitpid` it, since that races the reaper and may find it
+  already reaped (`ECHILD`). Code that knows the child only by pid — a
+  registry entry, a pid file, a cancel sentinel — may signal it and probe it
+  with `kill(pid, 0)`, never wait for it. A remote-view teardown therefore
+  signals the host's recorded pids (SIGTERM, then SIGKILL) and leaves the
+  reaping to the reaper of the process that started it, or to `init` once
+  that process has exited; a provider that still holds its handle reaps
+  through it (`stop()`).
+
+A test proves the rule for a spawn site by starting the child through the
+real code path, letting it go or tearing it down, and checking that its pid
+is no longer listed as a child of the test process
+(`/proc/self/task/*/children`, `ah_test_process_tree::children`) — a check
+that never itself waits for the child.
+
 ### Activity and idle shutdown
 
 The daemon's main loop is the same accept-vs-idle-timer
@@ -707,9 +782,47 @@ file per its existing contract — see
 attempts to reconnect to `task_manager_sock`. The act of reconnecting
 spawns a fresh daemon (per _Discovery sequence_), which adopts the
 session by reading SQLite + the partial `events.ahr` and resumes
-event aggregation. No agent state is lost. (Implementation: extend
+event aggregation. No agent state is lost: the new daemon accepts the
+recorder's events after the `last_event_seq` its registration claims,
+not after the number of records in `events.ahr`, which also holds
+records the daemon wrote itself. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
+
+**Adoption.** A starting daemon cannot tell a session whose recorder
+died with its predecessor from one whose recorder is alive and about to
+reconnect, so it decides in this order:
+
+1. Before it publishes its REST endpoint it stops the persisted
+   `running` rows a previous daemon left, except those whose local
+   `events.ahr` still awaits its recorder: its latest status is not
+   terminal and no agent exit (`ExitStatus`, `PtyExit`) is recorded
+   after it. Those are left to step 2. A direct session (another
+   machine registered it and uploads its recording) is never left: it
+   has no recorder here, so it is stopped as before, and its origin
+   registers it again when it reconnects.
+2. The recording aggregator waits a startup grace of 12 s, which covers
+   the recorder control link's reconnect backoff (at most 5 s) twice.
+   A session with a connected recorder at the end of the grace is
+   spared. Its recorder's event producer counts as connected, and so
+   does its control link (`RegisterRecorderControl`). An idle session's
+   event producer reconnects only with its next event, but its control
+   link reconnects within seconds. Every other session awaiting its
+   recorder is stopped, in its row (`ended_at` set) and in its
+   recording. Before the `stopped` status event the daemon writes an
+   orchestration event of kind `daemon_restart_stopped`, which marks
+   the stop as the start's own. A session whose agent's exit is
+   recorded is stopped without the mark.
+3. A recorder that registers later (either connection) for a session
+   whose latest status is such a marked stop adopts it. The daemon
+   records a `running` status event and sets the row `running` with no
+   `ended_at`. A session that ended any other way stays as it ended:
+   by its own terminal status, by its agent's exit, or by the
+   disconnect marker after its live recorder left. A recording written
+   before the mark existed reads as ended by its `stopped`.
+
+The disconnect marker is owed when the session's _last_ recorder
+connection closes, whichever of the two registered last.
 
 ### Event writer lifetime
 
@@ -1075,6 +1188,8 @@ AD-AREQ5):
    that it owes each connected server a registration of that session, and
    registers it over that server's connection (§ Daemon as local proxy,
    item 1) when the connection is live — at once, or when it comes back.
+   A server added to the catalog while the session runs is owed it from
+   then on, as if it had been connected when the session registered.
    The registration precedes the session's first upload to that server.
    A server that answers an upload for the session as unknown gets the
    registration again rather than ending the session's upload. The
@@ -1104,11 +1219,46 @@ AD-AREQ5):
    server); the local file is kept until session finalization for
    diff-recovery. After finalization + ack by every connected server,
    the daemon deletes the local file unless
-   `daemon.recordings.keepLocalCopy` is true.
+   `daemon.recordings.keepLocalCopy` is true. A finalized recording is
+   complete, and the server takes no more of it. So a session that only
+   a daemon's start stopped (§ Foreground reconnection, "Adoption") is
+   not finalized during an adoption window of 10 minutes after that
+   stop. Its stop is registered, and if its recorder returns within the
+   window the session is registered `running` again and its records keep
+   uploading. Past the window it is finalized like any ended session.
 4. On daemon restart, and on every reconnect, any unfinalized
    session's local `events.ahr` is replayed to the upstream from the
    last acknowledged offset, after any registration still owed
    (step 0).
+
+**Logged events of the daemon's startup and connections.** Why a server
+lists fewer sessions than its machines run must be answerable from the
+logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event
+carries a stable `event` field; none names a session's working directory,
+prompt, repository or environment, and a server's error text passes
+through `redact_secrets`.
+
+- `daemon_startup_session_marked_stale` (INFO), one per session either
+  startup pass marks stopped, besides the pass's count: `session_id`,
+  `pass` (`persisted_rows` for the persisted `running` rows,
+  `recordings` for the recordings with no recorder after the reconnect
+  grace) and `reason`.
+- `local_session_registered` (INFO), once per connection that registers
+  on `task_manager_sock`, a recorder's or its control link's:
+  `session_id`, `kind` (`event_producer`, `runner`, `control_link`),
+  `reconnect=false`. A connection to a session this daemon already knows
+  (one of the same kind connected earlier, or a previous daemon left its
+  recording) is `recorder_reconnected` instead, with `reconnect=true` and
+  `previous_daemon`.
+- `daemon_restart_session_adopted` (INFO) when a returning recorder makes
+  a session the start stopped run again (§ Foreground reconnection,
+  Adoption): `session_id`, `stopped_ms_ago`.
+- `upstream_server_reconnect_failed` (WARN) once per failure streak, when
+  a server's connection goes down or its first attempt fails: `server`,
+  `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while
+  the server stays offline. `upstream_server_online` (INFO) when it
+  connects: `server`, `protocol`, `recovered` (whether it ends a streak),
+  `outage_ms` and `failures`.
 
 This mirrors the executor-enrollment streaming model: a worker
 produces events locally; a long-lived coordinator forwards them
@@ -1137,7 +1287,10 @@ What belongs here is the daemon-side lifecycle:
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —
-   logging in is precisely the moment the user asked to be reachable.
+   logging in is precisely the moment the user asked to be reachable. A
+   running daemon of another build is poked as it is and never replaced:
+   replacing it would end the sessions it runs (_Graceful shutdown_), and the
+   reconcile reads the shared login store, which any compatible daemon serves.
 3. **Failures never escalate.** A reconciliation error (offline, expired
    session, `executor.self_enroll` denied by tenant policy) is recorded on the
    row, logged, and surfaced by `ah enroll status` and in the GUI's connection
@@ -1271,6 +1424,17 @@ rather than growing a fourth:
 | macOS    | `~/Library/LaunchAgents/<label>.plist` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`                                                                                                             |
 | Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
 | Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
+
+On Linux the unit is started at once, and at every login, whether or not an
+on-demand daemon is already running. Beside a running daemon its own daemon
+finds the instance lock held and exits with status 3
+([CLI/server.md](CLI/server.md) § `ah server start`), which the unit lists in
+`SuccessExitStatus=`: the unit ends inactive instead of restarting in a loop,
+and the running daemon keeps serving. When that daemon later idles out or
+stops, the unit is not started again until the next login; the next `ah`
+command spawns a daemon on demand, as it would with the mode off. A unit
+written without that status reads stale, so the daemon's self-heal rewrites
+it.
 
 Four properties are non-negotiable:
 

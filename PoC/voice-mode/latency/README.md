@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -686,6 +686,71 @@ provisional until its latency is measured on an idle m4
 same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
 real speech, and Smart Turn was trained on real speech: these rates hold
 for this synthetic set; how it does on recorded speech is not measured.
+
+## Browser voice (VMP-M7)
+
+`browser_bench.py` (`./run.sh browser`) speaks the bench's single-turn
+utterances (smalltalk, question, long; the same `say -o` WAVs) into a web
+voice mode through the browser voice-dialogue backend
+(`electron-app/src/main/browser-automation/voice/`), one Chromium launch per
+run (`electron-app/scripts/browser-voice-turn.ts`). The page's microphone is
+Chromium's fake capture device playing the WAV
+(`--use-file-for-fake-audio-capture=<wav>%noloop`, after 1.5 s of silence);
+the reply is recorded inside the page by an audio tap (Web Audio, media
+elements, WebRTC remote streams), and the browser runs with `--mute-audio
+--disable-audio-output`, so nothing reaches the speakers. Every run checks
+that the microphone was the fake device and that no process of the browser
+ran CoreAudio input or output (per process, CoreAudio process objects), and
+rejects it otherwise.
+
+Stages, from the true end of speech (the onset of the speech the page
+received plus its length in the file), with the conductor's "audible" rule
+(20 ms windows above RMS 300): first audible reply, last audible reply, last
+audible microphone window (a cross-check), and the transcripts the page
+shows.
+
+```bash
+./run.sh browser --service local-test --repeat 3 --stamp S --export results/<date>-m4-browser-local
+./run.sh browser --service grok --browser-profile default --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # a provider: a measurement (idle m4)
+./run.sh browser --service grok --browser-profile default --any-load --repeat 3 --stamp S \
+    --export results/<date>-m4-browser-grok        # diagnostic: any load, not a latency result
+python3 check_browser_results.py results/<stem>.json
+```
+
+`--service local-test` is a **functional** run against the local voice test
+page (it replies 0.6 s after the user stops plus a 0.3 s delay), not a
+measurement, so it neither waits for an idle host nor takes the bench lock;
+the load is recorded anyway. A provider run is a measurement: bench lock,
+guard.IdleThreshold on m4 before and after each run; with `--any-load` it is
+**diagnostic** (bench lock, load recorded, never a reason to reject; the
+export says it is not a latency measurement). A provider run uses the managed
+Agent Browser Profile `ah ask --browser-profile NAME` uses
+(`--browser-profile NAME`; always on a temporary copy) or `--profile-dir DIR`;
+the driver checks the page's login first and never starts voice mode on a
+signed-out page (a run without `login: authenticated` does not count).
+
+Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
+[results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
+and its `.json`. All 9 runs accepted; end of speech → first audible reply
+0.88–0.96 s: the page's own 0.6 s silence and 0.3 s delay, counted from
+where its VAD (a higher threshold than the bench's) last heard speech, plus
+its reply's leading silence, as designed; the captured reply matches the page's reply file
+(spectrogram correlation 0.95–0.98).
+
+Grok, diagnostic, on m4, 2026-11-03 (load 8.3–33.5, other sessions' builds;
+headless; managed profile `default`, a copy of the session store `ah ask`'s
+engine uses):
+[results/2026-11-03-m4-browser-grok.md](results/2026-11-03-m4-browser-grok.md)
+and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
+CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
+was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
+question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
+chime when voice mode opens (before the speech; not counted). The latency
+result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
+the voice browser a bot-challenge page headless and its sign-in page headed,
+and Gemini shows Google's consent gate, which the voice path does not answer
+(VMP-M7).
 
 ## Next
 

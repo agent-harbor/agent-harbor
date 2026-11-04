@@ -45,3 +45,8 @@
   test's comment mentions a 250 ms parent-lifetime poll) or the wait loop
   itself, and what corrupts the heap in the m3 test binary. Run them with
   =RUST_BACKTRACE=1= and under =valgrind= or ASan first.
+  Run with the outer session's =LD_PRELOAD= and command-trace variables
+  cleared, as CI runs it,
+  =session_runner_survives_the_predecessors_force_termination_and_reconnects=
+  passes (2026-11-03, with LU-M2 applied). The rollback test's malloc abort
+  was not re-run.

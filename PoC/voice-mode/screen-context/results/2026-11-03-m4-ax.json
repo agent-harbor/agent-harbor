@@ -1,0 +1,67 @@
+{
+  "meta": {
+    "machine": "Apple M4 Max",
+    "macos": "26.5.1",
+    "load_at_start": [
+      5.1,
+      5.4,
+      5.9
+    ],
+    "reps": 5,
+    "permissions": {
+      "accessibility": true,
+      "screen_recording": true
+    },
+    "tokenizer": "tiktoken cl100k_base",
+    "load_at_end": [
+      5.1,
+      5.4,
+      5.9
+    ]
+  },
+  "ax": {
+    "trusted": true,
+    "terminal": {
+      "n": 5,
+      "wall_ms_median": 3.06,
+      "wall_ms_p90": 3.3,
+      "cpu_ms_median": 0.96,
+      "energy_mj_median": 3.44,
+      "app": "iTerm2",
+      "error": "success",
+      "nodes": 19,
+      "text_chars": 807,
+      "output_tokens": 265,
+      "has_selection": false,
+      "focused_role": "AXTextArea"
+    },
+    "editor": {
+      "n": 5,
+      "wall_ms_median": 1.86,
+      "wall_ms_p90": 2.0,
+      "cpu_ms_median": 0.74,
+      "energy_mj_median": 2.46,
+      "app": "Cursor",
+      "error": "success",
+      "nodes": 12,
+      "text_chars": 77,
+      "output_tokens": 16,
+      "has_selection": false,
+      "focused_role": null
+    },
+    "browser": {
+      "n": 5,
+      "wall_ms_median": 10.52,
+      "wall_ms_p90": 11.81,
+      "cpu_ms_median": 3.78,
+      "energy_mj_median": 11.95,
+      "app": "Google Chrome",
+      "error": "success",
+      "nodes": 63,
+      "text_chars": 1916,
+      "output_tokens": 578,
+      "has_selection": false,
+      "focused_role": null
+    }
+  }
+}

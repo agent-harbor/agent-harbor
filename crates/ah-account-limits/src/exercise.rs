@@ -31,6 +31,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::five_hour_limit::is_five_hour_limit_marker;
 use crate::model::{WindowKind, WindowStatus, WindowValues};
 
 /// How far apart two readings' `used_percent` may be and still agree, in
@@ -150,6 +151,18 @@ pub fn compare(
 ) -> Comparison {
     let precision_ms =
         i64::try_from(reset_precision.max(MIN_RESET_PRECISION).as_millis()).unwrap_or(i64::MAX);
+    // A 5-hour-limit marker (milestone AL48) is evidence, not a window: it
+    // has no share or reset to compare, and a fallback that shares only the
+    // marker with the primary read none of its windows.
+    let windows = |reading: &'_ [WindowValues]| -> Vec<WindowValues> {
+        reading
+            .iter()
+            .filter(|window| !is_five_hour_limit_marker(window.window_kind, &window.scope))
+            .cloned()
+            .collect()
+    };
+    let (primary, fallback) = (windows(primary), windows(fallback));
+    let (primary, fallback) = (primary.as_slice(), fallback.as_slice());
     let find = |reading: &'_ [WindowValues], kind: WindowKind, scope: &str| -> Option<usize> {
         reading
             .iter()
@@ -300,6 +313,45 @@ mod tests {
 
     fn fields(comparison: &Comparison) -> Vec<DifferingField> {
         comparison.differences.iter().map(|difference| difference.field).collect()
+    }
+
+    /// Milestone AL48: a 5-hour-limit marker is no window to compare. A
+    /// fallback that shares only the marker with the primary read none of
+    /// its windows (it disagrees, missing each), and a marker is never
+    /// counted as compared.
+    #[test]
+    fn test_al48_a_five_hour_limit_marker_is_never_compared() {
+        let marker = |source| {
+            let mut row = window(
+                WindowKind::Other,
+                crate::FIVE_HOUR_LIMIT_API_SCOPE,
+                0.0,
+                NOW,
+                NOW,
+                source,
+            );
+            row.used_percent = None;
+            row.reset_at_ms = None;
+            row.label = Some("present".into());
+            row
+        };
+        let primary = [
+            api(WindowKind::Rolling5h, 40.0, NOW + 3 * HOUR),
+            marker(LimitSource::ProviderApi),
+        ];
+        let only_the_marker = [marker(LimitSource::BrowserPage)];
+        let comparison = compare(&primary, &only_the_marker, &[], Duration::ZERO);
+        assert_eq!(comparison.outcome, ExerciseOutcome::Disagree);
+        assert_eq!(fields(&comparison), vec![DifferingField::MissingWindow]);
+        assert_eq!(comparison.compared, 0);
+
+        let both = [
+            screen(WindowKind::Rolling5h, 41.0, NOW + 3 * HOUR),
+            marker(LimitSource::AgentOutput),
+        ];
+        let comparison = compare(&primary, &both, &[], Duration::ZERO);
+        assert_eq!(comparison.outcome, ExerciseOutcome::Agree);
+        assert_eq!(comparison.compared, 1, "the 5-hour window alone");
     }
 
     /// Milestone AL23: 3 points apart agree and 4 apart disagree; resets

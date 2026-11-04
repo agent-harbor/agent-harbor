@@ -117,6 +117,8 @@ pub fn build_nested_router(
         hosted_request_pool,
         sdk_tokens: Some(state.sdk_tokens.clone()),
         recording_upload_tokens,
+        // The same WebUI password sessions the other routes admit (§3.9).
+        ui_auth: Some(state.ui_auth.clone()),
     };
     Some(nested.layer(axum::middleware::from_fn_with_state(
         create_tenant_layer(tenant_config),

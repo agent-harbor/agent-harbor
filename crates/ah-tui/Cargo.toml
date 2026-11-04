@@ -20,6 +20,7 @@ ah-account-limits = { workspace = true }
 ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+ah-agent-activity = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen): the metric-view derivation
 # the Analytics screen view-model renders from rolled-up data.
@@ -164,3 +165,9 @@ tokio-test = "0.4"
 tui-testing = { workspace = true }
 url = { workspace = true }
 which = { workspace = true }
+
+# `tests/dashboard_switch_reaping.rs` asks which spawned pids are still
+# children of the test process (`ah_test_process_tree::children`), and writes
+# its tmux stand-in without the `ETXTBSY` race.
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }

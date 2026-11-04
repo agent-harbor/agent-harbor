@@ -185,18 +185,19 @@ describe('Navbar Portal menu (AL47)', () => {
     }
   });
 
-  it('each entry opens its page and closes the menu', async () => {
-    const history = await renderHome(HOSTED_EVERYTHING);
-    // The open panel follows the capabilities as they resolve. (Clicking
-    // inside `waitFor` would loop: each click mutates the DOM, which re-runs
-    // the callback.)
-    await openMenu();
-    await waitFor(() =>
-      expect(within(panel()!).queryByRole('link', { name: 'Dashboard' })).not.toBeNull(),
-    );
-    fireEvent.click(menuButton()); // close again; each iteration opens it
-    for (const item of getAllPortalNavItems()) {
+  // One test per entry: fifteen navigations in one test took about 2 s alone
+  // and crossed the 5 s test timeout under the full suite's load.
+  it.each(getAllPortalNavItems().map(item => [item.name, item] as const))(
+    'the %s entry opens its page and closes the menu',
+    async (_name, item) => {
+      const history = await renderHome(HOSTED_EVERYTHING);
+      // The open panel follows the capabilities as they resolve. (Clicking
+      // inside `waitFor` would loop: each click mutates the DOM, which re-runs
+      // the callback.)
       await openMenu();
+      await waitFor(() =>
+        expect(within(panel()!).queryByRole('link', { name: item.name })).not.toBeNull(),
+      );
       const link = within(panel()!).getByRole('link', { name: item.name });
       expect(link.getAttribute('href')).toBe(item.href);
       fireEvent.click(link);
@@ -208,8 +209,9 @@ describe('Navbar Portal menu (AL47)', () => {
         within(panel()!).getByRole('link', { name: item.name }).getAttribute('aria-current'),
       ).toBe('page');
       fireEvent.click(menuButton());
-    }
-  });
+      expect(panel()).toBeNull();
+    },
+  );
 
   it('opens and moves with the keyboard, and Escape returns focus to the button', async () => {
     await renderHome(LOCAL);

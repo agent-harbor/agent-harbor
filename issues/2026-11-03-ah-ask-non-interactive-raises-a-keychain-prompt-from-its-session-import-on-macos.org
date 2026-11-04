@@ -1,0 +1,122 @@
+#+TITLE: =ah ask --non-interactive= on macOS runs the everyday-browser session import and puts a Keychain "Chrome Safe Storage" prompt on screen instead of failing fast with =not_authenticated=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: installed =ah= 0.6.16-dev (channel release) on m4 (macOS 26), =AH_ELECTRON_PATH= = the installed Agent Harbor app; code cited from agent-harbor @ ee4ffcfae (=crates/ah-cli/src/ask.rs=, =crates/ah-cli/src/login_acquisition/=, =crates/browser-credentials-migration/src/chromium.rs= and =specs/CLI/ai-workflow.md= are the same at origin/agents 14bf8eabd)
+  :area: crates/ah-cli/src/login_acquisition/mod.rs (=ensure_authenticated=), crates/ah-cli/src/login_acquisition/import.rs (the macOS import), crates/browser-credentials-migration/src/chromium.rs (the Safe Storage key lookup)
+  :END:
+
+* Observed
+
+  =ah ask --non-interactive --incognito --browser-profile default --service
+  chatgpt "<question>"=, run on m4 to check the managed profile's ChatGPT
+  login, did not fail fast with =not_authenticated=. It ran the session import
+  from the operator's everyday browsers and put a macOS Keychain prompt for
+  "Chrome Safe Storage" on the screen, where it stayed for about 80 minutes.
+
+  Timeline (UTC, 2026-11-03):
+
+  - 15:32:42: the command started.
+  - 15:32:43-15:34:10: its status check wrote to the managed profile's
+    =browsers/chromium/= store (the Electron session store; file and
+    cookie-row timestamps), then it printed =[status] skipped:
+    status=unknown=, =[survey] ok: found 3 browser installs= and =[import]
+    started= (the progress lines below; their exact times were not
+    recorded, only that =[import] started= was printed by 15:36:23).
+  - 15:34:10: =security find-generic-password -w -a Chrome -s "Chrome Safe
+    Storage"= (pid 43001, parent =ah=) started and securityd displayed the
+    Keychain prompt for it (macOS unified log, =com.apple.securityd:kcacl=
+    "displaying keychain prompt for /usr/bin/security(43001)"). Inferred from
+    the code, not observed directly: the import had first read an everyday
+    Chrome profile's cookie store (=read_for_validation= reads the store's
+    rows for the service's domains and asks for the key only to decrypt
+    encrypted values; Chrome is m4's default browser, so its profiles are
+    tried first).
+  - 15:36:18: =ah= was killed. The prompt was never answered, so no key was
+    released. Safari was not reached.
+  - The =security= process outlived =ah= and kept the prompt on screen for
+    about 80 minutes from 15:34:10, until the VMP-M7 reviewer terminated it;
+    the operator was asked to click Deny.
+
+  From the source: on an authentication error the browser query path runs
+  =LoginAcquisitionOrchestrator::ensure_authenticated= with =non_interactive=
+  (=crates/ah-cli/src/cloud_coding.rs= around line 2938).
+  =ensure_authenticated= runs the browser survey and =import_session=
+  unconditionally (=login_acquisition/mod.rs:536=); =non_interactive= is
+  consulted only afterwards, to skip the interactive login surface
+  (=mod.rs:601=). On macOS the Chromium-family import resolves the cookie key
+  by spawning =security find-generic-password -w= for "Chrome Safe Storage",
+  "Chromium Safe Storage", "Brave Safe Storage" and "Microsoft Edge Safe
+  Storage" in turn, without a timeout and without turning off the Keychain's
+  user interface (=browser-credentials-migration/src/chromium.rs:140-160=).
+  For a binary not on the item's access list, the Keychain asks the user.
+
+* Expected
+
+  - =crates/ah-cli/src/ask.rs:264-272=, the doc comment on =non_interactive=
+    (the =--non-interactive= help text): "Non-interactive mode: never fall
+    back to an interactive login surface. When a profile is not authenticated
+    (and best-effort session import does not restore it), =ah ask= fails fast
+    with a =not_authenticated= error instead of launching a noVNC /
+    local-desktop login surface that no human can complete in a headless
+    run." A Keychain dialog asking for the user's browser key is an
+    interactive surface no one is there to answer, and the command did not
+    fail fast: it blocked on the dialog.
+  - =specs/CLI/ai-workflow.md=, =ah ask= options: =--allow-login= "Allow
+    selecting services without authenticated profiles; … on macOS M8 it
+    enables survey + best-effort import before failing closed". The import is
+    described as something =--allow-login= enables on macOS; this run had no
+    =--allow-login=.
+  - =specs/Browser-Session-Migration.md= ("Direct OS-keystore decryption")
+    and =specs/Credential-Minting-and-Sync.md= ("What the scan never does":
+    "Unlocking the keystore is the import step's job") accept up to one
+    Keychain prompt for an import a user asked for. No spec says an
+    unattended run may raise one.
+
+  Proposed (the specs do not say how): under =--non-interactive=, and in =ah
+  ask= without =--allow-login= per its CLI text, the import does not ask the
+  OS keystore for a browser key in a way that can prompt. On macOS either the
+  keychain-backed sources are skipped ("needs a Keychain prompt, not allowed
+  non-interactively") or the item is read with the Keychain's user interface
+  off (=kSecUseAuthenticationUI= = =kSecUseAuthenticationUIFail=, or
+  =SecKeychainSetUserInteractionAllowed(false)=), so it fails at once; then
+  =ah ask= fails fast with =not_authenticated=. Every keystore read gets a
+  bound and dies with the command, as
+  =specs/Encrypted-Chat-History-Database.md= "Keystore prompts and updates"
+  requires for the chat-history key loader.
+
+* Evidence
+
+  The timeline was reconstructed by the VMP-M7 reviewer from the command's
+  progress output, the managed profile's file and cookie-row timestamps
+  (cookie metadata only, no values) and the process table. The command's
+  last progress lines before the prompt:
+
+  #+begin_example
+  login acquisition [status] skipped: status=unknown
+  login acquisition [survey] ok: found 3 browser installs
+  login acquisition [import] started
+  #+end_example
+
+  Not reproduced on purpose: reproducing it raises the same prompt on the
+  operator's screen, and the operator has stopped =ah ask= and session imports
+  on m4 until further notice.
+
+* Suggested direction
+
+  Pass =ensure_authenticated='s =non_interactive= into =import_session= and on
+  into the Chromium key resolver as "may not prompt"; read the Keychain
+  through Security.framework with user interaction disabled (or skip it)
+  instead of the =security= CLI, with a bound, and make sure no child process
+  outlives =ah=. Decide in the spec whether =ah ask= without =--allow-login=
+  may import at all, and make the CLI text and =ensure_authenticated= agree.
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7
+    Implementation Details, "The =ah ask= check" (the manager's instruction
+    this run followed, and the timeline).
+  - issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org
+    (the same unbounded-prompt shape in another key loader).

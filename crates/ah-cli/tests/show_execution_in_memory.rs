@@ -209,6 +209,7 @@ async fn predictive_echo_renders_before_delayed_server_echo_and_reconciles() {
                 prediction_threshold: Duration::from_millis(15),
                 prediction_rtt_timeout: Duration::from_secs(1),
                 backlog_floor_tx: None,
+                exit_status_tx: None,
                 control_rx: None,
             },
         )

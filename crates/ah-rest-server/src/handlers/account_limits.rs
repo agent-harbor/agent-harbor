@@ -68,9 +68,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use ah_account_limits::{
-    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CollectorOutcome,
-    CredentialFacts, Freshness, LimitProvider, PacingWindow, SignedInState, WindowKind,
-    WindowStatus, WindowValues, availability, availability_order, limit_provider_for,
+    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, ClaudePlanTier,
+    CollectorOutcome, CredentialFacts, FiveHourEvidence, FiveHourLimit, FiveHourLimitState,
+    FiveHourMarker, FiveHourReading, FiveHourSignal, Freshness, LimitProvider, PacingBasis,
+    PacingWindow, SignedInState, WindowKind, WindowStatus, WindowValues, availability,
+    availability_order, five_hour_limit_state, is_five_hour_limit_marker, limit_provider_for,
     peak_used_percent, signed_in_given_evidence, view_window,
 };
 use ah_account_limits_hub::{CopyScope, ReadMode, StreamFrame};
@@ -91,6 +93,7 @@ use ah_rest_api_contract::{
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_NO_SUCH_ACCOUNT, ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_VIEW_LOCAL,
 };
+use ah_rest_api_contract::{AccountFiveHourEvidence, AccountFiveHourLimit, AccountPlan};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -130,6 +133,14 @@ struct AccountRows {
     /// names one for.
     registry_provider: Option<LimitProvider>,
     windows: Vec<LatestWindowRow>,
+    /// Milestone AL48: the account's 5-hour-limit marker rows (one per
+    /// signal), which are never served as windows.
+    five_hour_markers: Vec<LatestWindowRow>,
+    /// Milestone AL48: the account-wide `rolling_5h` row an absent 5-hour
+    /// limit superseded ([`AccountRows::supersede_absent_five_hour`]): kept
+    /// out of `windows`, so out of every served window, the availability,
+    /// the pacing, the ETA and the orders.
+    superseded_five_hour: Option<LatestWindowRow>,
     facts: Vec<CredentialFacts>,
     collectors: Vec<CollectorStateRow>,
     /// The credentials minted in the account, from the registry's view of
@@ -306,8 +317,15 @@ async fn read_accounts_from(
         if ah_account_limits::is_load_window(row.values.window_kind, &row.values.scope) {
             continue;
         }
+        let marker = is_five_hour_limit_marker(row.values.window_kind, &row.values.scope);
         if let Some(entry) = account_entry(&mut accounts, &row.values.account_id, registry_only) {
-            entry.windows.push(row);
+            // Milestone AL48: a 5-hour-limit marker is evidence, not a
+            // window; no surface renders it.
+            if marker {
+                entry.five_hour_markers.push(row);
+            } else {
+                entry.windows.push(row);
+            }
         }
     }
     for row in facts {
@@ -326,6 +344,9 @@ async fn read_accounts_from(
     for rows in accounts.values_mut() {
         rows.own_device_id = own_device_id.map(str::to_string);
         rows.weigh_later_evidence(now);
+        // After the evidence: a superseded 5-hour reading still showed the
+        // provider accepted the credential.
+        rows.supersede_absent_five_hour();
     }
     Ok(accounts)
 }
@@ -503,9 +524,116 @@ impl AccountRows {
         )
     }
 
+    /// The account-wide `rolling_5h` row, served or superseded.
+    fn five_hour_window(&self) -> Option<&LatestWindowRow> {
+        let account_wide = |row: &&LatestWindowRow| {
+            row.values.window_kind == WindowKind::Rolling5h && row.values.scope.is_empty()
+        };
+        self.windows.iter().find(account_wide).or(self.superseded_five_hour.as_ref())
+    }
+
+    /// The account's latest marker of `signal` and its row (milestone AL48).
+    fn five_hour_marker(
+        &self,
+        signal: FiveHourSignal,
+    ) -> Option<(&LatestWindowRow, FiveHourMarker)> {
+        self.five_hour_markers
+            .iter()
+            .filter_map(|row| {
+                let values = &row.values;
+                let (of, marker) = FiveHourMarker::of_row(
+                    values.window_kind,
+                    &values.scope,
+                    values.label.as_deref(),
+                    values.observed_at_ms,
+                )?;
+                (of == signal).then_some((row, marker))
+            })
+            .max_by_key(|(_, marker)| marker.observed_at_ms)
+    }
+
+    /// The account's 5-hour limit (milestone AL48;
+    /// `ah_account_limits::five_hour_limit_state` over its latest markers and
+    /// its 5-hour window, served or superseded, with the window's source: a
+    /// header reading cannot flip an absent verdict back unless it is
+    /// limited).
+    fn five_hour_limit(&self) -> FiveHourLimit {
+        five_hour_limit_state(
+            self.five_hour_marker(FiveHourSignal::UsageApi).map(|(_, marker)| marker),
+            self.five_hour_marker(FiveHourSignal::UsagePage).map(|(_, marker)| marker),
+            self.five_hour_window().map(|row| FiveHourReading::of_values(&row.values)),
+        )
+    }
+
+    /// Milestone AL48: when the 5-hour limit is absent, move the superseded
+    /// account-wide `rolling_5h` row out of `windows`, so that nothing served
+    /// reads it. Idempotent: the state counts the superseded row too.
+    fn supersede_absent_five_hour(&mut self) {
+        if !self.five_hour_limit().is_absent() {
+            return;
+        }
+        if let Some(index) = self.windows.iter().position(|row| {
+            row.values.window_kind == WindowKind::Rolling5h && row.values.scope.is_empty()
+        }) {
+            self.superseded_five_hour = Some(self.windows.remove(index));
+        }
+    }
+
+    /// The served 5-hour limit (milestone AL48), for an `anthropic` account;
+    /// `None` for the other providers.
+    fn five_hour_limit_view(&self) -> Option<AccountFiveHourLimit> {
+        if self.limit_provider() != LimitProvider::Anthropic {
+            return None;
+        }
+        let limit = self.five_hour_limit();
+        let tier = ClaudePlanTier::of(self.plan_tier().as_deref());
+        let evidence = match limit.decided_by {
+            Some(FiveHourEvidence::Marker(signal)) => self
+                .five_hour_marker(signal)
+                .map(|(row, marker)| (signal.as_str(), marker.verdict.as_str(), row)),
+            Some(FiveHourEvidence::Window) => {
+                self.five_hour_window().map(|row| ("window", "present", row))
+            }
+            None => None,
+        }
+        .map(|(signal, verdict, row)| AccountFiveHourEvidence {
+            signal: signal.to_string(),
+            verdict: verdict.to_string(),
+            source: row.values.source.as_str().to_string(),
+            source_detail: row.values.source_detail.clone(),
+            observed_at_ms: row.values.observed_at_ms,
+            device_id: row.values.device_id.clone(),
+        });
+        Some(AccountFiveHourLimit {
+            state: limit.state.as_str().to_string(),
+            reason: limit.reason.map(|reason| reason.as_str().to_string()),
+            verified: ah_account_limits::verified(limit.state, tier),
+            evidence,
+        })
+    }
+
+    /// The plan tier after the 2026-10-30 rename (milestone AL48), for an
+    /// `anthropic` account; `None` for the other providers.
+    fn plan_view(&self) -> Option<AccountPlan> {
+        if self.limit_provider() != LimitProvider::Anthropic {
+            return None;
+        }
+        let plan_tier = self.plan_tier();
+        Some(AccountPlan {
+            tier: ClaudePlanTier::of(plan_tier.as_deref()).as_str().to_string(),
+            label: ClaudePlanTier::label(plan_tier.as_deref()),
+            raw_tier: plan_tier,
+        })
+    }
+
     /// The newest time anything stored about the account was written.
     fn last_changed_ms(&self) -> Option<i64> {
-        let windows = self.windows.iter().map(|row| row.updated_at_ms);
+        let windows = self
+            .windows
+            .iter()
+            .chain(&self.five_hour_markers)
+            .chain(&self.superseded_five_hour)
+            .map(|row| row.updated_at_ms);
         let facts = self.facts.iter().map(|facts| facts.observed_at_ms);
         let collectors = self.collectors.iter().map(|row| row.updated_at_ms);
         windows.chain(facts).chain(collectors).max()
@@ -656,8 +784,12 @@ fn pacing_inputs(windows: &[AccountLimitWindow]) -> Vec<PacingWindow<'_>> {
         .collect()
 }
 
-fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
-    let read = ah_account_limits::pacing(&pacing_inputs(windows), now_ms);
+fn pacing_view(
+    windows: &[AccountLimitWindow],
+    now_ms: i64,
+    five_hour_limit: FiveHourLimitState,
+) -> AccountPacing {
+    let read = ah_account_limits::pacing_with(&pacing_inputs(windows), now_ms, five_hour_limit);
     AccountPacing {
         state: read.state.as_str().to_string(),
         score: read.score,
@@ -665,13 +797,20 @@ fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
         expected_fraction: read.expected_fraction,
         depleted_window: read.depleted_window.map(|kind| kind.as_str().to_string()),
         nearest_reset_at_ms: read.nearest_reset_at_ms,
+        // Milestone AL48: said only when it is not the 5-hour window, so an
+        // answer for every other account is unchanged.
+        basis: (read.basis == PacingBasis::Weekly).then(|| read.basis.as_str().to_string()),
     }
 }
 
 /// The ETAs to the limits of the account-wide 5-hour and weekly windows
 /// (milestone AL44), by the one rule over the windows as served.
-fn limit_eta_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountLimitEtas {
-    let read = ah_account_limits::limit_etas(&pacing_inputs(windows), now_ms);
+fn limit_eta_view(
+    windows: &[AccountLimitWindow],
+    now_ms: i64,
+    five_hour_limit: FiveHourLimitState,
+) -> AccountLimitEtas {
+    let read = ah_account_limits::limit_etas_with(&pacing_inputs(windows), now_ms, five_hour_limit);
     let view = |eta: ah_account_limits::LimitEta| AccountLimitEta {
         state: eta.state.as_str().to_string(),
         at_ms: eta.at_ms,
@@ -703,6 +842,7 @@ fn subscription_view(
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
+    let five_hour_state = rows.five_hour_limit().state;
     let windows: Vec<AccountLimitWindow> = rows
         .windows
         .iter()
@@ -721,11 +861,15 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         // the windows as served.
         reset_credits: AccountResetCredits::of(limit_provider.as_str(), &windows),
         // Milestone AL28: the 5-hour underutilization score and its inputs, by
-        // the one rule over the windows as served.
-        pacing: Some(pacing_view(&windows, now_ms)),
+        // the one rule over the windows as served (AL48: on the weekly window
+        // when the 5-hour limit is absent).
+        pacing: Some(pacing_view(&windows, now_ms, five_hour_state)),
         // Milestone AL44: when the 5-hour and weekly windows run out at the
         // current burn rate, from the same inputs.
-        limit_eta: Some(limit_eta_view(&windows, now_ms)),
+        limit_eta: Some(limit_eta_view(&windows, now_ms, five_hour_state)),
+        // Milestone AL48: the 5-hour limit and the renamed plan tier.
+        five_hour_limit: rows.five_hour_limit_view(),
+        plan: rows.plan_view(),
         created_at_ms: rows.created_at_ms,
         windows,
         credentials: rows.facts.iter().map(facts_view).collect(),
@@ -1780,6 +1924,9 @@ type RowVersion = (String, i64, i64);
 #[derive(Debug, Default, PartialEq)]
 struct Sent {
     windows: BTreeMap<WindowKey, RowVersion>,
+    /// Milestone AL48: each account's served 5-hour limit, as JSON, so a
+    /// change is sent with a `window_updated` of one of its windows.
+    five_hour: BTreeMap<String, String>,
     facts: BTreeMap<String, Vec<FactsVersion>>,
     /// Milestone AL39: per `(device, account)`, the entries the device pushed
     /// for the account (its collector rows, in-flight refresh and refresh
@@ -1795,6 +1942,12 @@ impl Sent {
                 sent.windows.insert(window_key(&row.values), row_version(row));
             }
             sent.facts.insert(account_id.clone(), facts_version(rows));
+            if let Some(view) = rows.five_hour_limit_view() {
+                sent.five_hour.insert(
+                    account_id.clone(),
+                    serde_json::to_string(&view).unwrap_or_default(),
+                );
+            }
             for (device_id, version) in device_status_versions(rows) {
                 sent.device_status.insert((device_id, account_id.clone()), version);
             }
@@ -1990,15 +2143,34 @@ impl Feed {
             }
             let expected = rows.expected_interval_ms();
             let account_availability = availability_view(&rows.availability(now));
-            for row in &rows.windows {
+            let five_hour_limit = rows.five_hour_limit_view();
+            // Milestone AL48: a change of the 5-hour limit alone is carried by
+            // an event for one of the account's windows (its weekly one when
+            // it has it), unless a changed window carries it already.
+            let mut five_hour_changed =
+                self.sent.five_hour.get(account_id) != current.five_hour.get(account_id);
+            let carrier = rows
+                .windows
+                .iter()
+                .position(|row| {
+                    row.values.window_kind == WindowKind::Weekly && row.values.scope.is_empty()
+                })
+                .or_else(|| (!rows.windows.is_empty()).then_some(0));
+            for (index, row) in rows.windows.iter().enumerate() {
                 let key = window_key(&row.values);
-                if self.sent.windows.get(&key) == current.windows.get(&key) {
+                let changed = self.sent.windows.get(&key) != current.windows.get(&key);
+                let carries = five_hour_changed && carrier == Some(index);
+                if !changed && !carries {
                     continue;
+                }
+                if changed {
+                    five_hour_changed = false;
                 }
                 let update = AccountLimitWindowUpdated {
                     account_id: account_id.clone(),
                     availability: account_availability.clone(),
                     window: window_view(&row.values, now, expected),
+                    five_hour_limit: five_hour_limit.clone(),
                     now_ms: now,
                 };
                 self.queue(ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, &update);
@@ -2017,6 +2189,7 @@ impl Feed {
                     availability: account_availability.clone(),
                     credential_summary: Some(credential_summary(rows)),
                     credentials: rows.facts.iter().map(facts_view).collect(),
+                    plan: rows.plan_view(),
                     now_ms: now,
                 };
                 self.queue(ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, &update);

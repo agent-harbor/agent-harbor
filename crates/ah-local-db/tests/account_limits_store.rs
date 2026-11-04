@@ -833,6 +833,112 @@ async fn exercise_banked_resets(log: &mut TestLog, db: &Database) {
     assert_eq!(history.len(), 1, "a falling balance does not flood history");
 }
 
+/// A 5-hour-limit marker of a Claude account (milestone AL48): an `other`
+/// window scoped `five_hour_limit/api` whose `label` is the verdict.
+fn five_hour_marker(verdict: &str, observed_at_ms: i64) -> WindowObservation {
+    let mut reading = observation(
+        "claude:work-a",
+        WindowKind::Other,
+        WindowStatus::Ok,
+        None,
+        None,
+        observed_at_ms,
+    );
+    reading.values.scope = ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE.into();
+    reading.values.label = Some(verdict.into());
+    reading.values.used_percent = None;
+    reading.values.window_seconds = None;
+    reading.values.source = LimitSource::ProviderApi;
+    reading.values.source_detail = Some("/api/oauth/usage".into());
+    reading
+}
+
+async fn exercise_five_hour_markers(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al48");
+    let key = WindowKey {
+        account_id: "claude:work-a",
+        window_kind: WindowKind::Other,
+        scope: ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE,
+    };
+    // A 5-hour reading, then the usage API's verdicts: present twice, then
+    // absent (the account was verified). No migration: the existing
+    // `window_kind` CHECK takes the row.
+    let five_hour = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(40.0),
+        Some(NOW + HOUR_MS),
+        NOW,
+    );
+    store
+        .record_observation(&org, &five_hour, None, NOW)
+        .await
+        .expect("the 5-hour window is stored");
+    for (verdict, at) in [
+        ("present", NOW),
+        ("present", NOW + MINUTE_MS),
+        ("absent", NOW + 2 * MINUTE_MS),
+    ] {
+        store
+            .record_observation(&org, &five_hour_marker(verdict, at), None, at)
+            .await
+            .expect("the marker is stored");
+    }
+    // A later partial reading with no 5-hour window (a weekly window alone)
+    // leaves both the marker and the 5-hour row as they are.
+    let weekly = observation(
+        "claude:work-a",
+        WindowKind::Weekly,
+        WindowStatus::Ok,
+        Some(10.0),
+        Some(NOW + 3 * 24 * HOUR_MS),
+        NOW + 3 * MINUTE_MS,
+    );
+    store
+        .record_observation(&org, &weekly, None, NOW + 3 * MINUTE_MS)
+        .await
+        .expect("the weekly window is stored");
+    let latest = store.latest_windows(&org, Some("claude:work-a")).await.expect("latest");
+    let marker = latest
+        .iter()
+        .find(|row| row.values.scope == ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE)
+        .expect("the marker row");
+    assert_eq!(marker.values.label.as_deref(), Some("absent"));
+    assert_eq!(marker.values.observed_at_ms, NOW + 2 * MINUTE_MS);
+    let five = latest
+        .iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour row is kept in the store");
+    assert_eq!(five.values.used_percent, Some(40.0));
+    assert_eq!(latest.len(), 3, "{latest:#?}");
+    let history = store.history(&org, key, None, 100).await.expect("history");
+    let verdicts: Vec<Option<String>> =
+        history.iter().map(|row| row.observation.values.label.clone()).collect();
+    log.record(format!("5-hour-limit marker history: {verdicts:?}"));
+    // The repeated `present` is deduplicated; the flip to `absent`, within
+    // the ten-minute period, is a history row of its own, so the sync worker
+    // pushes it at once.
+    assert_eq!(history.len(), 2, "{verdicts:?}");
+    assert!(verdicts.contains(&Some("absent".into())), "{verdicts:?}");
+}
+
+/// AL48: the 5-hour-limit marker row is stored by the existing schema on
+/// both backends; the newest verdict is the latest row; a flip is a history
+/// row even within the deduplication period (`same_window_values` compares a
+/// marker's `label`); and a reading without a 5-hour window changes neither
+/// the marker nor the stored 5-hour row.
+#[tokio::test]
+async fn test_al48_a_five_hour_limit_marker_flip_reaches_history_on_both_backends() {
+    let mut log = TestLog::new("account-limits-five-hour-markers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_five_hour_markers(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_five_hour_markers(&mut log, &postgres).await;
+}
+
 /// AL27: the banked-reset row is stored by the existing schema on both
 /// backends, and a changed count is a new history row even within the
 /// ten-minute deduplication period (`same_window_values` compares

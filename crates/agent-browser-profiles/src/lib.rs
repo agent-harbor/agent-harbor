@@ -873,6 +873,7 @@ mod tests {
         let literal = format!("/{PROFILE_NAME_PATTERN}/");
         for relative in [
             "electron-app/src/main/automation-rpc.ts",
+            "electron-app/src/main/browser-automation/voice/managed-profile.ts",
             "scripts/agent-browser-profiles.ts",
         ] {
             let source = fs::read_to_string(repo_root.join(relative))

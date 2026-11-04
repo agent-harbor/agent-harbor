@@ -613,6 +613,8 @@ mod tests {
             org_id: "ah-local".to_string(),
             project_id: Some("project-x".to_string()),
             runtime_env: std::collections::BTreeMap::new(),
+            session_id: None,
+            session_deadline_unix: None,
         }
     }
 

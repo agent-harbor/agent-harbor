@@ -705,6 +705,9 @@ export type {
   AccountPacing,
   AccountLimitEta,
   AccountLimitEtas,
+  AccountFiveHourLimit,
+  AccountFiveHourEvidence,
+  AccountPlan,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
@@ -762,7 +765,7 @@ export type {
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
-export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from './types.js';
+export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
 export type {
   FleetExecutor,
   FleetExecutorsResponse,

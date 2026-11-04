@@ -302,6 +302,12 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
     if let Some(version_id) = args.version_id.as_ref() {
         metadata.insert("version_id".to_string(), version_id.clone());
     }
+    // The daemon this activation hands over: clients apply the current build
+    // only to it (`ah_server::current_build::CurrentBuild::governs`).
+    metadata.insert(
+        ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+        resolve_pid_file_path(args.pid_file.as_deref()).to_string_lossy().into_owned(),
+    );
 
     let publication = match args.storage_mode {
         InstalledVersionStorageMode::ExternalImmutable => {
