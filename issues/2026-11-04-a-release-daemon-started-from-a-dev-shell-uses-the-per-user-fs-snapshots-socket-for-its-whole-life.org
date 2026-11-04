@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-04
   :observed_in: agent-harbor @ d9e4d8c446 (agents; code reading during review of that change)
   :area: crates/ah-domain-types/src/workspace.rs (=DaemonPaths::socket_path= and the other =is_dev_mode()= checks that pick the fs-snapshots socket), crates/ah-server/src/spawn.rs (=configure_detached_daemon_env=), specs/Local-State-Channels.md, specs/FS-Snapshots/FS-Snapshots-Overview.md
@@ -51,3 +51,28 @@
   daemon whose socket is not the Linux or macOS system-wide one
   (=dev_mode_default_open_for= in =ah-fs-snapshots-daemon=). An explicit
   =--unrestricted= is unchanged.
+
+* Resolution
+
+  Fixed by fe743e120e (fix(fs-snapshots): a release build resolves the
+  daemon socket as if AH_DEV_MODE were unset).
+  - =dev_mode_for(channel, dev_mode)= in
+    =crates/ah-domain-types/src/workspace.rs= is the one rule. It is true
+    only for a =dev= build with =AH_DEV_MODE= set. The worktree suffix,
+    the Linux socket choice (=socket_path_for=) and the macOS socket base
+    all use it, so client and daemon agree in each channel.
+  - Review found that the =--unrestricted= default had become unsafe.
+    =AH_DEV_MODE= opens the snapshot daemon's validators, which was safe
+    only while dev mode always meant a per-user socket. A release daemon
+    run as root from a dev shell would now bind the machine-wide socket.
+    Now =AH_DEV_MODE= never opens a system-wide socket
+    (=dev_mode_default_open_for=); an explicit =--unrestricted= is
+    unchanged.
+
+  Left open:
+  - =crates/ah-cli/src/sandbox.rs= hard-codes a macOS socket default
+    (=~/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock=) that
+    matches neither channel's path. It is older than this fix.
+  - The macOS system-socket check compares =/var/run/agent-harbor=
+    literally. An explicit =--socket-path= under =/private/var/run= is not
+    recognised as system-wide.
