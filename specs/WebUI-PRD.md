@@ -1356,9 +1356,22 @@ What a user sees:
   warns on every use, and every page shows a persistent banner while it is on.
   There is no setting that turns sign-in off.
 
-> **OSS single-user hub:** the local WebUI sign-in offers an API key, a
-> password and a passkey (WebAuthn). A passkey needs HTTPS or `localhost`.
+> **OSS single-user hub:** the WebUI sign-in offers a password (step 2a). Its
+> form is the `/auth/password` route, which the single-user WebUI serves in
+> local mode and is reached by its address. `/auth/login` keeps its
+> platform-only behaviour (the upgrade panel in local mode). A signed-in browser
+> gets the whole single-user WebUI, not only the data endpoints. The API key
+> stays a header credential for `ah` and is not a browser sign-in in 2a. A
+> passkey (WebAuthn, step 2b, not yet specified for implementation) needs HTTPS
+> or `localhost`, pending OQ-PWL1.
 > Methods and rules: [Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
+>
+> The form shows a warning on a plain-HTTP origin that is not `localhost`,
+> because the password then crosses the LAN in the clear. A wrong password and
+> a throttled one get distinct answers, but neither names any state of the hub.
+> A 401 on another page does not redirect to the form in local mode, as before:
+> the form is reached by its address. Its copy says how to set a password
+> (`ah server set-password`) when the hub has none.
 
 ### Health Page (Electron only) `(proposed)`
 

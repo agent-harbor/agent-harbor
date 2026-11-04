@@ -180,7 +180,7 @@ pub struct UnifiedServerConfig {
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
-fn nonempty_env(name: &str) -> Option<String> {
+pub(crate) fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
@@ -246,6 +246,38 @@ pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
 /// a daemon really is running.
 const DAEMON_INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The exit status of a daemon start that found another daemon holding the
+/// instance lock (CLI/server.md § `ah server start`). It differs from the
+/// status of every other failed start so that a supervisor can tell "a daemon
+/// is already serving" from "the daemon could not start": the per-user login
+/// unit lists it in `SuccessExitStatus=`, so `Restart=on-failure` does not
+/// start the unit again beside the running daemon.
+pub const DAEMON_ALREADY_RUNNING_EXIT_STATUS: i32 = 3;
+
+/// A daemon start refused because another daemon holds the instance lock for
+/// the same PID file (Auto-Daemonization.md, "The instance lock"). `main`
+/// reports it and exits with [`DAEMON_ALREADY_RUNNING_EXIT_STATUS`].
+#[derive(Debug)]
+pub struct DaemonAlreadyRunning {
+    pid_file: PathBuf,
+    /// The running daemon's pid, when its PID file names one.
+    holder: Option<u32>,
+}
+
+impl std::fmt::Display for DaemonAlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holder = self.holder.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        write!(
+            f,
+            "another daemon is already running for {}{holder}: it holds {}",
+            self.pid_file.display(),
+            ah_server::pidfile::instance_lock_path(&self.pid_file).display()
+        )
+    }
+}
+
+impl std::error::Error for DaemonAlreadyRunning {}
+
 /// Take the per-PID-file daemon instance lock or explain who holds it.
 async fn acquire_daemon_instance_lock(
     pid_file_path: &Path,
@@ -254,18 +286,11 @@ async fn acquire_daemon_instance_lock(
     let deadline = std::time::Instant::now() + wait;
     match ah_server::pidfile::acquire_instance_lock(pid_file_path, deadline).await? {
         Some(lock) => Ok(lock),
-        None => {
-            let holder = read_pid_file_opt(pid_file_path)
-                .ok()
-                .flatten()
-                .map(|pf| format!(" (pid {})", pf.pid))
-                .unwrap_or_default();
-            bail!(
-                "another daemon is already running for {}{holder}: it holds {}",
-                pid_file_path.display(),
-                ah_server::pidfile::instance_lock_path(pid_file_path).display()
-            )
+        None => Err(DaemonAlreadyRunning {
+            pid_file: pid_file_path.to_path_buf(),
+            holder: read_pid_file_opt(pid_file_path).ok().flatten().map(|pf| pf.pid),
         }
+        .into()),
     }
 }
 
@@ -1210,6 +1235,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        let webui_password_path =
+            ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
@@ -1354,6 +1381,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             step_up_factors_path: Some(step_up_factors_path),
+            // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
+            // database (`ah server set-password` writes the same file).
+            webui_password_path: Some(webui_password_path),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.

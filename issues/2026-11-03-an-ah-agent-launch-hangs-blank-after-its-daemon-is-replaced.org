@@ -1,0 +1,82 @@
+#+TITLE: An ah <agent> launch on a host whose daemon is replaced hangs with a blank screen, after the replacement, and never starts its agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: high-mem-server, fleet pin 7611e7b6 (ah 0.6.16, without Live-Upgrades LU-M1), =ai --ah-lite claude --resume <native id>= in a tmux pane
+  :area: crates/ah-server/src/client.rs (daemon replacement), crates/ah-local-db/src/connection.rs (SQLite migration lock), crates/ah-tui/src/record.rs (recorder reaping its daemon child)
+  :related: [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]]
+  :END:
+
+* Observed
+
+  Reported by the fleet's main manager (rule C8) and read from the host's
+  logs (read-only; no other session was touched).
+
+  - Attempt 1, 21:07:41Z. The launch found the daemon (pid 3521735) under
+    another payload identity, sent it SIGTERM, and logged:
+
+    #+begin_example
+    WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=3521735
+    WARN ah_server::client: unreachable daemon still alive after SIGTERM grace period pid=3521735
+    #+end_example
+
+    The daemon had in fact shut down within 121 ms (daemon.log: "daemon
+    shutdown sequence complete" at 21:07:42.116). It stays a *zombie*: its
+    parent is the recorder of another =ah claude= session (pid 3521117,
+    started 21:07:30, which spawned it) and that recorder never reaps it
+    (=ps=: =Zs [.ah-wrapped] <defunct>= 27 min later). =is_pid_alive=
+    counts the zombie, hence the warning. The replacement daemon (3730870)
+    started at 21:07:43 and published its PID file at 21:07:44.7.
+
+    The launch then logged nothing more and drew nothing for 9 minutes,
+    with its threads in futex waits and descriptors open on
+    =daemon.sqlite= and its WAL. A healthy launch at 20:53:33 on the same
+    host passed the same two warnings and went on, in under 10 s, to the
+    client's SQLite open (=ah_db_migrations::runner: applied SQLite schema
+    migration=), the repository scan and "Starting recording session". The
+    hung launches never reached the SQLite open's log lines.
+  - Attempt 2, 21:16:55Z, against the replacement daemon: only "Using Claude
+    Code binary ... source=EnvOverride" and the anti-halting line, then the
+    same hang.
+  - The same =--resume= launch of the same pin in an isolated lab (empty
+    =AH_HOME=, stub =claude=) starts the agent at once, so the hang depends
+    on the host's state at the time, not on =--resume=.
+  - Afterwards nothing holds =daemon.sqlite.migrate.lock= (=/proc/locks=),
+    and the hung processes are gone, so the holder at the time cannot be
+    named any more.
+
+* Expected
+
+  specs/Auto-Daemonization.md: a launch never fails on daemon state, and
+  local work does not depend on it. specs/Live-Upgrades.md § Daemon
+  replacement (LU-M2): a client never replaces the current daemon. No wait
+  in a launch is unbounded: a wait that cannot complete ends with an error
+  that names what it waited for.
+
+* Causes found, and what each fix is
+
+  1. *The replacement itself* is the LU-M1 defect (the replaced daemon was
+     an unstamped one its build's clients did not recognise), fixed on
+     =agents= by f54d688f2, and LU-M2's rule (a96e98985) that a client never replaces
+     the current daemon.
+  2. *The zombie* is fixed on =agents= by 7241cc749 (a launcher reaps the
+     daemon children it spawns); the fleet pin predates it.
+  3. *Where the launch then waited is not known.* The daemon discovery's
+     own waits are bounded (spawn lock and readiness 120 s, stop 10 s), and
+     so is SQLite (60 s busy timeout, pool acquire timeouts). The SQLite
+     migration lock is a blocking =flock= with no deadline
+     (=lock_exclusive=, =crates/ah-local-db/src/connection.rs=), but it is
+     taken before the database files are opened, and the hung client held
+     them open, so it is probably not that either. The hung processes were
+     gone before they could be inspected.
+
+* To capture on the next occurrence
+
+  On the host, for the hung =ah= (read-only, before killing it):
+  =cat /proc/<pid>/task/*/wchan=, =ls -l /proc/<pid>/fd=,
+  =grep -E " $(stat -c %i ~/.local/share/agent-harbor/daemon.sqlite.migrate.lock) " /proc/locks=,
+  and a stack: =gdb -batch -ex "thread apply all bt" -p <pid>= (or
+  =eu-stack -p <pid>=). With those this issue can name the wait and get its
+  bound.

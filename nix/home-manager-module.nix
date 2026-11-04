@@ -92,12 +92,18 @@ in
         export AH_NIX_GC_ROOTS_DIR=${lib.escapeShellArg gcRootsDir}
         export AH_NIX_STORE_BIN=${lib.escapeShellArg nixStoreBin}
         export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-        ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
+        # A failed hand-over rolls back and leaves the previous daemon serving
+        # (specs/Daemon-Hot-Upgrades.md), so it is reported, not allowed to
+        # abort the rest of the switch: the new package is installed either
+        # way, and the next activation retries.
+        if ! ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
           --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
           --storage-mode external-immutable \
           --runtime-channel nix \
           --activation-store ${lib.escapeShellArg activationStore} \
-          --runtime-pin ${lib.escapeShellArg daemonGcRoot}
+          --runtime-pin ${lib.escapeShellArg daemonGcRoot}; then
+          echo "agent-harbor: handing the per-user daemon over to ${cfg.package} failed; the previous daemon keeps serving" >&2
+        fi
       fi
     '';
 

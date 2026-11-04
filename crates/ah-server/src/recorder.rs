@@ -52,6 +52,10 @@ const DEFAULT_DISCONNECTED_RECORDER_GRACE: Duration = Duration::from_secs(2);
 /// within it, so its session is never stopped at all.
 const DEFAULT_STARTUP_RECONCILIATION_GRACE: Duration = Duration::from_secs(12);
 
+/// How often the start checks a session whose recorder process outlived the
+/// grace without reconnecting, to stop it once that process is gone.
+const LIVE_RECORDER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Wall-clock bound on [`DaemonSessionClient::close`]'s final best-effort
 /// flush.
 ///
@@ -514,6 +518,17 @@ impl RecordingAggregator {
                         );
                     }
                 };
+                // The next daemon's start must not stop this session while
+                // this process lives (`session_adoption::record_recorder_process`).
+                if let Some(pid) = peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
+                    if let Err(error) = crate::session_adoption::record_recorder_process(
+                        &self.inner.recordings_dir,
+                        &session_id,
+                        pid,
+                    ) {
+                        warn!(session_id = %session_id, %error, "could not record the session's recorder process");
+                    }
+                }
                 return self.serve_recorder_control(stream, claim, session_socket).await;
             }
             other => {
@@ -891,57 +906,109 @@ impl RecordingAggregator {
 
     async fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
         let mut marked = 0;
+        let mut recorder_alive = Vec::new();
         for session_id in &self.inner.startup_reconciliation_candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
             }
-
-            let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
-            if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
-                continue;
-            }
-            // Decided and written under the adoption lock, so a recorder that
-            // registers meanwhile either is seen here or sees this stop.
-            let _adoption = self.inner.adoption.lock().await;
-            if self.session_has_active_connection(session_id) {
-                continue;
-            }
-            let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
-                continue;
-            };
-            let Some(status) = lifecycle.latest_status.as_ref() else {
-                continue;
-            };
-            if is_terminal_status(status) {
-                continue;
-            }
-
-            let ts = chrono::Utc::now().timestamp_millis() as u64;
-            // Marked as the start's own stop, so the session's recorder can
-            // still revive it. A session whose agent's exit is recorded has
-            // ended: its stop is unmarked and nothing revives it.
-            if !lifecycle.exited {
-                self.write_event(session_id, &startup_reconciliation_mark(ts));
-            }
-            self.write_event(
+            // Its recorder still runs and has not reconnected yet (an idle
+            // event producer reconnects only with its next event): it is not
+            // stopped while that process lives (specs/Live-Upgrades.md
+            // § Daemon replacement).
+            if crate::session_adoption::recorded_recorder_alive(
+                &self.inner.recordings_dir,
                 session_id,
-                &SessionEvent::status(SessionStatus::Stopped, ts),
-            );
-            // A terminal marker for a session nobody records any more.
-            self.inner.registry.finalize_session(session_id);
-            self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
-                .await;
-            self.sync_recordings_index(session_id).await;
+            ) {
+                recorder_alive.push(session_id.clone());
+                continue;
+            }
+            if self.mark_stale_recording_stopped(session_id).await {
+                marked += 1;
+            }
+        }
+        if !recorder_alive.is_empty() {
             tracing::info!(
-                event = "daemon_startup_session_marked_stale",
-                session_id = %session_id,
-                pass = "recordings",
-                reason = "no active connection after the startup grace",
-                "marked a stale recording session stopped"
+                sessions = ?recorder_alive,
+                "left running the sessions whose recorder process lives; each is stopped only if it exits before reconnecting"
             );
-            marked += 1;
+            self.watch_live_recorders(recorder_alive);
         }
         marked
+    }
+
+    /// Stop each of `sessions` once its recorder process exits without having
+    /// reconnected; leave it once a recorder connection is back.
+    fn watch_live_recorders(&self, mut sessions: Vec<String>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            while !sessions.is_empty() {
+                tokio::time::sleep(LIVE_RECORDER_POLL_INTERVAL).await;
+                let mut waiting = Vec::new();
+                for session_id in sessions {
+                    if this.session_has_active_connection(&session_id) {
+                        continue;
+                    }
+                    if crate::session_adoption::recorded_recorder_alive(
+                        &this.inner.recordings_dir,
+                        &session_id,
+                    ) {
+                        waiting.push(session_id);
+                        continue;
+                    }
+                    this.mark_stale_recording_stopped(&session_id).await;
+                }
+                sessions = waiting;
+            }
+        });
+    }
+
+    /// Stop one session a previous daemon left non-terminal, unless a
+    /// recorder connection for it is back. Returns whether it was stopped.
+    async fn mark_stale_recording_stopped(&self, session_id: &str) -> bool {
+        let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
+            return false;
+        }
+        // Decided and written under the adoption lock, so a recorder that
+        // registers meanwhile either is seen here or sees this stop.
+        let _adoption = self.inner.adoption.lock().await;
+        if self.session_has_active_connection(session_id) {
+            return false;
+        }
+        let Ok(lifecycle) = RecordedLifecycle::read(&events_path) else {
+            return false;
+        };
+        let Some(status) = lifecycle.latest_status.as_ref() else {
+            return false;
+        };
+        if is_terminal_status(status) {
+            return false;
+        }
+
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+        // Marked as the start's own stop, so the session's recorder can
+        // still revive it. A session whose agent's exit is recorded has
+        // ended: its stop is unmarked and nothing revives it.
+        if !lifecycle.exited {
+            self.write_event(session_id, &startup_reconciliation_mark(ts));
+        }
+        self.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Stopped, ts),
+        );
+        // A terminal marker for a session nobody records any more.
+        self.inner.registry.finalize_session(session_id);
+        self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
+            .await;
+        self.sync_recordings_index(session_id).await;
+        tracing::info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "recordings",
+            reason = "no active connection after the startup grace",
+            "marked a stale recording session stopped"
+        );
+        true
     }
 
     /// Adopt a session whose recorder just registered (its event producer or

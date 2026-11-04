@@ -75,6 +75,9 @@ pub mod service_activator;
 // on recovery). Provider credentials live ONLY here.
 pub mod safety_controller;
 
+/// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
+pub mod set_password;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
@@ -211,6 +214,11 @@ pub enum ServerCommands {
     ActivateRoot(crate::daemon::activate::ActivateRootArgs),
     /// Measure the server's RSS, FD, thread, and idle CPU footprint.
     Footprint(crate::daemon::footprint::FootprintArgs),
+    /// Set the password the hub's WebUI signs in with (Self-Hosted-Fleet
+    /// §3.9). Reads it from a file, the terminal or standard input, never from
+    /// an argument or an environment variable; stores only its hash.
+    #[command(name = "set-password")]
+    SetPassword(set_password::SetPasswordArgs),
 }
 
 impl ServerArgs {
@@ -239,6 +247,7 @@ impl ServerArgs {
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
+            Some(ServerCommands::SetPassword(args)) => args.run(),
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

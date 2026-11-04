@@ -285,7 +285,14 @@ OPTIONS (server identity — fleet QUIC TLS)
                               the API-key session exchange signs its
                               sessions with another key derived from
                               it, so `ah login` sessions survive
-                              restarts as well.
+                              restarts as well. Without the flag, such
+                              a server uses the file `token-signing.key`
+                              in the agent-harbor state directory
+                              (`$AH_HOME`, else the platform default),
+                              generated the same way on first start. An
+                              unreadable default file, or one that cannot be created, is
+                              a startup error naming its path and this
+                              flag.
                               `ah server executor-gateway` never
                               generates identity material: absent
                               files are an error there.
@@ -389,6 +396,17 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- When another daemon holds the instance lock for the same PID file
+  (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
+  `ah server start` waits for it briefly, then reports "another daemon is
+  already running", naming the PID file, and exits with status **3**. A
+  hot-upgrade successor that finds the lock taken by another daemon after its
+  predecessor drained exits the same way. A start that fails with any other
+  error exits with status 1. The distinct status lets a
+  supervisor tell "a daemon is already serving" from "the daemon could not
+  start": the per-user login unit `ah server autostart enable` writes on Linux
+  lists 3 in `SuccessExitStatus=`, so its `Restart=on-failure` does not start
+  it again, every few seconds, beside a daemon that is already running.
 - When `--server-identity dev` is in effect, dev-mode TLS bypass on the
   client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
@@ -451,6 +469,35 @@ in `Auto-Daemonization.md`.
 OPTIONS
 
 - `--json`: Format footprint metrics as structured JSON (default true).
+
+### ah server set-password
+
+```text
+ah server set-password [--password-file <PATH>]
+```
+
+DESCRIPTION
+
+Sets, or replaces, the password the hub's WebUI signs in with
+(`Self-Hosted-Fleet.md` §3.9, step 2a). The password is read from:
+
+- the first line of `--password-file`, when given;
+- otherwise the terminal, with echo off, asked twice; or
+- otherwise standard input, one line, when standard input is not a terminal.
+
+It is never read from an argument or an environment variable: no flag or
+variable takes it. The command refuses a password under 12 characters or over
+1024 bytes.
+
+The hash is written to `webui-password.json` beside the daemon database
+(`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
+is never written, logged or echoed. A running hub reads the file at each
+sign-in, so no restart is needed. Sessions already signed in stay valid until
+they expire (12 hours) or the hub restarts.
+
+OPTIONS
+
+- `--password-file <PATH>`: Read the password from the first line of this file.
 
 ### ah server autostart / ah server remote-tasks
 

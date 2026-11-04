@@ -142,7 +142,8 @@ struct NamedKeySession {
     binding: String,
 }
 
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
+/// The JSON error body of the OSS session routes (`{"error", "message"}`).
+pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
@@ -161,8 +162,8 @@ fn signing_secret(state: &AppState) -> Result<String, Box<Response>> {
             Box::new(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "session_signing_unavailable",
-                "this server has no session signing key configured (set a JWT secret); the API-key \
-             session exchange is unavailable",
+                "this server has no session signing key configured (set AH_JWT_SECRET or start the \
+             server with --server-token-key <PATH>); the API-key session exchange is unavailable",
             ))
         })
 }

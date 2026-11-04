@@ -123,18 +123,40 @@ and listener binding, and an API key read from a file.
 - `--server-token-key <P>` holds the token-signing key. Bootstrap tokens are
   signed with a key derived from it; on an API-key server without
   `AH_JWT_SECRET`, so are the sessions of the §3.1 exchange.
-  A hub started with neither `AH_JWT_SECRET` nor `--server-token-key` has no
-  session signing key. The §3.1 exchange then answers with the error code
-  `session_signing_unavailable` (HTTP 503) for every caller, device keys
-  included. A
-  deployment that serves API-key sessions therefore passes the flag; the NixOS
-  fleet-hub module is the place to set it declaratively.
+- **Default token-signing key.** When API-key authentication is configured
+  (`AH_API_KEY`, `AH_API_KEY_FILE` or `AH_API_KEYS_DIR`), `AH_JWT_SECRET` is
+  unset and no `--server-token-key` is given, the hub uses the token-signing
+  key at `token-signing.key` under the agent-harbor state directory (the
+  directory of [State-Persistence.md](State-Persistence.md): `$AH_HOME` when
+  set, otherwise the platform default). It is generated on first start (mode
+  `0600`) and reused on every later start, like an explicit
+  `--server-token-key` file, so `ah login` sessions survive restarts with no
+  flag. The default drives everything an explicit file does: bootstrap tokens,
+  the stateless-reset key of the fleet listener below, and the session secret.
+  An explicit `--server-token-key` always wins. A hub with no API-key
+  authentication creates no file and signs no session. The executor gateway
+  (`ah server executor-gateway`) never provisions this default, because it
+  never generates identity material.
+- If the default key cannot be loaded or generated (no state directory can be
+  resolved, the file cannot be read or created, or its content is shorter than
+  the minimum), startup fails with an error that names the file path and
+  `--server-token-key`. The hub does not start without a session key and does
+  not fall back to answering the §3.1 exchange with an error.
+- A hub with neither `AH_JWT_SECRET` nor a token key (none configured, and no
+  API-key authentication) has no session signing key. The §3.1 exchange then
+  answers `session_signing_unavailable` (HTTP 503) for every caller, device keys
+  included, and its message names `AH_JWT_SECRET` and `--server-token-key` as
+  the remedies. Since the default above, a hub that serves the exchange always
+  has a key, so this answer is a defensive fallback. A deployment that wants
+  the file at another path passes `--server-token-key`; the NixOS fleet-hub
+  module sets it declaratively.
 - An executor learns that its hub went away in one of two ways, and then
   reconnects with its existing SVID:
   - On SIGTERM or SIGINT the hub closes every fleet connection with a QUIC
     application close (RFC 9000 §10.2) before it exits, whether or not it has
     a token key.
-  - After a crash, with `--server-token-key`, the fleet listener's QUIC
+  - After a crash, with a token key (`--server-token-key` or the default of
+    §3.3), the fleet listener's QUIC
     stateless-reset key (RFC 9000 §10.3) is derived from the token key and its
     connection IDs are not bound to a per-process key, so the restarted hub
     resets executors' stale connections within one keep-alive interval. A hub
@@ -261,7 +283,8 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    secret — `AH_JWT_SECRET`, or the secret derived from `--server-token-key`
    (§3.3). It never validates as a user's access or refresh token.
    **A hub without a session secret** (no `AH_JWT_SECRET`, no
-   `--server-token-key`) signs with a random key that lives only as long as
+   `--server-token-key`, and no API-key authentication, which provisions the
+   default token key of §3.3) signs with a random key that lives only as long as
    the `ah server start` process, shared by its fleet gateway and its REST
    stack, and logs that it does so at startup. Recordings still reach the
    hub; tokens issued before a restart are refused after it and the executor
@@ -673,52 +696,126 @@ crash in OSS. Most WebUI pages otherwise work against an OSS server.
 ### 3.9 Browser access to the hub's WebUI (optional)
 
 For browsers without a local daemon (another computer, a phone), the hub's
-WebUI needs a sign-in: today the WebUI authenticates with cookies only, an
-API-key OSS hub accepts only an `Authorization` header, and the login page is
-platform-only. An OSS sign-in exchanges the API key for a session cookie (with
-CSRF), honoured by the tenant middleware in single-user mode; the terminal
-WebSocket and event stream then authenticate through the cookie.
+WebUI needs a sign-in. Before step 2a, the single-user hub offered the
+WebUI only the one-time `ui-login` cookie (SDS5), which covers the data
+endpoints and nothing else; a hub with REST authentication configured
+accepted only an `Authorization` header on every other route, so a browser
+could not use the WebUI at all. The login page was platform-only. Step 2a
+(password sign-in, below) fills that gap for the single-user hub.
 
 **Sign-in methods of the OSS single-user hub (PWL).** The hub's WebUI offers
-three sign-in methods. They all end in the same cookie session with CSRF; the
-session carries no more authority than the one the API key already grants.
+two sign-in methods. They end in the same cookie session, described under
+"Session" below, so a browser signed in by either method has the authority of
+the hub's single owner and no more.
 
-- **API key (kept).** The §3.9 exchange above. A deployment with
-  `auth_mode = "api_key"` keeps working unchanged, and the API key stays the
-  break-glass credential: the operator can always sign in with it, even after a
-  password or passkey is lost.
-- **Password.** One operator password for the single-user hub, set with
-  `ah server set-password` (or on first sign-in, once). The hub stores only a
-  memory-hard hash (Argon2id, per-password random salt, parameters recorded with
-  the hash so they can be raised later). The plaintext is never written to disk,
-  logged, or echoed, and the hash is not reversible into a usable credential.
-  Failed attempts are rate-limited per client address with a growing delay.
-- **Passkey (WebAuthn).** Registration and assertion use the hub's origin as the
-  relying party. The hub stores each credential's public key, credential id and
-  signature counter; it never stores a private key or a secret that a passkey
-  could be replayed with. A counter that goes backwards disables that credential
-  and is reported to the operator.
+- **Password (step 2a, specified here).** One operator password for the
+  single-user hub.
+  - **Set** with `ah server set-password` ([CLI/server.md](CLI/server.md)).
+    There is no first-sign-in setting: a password taken from a browser on the
+    home LAN would let any host on that LAN claim the hub before its owner does.
+  - **Stored** only as an Argon2id PHC string, in `webui-password.json` beside
+    `daemon.sqlite` (the directory `step-up-factors.json` lives in), owner-only
+    (mode `0600`), written atomically. The format is
+    `{"version": 1, "passwordHash": "$argon2id$…"}`; unknown fields are refused.
+    The hash comes from `ah_auth::hash_password`: Argon2id with the OWASP
+    parameters it sets (memory 19456 KiB, 2 iterations, 1 lane) and a 16-byte
+    salt from the operating system's random source. The parameters are inside
+    the string, so they can be raised later and existing hashes still verify.
+  - **Never** written in plaintext, logged, echoed, or passed in an argument or
+    an environment variable. The hash alone is not a usable credential.
+  - **Length:** at least 12 characters and at most 1024 bytes.
+  - **Verification** uses `ah_auth::verify_password`, which compares in constant
+    time, and runs off the async workers. The file is read at every sign-in, so
+    `set-password` takes effect without a restart. A missing file, a corrupt
+    file, or no password set all verify against a fixed dummy hash, so the
+    response time does not show whether a password is set.
+  - **Endpoint:** `POST /api/v1/auth/password/session` with the JSON body
+    `{"password": "…"}`. JSON only: a cross-site form cannot send it. A request
+    whose `Sec-Fetch-Site` is `cross-site` or `same-site` is refused with `403`.
+    Success is `204` with the session cookie. A wrong password, an unset
+    password, a corrupt file and a password over 1024 bytes all get the same
+    `401` body, `{"error": "invalid_password", "message": "the password was not
+recognized"}`.
+  - **Throttling** is per client address, keyed on the socket's peer address
+    and never on `X-Forwarded-For` (which the client chooses). After each failure
+    the next attempt from that address waits 1 s, then 2 s, 4 s and so on, up to
+    5 minutes. Only one attempt per address runs at a time, so parallel guesses
+    from one address are not counted separately. A throttled request gets `429`
+    with `Retry-After` (whole seconds) and the same body whether or not a
+    password is set. Requests whose peer address is unknown share one bucket.
+    The throttle is in memory, so a restart clears it. It tracks at most 1024
+    addresses; when full, a new address is refused with `429` until an entry
+    expires (idle for an hour).
+  - **Not in the URL, not in the browser.** The password is sent only as the
+    body of a same-origin `POST`, from the WebUI's sign-in form at the
+    `/auth/password` page. The form clears the password when it submits, and
+    nothing is stored (no `localStorage`, no cookie). The page is served in
+    local mode; `/auth/login` keeps its platform-only behaviour.
+- **API key (kept).** The hub's shared key (`AH_API_KEY` or `--api-key`, §3.1)
+  keeps working unchanged as an `Authorization: ApiKey` header for every
+  client, including `ah login` (`POST /api/v1/auth/api-key/session`), and a
+  client entry `[servers.<name>]` with `auth_mode = "api_key"` is unchanged.
+  Step 2a does not add a browser form that takes the API key: a key typed into
+  a web page is readable by every script the page runs. The API key remains the
+  credential that reaches the hub when the password is lost, through `ah` on
+  the hub's own computers.
+- **Passkey (WebAuthn, step 2b, not implemented in 2a).** Registration and
+  assertion will use the hub's origin as the relying party. The hub will store
+  each credential's public key, credential id and signature counter; it will
+  never store a private key or a secret that a passkey could be replayed with.
+  A counter that goes backwards will disable that credential and be reported
+  to the operator.
 
-**Secure-context constraint.** A browser runs WebAuthn only in a secure context:
-HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP on the home LAN,
-so a passkey cannot be registered or used there. Passkey sign-in therefore
-requires the WebUI to be reached over HTTPS (a TLS terminator in front of the hub,
-or a certificate the browser trusts) with the relying-party identifier set to that
-host name. Until such an origin exists, the password and the API key are the only
-methods, and the WebUI says so instead of offering a passkey it cannot use.
+**Session.** A password sign-in mints a WebUI session of its own kind
+(`password-session`) in the daemon's UI credential store (`crate::data_auth`):
+256 random bits, kept only as a SHA-256 digest, 12 hours, lost on a restart.
+The cookie is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/;
+Max-Age=43200`. The cookie authorizes:
+
+- the data endpoints, as the `ui-login` session does; and
+- every other REST route of the single-user hub, as the owner, for a request
+  that carries **no** `Authorization` header. A `ui-login` session keeps its
+  data-endpoint reach and does not gain the other routes.
+
+A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
+same-origin`, which only the WebUI's own page sends, so a request without the
+header or with `none` (a typed address) cannot change anything; a request from
+another site is refused for every method. Step 2a has no separate
+CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
+check together stand in for one. Changing the password does not end sessions
+already signed in; they end at their 12-hour expiry or at a restart. Step 2a
+has no sign-out route.
+
+**Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
+secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP
+on the home LAN, so a passkey cannot be registered or used there. Passkey
+sign-in therefore requires the WebUI to be reached over HTTPS (a TLS
+terminator in front of the hub, or a certificate the browser trusts) with the
+relying-party identifier set to that host name. Until such an origin exists,
+the password is the only method. The password does not need HTTPS, so step 2a
+is not blocked by this constraint. Over plain HTTP, however, the password
+travels in the clear on the LAN. The WebUI shows a warning on a plain-HTTP
+origin that is not `localhost`, and the operator should put TLS in front of
+the hub before using the password from another computer.
 
 **Scope.** The methods above sign a browser in to the hub. They do not unlock the
 credential vault (Platform-Login-and-Credential-Sync.md), and they are not the
 platform's user identity (Platform-Commercial.md). Nothing in this section puts a
 password or passkey into an executor, a daemon or the sync protocol.
 
-**Open questions.**
+**Open questions.** Both carry a default, recorded here so that the work can
+proceed. Neither default is confirmed.
 
-- **OQ-PWL1 (operator):** the TLS origin for the hub's WebUI for passkeys (a
-  reverse proxy with a trusted certificate, or the hub's own TLS). Without one,
-  passkeys stay unavailable on the home LAN.
-- **OQ-PWL2 (operator):** whether a password is required alongside a passkey, or
-  either one alone signs in.
+- **OQ-PWL1 (operator): the TLS origin for passkeys.** Default: a passkey
+  needs a secure context, that is an `https://` origin or `localhost`, and the
+  hub does not offer passkey sign-in on a plain-HTTP origin that is not
+  `localhost`. The TLS origin itself (a reverse proxy with a trusted
+  certificate, or the hub's own TLS) is still open. Status: **PENDING OPERATOR
+  CONFIRMATION**. Step 2b depends on it; step 2a does not.
+- **OQ-PWL2 (operator): a password alongside a passkey, or either alone.**
+  Default: either factor is sufficient alone, both may be enrolled, the hub
+  offers password sign-in when a password is set, and passkey sign-in when a
+  passkey is registered (step 2b). Status: **PENDING OPERATOR CONFIRMATION**.
 
 ### 3.10 Server address resolution and fallback
 
@@ -802,10 +899,11 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 **Open questions.**
 
-- <a id="oq-sf1"></a>**OQ-SF1 (operator):** the re-probe interval, default 60 s.
-  Proposed on 2026-11-03 for the operator to confirm.
-- <a id="oq-sf2"></a>**OQ-SF2 (operator):** the per-address cap, default 1000 ms, against the 3 s
-  budget of the account-limits reader.
+- <a id="oq-sf1"></a>**OQ-SF1 (operator), DECIDED:** the re-probe interval is 60 s. The
+  operator confirmed the recommended value.
+- <a id="oq-sf2"></a>**OQ-SF2 (operator), DECIDED:** the per-address cap is 1000 ms and bounds
+  connection establishment only. The operator confirmed the recommended value. It is
+  measured against the 3 s budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what
   the failures that move on above are; an address that accepted the
@@ -818,10 +916,8 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   one request until the deadline, after which the order restarts at `url`.
   1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
   how long a dropped route costs each walk.
-  Adopted as the default on 2026-11-03, **pending operator confirmation**. The
-  cap bounds connection establishment of the one attempt of a single-address
-  entry too, as the text above reads; the operator may want it to apply to
-  fallbacks only.
+  The cap bounds connection establishment of the one attempt of a single-address entry
+  too, as the text above reads, and that is the decided scope.
 - <a id="oq-sf3"></a>**OQ-SF3 (operator):** the daemon pool's connect deadline,
   default 3 s, the budget of one walk over a catalog entry's addresses. The
   original contract does not name it; the implementer chose it on 2026-11-03 so
